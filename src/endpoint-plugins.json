@@ -1,0 +1,7 @@
+{
+  "pins": ["ui"],
+  "instances": [
+    { "id": "endpoint", "plugin": "endpoint", "provides": { "connectivity.endpoint": 1 } },
+    { "id": "ui", "plugin": "ui", "needs": { "connectivity.endpoint": { "version": 1, "provider": "endpoint" } } }
+  ]
+}

@@ -18,6 +18,8 @@ curl -fsSL https://hexu.ai/install.sh | sh
 
 ### Run from source
 
+This integration branch loads the `connectivity.endpoint` v1 plugin from a sibling `../hexu-core` checkout that contains the plugin and its API.
+
 Build and test from a checkout using `gust` (or plain `cargo`):
 
 ```sh

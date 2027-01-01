@@ -22,6 +22,62 @@ Every prompt, skill, system instruction, and tool/schema description shipped to 
 - Under `cfg!(test)`, disable or isolate settings/state/cache writes and sound. Never stop/restart port 6767.
 - Pin workflow actions by commit SHA; macOS jobs MUST set `continue-on-error: true` and `publish` MUST NOT depend on them.
 
+## Optimization and code reduction
+
+- Audit hot paths and the boundaries between UI, plugins, transports and
+  platform hosts before editing. Rank candidates by measured cost, frequency,
+  scaling, risk and maintenance. Preserve existing work, use small reversible
+  changes, and compare each candidate with the original working baseline and
+  the last accepted revision. Record related lockfiles and host revisions.
+- Measure affected functions and the full interaction or workflow with matching
+  optimized builds, fixed fixtures and validated output. Cover cold and warm
+  starts, common and worst-case inputs, feature variants and concurrency.
+  Alternate repeated runs on a quiet target, establish thresholds from baseline
+  noise, and keep instrumentation separate from acceptance timing. Report frame
+  and input latency, throughput, CPU, memory, allocations and I/O as applicable.
+- Remove repeated scans, layout, formatting, copies and redraws before tuning
+  instructions. Profile user and worker threads with native tools and use scoped
+  Linux eBPF where permitted. Keep caching and scratch storage bounded. Preserve
+  event order, scroll and selection behavior, backpressure and cancellation.
+  Document new algorithm invariants, complexity and measured crossover sizes.
+- For meaningful scaling sweeps, retain all powers of ten from 1 to 100B and
+  state units and resource caps. Vary total rows, visible rows, working set and
+  event count independently as applicable. Label values `M` for direct
+  measurements, `P` for validated projections with uncertainty, or `N/A`
+  with the reason. Use direct measurements for acceptance.
+- Address idle wakeups and sleep blockers before tuning active work. Use
+  event-driven updates and stop unused rendering, timers and media streams
+  when the view is static or hidden. Preserve frame pacing, reconnect and
+  resume behavior. Measure cold launch, foreground idle, hidden or locked idle,
+  interaction, sustained work and sleep or resume as applicable. Record the
+  stopped-app idle baseline, thermal and power settings and power domain.
+  Keep applicable duty sweep rows at 0, 0.01, 0.1, 1, 10, 100 and 1000 Hz plus
+  saturation. Label `M` for hardware readings, `E` for named estimates, or
+  `N/A` with the reason. Use wakeups and software estimates for diagnosis.
+  Require direct power data for energy claims and compare joules per completed
+  task alongside elapsed time. Label host and simulator evidence.
+- Use a fixed language-aware counter, formatter and exclusions to count net
+  handwritten production lines, including scripts, headers and generators
+  with production logic. Exclude blanks, comments, generated and vendored code,
+  tests, fixtures, benchmarks and docs. Report excluded categories separately.
+  Include moves and additions in the formatted full-tree count. Check native
+  and WASM registration, feature gates and platform callbacks before removing
+  code. Credit only genuine net reductions with readable control flow and
+  equivalent behavior and performance. Exclude line packing and moving logic
+  into dependencies, macros, generated files or configuration from the score.
+- Exercise equivalent inputs, outputs, visible state, error paths, resource
+  cleanup and lifecycle transitions. Keep plugin APIs and wire compatibility.
+  Run affected locked suites and consumer checks. Follow the owning component's
+  Anneal and deterministic simulation requirements for changed shared policies
+  and state transitions. State verified roots, assumptions and replay schedules
+  alongside the applicable [UI integration checks](docs/testing.md).
+- Save reproduction commands, fixtures and machine-readable samples with a
+  command to regenerate standalone graphs. Distinguish measured data, models
+  and gaps. Record before and after values with units, variability and sample
+  counts, available profiles, net lines and percent removed, and rejected
+  experiments. Distinguish builds, tests and unverified targets. Retain only
+  repeatable improvements that pass the applicable gates.
+
 ## Documentation Standards
 
 - Keep root `README.md` concise and scannable (~60-90 lines): clear Hexu-first identity, quickstart/run commands, component/command table, and links into `docs/`.

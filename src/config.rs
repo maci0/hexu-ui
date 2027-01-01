@@ -2318,12 +2318,13 @@ impl AppConfig {
     }
 
     fn with_relay_key_from(&mut self, url: String, discover: impl FnOnce(&mut Self)) -> String {
-        let Some(server_id) = Connection::parse(&url).ok().and_then(|target| target.keyless_relay_server()) else {
+        let target = Connection::parse(&url).ok();
+        let Some(server_id) = target.as_ref().and_then(Connection::keyless_relay_server) else {
             return url;
         };
         let find = |config: &Self| {
             config.hosts.iter().find_map(|host| {
-                let is_named = host.id == server_id || host.server_id.as_ref() == Some(&server_id);
+                let is_named = host.id == server_id || host.server_id.as_deref() == Some(server_id);
                 let (link, _) = host.relay_link().filter(|_| is_named || host.is_at(&url))?;
                 Some((link.to_owned(), host.clone()))
             })

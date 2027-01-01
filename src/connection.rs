@@ -1,11 +1,14 @@
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+use hexu_endpoint_api::{
+    ENDPOINT, Endpoint, EndpointDisposition, EndpointResolver, ParseError, Relay,
 };
-use percent_encoding::percent_decode_str;
-use serde::Deserialize;
+use hexu_endpoint_plugin::EndpointPlugin;
+use hexu_plugin_api::{
+    host::{Catalog, Context, Exports, Plugin},
+    registry::{Deployment, Registry},
+};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
+use std::{io, sync::LazyLock};
 #[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::{
     connect_async_with_config,
@@ -21,36 +24,46 @@ use url::Url;
 pub struct Connection {
     pub url: Url,
     pub relay: Option<Relay>,
+    disposition: EndpointDisposition,
 }
 
-pub struct Relay {
-    pub key: [u8; 32],
-    pub password: Option<String>,
+struct Ui;
+
+impl Plugin for Ui {
+    fn id(&self) -> &'static str {
+        "ui"
+    }
+
+    fn mount(&self, context: Context<'_>) -> io::Result<Exports> {
+        context.require(ENDPOINT)?;
+        Ok(Exports::default())
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Offer {
-    v: u8,
-    server_id: String,
-    daemon_public_key_b64: String,
-    relay: RelayOffer,
-    #[serde(rename = "minimumSecurityMode")]
-    _minimum_security_mode: Option<SecurityMode>,
+const PROFILE: &str = include_str!("endpoint-plugins.json");
+
+fn start(profile: Deployment) -> io::Result<Registry<Exports>> {
+    let mut catalog = Catalog::default();
+    catalog.register(EndpointPlugin)?;
+    catalog.register(Ui)?;
+    catalog
+        .start(profile)
+        .map_err(|error| io::Error::other(format!("{error:?}")))
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum SecurityMode {
-    Protected,
-}
+static HOST: LazyLock<Option<Registry<Exports>>> = LazyLock::new(|| {
+    serde_json::from_str(PROFILE)
+        .map_err(io::Error::from)
+        .and_then(start)
+        .map_err(|error| log::error!("Endpoint parser initialization failed: {error}"))
+        .ok()
+});
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RelayOffer {
-    endpoint: String,
-    use_tls: Option<bool>,
-    route_id: Option<String>,
+static RESOLVER: LazyLock<Option<&dyn EndpointResolver>> =
+    LazyLock::new(|| HOST.as_ref()?.lookup("ui", ENDPOINT));
+
+pub(crate) fn endpoint_resolver() -> Result<&'static dyn EndpointResolver, &'static str> {
+    RESOLVER.ok_or("Endpoint parser is unavailable")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -116,165 +129,71 @@ impl Connection {
     }
 
     pub fn parse(input: &str) -> Result<Self, &'static str> {
-        let input = input.trim();
-        if let Some((_, encoded)) = input.split_once("#offer=") {
-            return Self::from_offer(encoded).ok_or("Invalid pairing link");
-        }
-        if let Some((_, encoded)) = input.split_once("#connect=") {
-            let uri = percent_decode_str(encoded)
-                .decode_utf8()
-                .map_err(|_| "Invalid pairing link")?;
-            return Self::from_relay_uri(&uri).ok_or("Invalid pairing link");
-        }
-        if input.starts_with("relay://") {
-            return Self::from_relay_uri(input).ok_or("Invalid relay URL");
-        }
-        let url = Url::parse(input).map_err(|_| "Enter a WebSocket URL or pairing link")?;
-        if !matches!(url.scheme(), "ws" | "wss")
-            || !valid_authority(&url)
-            || url.fragment().is_some()
-        {
-            return Err("Enter a WebSocket URL or pairing link");
-        }
-        Ok(Self { url, relay: None })
+        let Endpoint {
+            url,
+            relay,
+            disposition,
+        } = endpoint_resolver()?
+            .parse(input)
+            .map_err(ParseError::as_str)?;
+        Ok(Self {
+            url,
+            relay,
+            disposition,
+        })
     }
 
     /// The server ID in the address of a relay without the daemon key. A relay drops such clients.
-    pub fn keyless_relay_server(&self) -> Option<String> {
-        if self.relay.is_some() {
-            return None;
+    pub fn keyless_relay_server(&self) -> Option<&str> {
+        match &self.disposition {
+            EndpointDisposition::KeylessRelay { server_id } => Some(server_id),
+            _ => None,
         }
-        let query = |name: &str| {
-            let (_, value) = self.url.query_pairs().find(|(key, _)| key == name)?;
-            Some(value.into_owned())
-        };
-        query("serverId").filter(|_| query("role").as_deref() == Some("client"))
     }
 
     pub fn rememberable(&self) -> bool {
-        self.relay.is_none() && self.url.query().is_none()
+        matches!(self.disposition, EndpointDisposition::Rememberable)
     }
-
-    fn from_offer(encoded: &str) -> Option<Self> {
-        let bytes = URL_SAFE_NO_PAD
-            .decode(encoded)
-            .or_else(|_| URL_SAFE.decode(encoded))
-            .ok()?;
-        let Offer {
-            v,
-            server_id,
-            daemon_public_key_b64,
-            relay,
-            ..
-        } = serde_json::from_slice(&bytes).ok()?;
-        if server_id.trim().is_empty() {
-            return None;
-        }
-        let route = match v {
-            2 => server_id.as_str(),
-            3 => relay
-                .route_id
-                .as_deref()
-                .filter(|route| valid_route_id(route))?,
-            _ => return None,
-        };
-        let endpoint = Url::parse(&format!("relay://{}", relay.endpoint)).ok()?;
-        if !matches!(endpoint.path(), "" | "/") || endpoint.query().is_some() {
-            return None;
-        }
-        let use_tls = relay.use_tls.unwrap_or(endpoint.port() == Some(443));
-        Self::relay(endpoint, route, use_tls, &daemon_public_key_b64, None)
-    }
-
-    fn from_relay_uri(input: &str) -> Option<Self> {
-        let endpoint = Url::parse(input).ok()?;
-        let server_id = percent_decode_str(endpoint.path().strip_prefix('/')?)
-            .decode_utf8()
-            .ok()?
-            .into_owned();
-        if server_id.trim().is_empty() || server_id.contains('/') {
-            return None;
-        }
-        let mut key = None;
-        let mut route = None;
-        let mut password = None;
-        let mut tls = false;
-        for (name, value) in endpoint.query_pairs() {
-            match name.as_ref() {
-                "route" if route.is_none() && valid_route_id(&value) => {
-                    route = Some(value.into_owned())
-                }
-                "route" => return None,
-                "key" if key.is_none() => key = Some(value.into_owned()),
-                "key" => return None,
-                "password" if !value.is_empty() => password = Some(value.into_owned()),
-                "ssl" => tls = value == "true",
-                "security" if value != "protected" => return None,
-                _ => {}
-            }
-        }
-        Self::relay(
-            endpoint,
-            route.as_deref().unwrap_or(&server_id),
-            tls,
-            &key?,
-            password,
-        )
-    }
-
-    fn relay(
-        endpoint: Url,
-        route: &str,
-        tls: bool,
-        key: &str,
-        password: Option<String>,
-    ) -> Option<Self> {
-        if endpoint.scheme() != "relay"
-            || !valid_authority(&endpoint)
-            || endpoint.fragment().is_some()
-        {
-            return None;
-        }
-        let host = endpoint.host_str()?;
-        let port = endpoint.port().filter(|port| *port != 0)?;
-        let scheme = if tls { "wss" } else { "ws" };
-        let mut url = Url::parse(&format!("{scheme}://{host}:{port}/ws")).ok()?;
-        url.query_pairs_mut()
-            .append_pair("serverId", route)
-            .append_pair("role", "client")
-            .append_pair("v", "2");
-        let key = STANDARD
-            .decode(key)
-            .or_else(|_| STANDARD_NO_PAD.decode(key))
-            .or_else(|_| URL_SAFE.decode(key))
-            .or_else(|_| URL_SAFE_NO_PAD.decode(key))
-            .ok()?
-            .try_into()
-            .ok()?;
-        Some(Self {
-            url,
-            relay: Some(Relay { key, password }),
-        })
-    }
-}
-
-fn valid_authority(url: &Url) -> bool {
-    url.host_str().is_some() && url.username().is_empty() && url.password().is_none()
-}
-
-fn valid_route_id(route: &str) -> bool {
-    route.strip_prefix("rt-").is_some_and(|id| {
-        id.len() == 52
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || matches!(b, b'2'..=b'7'))
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{
+        Engine,
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    };
+    use hexu_plugin_api::lifecycle::Blocker;
     use serde_json::json;
+
+    #[test]
+    fn endpoint_profile_requires_a_live_compatible_provider() {
+        let mut registry = start(serde_json::from_str(PROFILE).unwrap()).unwrap();
+        assert_eq!(registry.blockers("endpoint"), [Blocker::RequiredBy("ui")]);
+        assert!(!registry.unload("ui"));
+        assert!(!registry.unload("endpoint"));
+        assert!(registry.lookup("ui", ENDPOINT).is_some());
+        assert!(registry.lookup("endpoint", ENDPOINT).is_none());
+
+        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
+        profile
+            .instances
+            .retain(|instance| instance.id != "endpoint");
+        assert!(start(profile).is_err());
+
+        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
+        let consumer = profile
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == "ui")
+            .unwrap();
+        consumer
+            .needs
+            .get_mut("connectivity.endpoint")
+            .unwrap()
+            .version = 2.try_into().unwrap();
+        assert!(start(profile).is_err());
+    }
 
     #[tokio::test]
     async fn relay_upgrades_once_without_a_subprotocol() {
@@ -354,12 +273,18 @@ mod tests {
 
     #[test]
     fn only_relay_addresses_without_a_key_are_keyless() {
-        let server = |url: &str| Connection::parse(url).unwrap().keyless_relay_server();
-        assert_eq!(server("wss://relay.example:443/ws?serverId=srv_b&role=client&v=2").as_deref(), Some("srv_b"));
-        assert_eq!(server("wss://host/ws?serverId=srv_b"), None);
-        assert_eq!(server("ws://localhost:6767/ws"), None);
+        let target =
+            Connection::parse("wss://relay.example:443/ws?serverId=srv_b&role=client&v=2").unwrap();
+        assert_eq!(target.keyless_relay_server(), Some("srv_b"));
         let key = STANDARD.encode([17; 32]);
-        assert_eq!(server(&format!("relay://relay.example:443/srv_b?key={key}&ssl=true")), None);
+        for url in [
+            "wss://host/ws?serverId=srv_b",
+            "ws://localhost:6767/ws",
+            &format!("relay://relay.example:443/srv_b?key={key}&ssl=true"),
+        ] {
+            let target = Connection::parse(url).unwrap();
+            assert!(target.keyless_relay_server().is_none());
+        }
     }
 
     #[test]
