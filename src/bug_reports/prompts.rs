@@ -287,7 +287,7 @@ fn add_component_source(text: &mut String, component: Component, plugin: &str, r
         return;
     }
     let source = match component {
-        Component::HexuUi => "- hexu-ui source: `source/src/`, mobile apps in `source/mobile/`, web app in `source/web/`.\n",
+        Component::HexuUi => "- hexu-ui source: `source/src/`, web app in `source/web/`.\n",
         Component::HexuCli => "- hexu CLI source: `source/src/`. Test with `cargo test --locked`.\n",
         Component::HexuServer => {
             "- hexu-server source: `source/src/` (launcher `main.rs`, gateway `server.rs`), runtime patches in `source/porffor/`. \

@@ -35,7 +35,10 @@ Future backends can use the same UI and gateway endpoint by implementing the ser
 | --- | --- | --- |
 | Linux / Windows / macOS | `src/main.rs` | Native wgpu/glow desktop app with optional `libghostty-vt` C bridge in `deps/ghostty/` |
 | WebAssembly | `web/bridge.rs` (`hexu_ui_web`) | [Browser build](../web/README.md) targeting `wasm32-unknown-unknown` (WebGL2/WebGPU) |
-| Mobile core | `mobile/` (`hexu-ui-mobile`) | [iOS and Android](../mobile/README.md) reuse the shared protocol and transport code through FFI |
+| iOS | `src/ios.rs` (`hexu_ui::ios`) | The separate iOS repository implements `ios::Host` and links this crate into its app |
+| Android | None | The separate Android repository compiles `src/protocol.rs`, `src/turbopaseo.rs`, `src/connection.rs` and `src/relay.rs` into its own JNI crate |
+
+Both mobile repositories expect this one beside them, as `../hexu-ui`.
 
 [`skills/`](../skills/) contains the self-contained UI skills. Desktop packages publish under `hexu-ui-v*` on the [UI release track](https://github.com/hexuai/hexu-ui/releases), independently of the CLI and the server's `hexu-server-v1.0.0` release.
 

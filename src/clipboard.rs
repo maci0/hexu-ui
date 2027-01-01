@@ -710,13 +710,13 @@ pub fn read_clipboard_for_chat(next_id: u64) -> Option<ClipboardPaste> {
 
 #[cfg(target_os = "ios")]
 pub fn read_clipboard_text() -> Option<String> {
-    let bytes = crate::ios_host::pasteboard(false)?;
+    let bytes = crate::ios::pasteboard(false)?;
     String::from_utf8(bytes).ok().map(normalize_newlines).filter(|text| !text.is_empty())
 }
 
 #[cfg(target_os = "ios")]
 pub fn read_clipboard_image(next_id: u64) -> Option<PastedImage> {
-    pasted_image_from_encoded_bytes(next_id, crate::ios_host::pasteboard(true)?, true)
+    pasted_image_from_encoded_bytes(next_id, crate::ios::pasteboard(true)?, true)
 }
 
 #[cfg(target_os = "ios")]
@@ -730,12 +730,12 @@ pub fn read_clipboard_for_terminal(next_id: u64) -> Option<ClipboardTerminalPast
 pub fn write_clipboard_text(ctx: &egui::Context, text: &str) {
     record_local_copy(text);
     ctx.copy_text(text.to_owned());
-    crate::ios_host::copy_to_pasteboard(text.as_bytes(), false);
+    crate::ios::copy_to_pasteboard(text.as_bytes(), false);
 }
 
 #[cfg(target_os = "ios")]
 pub fn write_system_clipboard_only(text: &str) {
-    crate::ios_host::copy_to_pasteboard(text.as_bytes(), false);
+    crate::ios::copy_to_pasteboard(text.as_bytes(), false);
 }
 
 #[cfg(target_os = "ios")]
@@ -744,7 +744,7 @@ pub fn write_clipboard_rgba(width: usize, height: usize, rgba: Vec<u8>) -> bool 
         return false;
     };
     pasted_image_from_rgba(0, width, height, rgba)
-        .is_some_and(|image| crate::ios_host::copy_to_pasteboard(&image.png_bytes, true))
+        .is_some_and(|image| crate::ios::copy_to_pasteboard(&image.png_bytes, true))
 }
 
 #[cfg(target_arch = "wasm32")]

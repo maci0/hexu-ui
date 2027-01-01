@@ -209,26 +209,3 @@ jobs:
         run: |
           ./hexu-ui-tests.exe --list | grep -c '^releases::windows_tests::.*: test$'
           ./hexu-ui-tests.exe releases::windows_tests:: --nocapture
-
-  mobile:
-    name: Mobile crate tests
-    runs-on: ${{ vars.HEXU_SORTIE_RUNNER == '1' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","Linux","X64","sortie"]') || 'ubuntu-24.04' }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
-      - uses: ./.github/actions/cargo-cache
-        with:
-          crate: hexu-ui-mobile
-          lock-hash: ${{ hashFiles('mobile/Cargo.lock') }}
-      - name: Use persistent target cache (self-hosted)
-        if: runner.environment == 'self-hosted'
-        run: |
-          dir="$HOME/.cache/hexu-ci/target/hexu-ui-mobile"
-          mkdir -p "$dir"
-          printf 'CARGO_TARGET_DIR=%s\n' "$dir" >> "$GITHUB_ENV"
-      - name: Test mobile crate
-        working-directory: mobile
-        run: |
-          rustup toolchain install 1.101.0 --profile minimal
-          rustup default 1.101.0
-          cargo test --locked

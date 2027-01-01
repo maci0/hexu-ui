@@ -2,7 +2,7 @@
 
 A blazingly fast native UI for all your coding agents, built in Rust with `fastframe` and `egui`.
 
-No Electron or WebView. `hexu-ui` targets a sub-1 ms whole-frame UI budget across Linux, Windows, and macOS, compiles to WebAssembly for browser previews, and shares its transport core with mobile (`mobile/`).
+No Electron or WebView. `hexu-ui` targets a sub-1 ms whole-frame UI budget across Linux, Windows, and macOS and compiles to WebAssembly for browser previews. The iOS and Android apps are separate repositories that build against this one.
 
 Website: [https://hexu.ai](https://hexu.ai)
 
@@ -38,7 +38,6 @@ make ghostty
 | Path | Role |
 | --- | --- |
 | `src/` | Native desktop UI, retained panes, themes, terminals, CUA Desktop tab, and client adapters |
-| `mobile/` | Shared transport and FFI crate (`hexu-ui-mobile`) |
 | `web/` | WebAssembly browser build entrypoint and interactive demo |
 | `deps/ghostty/` | `libghostty-vt` C bridge for native terminals |
 | `assets/`, `linux/`, `macos/`, `windows/` | Icons, fonts, audio, Linux dependencies, macOS app support, and Windows resource packaging |

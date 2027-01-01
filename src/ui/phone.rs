@@ -37,7 +37,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
         palette,
         None,
     ) {
-        crate::ios_host::show_connection();
+        crate::ios::show_connection();
     }
     ui.painter().circle_filled(
         connection.center() + Vec2::new(11.0, -10.0),

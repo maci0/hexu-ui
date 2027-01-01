@@ -7,7 +7,7 @@
 
 #![allow(dead_code)]
 
-// Mobile loads this file with #[path], so both crates need explicit child paths.
+// The Android app loads this file with #[path], so both crates need explicit child paths.
 #[path = "turbopaseo/bytes.rs"]
 mod bytes;
 #[path = "turbopaseo/delta.rs"]

@@ -6,7 +6,7 @@ The [distribution repository](https://github.com/hexuai/hexu/tree/main/packaging
 
 Unsigned downloads need **System Settings → Privacy & Security → Open Anyway** once. The updater needs a writable installation directory. Allow **Privacy & Security → App Management** if macOS blocks the update. Updates without a developer certificate can prompt again for permissions such as microphone access.
 
-Run UI tests with `cargo test --locked --profile bench-fast --bin hexu-ui ui::`. To check the menus with isolated settings, start the mobile fixture and run the following from the repository root.
+Run UI tests with `cargo test --locked --profile bench-fast --bin hexu-ui ui::`. To check the menus with isolated settings, start the fixture of the Android repository (`cargo run --locked --example fixture` in its `rust` directory) and run the following from the repository root.
 ```sh
 profile=$(mktemp -d)
 HEXU_HOME="$profile/hexu" XDG_CACHE_HOME="$profile/cache" \

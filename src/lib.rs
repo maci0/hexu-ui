@@ -21,7 +21,6 @@ mod clipboard_sync;
 mod compaction;
 mod config;
 mod cron;
-#[path = "../mobile/src/connection.rs"]
 mod connection;
 mod cpu_limit;
 mod crash;
@@ -56,6 +55,8 @@ mod icon_data;
 mod icons;
 #[cfg(target_os = "linux")]
 mod io_throttle;
+#[cfg(target_os = "ios")]
+pub mod ios;
 mod jrpg_avatar;
 mod keybindings;
 mod known_good;
@@ -99,7 +100,6 @@ mod qr;
 mod queue;
 mod redact;
 #[cfg(not(target_arch = "wasm32"))]
-#[path = "../mobile/src/relay.rs"]
 mod relay;
 mod releases;
 mod resume_command;
@@ -159,9 +159,6 @@ mod eink;
 mod win2k;
 mod winxp;
 mod worktrees;
-#[cfg(target_os = "ios")]
-#[path = "../mobile/ios/host.rs"]
-mod ios_host;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native_app {
@@ -193,7 +190,7 @@ struct StartupFonts {
     kept: Option<font_cache::Kept>,
 }
 
-struct StartupPreload {
+pub(crate) struct StartupPreload {
     fonts_rx: crossbeam_channel::Receiver<StartupFonts>,
     meta_rx: crossbeam_channel::Receiver<StartupMeta>,
 }
@@ -242,7 +239,7 @@ impl StartupPreload {
     /// Spawns font discovery, desktop text-rendering detection, TZ build-time lookup,
     /// external host discovery, and startup shell icon pre-rasterization in parallel with
     /// `eframe`'s window and GPU initialization.
-    fn spawn(daemon_url: String, config: &AppConfig, theme: ThemeKind, pixels_per_point: f32) -> Self {
+    pub(crate) fn spawn(daemon_url: String, config: &AppConfig, theme: ThemeKind, pixels_per_point: f32) -> Self {
         let ui_font_size = config.ui_font_size;
         let is_classic = theme.has_classic_font();
         let font_config = config.clone();
@@ -317,11 +314,11 @@ impl eframe::egui_wgpu::CallbackTrait for WgpuDrawProbe {
     }
 }
 
-struct HexuApp {
+pub(crate) struct HexuApp {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     tabbar: Option<tabbar::Server>,
     deep_link_server: Option<deep_link::Server>,
-    state: AppState,
+    pub(crate) state: AppState,
     ctx: egui::Context,
     /// `None` if no session storage path exists.
     session: Option<SessionKeeper>,
@@ -346,7 +343,7 @@ struct HexuApp {
 }
 
 impl HexuApp {
-    fn new(
+    pub(crate) fn new(
         cc: &eframe::CreationContext<'_>,
         mut daemon_url: String,
         password: Option<String>,
@@ -582,6 +579,7 @@ impl HexuApp {
 
     /// Takes the news of the threads that look for updates. Returns whether a new build is on disk
     /// and the user has paused.
+    #[cfg(not(target_os = "ios"))]
     fn take_updates(&mut self) -> bool {
         let (update_changed, update_installed_cli) = self.state.hexu_updates.poll(&self.ctx);
         let state = &mut self.state;
@@ -634,6 +632,7 @@ impl HexuApp {
     }
 
     /// Restarts into a new build when the user asked for it or has paused.
+    #[cfg(not(target_os = "ios"))]
     fn poll_update(&mut self) {
         let paused = self.take_updates();
         ui::update_toast::poll(&self.ctx, &mut self.state);
@@ -758,7 +757,7 @@ impl eframe::App for HexuApp {
         #[cfg(target_os = "macos")]
         mac_menu::drain(ctx, input);
         #[cfg(target_os = "ios")]
-        ios_host::update_insets(input);
+        ios::update_insets(input);
         #[cfg(all(feature = "bench", not(any(target_os = "macos", target_os = "ios"))))]
         if let Some(script) = &mut self.script {
             script.drive(ctx, input, &mut self.state);
@@ -813,7 +812,7 @@ impl eframe::App for HexuApp {
         self.shown_at = Some(ui.input(|i| i.time));
         crash::set_page(self.state.active_view);
         #[cfg(target_os = "ios")]
-        ios_host::poll(&mut self.state);
+        ios::poll(&mut self.state);
         #[cfg(not(target_os = "ios"))]
         self.poll_deferred_startup();
         if self.ctx.current_pass_index() == 0 {
@@ -1947,5 +1946,3 @@ mod vsync_tests {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_app::run_native;
-#[cfg(target_os = "ios")]
-use native_app::{AppConfig, HexuApp, StartupPreload};

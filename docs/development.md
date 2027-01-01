@@ -9,14 +9,15 @@
 
 ## Build and test
 
-See [Testing](testing.md) for the stock upstream Paseo compatibility suite.
+See [Testing](testing.md) for the backend compatibility suite.
 
-Run desktop and mobile unit tests:
+Run the unit tests:
 
 ```sh
-gust cargo test --locked -j 64
-gust cargo test --manifest-path mobile/Cargo.toml --locked -j 64
+cargo test --locked
 ```
+
+The iOS and Android apps are separate repositories, checked out beside this one as `../ios` and `../android`. After a change to `src/ios.rs` or to a file that the Android app compiles (see [Targets](architecture.md#targets)), build them too: the CI of this repository does not.
 
 Run the WebAssembly host tests and build the browser bundle:
 
@@ -31,7 +32,7 @@ make web
 | --- | --- |
 | `make ghostty` | Fetch pinned Ghostty revision and build static `libghostty-vt` |
 | `make release` | Build portable release binary (`HEXU_UI_PGO=1` enables 2-stage LLVM PGO + section ordering) |
-| `make check` | Run desktop and mobile locked tests |
+| `make check` | Run the locked tests |
 | `make dist` | Stage `dist/hexu-ui-<host>` + `.sha256` |
 | `make cross-windows` | Cross-compile `dist/hexu-ui-windows-x64.exe` on Linux via `cargo xwin` |
 

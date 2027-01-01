@@ -20,11 +20,6 @@ bench = []
 wasm-plugins = ["dep:wasmi"]
 
 [[example]]
-name = "hexu_ui_ios"
-path = "mobile/ios/bridge.rs"
-crate-type = ["staticlib"]
-
-[[example]]
 name = "hexu_ui_web"
 path = "web/bridge.rs"
 crate-type = ["cdylib"]

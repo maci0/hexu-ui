@@ -11,7 +11,7 @@ Every prompt, skill, system instruction, and tool/schema description shipped to 
 
 ## Tooling, performance, and safety
 
-- Build and test `--locked` (`gust cargo test --locked -j 64`). After editing `src/protocol.rs` or `src/turbopaseo.rs`, also run `cargo test --locked` in `mobile/`.
+- Build and test `--locked` (`cargo test --locked`). The Android app compiles `src/protocol.rs`, `src/turbopaseo.rs`, `src/connection.rs` and `src/relay.rs`: after editing them, also run `cargo test --locked` in `../android/rust` if it is checked out. The iOS app uses `src/ios.rs`.
 - Only `Cargo.lock` pins `fastframe-*`; update deliberately in a dedicated commit.
 - UI code reaches a backend only via `UiCommand`/`DaemonEvent`; keep wire messages in `src/client/`.
 - Whole-frame UI-thread budget is 1 ms p50/p95. Lists must scale with visible rows, never total length.

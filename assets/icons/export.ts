@@ -1,4 +1,5 @@
 import { $ } from "bun";
+import { existsSync } from "node:fs";
 
 process.chdir(import.meta.dir);
 const logo = await Bun.file("hexu.svg").text();
@@ -15,13 +16,16 @@ for (const size of [16, 32, 48, 64, 128, 256, 512, 1024]) {
 }
 await Bun.write("../../../../docs/images/logo.png", Bun.file("1024x1024/hexu.png"));
 
-const ios = await render(1024, "#bleed {display:inline}");
-await Bun.write("../../mobile/ios/Assets.xcassets/AppIcon.appiconset/hexu.png", ios);
+// The mobile apps are separate repositories beside this one.
+const ios = "../../../ios/Assets.xcassets/AppIcon.appiconset";
+if (existsSync(ios)) await Bun.write(`${ios}/hexu.png`, await render(1024, "#bleed {display:inline}"));
 
-// A launcher can cut all but the middle 264 px, which the corners of the hexagon stay in.
-const android = "../../mobile/android/src/main/res/drawable-xxxhdpi/hexu_foreground.png";
-const foreground = await render(360, "#tile {display:none}");
-await $`magick - -gravity center -background none -extent 432x432 -strip PNG32:${android} < ${foreground}`;
+const android = "../../../android/src/main/res/drawable-xxxhdpi";
+if (existsSync(android)) {
+  // A launcher can cut all but the middle 264 px, which the corners of the hexagon stay in.
+  const foreground = await render(360, "#tile {display:none}");
+  await $`magick - -gravity center -background none -extent 432x432 -strip PNG32:${android}/hexu_foreground.png < ${foreground}`;
+}
 
 // The app turns the hexagon, and colors it and the letter for its theme: each part has a white tile of its
 // own. The second row is for small sizes.

@@ -65,7 +65,7 @@ HEXU_UI_CARGO_ENV += CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$(HEXU_UI_CODEGEN_UNIT
 help:
 	@echo "make ghostty        build pinned libghostty-vt static library"
 	@echo "make release        build portable hexu-ui binary (HEXU_UI_PGO=1 for PGO)"
-	@echo "make check          run desktop and mobile Rust test suites"
+	@echo "make check          run the Rust test suite"
 	@echo "make web            build WebAssembly browser bundle"
 	@echo "make web-check      run WebAssembly host unit tests"
 	@echo "make dist           stage portable binary and .sha256 in dist/"
@@ -120,7 +120,6 @@ release: ghostty $(addsuffix /.ready,$(HEXU_UI_PARTS))
 
 check: ghostty
 	HEXU_UI_GHOSTTY_PREFIX="$(HEXU_UI_GHOSTTY_PREFIX)" CARGO_TARGET_DIR="$(HEXU_UI_TARGET)" $(CARGO) test --locked
-	cd "$(ROOT)/mobile" && CARGO_TARGET_DIR="$(HEXU_UI_TARGET)/mobile" $(CARGO) test --locked
 
 web:
 	CARGO_TARGET_DIR="$(HEXU_UI_TARGET)/web" bun "$(ROOT)/web/build.ts" --out "$(BUILD_DIR)/hexu-ui-web"
