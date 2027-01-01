@@ -4504,7 +4504,7 @@ mod tests {
     fn texts_a_row_does_not_show_match_only_by_whole_words_or_parts() {
         let find = |query: &str| Matcher::new(query).candidate_words("Restart hexu", &["reload update relaunch"]);
         assert!(find("upd").is_some());
-        assert!(find("paseo relo").is_some(), "words from both texts, in any order");
+        assert!(find("hexu relo").is_some(), "words from both texts, in any order");
         assert!(find("arch").is_none(), "letters from here and there");
         assert!(find("load").is_none(), "the middle of a word");
         assert!(find("?").is_none());
