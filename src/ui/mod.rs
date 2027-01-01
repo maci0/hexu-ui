@@ -117,8 +117,6 @@ use crate::state::AppState;
 use egui::Vec2;
 
 pub use app_frame::render_app;
-#[cfg(any(test, target_os = "ios", target_os = "android"))]
-use app_frame::phone_pane;
 pub use input::accept_slow_clicks;
 pub(crate) use notifications::{compact_markdown_preview, plain_markdown_text};
 pub(crate) use input::SpaceHold;
