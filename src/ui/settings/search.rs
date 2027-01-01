@@ -191,6 +191,7 @@ const GROUPS: &[Destination] = &[
         SettingsLevel::Experimental,
     ),
     group(Connection, "Pair another device", "show pairing qr code copy link phone scan relay"),
+    group(Connection, "Paired devices", "revoke access credential"),
     group(Connection, "Daemon", "websocket ws wss url host port address pairing link password save reconnect status fingerprint default 6767"),
     group(
         Connection,

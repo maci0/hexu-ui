@@ -7,6 +7,11 @@ impl Ask {
     pub fn message(&self, request_id: &str) -> String {
         let mut message = match self {
             Self::PairingOffer(_) => return crate::protocol::build_daemon_get_pairing_offer(request_id),
+            Self::ListRemoteDevices(_) => json!({"type": "access.accounts.list.request"}),
+            Self::RevokeRemoteDevice { credential_id, .. } => json!({
+                "type": "access.credential.revoke.request",
+                "credentialId": credential_id,
+            }),
             Self::CheckPluginUpdates => json!({"type":"plugin.source.update.preview.request"}),
             Self::UpdatePlugin { proposal, .. } => json!({"type":"plugin.source.update.apply.request", "proposals":[proposal]}),
             Self::PluginRegistry => json!({"type": "plugin.registry.list.request"}),
@@ -200,6 +205,19 @@ mod tests {
     fn sent(ask: &Ask) -> Value {
         let text = ask.message("r1");
         serde_json::from_str::<Value>(&text).unwrap()["message"].clone()
+    }
+
+    #[test]
+    fn paired_device_requests_use_access_rpc() {
+        assert_eq!(sent(&Ask::ListRemoteDevices(11)), json!({
+            "type": "access.accounts.list.request", "requestId": "r1",
+        }));
+        assert_eq!(sent(&Ask::RevokeRemoteDevice {
+            generation: 12, credential_id: "device-a".into(),
+        }), json!({
+            "type": "access.credential.revoke.request",
+            "credentialId": "device-a", "requestId": "r1",
+        }));
     }
 
     #[test]

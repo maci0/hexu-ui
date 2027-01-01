@@ -95,6 +95,16 @@ impl AppState {
                     self.changes.pane(crate::pane::Pane::Conversation);
                 }
             }
+            Ask::ListRemoteDevices(generation) => {
+                if self.remote_devices.receive(generation, None, output) {
+                    self.changes.pane(crate::pane::Pane::Conversation);
+                }
+            }
+            Ask::RevokeRemoteDevice { generation, credential_id } => {
+                if self.remote_devices.receive(generation, Some(&credential_id), output) {
+                    self.changes.pane(crate::pane::Pane::Conversation);
+                }
+            }
             Ask::CheckPluginUpdates => {
                 if !std::mem::take(&mut self.gallery.checking) {
                     return;

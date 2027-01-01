@@ -45,6 +45,8 @@ impl DatabaseCompactMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ask {
     PairingOffer(u64),
+    ListRemoteDevices(u64),
+    RevokeRemoteDevice { generation: u64, credential_id: String },
     PluginRegistry,
     CheckPluginUpdates,
     UpdatePlugin { id: String, proposal: Value },

@@ -317,6 +317,43 @@ mod tests {
     }
 
     #[test]
+    fn paired_devices_revocation_runs_through_settings() {
+        let (ctx, mut state, mut sent) = connected();
+        click(&ctx, &mut state, "Load devices");
+        let UiCommand::Ask(list @ Ask::ListRemoteDevices(_)) = sent.try_recv().unwrap() else {
+            panic!("expected a device list request")
+        };
+        state.take_answer(list, Ok(json!({"accounts": [{
+            "label": "Owner",
+            "credentials": [{"id": "phone", "label": "Phone", "revokedAt": null}]
+        }]})));
+
+        click(&ctx, &mut state, "Revoke access");
+        assert!(sent.try_recv().is_err());
+        assert!(label(&frame(&ctx, &mut state, vec![]), "Revoke device access?").is_some());
+        // Find the exact button label. The dialog title starts with the same words.
+        let out = frame(&ctx, &mut state, vec![]);
+        let pos = out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Revoke device" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        }).expect("missing revoke confirmation button");
+        frame(&ctx, &mut state, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(&ctx, &mut state, vec![Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: Modifiers::NONE,
+            }]);
+        }
+        let UiCommand::Ask(revoke @ Ask::RevokeRemoteDevice { .. }) = sent.try_recv().unwrap() else {
+            panic!("expected a device revoke request")
+        };
+        assert!(matches!(&revoke, Ask::RevokeRemoteDevice { credential_id, .. } if credential_id == "phone"));
+        state.take_answer(revoke, Ok(json!({"credentialId": "phone", "revoked": true})));
+        assert!(label(&frame(&ctx, &mut state, vec![]), "No paired devices.").is_some());
+    }
+
+    #[test]
     fn connection_qr_reveal_reuses_texture_copies_exact_link_and_hides() {
         let (ctx, mut state, mut sent) = connected();
         let before = frame(&ctx, &mut state, vec![]);

@@ -340,6 +340,7 @@ pub struct SettingsAction {
     pub reconnect: Option<(String, Option<String>)>,
     pub connect_host: Option<SavedHost>,
     pub pairing: Option<pairing::Action>,
+    pub(super) remote_devices: Option<super::remote_devices::Action>,
     pub lan_action: Option<LanSettingsAction>,
     pub config_changed: bool,
     pub manager_name_changed: bool,
@@ -426,6 +427,7 @@ pub struct LanConnectionView<'a> {
     pub current_daemon_url: &'a str,
     pub relay_status: Option<&'a DaemonRelayStatus>,
     pub pairing: &'a mut pairing::Pairing,
+    pub(super) remote_devices: &'a mut super::remote_devices::RemoteDevices,
     pub pairing_supported: bool,
     pub state: &'a mut LanPairingState,
     pub clipboard_sync_supported: bool,
@@ -3205,6 +3207,9 @@ fn show_connection_section(
         lan_view.relay_status,
         lan_view.standard_paseo,
     );
+
+    section_gap(ui);
+    action.remote_devices = lan_view.remote_devices.show(ui, p, tone, lan_view.pairing_supported);
 
     // Cross-host clipboard sync (opt-in, off by default for privacy)
     section_gap(ui);

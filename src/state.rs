@@ -304,6 +304,7 @@ pub struct AppState {
     /// Recent round trips, oldest first.
     pub rtt_history: VecDeque<Duration>,
     pub daemon_status: Option<DaemonStatus>,
+    pub(crate) remote_devices: crate::ui::remote_devices::RemoteDevices,
     pub pairing: crate::ui::settings::pairing::Pairing,
     /// LAN discovery, PIN pairing, and remote relay management state.
     pub lan: LanPairingState,
@@ -762,6 +763,7 @@ impl AppState {
             subscriptions_asked: None,
             rtt_history: VecDeque::new(),
             daemon_status: None,
+            remote_devices: Default::default(),
             pairing: Default::default(),
             lan: LanPairingState::default(),
             pending_relay_fallback: None,
@@ -1578,6 +1580,7 @@ impl AppState {
 
     pub fn clear_host_state(&mut self) {
         self.pairing.hide();
+        self.remote_devices.reset();
         self.daemon_status = None;
         self.arena.disconnected();
         self.spydr.disconnected();

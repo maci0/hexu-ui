@@ -147,6 +147,7 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         settings::LanConnectionView {
             supported: features.lan_pairing,
             pairing: &mut state.pairing,
+            remote_devices: &mut state.remote_devices,
             pairing_supported: features.daemon_status_rpc,
             standard_paseo: matches!(&state.connection, ConnectionState::Connected(info) if !info.is_hexu_daemon()),
             current_daemon_url: &state.daemon_url,
@@ -335,6 +336,9 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
     }
     if let Some(pairing) = action.pairing {
         state.apply_pairing_action(ui.ctx(), pairing);
+    }
+    if let Some(devices) = action.remote_devices {
+        state.apply_remote_device_action(ui.ctx(), devices);
     }
     if let Some(lan_action) = action.lan_action {
         match lan_action {
