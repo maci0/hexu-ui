@@ -1,7 +1,7 @@
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 fn main() -> eframe::Result {
     hexu_ui::run_native()
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
 fn main() {}

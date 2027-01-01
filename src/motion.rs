@@ -339,7 +339,7 @@ pub fn set_desaturation(amount: f32) {
     // One amount for the whole process, while tests that compare colours run side by side.
     #[cfg(not(test))]
     {
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         eframe::egui_glow::set_greyscale(amount);
         eframe::egui_wgpu::set_greyscale(amount);
     }

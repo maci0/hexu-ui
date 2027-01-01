@@ -60,10 +60,11 @@ endif
 HEXU_UI_CODEGEN_UNITS ?= $(or $(CARGO_PROFILE_RELEASE_CODEGEN_UNITS),$(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo "$${NUMBER_OF_PROCESSORS:-16}"))
 HEXU_UI_CARGO_ENV += CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$(HEXU_UI_CODEGEN_UNITS)"
 
-.PHONY: help ghostty release check web web-check wire-check dist exe cross-windows clean
+.PHONY: help ghostty ghostty-android-aarch64 ghostty-android-x86_64 release check web web-check wire-check dist exe cross-windows clean
 
 help:
 	@echo "make ghostty        build pinned libghostty-vt static library"
+	@echo "make ghostty-android-{aarch64,x86_64}  build pinned VT library for an Android ABI"
 	@echo "make release        build portable hexu-ui binary (HEXU_UI_PGO=1 for PGO)"
 	@echo "make check          run the Rust test suite"
 	@echo "make web            build WebAssembly browser bundle"
@@ -74,6 +75,10 @@ help:
 
 HEXU_UI_GHOSTTY_BUILT := $(HEXU_UI_GHOSTTY_PREFIX)/.built-$(HEXU_UI_GHOSTTY_REVISION)-$(or $(HEXU_UI_ZIG_TARGET),native)
 ghostty: $(if $(filter file,$(origin HEXU_UI_GHOSTTY_PREFIX)),$(HEXU_UI_GHOSTTY_BUILT),$(HEXU_UI_GHOSTTY_PREFIX)/lib/$(if $(EXE),ghostty-vt-static.lib,libghostty-vt.a))
+
+ghostty-android-aarch64 ghostty-android-x86_64:
+	$(MAKE) ghostty HEXU_UI_GHOSTTY_DIR=ghostty-vt-android-$(@:ghostty-android-%=%) \
+	  HEXU_UI_ZIG_TARGET=$(@:ghostty-android-%=%)-linux-android.28
 
 $(HEXU_UI_GHOSTTY_SOURCE)/.ready:
 	mkdir -p "$(HEXU_UI_GHOSTTY_SOURCE)"

@@ -415,17 +415,19 @@ fn main() {
         return;
     };
     let lib = prefix.join("lib");
+    let include = prefix.join("include");
+    let (name, archive) = terminal_library();
+    let archive = lib.join(archive);
+    println!("cargo:rerun-if-changed={}", include.display());
+    println!("cargo:rerun-if-changed={}", archive.display());
     cc::Build::new()
-        .include(prefix.join("include"))
+        .include(include)
         .define("GHOSTTY_STATIC", None)
         .file("deps/ghostty/hexu-ui.c")
         .compile("hexu_ui_ghostty_bridge");
     println!("cargo:rustc-link-search=native={}", lib.display());
-    let (name, archive) = terminal_library();
     if is_target("CARGO_CFG_TARGET_OS", "macos") {
         // The macOS linker may select the adjacent dylib when it searches by name.
-        let archive = lib.join(archive);
-        println!("cargo:rerun-if-changed={}", archive.display());
         println!("cargo:rustc-link-arg={}", archive.display());
     } else {
         println!("cargo:rustc-link-lib=static={name}");

@@ -18,11 +18,13 @@ use crate::display::{home_relative, plural};
 use crate::motion::Pill;
 use crate::alerts;
 use crate::arena::ModelChoice;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::config::TitlebarStyle;
 use crate::config::{
     AgentStepsLevel, AlertMode, AppConfig, CODE_FONT_RANGE, CONTENT_FONT_RANGE, ChatDisplay,
     ContentWidthPreset, DEFAULT_CODE_FONT_SIZE, DEFAULT_CONTENT_FONT_SIZE,
     DEFAULT_TERMINAL_FONT_SIZE, DEFAULT_UI_FONT_SIZE, DEFAULT_USER_BUBBLE_PERCENT, DensityPreset, LinkOpenTarget, SavedHost, SendBehavior,
-    SendShortcut, SettingsLevel, SidebarSort, SidebarTrailing, TerminalTheme, TitlebarStyle,
+    SendShortcut, SettingsLevel, SidebarSort, SidebarTrailing, TerminalTheme,
     UI_FONT_RANGE,
     USER_BUBBLE_RANGE, WorkspaceNames,
 };
@@ -1514,7 +1516,7 @@ fn show_appearance_section(
             });
         });
     });
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if config.settings_level >= SettingsLevel::Standard {
         section_gap(ui);
         section_heading(ui, p, "Window", "How the window titlebar and frame are drawn.");

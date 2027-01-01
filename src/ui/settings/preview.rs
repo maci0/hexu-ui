@@ -176,6 +176,7 @@ pub(super) fn alerts(ui: &mut Ui, p: &Palette, c: &mut AppConfig) -> bool {
     before != c.alert_mode()
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(super) fn window(ui: &mut Ui, p: &Palette, style: TitlebarStyle) {
     let custom = style == TitlebarStyle::Custom;
     let glass = custom && p.glass.is_some_and(|g| g.kind == crate::theme::GlassKind::LiquidGlass);
