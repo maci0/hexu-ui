@@ -72,6 +72,8 @@ pub fn run(android_app: AndroidApp, host: Box<dyn Host>) -> Result<(), String> {
     *HOST.lock().unwrap() = None;
     IME_INPUT.1.try_iter().for_each(drop);
     IME_DISMISSED.store(false, Ordering::Relaxed);
+    // The activity stops this process after NativeActivity finishes the Rust thread.
+    crate::config::AppConfig::flush_saves();
     result
 }
 
