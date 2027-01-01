@@ -3,7 +3,7 @@ use crate::state::AppState;
 use crate::theme::{Palette, ui_font};
 use crate::ui::widgets::{paint_icon, paint_truncated_text};
 use egui::{
-    Align, Align2, Button, Context, CornerRadius, Frame, Id, Layout, Modal, Sense, Stroke, Ui, Vec2,
+    Align, Button, Context, CornerRadius, Frame, Id, Layout, Modal, Sense, Stroke, Ui, Vec2,
 };
 use fastframe_fonts::Weight;
 use hexu_navigation_api::{Availability, DestinationGroup, DestinationId, View};
@@ -54,16 +54,22 @@ pub(super) fn show(ctx: &Context, state: &mut AppState, palette: &Palette) {
         return;
     };
     let screen = ctx.content_rect();
-    let width = (screen.width() - 36.0).clamp(1.0, 500.0);
+    let sheet_width = (screen.width() - 16.0).clamp(22.0, 522.0);
+    let sheet_height = (screen.height() * 0.78).max(44.0);
+    let left = screen.center().x - sheet_width * 0.5;
+    let bottom = screen.bottom() - 8.0;
+    let top = bottom - sheet_height;
     let frame = Frame::new()
         .fill(palette.surface0)
         .stroke(Stroke::new(1.0, palette.border))
         .corner_radius(CornerRadius::same(18))
         .inner_margin(egui::Margin::same(10));
-    let area = Modal::default_area(id()).anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -8.0));
+    let area = Modal::default_area(id())
+        .fixed_pos(egui::pos2(left, top))
+        .default_size(Vec2::new(sheet_width, sheet_height));
     let mut next = None;
     let resp = Modal::new(id()).area(area).frame(frame).show(ctx, |ui| {
-        ui.set_width(width);
+        ui.set_width(sheet_width - 22.0);
         ui.spacing_mut().item_spacing.y = 6.0;
         let title = match sheet {
             ToolView::Directory(_) => "Tools",
@@ -94,7 +100,8 @@ pub(super) fn show(ctx: &Context, state: &mut AppState, palette: &Palette) {
             group = Some(current);
         }
         ui.separator();
-        let height = (screen.height() * 0.78 - ui.min_size().y).max(44.0);
+        // Measure against the safe-area bottom, independently of the popup's previous size.
+        let height = (bottom - 12.0 - ui.next_widget_position().y).max(44.0);
         let mut selection = None;
         egui::ScrollArea::vertical()
             .id_salt(group.map_or(title, |kind| {
@@ -104,7 +111,7 @@ pub(super) fn show(ctx: &Context, state: &mut AppState, palette: &Palette) {
                     .map_or(title, |(_, label)| *label)
             }))
             .max_height(height)
-            .auto_shrink([false, true])
+            .auto_shrink([false, false])
             .show(ui, |ui| match sheet {
                 ToolView::Directory(group) => selection = directory(ui, state, palette, group),
                 ToolView::Tabs => selection = tabs(ui, state, palette),
