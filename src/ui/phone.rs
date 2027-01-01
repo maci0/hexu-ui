@@ -1,18 +1,21 @@
+pub(super) mod navigation;
+mod tools;
+
 use crate::icons::Icon;
 use crate::protocol::AgentStatus;
-use crate::state::{ActiveView, AppState, CommandScope, ConnectionState};
+use crate::state::{ActiveView, AppState, ConnectionState};
 use crate::theme::{Palette, ui_font};
-use crate::ui::widgets::{paint_icon, tooltip};
-use egui::{
-    Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
-};
+use crate::ui::widgets::{paint_icon, paint_truncated_text, tooltip};
+use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use fastframe_fonts::Weight;
 
 const TOUCH: f32 = 44.0;
 const GUTTER: f32 = 16.0;
 
 pub fn show(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
-    let library = state.show_left_sidebar;
+    let pane = super::app_frame::phone_pane(state);
+    let library = pane == hexu_navigation_api::PhonePane::Workspaces;
+    let explorer = pane == hexu_navigation_api::PhonePane::Explorer;
     let height = if library { 68.0 } else { 58.0 };
     let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     ui.painter().line_segment(
@@ -37,7 +40,11 @@ pub fn show(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
         palette,
         None,
     ) {
-        crate::ios::show_connection();
+        navigation::activate(
+            ui.ctx(),
+            state,
+            navigation::DestinationId::Action(navigation::Action::Connection),
+        );
     }
     ui.painter().circle_filled(
         connection.center() + Vec2::new(11.0, -10.0),
@@ -45,7 +52,22 @@ pub fn show(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
         connection_color,
     );
 
-    if library {
+    let tools_slot = button_slot(bar, right - TOUCH);
+    right = tools_slot.left() - 4.0;
+    if button(
+        ui,
+        tools_slot,
+        "tools",
+        Icon::LayoutGrid,
+        "Tools",
+        palette,
+        None,
+    ) {
+        tools::open(ui.ctx());
+    }
+
+    if library && bar.width() >= 340.0 && matches!(state.connection, ConnectionState::Connected(_))
+    {
         let new = button_slot(bar, right - TOUCH);
         right = new.left() - 4.0;
         if button(
@@ -57,112 +79,106 @@ pub fn show(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
             palette,
             Some((palette.accent, palette.on_accent(palette.accent))),
         ) {
-            state.open_new_agent_in_workspace(None);
-            state.show_left_sidebar = false;
-            ui.ctx().request_repaint();
+            navigation::activate(
+                ui.ctx(),
+                state,
+                navigation::DestinationId::View(navigation::View::NewWorkspace),
+            );
         }
-        let search = button_slot(bar, right - TOUCH);
-        right = search.left() - 4.0;
-        if button(
-            ui,
-            search,
-            "search",
-            Icon::Search,
-            "Command palette",
-            palette,
-            None,
-        ) {
-            state.command_center.open_with_scope(CommandScope::All);
-        }
-        if state.selected_agent_id.is_some() && bar.width() >= 370.0 {
-            let resume = button_slot(bar, right - TOUCH);
-            right = resume.left() - 4.0;
-            if button(
-                ui,
-                resume,
-                "resume",
-                Icon::MessageSquare,
-                "Resume conversation",
-                palette,
-                None,
-            ) {
-                state.open_view(ActiveView::Conversation);
-                state.show_left_sidebar = false;
-                ui.ctx().request_repaint();
-            }
-        }
-    } else {
+    } else if !library {
         let back = button_slot(bar, bar.left() + 4.0);
         left = back.right() + 3.0;
-        if button(
-            ui,
-            back,
-            "back",
-            Icon::ChevronLeft,
-            "Workspaces",
-            palette,
-            None,
-        ) {
-            state.show_left_sidebar = true;
-            ui.ctx().request_repaint();
+        let label = if explorer {
+            "Back to page"
+        } else {
+            "Workspaces"
+        };
+        if button(ui, back, "back", Icon::ChevronLeft, label, palette, None) {
+            if explorer {
+                state.show_right_explorer = false;
+                ui.ctx().request_discard("close phone explorer");
+            } else {
+                navigation::activate(
+                    ui.ctx(),
+                    state,
+                    navigation::DestinationId::Action(navigation::Action::Workspaces),
+                );
+            }
         }
     }
 
-    let agent = (!library && state.active_view == ActiveView::Conversation)
+    let agent = (!library && !explorer && state.active_view == ActiveView::Conversation)
         .then(|| state.selected_agent_id.as_deref())
         .flatten()
         .and_then(|id| state.agents.get(id).map(|agent| (id, agent)));
     let (title, detail) = if library {
-        ("Workspaces".to_owned(), None)
+        ("Workspaces", None)
+    } else if explorer {
+        (navigation::explorer_title(state.explorer.active_tab), None)
     } else if let Some((id, agent)) = agent {
         let (status, color) = agent_status(state.agent_status(id), palette);
-        let detail = if agent.project_label.is_empty() {
-            status.to_owned()
-        } else {
-            format!("{status} · {}", agent.project_label)
-        };
-        (agent.snapshot.display_title().to_owned(), Some((detail, color)))
+        (
+            agent.snapshot.display_title(),
+            Some((status, agent.project_label.as_str(), color)),
+        )
     } else if let Some(label) = super::view_label(state) {
-        (label.to_owned(), None)
+        (label, None)
     } else if let Some(ws) = super::active_workspace(state) {
-        (ws.title_across_projects().to_owned(), None)
+        (ws.title_across_projects(), None)
     } else {
-        (super::APP_TITLE.to_owned(), None)
+        (super::APP_TITLE, None)
     };
     let text_box = Rect::from_min_max(
-        Pos2::new(left, bar.top() + if detail.is_some() { 8.0 } else { 13.0 }),
+        Pos2::new(left, bar.top() + 3.0),
         Pos2::new(right.max(left), bar.bottom() - 3.0),
     );
-    let mut labels = ui.new_child(
-        UiBuilder::new()
-            .max_rect(text_box)
-            .layout(Layout::top_down(Align::Min)),
+    let title_response = ui.interact(
+        text_box,
+        ui.make_persistent_id("phone_title"),
+        Sense::hover(),
     );
-    labels.set_clip_rect(text_box.intersect(ui.clip_rect()));
-    labels.spacing_mut().item_spacing.y = 1.0;
-    labels.add(
-        egui::Label::new(
-            RichText::new(title)
-                .font(ui_font(Weight::SemiBold, if library { 26.0 } else { 17.0 }))
-                .color(palette.foreground),
-        )
-        .truncate(),
+    title_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
+    let painter = ui.painter().with_clip_rect(text_box);
+    let title_y = bar.center().y - if detail.is_some() { 8.0 } else { 0.0 };
+    paint_truncated_text(
+        &painter,
+        left,
+        title_y,
+        text_box.width(),
+        title,
+        ui_font(Weight::SemiBold, if library { 26.0 } else { 17.0 }),
+        palette.foreground,
     );
-    if let Some((detail, color)) = detail {
-        labels.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-            ui.painter().circle_filled(dot.center(), 2.5, color);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(detail)
-                        .font(ui_font(Weight::Regular, 12.0))
-                        .color(palette.foreground_muted),
-                )
-                .truncate(),
+    if let Some((status, project, color)) = detail {
+        let y = title_y + 20.0;
+        painter.circle_filled(Pos2::new(left + 3.0, y), 2.5, color);
+        let x = left + 12.0;
+        let font = ui_font(Weight::Regular, 12.0);
+        let used = paint_truncated_text(
+            &painter,
+            x,
+            y,
+            right - x,
+            status,
+            font.clone(),
+            palette.foreground_muted,
+        );
+        let x = x + used + 5.0;
+        if !project.is_empty() && right - x > 24.0 {
+            painter.circle_filled(Pos2::new(x + 1.5, y), 1.2, palette.foreground_muted);
+            let x = x + 7.0;
+            paint_truncated_text(
+                &painter,
+                x,
+                y,
+                right - x,
+                project,
+                font,
+                palette.foreground_muted,
             );
-        });
+        }
     }
+    tools::show(ui.ctx(), state, palette);
 }
 
 fn agent_status(status: AgentStatus, palette: &Palette) -> (&'static str, Color32) {

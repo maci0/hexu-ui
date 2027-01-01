@@ -451,6 +451,7 @@
     "ui/explorer::TabAction": "manager_views_action explorer and manager_layout_action.",
     "ui/manager_dictation::ContextAction": "Attachments of a spoken request to Manager itself.",
     "ui/overview::Action": "manager_builtin_action clears progress and controls goals.",
+    "ui/phone/tools::ToolView": "Manager uses manager_views_action for open_view, explorer, find_in_chat, add_project, command_palette and feature_tour, plus manager_workspace_action select and manager_layout_action for tabs. Native pairing and the phone chooser's visual state belong to the user.",
     "ui/plugins::AccountAction": "manager_subscriptions_action. Signing in needs the user.",
     "ui/plugins::AliasAction": "manager_builtin_action edits aliases.",
     "ui/plugins::BoardAction": "manager_workspace_action, manager_agent_manage and manager_terminal_action.",

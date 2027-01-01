@@ -173,7 +173,7 @@ pub fn show_overview(ui: &mut Ui, state: &mut AppState, view: Rect) {
                 let scroll = kept_scroll(ui, &format!("overview/{agent_id}"), scroll, |ui, scroll| {
                     scroll.show(ui, |ui| {
                         ui.set_max_width(ui.available_width().min(WIDTH - 12.0));
-                        show_sections(ui, state, &p, &agent_id, &mut action);
+                        show_sections(ui, state, &p, &agent_id, &mut action, true);
                     })
                 });
                 let scrolls = scroll.content_size.y > scroll.inner_rect.height() + 0.5;
@@ -189,13 +189,39 @@ pub fn show_overview(ui: &mut Ui, state: &mut AppState, view: Rect) {
         // What it leads to would stay covered.
         state.overview_over = false;
     }
+    apply_action(state, &agent_id, action);
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn show_phone_overview(ui: &mut Ui, state: &mut AppState) -> bool {
+    let Some(agent) = state.selected_agent_id.as_deref() else {
+        return true;
+    };
+    let mut action = None;
+    show_sections(ui, state, &state.palette, agent, &mut action, false);
+    let Some(action) = action else { return false };
+    let close = matches!(action, Action::Close | Action::Explorer(_) | Action::Browser
+        | Action::Desktop | Action::Link(Link::Open(_)));
+    let agent = agent.to_owned();
+    if close {
+        state.show_left_sidebar = false;
+        state.focus_mode = false;
+        if !matches!(action, Action::Explorer(_)) {
+            state.show_right_explorer = false;
+        }
+    }
+    apply_action(state, &agent, Some(action));
+    close
+}
+
+fn apply_action(state: &mut AppState, agent_id: &str, action: Option<Action>) {
     match action {
         Some(Action::Close) => set_open(state, false),
-        Some(Action::ClearProgress) => state.clear_agent_progress(&agent_id),
+        Some(Action::ClearProgress) => state.clear_agent_progress(agent_id),
         Some(Action::GoalCommand(cmd)) => {
-            state.send_goal_command(&agent_id, cmd);
+            state.send_goal_command(agent_id, cmd);
         }
-        Some(Action::ClearGoal) => state.request_clear_goal(&agent_id),
+        Some(Action::ClearGoal) => state.request_clear_goal(agent_id),
         Some(Action::Explorer(tab)) => {
             state.focus_mode = false;
             state.show_right_explorer = true;
@@ -224,12 +250,15 @@ fn show_sections(
     p: &Palette,
     agent_id: &str,
     action: &mut Option<Action>,
+    embedded_header: bool,
 ) {
-    let head = heading(ui, p, "Overview", "");
-    let close_at = Pos2::new(head.right() - 12.0, head.center().y);
-    let close = IconButton::new(Icon::X, "Hide overview").small();
-    if close.show_at(ui, p, close_at, ui.scope_id().with("close")).clicked() {
-        *action = Some(Action::Close);
+    if embedded_header {
+        let head = heading(ui, p, "Overview", "");
+        let close_at = Pos2::new(head.right() - 12.0, head.center().y);
+        let close = IconButton::new(Icon::X, "Hide overview").small();
+        if close.show_at(ui, p, close_at, ui.scope_id().with("close")).clicked() {
+            *action = Some(Action::Close);
+        }
     }
     for (icon, label, tab) in [
         (Icon::FileDiff, "Changes", ExplorerTab::Changes),

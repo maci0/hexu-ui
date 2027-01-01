@@ -51,8 +51,9 @@ const CONVERSATION_SECTION: &str = "Conversations";
 const SECTION_HEADER_HEIGHT: f32 = 24.0;
 const SECTION_GAP: f32 = 8.0;
 
-fn result_row_height(section: &str) -> f32 {
-    ui_row(if section == CONVERSATION_SECTION { 52.0 } else { 34.0 })
+fn result_row_height(section: &str, touch: bool) -> f32 {
+    let height = ui_row(if section == CONVERSATION_SECTION { 52.0 } else { 34.0 });
+    if touch { height.max(44.0) } else { height }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2496,7 +2497,11 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
     }
 
     let p = state.palette;
-    let screen = ctx.viewport_rect();
+    let touch = cfg!(any(target_os = "ios", target_os = "android"))
+        || ctx
+            .data(|data| data.get_temp::<bool>(egui::Id::unique(PHONE_PALETTE)))
+            .unwrap_or(false);
+    let screen = if touch { ctx.content_rect() } else { ctx.viewport_rect() };
     let panel = egui::Id::unique("paseo_cmd_panel");
     if dialog_backdrop(ctx, &p, panel) {
         state.close_command_center(ctx);
@@ -2525,20 +2530,21 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
 
     let ppp = ctx.pixels_per_point();
     let search_h = ui_row(SEARCH_HEIGHT);
-    let scope_h = ui_row(SCOPE_BAR_HEIGHT);
-    let footer_h = ui_row(FOOTER_HEIGHT);
+    let scope_h = if touch { 50.0 } else { ui_row(SCOPE_BAR_HEIGHT) };
+    let footer_h = if touch { 0.0 } else { ui_row(FOOTER_HEIGHT) };
     let row_h = sections.iter()
-        .map(|(title, _)| result_row_height(title))
+        .map(|(title, _)| result_row_height(title, touch))
         .fold(ui_row(34.0), f32::max);
     let (top_margin, list_max_h) = palette_vertical_budget(screen.height(), search_h, scope_h, footer_h, row_h);
-    let list_max_h = height_of_whole_rows(sections.iter().map(|(title, items)| (*title, items.len())), list_max_h);
-    let width = ((screen.width() - 32.0).max(240.0).min(ui_row(PANEL_WIDTH))).round_to_pixels(ppp);
+    let list_max_h = height_of_whole_rows(sections.iter().map(|(title, items)| (*title, items.len())), list_max_h, touch);
+    let width = (screen.width() - 32.0).clamp(1.0, ui_row(PANEL_WIDTH)).round_to_pixels(ppp);
     let pos = Pos2::new(
         (screen.center().x - width * 0.5).round_to_pixels(ppp),
         (screen.top() + top_margin).round_to_pixels(ppp),
     );
 
     let mut clicked_scope: Option<CommandScope> = None;
+    let mut close_touch = false;
     let mut hovered_index = None;
     let pointer = ctx.input(|i| i.pointer.hover_pos());
     let palette = &mut state.command_center;
@@ -2571,7 +2577,11 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
                         &mut clicked_scope,
                     );
                     hairline(ui, &p);
-                    show_scope_bar(ui, &p, scope_h, active_scope, &mut clicked_scope);
+                    if touch {
+                        close_touch = show_touch_scope_bar(ui, active_scope, &mut clicked_scope);
+                    } else {
+                        show_scope_bar(ui, &p, scope_h, active_scope, &mut clicked_scope);
+                    }
                     hairline(ui, &p);
                     let area = egui::ScrollArea::vertical()
                         .max_height(list_max_h)
@@ -2589,17 +2599,24 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
                                 moved,
                                 &mut chosen,
                                 &mut hovered_index,
+                                touch,
                             );
                         })
                     });
-                    hairline(ui, &p);
-                    show_footer(ui, &p, footer_h, enter_hint, footer_context.as_deref());
+                    if !touch {
+                        hairline(ui, &p);
+                        show_footer(ui, &p, footer_h, enter_hint, footer_context.as_deref());
+                    }
                 });
             if let Some(g) = p.glass {
                 super::glass::paint_glass_overlay_chrome(ui.painter(), frame.response.rect, 12.0, g, 0.92);
             }
         });
 
+    if close_touch {
+        state.close_command_center(ctx);
+        return;
+    }
     if let Some(next_scope) = clicked_scope {
         state.prefetch_palette_highlight(ctx, None, None);
         apply_scope_switch(state, next_scope, from_prefix);
@@ -2640,8 +2657,12 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
         if !is_theme {
             state.restore_theme_preview(ctx);
         }
-        if !takes_own_focus {
+        if !takes_own_focus && !touch {
             state.focus_composer = true;
+        }
+        #[cfg(any(test, target_os = "ios", target_os = "android"))]
+        if touch && route_touch_item(ctx, state, &item) {
+            return;
         }
         run(ctx, state, item);
     }
@@ -2676,11 +2697,11 @@ fn palette_vertical_budget(
 }
 
 /// The height, `max` at most, at which a list that is cut off ends with a whole row.
-fn height_of_whole_rows<'a>(sections: impl Iterator<Item = (&'a str, usize)>, max: f32) -> f32 {
+fn height_of_whole_rows<'a>(sections: impl Iterator<Item = (&'a str, usize)>, max: f32, touch: bool) -> f32 {
     let mut bottom = LIST_PAD;
     let mut whole = max;
     for (i, (title, rows)) in sections.enumerate() {
-        let row_h = result_row_height(title);
+        let row_h = result_row_height(title, touch);
         let top = bottom + ui_row(SECTION_HEADER_HEIGHT) + if i > 0 { SECTION_GAP } else { 0.0 };
         let fit = (((max - LIST_PAD - top) / row_h).max(0.0) as usize).min(rows);
         bottom = top + fit as f32 * row_h;
@@ -2889,6 +2910,34 @@ fn show_search(
     }
 }
 
+fn show_touch_scope_bar(
+    ui: &mut Ui,
+    active_scope: CommandScope,
+    clicked_scope: &mut Option<CommandScope>,
+) -> bool {
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 82.0).max(1.0);
+            let filter = ui.add_sized([width, 44.0], egui::Button::new(active_scope.label()));
+            egui::Popup::menu(&filter).show(|ui| {
+                ui.set_width(width);
+                for scope in CommandScope::ALL {
+                    let button = egui::Button::new(scope.label()).selected(scope == active_scope);
+                    if ui.add_sized([width, 44.0], button).clicked() {
+                        *clicked_scope = Some(scope);
+                        ui.close();
+                    }
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let response = ui.add_sized([64.0, 44.0], egui::Button::new("Close"));
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close command palette"));
+                response.clicked()
+            }).inner
+        }).inner
+    }).inner
+}
+
 fn show_scope_bar(
     ui: &mut Ui,
     p: &Palette,
@@ -2999,6 +3048,7 @@ fn show_sections(
     moved: bool,
     chosen: &mut Option<Item>,
     hovered_index: &mut Option<usize>,
+    touch: bool,
 ) {
     let origin = ui.max_rect().min;
     let left_x = origin.x + LIST_PAD;
@@ -3048,7 +3098,7 @@ fn show_sections(
         if i > 0 {
             inner_h += SECTION_GAP;
         }
-        inner_h += header_h + items.len() as f32 * result_row_height(title);
+        inner_h += header_h + items.len() as f32 * result_row_height(title, touch);
     }
     ui.set_height(inner_h + 2.0 * LIST_PAD);
 
@@ -3059,7 +3109,7 @@ fn show_sections(
     let mut base_index = 0usize;
 
     for (i, (title, items)) in sections.iter().enumerate() {
-        let row_h = result_row_height(title);
+        let row_h = result_row_height(title, touch);
         if i > 0 {
             y += SECTION_GAP;
         }
@@ -3674,6 +3724,115 @@ fn is_image_path(path: &str) -> bool {
         || lower.ends_with(".svg")
 }
 
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+fn route_touch_item(ctx: &egui::Context, state: &mut AppState, item: &Item) -> bool {
+    use super::phone::navigation::{self, Action, DestinationId};
+
+    let route = match item {
+        Item::Command(Command::Open(page)) => navigation::view_route(page.view()),
+        Item::Command(Command::NewWorkspace) => navigation::view_route(ActiveView::NewWorkspace),
+        Item::Command(Command::Settings) => navigation::view_route(ActiveView::Settings),
+        Item::Command(Command::TerminalTabs) => navigation::view_route(ActiveView::Terminal),
+        Item::Command(Command::BrowserTabs) => navigation::view_route(ActiveView::Browser),
+        Item::Command(Command::CuaDesktopTab) => navigation::view_route(ActiveView::Cua),
+        Item::Command(Command::ExplorerTab(tab)) => navigation::explorer_route(*tab),
+        Item::Command(Command::AddProject) => Some(DestinationId::Action(Action::AddProject)),
+        Item::Command(Command::Find) => Some(DestinationId::Action(Action::Search)),
+        Item::Command(Command::ToggleOverview) => Some(DestinationId::Action(Action::Overview)),
+        Item::Workspace(_) | Item::Agent(_) | Item::Conversation(_) | Item::AotScreen { .. }
+        | Item::DiffFile { .. } | Item::ExplorerFile { .. }
+        | Item::Command(Command::NewAgentInWorkspace | Command::ExperimentalSettings
+            | Command::LocalDaemonControl | Command::LocalDaemonLogs | Command::LocalDaemonDoctor) => {
+            navigation::content(state);
+            ctx.request_discard("open phone palette result");
+            None
+        }
+        _ => None,
+    };
+    if let Some(route) = route {
+        navigation::activate(ctx, state, route);
+        return true;
+    }
+    false
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+fn phone_view_command(view: ActiveView) -> Option<Command> {
+    match view {
+        ActiveView::NewWorkspace => Some(Command::NewWorkspace),
+        ActiveView::Settings => Some(Command::Settings),
+        ActiveView::Terminal => Some(Command::TerminalTabs),
+        ActiveView::Browser => Some(Command::BrowserTabs),
+        ActiveView::Cua => Some(Command::CuaDesktopTab),
+        ActiveView::Conversation | ActiveView::AotPlugin => None,
+        _ => Page::ordered().find(|page| page.view() == view).map(Command::Open),
+    }
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn phone_view_available(state: &AppState, view: ActiveView) -> bool {
+    phone_view_command(view).is_none_or(|command| command.is_available(state))
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn phone_view_icon(view: ActiveView) -> Icon {
+    phone_view_command(view).map_or_else(|| {
+        if view == ActiveView::Conversation { Icon::MessageSquare } else { Icon::Puzzle }
+    }, Command::icon)
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn open_phone_view(ctx: &egui::Context, state: &mut AppState, view: ActiveView) {
+    if let Some(command) = phone_view_command(view) {
+        run(ctx, state, Item::Command(command));
+    } else {
+        state.open_view(view);
+    }
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn phone_explorer_icon(tab: ExplorerTab) -> Icon {
+    Command::ExplorerTab(tab).icon()
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn phone_explorer_available(state: &AppState, tab: ExplorerTab) -> bool {
+    Command::ExplorerTab(tab).is_available(state)
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn open_phone_explorer(ctx: &egui::Context, state: &mut AppState, tab: ExplorerTab) {
+    // On a phone the explorer uses its own pane and leaves the underlying page intact.
+    match tab {
+        ExplorerTab::Sortie => state.open_sortie_explorer(),
+        ExplorerTab::Cua => state.open_cua_explorer(),
+        _ => run(ctx, state, Item::Command(Command::ExplorerTab(tab))),
+    }
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn phone_add_project(ctx: &egui::Context, state: &mut AppState) {
+    run(ctx, state, Item::Command(Command::AddProject));
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn phone_help(ctx: &egui::Context, state: &mut AppState) {
+    run(ctx, state, Item::Command(Command::FeatureTour));
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn phone_find(ctx: &egui::Context, state: &mut AppState) {
+    run(ctx, state, Item::Command(Command::Find));
+}
+
+const PHONE_PALETTE: &str = "phone_command_palette";
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn open_phone_palette(ctx: &egui::Context, state: &mut AppState) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(PHONE_PALETTE), true));
+    state.command_center.open_with_scope(CommandScope::All);
+}
+
 fn run(ctx: &egui::Context, state: &mut AppState, item: Item) {
     let command = match item {
         Item::Workspace(id) => return state.select_workspace(id),
@@ -4233,7 +4392,7 @@ mod tests {
                 .fold(0.0, f32::max);
             last - (panel.bottom() - 2.0 - ui_row(FOOTER_HEIGHT))
         };
-        let row = result_row_height("Commands");
+        let row = result_row_height("Commands", false);
         overhang(Vec::new());
         overhang(Vec::new());
         // The row before it ends above the padding.
