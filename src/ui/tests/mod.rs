@@ -8,6 +8,7 @@ mod layout;
 mod motion_and_replay;
 mod navigation;
 mod palette;
+mod phone_parity;
 mod preferences;
 mod sidebar_drop;
 mod split_panes;
