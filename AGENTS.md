@@ -22,6 +22,22 @@ Every prompt, skill, system instruction, and tool/schema description shipped to 
 - Under `cfg!(test)`, disable or isolate settings/state/cache writes and sound. Never stop/restart port 6767.
 - Pin workflow actions by commit SHA; macOS jobs MUST set `continue-on-error: true` and `publish` MUST NOT depend on them.
 
+## Plugin services and verification
+
+- Expose shared behavior as versioned plugin services. Declare required
+  dependencies in the host profile and bind the selected provider once per host
+  or session. Fail the dependent component's startup on a missing or
+  incompatible requirement. Test those errors and unload protection. Keep
+  native resource ownership and effect execution in the host.
+- Verify every new or changed deterministic policy with Anneal against the
+  production Rust function. Keep the proof, specification and request with the
+  plugin. Require strict kernel replay without admitted proofs. Record the
+  verified roots, input domain and assumptions. Run deterministic simulations
+  of production transitions and failure orderings against an independent model
+  and retain replayable schedules or seeds. Exercise real network, OS and
+  device effects in host integration tests. Report those results separately
+  from the proof and simulation.
+
 ## Optimization and code reduction
 
 - Audit hot paths and the boundaries between UI, plugins, transports and
@@ -40,6 +56,10 @@ Every prompt, skill, system instruction, and tool/schema description shipped to 
   Linux eBPF where permitted. Keep caching and scratch storage bounded. Preserve
   event order, scroll and selection behavior, backpressure and cancellation.
   Document new algorithm invariants, complexity and measured crossover sizes.
+- Keep steady-state policy calls allocation-free. Reuse the bound service and
+  any parsed inputs already available to the caller. Confirm zero allocations
+  for that path with a counter and measure p50 and p95 latency through the real
+  consumer. Measure allocations and latency from host effects separately.
 - For meaningful scaling sweeps, retain all powers of ten from 1 to 100B and
   state units and resource caps. Vary total rows, visible rows, working set and
   event count independently as applicable. Label values `M` for direct
@@ -67,10 +87,8 @@ Every prompt, skill, system instruction, and tool/schema description shipped to 
   into dependencies, macros, generated files or configuration from the score.
 - Exercise equivalent inputs, outputs, visible state, error paths, resource
   cleanup and lifecycle transitions. Keep plugin APIs and wire compatibility.
-  Run affected locked suites and consumer checks. Follow the owning component's
-  Anneal and deterministic simulation requirements for changed shared policies
-  and state transitions. State verified roots, assumptions and replay schedules
-  alongside the applicable [UI integration checks](docs/testing.md).
+  Run affected locked suites and consumer checks, including the
+  [UI integration checks](docs/testing.md).
 - Save reproduction commands, fixtures and machine-readable samples with a
   command to regenerate standalone graphs. Distinguish measured data, models
   and gaps. Record before and after values with units, variability and sample
