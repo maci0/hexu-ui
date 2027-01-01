@@ -1,6 +1,7 @@
 //! Browser `web_sys::WebSocket` client translating JSON protocol frames to/from `UiCommand` and
 //! `DaemonEvent` for live Paseo daemon connections on `wasm32-unknown-unknown`.
 
+use crate::client::steer_queue::QueueReply;
 use crate::client::{DaemonEvent, LiveItem, TimelinePage, TurnOutcome, UiCommand};
 use crate::protocol::{
     AgentPermissionRequest, AgentSnapshot, CheckoutStatus, DiffCompare, FileEntry, ParsedDiffFile,
@@ -261,6 +262,7 @@ impl LiveWsBackend {
                 self.password = password;
                 self.connect(tx, ctx);
             }
+            UiCommand::SteerQueue(request) => self.send_raw(&request.encode()),
             UiCommand::RefreshAll => {
                 self.request_snapshots();
             }
@@ -548,9 +550,15 @@ impl LiveWsBackend {
         let Some(kind) = msg.get("type").and_then(Value::as_str) else {
             return;
         };
+        let payload = msg.get("payload").unwrap_or(msg);
+        if let Some(reply) = QueueReply::decode(kind, payload) {
+            let _ = tx.send(DaemonEvent::SteerQueue(reply));
+            ctx.request_repaint();
+            return;
+        }
         match kind {
             "hello.ok" | "status" => {
-                if let Ok(info) = serde_json::from_value::<ServerInfo>(msg.clone())
+                if let Ok(info) = serde_json::from_value::<ServerInfo>(payload.clone())
                     && !self.connected
                 {
                     self.connected = true;

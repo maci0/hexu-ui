@@ -191,17 +191,12 @@ pub(super) fn handle_inbound_session_value(
         return release;
     }
 
+    if let Some(reply) = super::steer_queue::QueueReply::decode(msg_type, payload) {
+        emit(tx, ctx, DaemonEvent::SteerQueue(reply));
+        return None;
+    }
+
     match msg_type {
-        "rpc_error" if answered.is_some_and(|id| id.starts_with("steer_queue-")) => {
-            if let Ok(reply) = super::steer_queue::QueueReply::deserialize(payload) {
-                emit(tx, ctx, DaemonEvent::SteerQueue(reply));
-            }
-        }
-        "queue.list.response" | "queue.edit.response" | "queue.delete.response" => {
-            if let Some(reply) = readable(payload) {
-                emit(tx, ctx, DaemonEvent::SteerQueue(reply));
-            }
-        }
         "session.events.set_subscription.response" => {
             return replace_subscription(&mut requests.event_subscription, payload);
         }

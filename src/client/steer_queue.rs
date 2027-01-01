@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
 pub enum QueueAction {
@@ -17,7 +17,7 @@ pub struct QueueRequest {
 }
 
 impl QueueRequest {
-    pub(super) fn encode(&self) -> String {
+    pub(crate) fn encode(&self) -> String {
         let mut message = match &self.action {
             QueueAction::List => json!({"type": "queue.list.request"}),
             QueueAction::Edit { id, text } => json!({
@@ -59,4 +59,17 @@ pub struct QueueReply {
     pub agent_id: Option<String>,
     pub error: Option<String>,
     pub items: Option<Vec<QueueItem>>,
+}
+
+impl QueueReply {
+    pub(crate) fn decode(kind: &str, payload: &Value) -> Option<Self> {
+        let queue_reply = matches!(
+            kind,
+            "queue.list.response" | "queue.edit.response" | "queue.delete.response"
+        );
+        let queue_error = kind == "rpc_error"
+            && payload.get("requestId").and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("steer_queue-"));
+        (queue_reply || queue_error).then(|| Self::deserialize(payload).ok()).flatten()
+    }
 }
