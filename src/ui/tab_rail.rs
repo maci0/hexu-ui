@@ -392,7 +392,47 @@ pub(super) fn show_tab_rail(
         state.prefetch_hovered_tab(ui.ctx(), None);
         return tabs_from;
     }
+    show_tabs(
+        ui, state, p, bar, left..=right, cy, tabs_on_left, chrome >= 1.0, id,
+    );
+    if chrome < 1.0 {
+        flow::fade_since(ui, tabs_from, chrome);
+    }
+    tabs_from
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn show_phone_tabs(ui: &mut Ui, state: &mut AppState, p: &Palette) {
+    let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+    let id = ui.scope_id();
+    show_tabs(
+        ui,
+        state,
+        p,
+        bar,
+        bar.left() + 8.0..=bar.right() - 8.0,
+        bar.center().y,
+        false,
+        false,
+        id,
+    );
+    widgets::hairline(ui, p);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_tabs(
+    ui: &mut Ui,
+    state: &mut AppState,
+    p: &Palette,
+    bar: Rect,
+    span: std::ops::RangeInclusive<f32>,
+    cy: f32,
+    tabs_on_left: bool,
+    retain: bool,
+    id: egui::Id,
+) {
     const NEW_TAB_WIDTH: f32 = 32.0;
+    let (left, right) = (*span.start(), *span.end());
     let room = (right - left - NEW_TAB_WIDTH).max(0.0);
     let arenas = arena::rail(ui, state, room);
     let spydrs = if tabs_on_left {
@@ -425,11 +465,11 @@ pub(super) fn show_tab_rail(
         tools_right
     } else {
         let span = tools_right..=right - NEW_TAB_WIDTH - reserve;
-        if chrome < 1.0 {
-            pane::paint_direct(|| tabs::show_tabs(ui, state, p, bar, span, cy))
-        } else {
+        if retain {
             let place = Rect::from_x_y_ranges(span.clone(), bar.y_range());
             pane::show(ui, Pane::Tabs, place, |ui| tabs::show_tabs(ui, state, p, bar, span, cy))
+        } else {
+            pane::paint_direct(|| tabs::show_tabs(ui, state, p, bar, span, cy))
         }
     };
     let terminal_right = terminal::show_rail(ui, state, p, agent_right, &terminals, cy);
@@ -526,8 +566,4 @@ pub(super) fn show_tab_rail(
                 state.open_cua_tab();
             }
         });
-    if chrome < 1.0 {
-        flow::fade_since(ui, tabs_from, chrome);
-    }
-    tabs_from
 }

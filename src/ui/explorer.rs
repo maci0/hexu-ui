@@ -144,6 +144,15 @@ pub fn show_right_explorer(ui: &mut Ui, state: &mut AppState) {
         });
 }
 
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn show_phone_explorer(ui: &mut Ui, state: &mut AppState) {
+    let p = state.palette;
+    let bounds = ui.available_rect_before_wrap();
+    let mut content = ui.new_child(UiBuilder::new().max_rect(bounds));
+    content.set_clip_rect(bounds.intersect(ui.clip_rect()));
+    show_explorer(&mut content, state, &p);
+}
+
 fn show_explorer(ui: &mut Ui, state: &mut AppState, p: &Palette) {
     let rect = ui.max_rect();
     ui.spacing_mut().item_spacing = Vec2::ZERO;

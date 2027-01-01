@@ -47,7 +47,7 @@ pub mod ping;
 mod plugin_settings;
 pub(crate) use plugin_settings::select_plugin;
 pub mod plugins;
-#[cfg(target_os = "ios")]
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
 mod phone;
 mod skills;
 pub mod processes;
@@ -117,6 +117,8 @@ use crate::state::AppState;
 use egui::Vec2;
 
 pub use app_frame::render_app;
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+use app_frame::phone_pane;
 pub use input::accept_slow_clicks;
 pub(crate) use notifications::{compact_markdown_preview, plain_markdown_text};
 pub(crate) use input::SpaceHold;

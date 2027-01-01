@@ -14,7 +14,7 @@ use crate::ui::input::{
 };
 use crate::ui::notifications::{show_chord_indicator, show_toast};
 use crate::ui::page::{paint_card_edge, paint_card_fill, show_active_view, show_sheet};
-#[cfg(target_os = "ios")]
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
 use crate::ui::phone;
 use crate::ui::shortcuts::{handle_shortcuts, navigate_frame};
 use crate::ui::sidebar::BAR_HEIGHT;
@@ -28,16 +28,27 @@ use crate::ui::{
 use crate::win2k;
 use crate::{flow, high_contrast, media, mermaid, winxp};
 use egui::{Align2, Color32, Rect, Ui, Vec2};
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+use hexu_navigation_api::PhonePane;
 use crate::time::{Duration, Instant};
 
 pub fn render_app(ui: &mut Ui, state: &mut AppState) {
+    render_app_for_layout::<{ cfg!(any(target_os = "ios", target_os = "android")) }>(ui, state);
+}
+
+#[cfg(test)]
+pub(super) fn render_phone_test(ui: &mut Ui, state: &mut AppState) {
+    render_app_for_layout::<true>(ui, state);
+}
+
+fn render_app_for_layout<const PHONE: bool>(ui: &mut Ui, state: &mut AppState) {
     crate::prefetch::begin_pass(ui.ctx());
     let frame_start = Instant::now();
     link_card::set_local(crate::local_diff::is_local_daemon(&state.daemon_url));
     let ctx = ui.ctx().clone();
     crate::browser::set_link_open_target(&ctx, state.config.link_open_target);
     crate::browser::set_remote_host(&ctx, state.is_remote_host());
-    let phone = cfg!(target_os = "ios");
+    let phone = PHONE;
     if super::spelling::configure(&ctx, state.config.spellcheck) {
         state.show_toast(Toast::failed("Could not save the personal dictionary"));
     }
@@ -68,7 +79,7 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
     high_contrast::set_active(&state.palette);
     glass::set_active(state.palette.glass.is_some());
     crate::eink::set_active(state.palette.eink);
-    if titlebar::sync(&ctx, state) {
+    if !phone && titlebar::sync(&ctx, state) {
         state.changes.everything();
     }
     let is_classic = state.palette.has_classic_font();
@@ -188,7 +199,9 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
         let _frame_guard = widgets::begin_frame_guard(&ctx);
         state.apply_next_look(&ctx);
         let p = state.palette;
-        if win2k {
+        if phone {
+            vibe::render_vibe_mode(ui, state);
+        } else if win2k {
             vibe::render_vibe_mode(&mut win2k_window::show(ui, state), state);
         } else if winxp {
             vibe::render_vibe_mode(&mut winxp_window::show(ui, state), state);
@@ -248,7 +261,9 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
         let _frame_guard = widgets::begin_frame_guard(&ctx);
         state.apply_next_look(&ctx);
         let mut client;
-        let ui = if win2k {
+        let ui = if phone {
+            ui
+        } else if win2k {
             client = win2k_window::show(ui, state);
             &mut client
         } else if winxp {
@@ -332,8 +347,12 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
     // Frames with new input defer process and plugin polling, so that it does not delay typing,
     // navigation or scrolling.
     let defer_bg = input_snap.has_user_input || state.scrolling.is_active();
+    let explorer_shows_processes = state.explorer_shows_processes();
+    #[cfg(any(test, target_os = "ios", target_os = "android"))]
+    let explorer_shows_processes =
+        explorer_shows_processes && (!phone || phone_pane(state) == PhonePane::Explorer);
     if matches!(state.active_view, ActiveView::Processes | ActiveView::Cleanup)
-        || (!phone && state.explorer_shows_processes())
+        || explorer_shows_processes
         || state.fs_stats.is_active()
         || state.manager.resources.sampling()
         || state.processes.controls_io()
@@ -411,8 +430,13 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
         state.selected_workspace_id.clone(),
         state.selected_agent_id.clone(),
     );
+    let shown_docks = (
+        state.show_left_sidebar,
+        state.show_right_explorer,
+        state.focus_mode,
+    );
 
-    // 4. 3-region horizontal shell: Left Sidebar | Center Workspace | Right Explorer
+    // 4. Desktop docks and the shared phone frame.
     let trace_frame0 = crate::startup_perf::is_enabled() && ctx.cumulative_pass_nr() == 0;
     if trace_frame0 {
         crate::startup_perf::mark("ui_before_sidebar");
@@ -427,7 +451,9 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
         ui.painter().set(ground, shape);
     }
     let mut client;
-    let ui = if win2k {
+    let ui = if phone {
+        ui
+    } else if win2k {
         winxp_window::hide();
         client = win2k_window::show(ui, state);
         &mut client
@@ -475,7 +501,7 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
         let explorer_from = motion::mark(ui);
         if explorer_open {
             explorer::show_right_explorer(ui, state);
-        } else {
+        } else if !phone {
             state.sync_board(false);
             state.sync_cua(false);
         }
@@ -488,24 +514,18 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
     let center = egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(if p.glass.is_some() { Color32::TRANSPARENT } else { p.surface_sidebar }))
         .show(ui, |ui| {
-            if (win2k || winxp || macos9 || nextstep) && !phone {
+            #[cfg(any(test, target_os = "ios", target_os = "android"))]
+            if phone {
+                return show_phone(ui, state, &p);
+            }
+            if win2k || winxp || macos9 || nextstep {
                 return show_sheet(ui, state, &p, tabs_on_left, shell_right);
             }
             let spacing = ui.spacing().item_spacing;
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             let panels = u64::from(sidebar_available || left_tabs_available) | u64::from(explorer_available) << 1;
             let rail_from = motion::mark(ui);
-            let tabs_from = if phone {
-                #[cfg(target_os = "ios")]
-                phone::show(ui, state, &p);
-                if state.show_left_sidebar {
-                    let mut tree = std::mem::take(&mut state.sidebar_tree);
-                    sidebar::show_sidebar(ui, state, &mut tree, true);
-                    state.sidebar_tree = tree;
-                    return ui.max_rect().center_top() + Vec2::new(0.0, 48.0);
-                }
-                rail_from
-            } else {
+            let tabs_from = {
                 let bar_id = ui.scope_id();
                 let sidebar_hidden = !state.show_left_sidebar || state.focus_mode || state.zen_panels.in_zen();
                 let retain_rail = !state.zen_panels.flying()
@@ -550,15 +570,7 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
                 paint_card_fill(&painter, shown, p.surface0);
             }
             let page_from = motion::mark(ui);
-            let mut page = card;
-            // The message boxes and the graph leave room for the frame counter themselves.
-            let leaves_room = matches!(
-                state.active_view,
-                ActiveView::Conversation | ActiveView::NewWorkspace | ActiveView::AgentGraph
-            );
-            if !leaves_room {
-                page.max.y -= frame_stats::strip(state);
-            }
+            let page = page_bounds(state, card);
             let mut content = ui.new_child(
                 egui::UiBuilder::new().max_rect(page).ui_stack_info(widgets::painted_fill(p.surface0)),
             );
@@ -697,6 +709,8 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
     if shown.0 != state.active_view
         || shown.1 != state.selected_workspace_id
         || shown.2 != state.selected_agent_id
+        || (phone
+            && shown_docks != (state.show_left_sidebar, state.show_right_explorer, state.focus_mode))
     {
         state.changes.pane(Pane::Sidebar);
         ctx.request_discard("the view changed");
@@ -802,5 +816,84 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
     } else if state.has_any_running_agent() {
         // Only how long it has been at it changes.
         ctx.request_repaint_after(widgets::until_next_second());
+    }
+}
+
+fn page_bounds(state: &AppState, mut bounds: Rect) -> Rect {
+    // The message boxes and the graph leave room for the frame counter themselves.
+    if !matches!(
+        state.active_view,
+        ActiveView::Conversation | ActiveView::NewWorkspace | ActiveView::AgentGraph
+    ) {
+        bounds.max.y -= frame_stats::strip(state);
+    }
+    bounds
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+pub(super) fn phone_pane(state: &AppState) -> PhonePane {
+    crate::connection::navigation_catalog()
+        .expect("workspace navigation mounted before rendering")
+        .phone_pane(
+            state.show_left_sidebar,
+            state.show_right_explorer && !state.focus_mode,
+        )
+}
+
+#[cfg(any(test, target_os = "ios", target_os = "android"))]
+fn show_phone(ui: &mut Ui, state: &mut AppState, p: &theme::Palette) -> egui::Pos2 {
+    let spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    phone::show(ui, state, p);
+    let pane = phone_pane(state);
+    if pane == PhonePane::Active {
+        super::tab_rail::show_phone_tabs(ui, state, p);
+    }
+    ui.spacing_mut().item_spacing = spacing;
+
+    if pane != PhonePane::Explorer {
+        state.sync_board(false);
+        state.sync_cua(false);
+    }
+    if pane != PhonePane::Active {
+        state.sync_browser_screencast(false);
+        state.pairing.hide();
+        arena::release(ui.ctx());
+    }
+
+    let bounds = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    if !bounds.is_positive() {
+        return ui.clip_rect().center();
+    }
+    match pane {
+        PhonePane::Workspaces => {
+            let mut tree = std::mem::take(&mut state.sidebar_tree);
+            sidebar::show_sidebar(ui, state, &mut tree, true);
+            state.sidebar_tree = tree;
+            if !state.show_left_sidebar {
+                state.show_right_explorer = false;
+            }
+            bounds.center_top()
+        }
+        PhonePane::Explorer => {
+            super::explorer::show_phone_explorer(ui, state);
+            bounds.center_bottom() - Vec2::new(0.0, 24.0)
+        }
+        PhonePane::Active => {
+            let page = page_bounds(state, bounds);
+            if !page.is_positive() {
+                return bounds.center();
+            }
+            if p.glass.is_none() {
+                ui.painter().rect_filled(bounds, 0.0, p.surface0);
+            }
+            let mut content = ui.new_child(
+                egui::UiBuilder::new().max_rect(page).ui_stack_info(widgets::painted_fill(p.surface0)),
+            );
+            content.set_clip_rect(page.intersect(ui.clip_rect()));
+            let toast_anchor = show_active_view(&mut content, state, p, bounds);
+            quick_terminal::show(ui.ctx(), state, bounds, bounds);
+            toast_anchor
+        }
     }
 }
