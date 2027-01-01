@@ -320,6 +320,11 @@ impl EpiIntegration {
             self.can_drag_window = true;
         }
 
+        #[cfg(target_os = "ios")]
+        if let Some(event) = ios_soft_keyboard_event(event) {
+            return egui_winit.on_window_event(window, &event);
+        }
+
         egui_winit.on_window_event(window, event)
     }
 
@@ -505,6 +510,70 @@ impl EpiIntegration {
             profiling::scope!("Storage::flush");
             storage.flush();
         }
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn ios_soft_keyboard_event(event: &winit::event::WindowEvent) -> Option<winit::event::WindowEvent> {
+    use winit::event::WindowEvent;
+
+    let WindowEvent::KeyboardInput {
+        device_id,
+        event,
+        is_synthetic,
+    } = event
+    else {
+        return None;
+    };
+    let logical_key = ios_soft_keyboard_key(&event.logical_key, event.physical_key)?;
+    let mut event = event.clone();
+    event.logical_key = logical_key;
+    event.text = None;
+    Some(WindowEvent::KeyboardInput {
+        device_id: *device_id,
+        event,
+        is_synthetic: *is_synthetic,
+    })
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn ios_soft_keyboard_key(
+    logical_key: &winit::keyboard::Key,
+    physical_key: winit::keyboard::PhysicalKey,
+) -> Option<winit::keyboard::Key> {
+    use winit::keyboard::{Key, NamedKey, PhysicalKey};
+
+    // Winit's iOS UIKeyInput emits Return as a character; egui-winit drops control text.
+    (matches!(physical_key, PhysicalKey::Unidentified(_))
+        && matches!(logical_key, Key::Character(text) if matches!(text.as_str(), "\n" | "\r")))
+    .then_some(Key::Named(NamedKey::Enter))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ios_soft_keyboard_key;
+    use winit::keyboard::{Key, KeyCode, NamedKey, NativeKeyCode, PhysicalKey};
+
+    #[test]
+    fn ios_soft_return_becomes_a_named_key() {
+        let soft = PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
+        for newline in ["\n", "\r"] {
+            assert_eq!(
+                ios_soft_keyboard_key(&Key::Character(newline.into()), soft),
+                Some(Key::Named(NamedKey::Enter))
+            );
+        }
+        for unchanged in [
+            Key::Character("a".into()),
+            Key::Named(NamedKey::Backspace),
+            Key::Named(NamedKey::Enter),
+        ] {
+            assert_eq!(ios_soft_keyboard_key(&unchanged, soft), None);
+        }
+        assert_eq!(
+            ios_soft_keyboard_key(&Key::Character("\n".into()), PhysicalKey::Code(KeyCode::Enter)),
+            None
+        );
     }
 }
 
