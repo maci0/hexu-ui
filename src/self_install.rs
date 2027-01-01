@@ -21,9 +21,7 @@ pub(crate) struct Plan {
 }
 
 pub(crate) fn bin_dir() -> Option<PathBuf> {
-    env::var_os("HEXU_PREFIX")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    crate::hexu_cli::custom_install_prefix()
         .or_else(|| Some(env::home_dir()?.join(".local")))
         .filter(|prefix| prefix.is_absolute())
         .map(|prefix| prefix.join("bin"))

@@ -182,11 +182,32 @@ pub struct UpdateOutcome {
     pub changed: bool,
 }
 
+/// The installation override, or the folder of the Windows app started from a managed release.
+pub(crate) fn custom_install_prefix() -> Option<PathBuf> {
+    std::env::var_os("HEXU_PREFIX")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            #[cfg(windows)]
+            {
+                std::env::current_exe().ok().as_deref().and_then(managed_windows_prefix)
+            }
+            #[cfg(not(windows))]
+            None
+        })
+}
+
+#[cfg(any(windows, test))]
+fn managed_windows_prefix(executable: &Path) -> Option<PathBuf> {
+    let prefix = crate::releases::hexu_folder(executable)?.ancestors().nth(2)?;
+    prefix.join("bin/hexu.exe").is_file().then(|| prefix.to_owned())
+}
+
 /// Where `hexu` is, or its name if it can only be on the PATH.
 pub(crate) fn program() -> PathBuf {
     let name = if cfg!(windows) { "hexu.exe" } else { "hexu" };
     let in_folder = |folder: &Path| Some(folder.join("bin").join(name)).filter(|path| path.is_file());
-    if let Some(folder) = std::env::var_os("HEXU_PREFIX").filter(|value| !value.is_empty()).map(PathBuf::from) {
+    if let Some(folder) = custom_install_prefix() {
         return in_folder(&folder).unwrap_or_else(|| name.into());
     }
     let home = std::env::home_dir().unwrap_or_default();
@@ -195,16 +216,14 @@ pub(crate) fn program() -> PathBuf {
 
 /// The `opt/hexu` folder that `hexu` installs its releases into.
 pub(crate) fn releases_folder() -> PathBuf {
-    std::env::var_os("HEXU_PREFIX")
-        .filter(|value| !value.is_empty())
-        .map_or_else(|| std::env::home_dir().unwrap_or_default().join(".local"), PathBuf::from)
+    custom_install_prefix()
+        .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".local"))
         .join("opt/hexu")
 }
 
 #[cfg(not(test))]
 pub(crate) fn bundled_skills(home: &Path) -> PathBuf {
-    let prefix = std::env::var_os("HEXU_PREFIX").map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local"));
+    let prefix = custom_install_prefix().unwrap_or_else(|| home.join(".local"));
     let opt = prefix.join("opt/hexu");
     let current = opt.join("current");
     #[cfg(windows)]
@@ -764,7 +783,7 @@ impl RuntimeProbePaths {
         let paseo_names: &[&str] = if cfg!(windows) { &["paseo.cmd", "paseo.exe"] } else { &["paseo"] };
 
         let mut hexu_candidates = Vec::new();
-        if let Some(prefix) = std::env::var_os("HEXU_PREFIX").map(PathBuf::from) {
+        if let Some(prefix) = custom_install_prefix() {
             for name in hexu_names {
                 hexu_candidates.push(prefix.join("bin").join(name));
                 hexu_candidates.push(prefix.join("opt").join("hexu").join("current").join(name));
@@ -1427,7 +1446,7 @@ impl HexuCli {
                 if cfg!(test) {
                     return Err(Trouble::Missing);
                 }
-                (program(), self.prefix.clone())
+                (program(), self.prefix.clone().or_else(custom_install_prefix))
             }
         };
         let label = args.first().map_or("hexu", String::as_str);
@@ -2106,6 +2125,19 @@ mod tests {
         assert_eq!(service_from(path, silent()).as_deref(), Some("paseo.service"));
         assert_eq!(service_from("/user.slice/user-1000.slice/session-2.scope", silent()), None);
         assert_eq!(service_from(path, Ok(None)), None, "the unit is that of a terminal");
+    }
+
+    #[test]
+    fn windows_apps_find_the_cli_in_their_own_installation() {
+        let prefix = std::env::temp_dir().join(format!("hexu Windows install {}", std::process::id()));
+        let managed = prefix.join("opt/hexu/example-release/hexu-ui.exe");
+        let standalone = prefix.join("Downloads/hexu-ui.exe");
+        assert_eq!(managed_windows_prefix(&managed), None);
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::write(prefix.join("bin/hexu.exe"), "test binary").unwrap();
+        assert_eq!(managed_windows_prefix(&managed), Some(prefix.clone()));
+        assert_eq!(managed_windows_prefix(&standalone), None);
+        std::fs::remove_dir_all(prefix).unwrap();
     }
 
     #[cfg(not(windows))]
