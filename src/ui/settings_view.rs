@@ -82,6 +82,10 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         None
     };
     state.daemon_control.set_connected_local_runtime(connected_local_runtime);
+    let local_workspace = state.selected_workspace_id.as_ref()
+        .filter(|_| connected_local_runtime == Some(crate::hexu_cli::DaemonRuntime::Hexu))
+        .and_then(|id| state.workspaces.get(id));
+    state.daemon_control.set_shadow_workspace(local_workspace.map(|ws| (ws.id.as_str(), ws.display_name())));
     let local_agents = if is_local_daemon {
         settings::LocalAgents {
             working: state.agents.values().filter(|agent| !agent.snapshot.is_finished()).count(),

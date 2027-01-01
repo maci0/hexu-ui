@@ -439,7 +439,7 @@ impl ConfigSetting {
     }
 
     pub fn is_mount(&self) -> bool {
-        self.name.ends_with("-mount")
+        self.name == "directory-shadows" || self.name.ends_with("-mount")
     }
 
     pub fn requires_restart(&self) -> bool {

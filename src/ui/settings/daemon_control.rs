@@ -5,6 +5,8 @@
 //! (`hexu stop`, `hexu restart`, `hexu rollback`, `hexu migrate --fix`) require
 //! confirmation through [`confirm_dialog`].
 
+mod shadows;
+
 use super::{
     ButtonKind, LocalAgents, Palette, RichText, STACK_ROW_WIDTH, TextButton, Ui, card, muted, row_rule,
     section_gap, section_heading, setting_row, slider, status_row,
@@ -144,6 +146,8 @@ pub struct DaemonControlState {
     config_errors: HashMap<String, String>,
     config_notice: Option<String>,
     show_more_config: bool,
+    shadows: shadows::Editor,
+    shadow_workspace: Option<(String, String)>,
 
     // Logs (`hexu logs`)
     logs_open: bool,
@@ -191,6 +195,8 @@ impl Default for DaemonControlState {
             config_errors: HashMap::new(),
             config_notice: None,
             show_more_config: false,
+            shadows: Default::default(),
+            shadow_workspace: None,
             logs_open: false,
             log_lines: 100,
             logs: None,
@@ -209,7 +215,7 @@ impl Default for DaemonControlState {
 impl DaemonControlState {
     /// Whether a confirmation dialog is currently open.
     pub fn has_modal(&self) -> bool {
-        self.pending_confirm.is_some()
+        self.pending_confirm.is_some() || self.shadows.confirm_remove
     }
 
     /// Cached local hexu daemon detection from `hexu status --json`, if already loaded.
@@ -232,6 +238,12 @@ impl DaemonControlState {
             .map(str::trim)
             .filter(|tag| !tag.is_empty());
         Some(tag)
+    }
+
+    pub(crate) fn set_shadow_workspace(&mut self, current: Option<(&str, &str)>) {
+        if self.shadow_workspace.as_ref().map(|(id, name)| (id.as_str(), name.as_str())) != current {
+            self.shadow_workspace = current.map(|(id, name)| (id.to_owned(), name.to_owned()));
+        }
     }
 
     /// Records the runtime of the currently connected local daemon (from `ServerInfo::is_hexu_daemon()`).
@@ -704,10 +716,12 @@ impl DaemonControlState {
                                 "Changes apply on the next daemon start or restart."
                             };
                             self.config_errors.remove(&name);
-                            self.config_notice = Some(format!(
-                                "Saved {} = {}. {hint}",
-                                change.name, change.value
-                            ));
+                            self.config_notice = Some(if name == shadows::KEY {
+                                self.shadows.dirty = false;
+                                format!("Directory shadows saved. {hint}")
+                            } else {
+                                format!("Saved {} = {}. {hint}", change.name, change.value)
+                            });
                         }
                         Err(trouble) => {
                             // Revert optimistic UI update, restore typed text, and display error.
@@ -1596,6 +1610,10 @@ fn custom_config_field(
 }
 
 fn show_config_row(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState, setting: &ConfigSetting) {
+    if setting.name == shadows::KEY {
+        shadows::show(ui, p, state, setting);
+        return;
+    }
     let name = &setting.name;
     let choices = config_choices(setting);
     let saved = config_mode(choices, &setting.value);
@@ -2411,6 +2429,38 @@ mod tests {
         });
         out.textures_delta.clear();
         out
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_shadow_controls_offer_presets_and_select_local_workspace() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut state = seeded_state(true);
+        state.show_more_config = true;
+        state.set_shadow_workspace(Some(("wks_a", "Example workspace")));
+        let setting = config_setting(shadows::KEY, "[]");
+        assert!(setting.is_mount() && setting.requires_restart());
+        state.config.as_mut().unwrap().as_mut().unwrap().items.push(setting);
+        let out = config_frame(&ctx, &mut state, 520.0, vec![]);
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let bounds = nodes.iter().find(|(_, node)| node.label() == Some("+ Skills"))
+            .expect("skills preset").1.bounds().unwrap();
+        let center = Pos2::new((bounds.x0 + 6.0) as f32, (bounds.y0 + 6.0) as f32);
+        let _ = config_frame(&ctx, &mut state, 520.0, click_at(center));
+        assert!(state.shadows.dirty);
+        let out = config_frame(&ctx, &mut state, 520.0, vec![]);
+        let (pos, checked, _) = radio_node(&out, "Workspace").unwrap();
+        assert!(!checked);
+        let _ = config_frame(&ctx, &mut state, 520.0, click_at(pos));
+        for width in [340.0, 520.0, 900.0] {
+            let out = config_frame(&ctx, &mut state, width, vec![]);
+            assert!(radio_node(&out, "Workspace").unwrap().1);
+            for value in ["~/.agents/skills", "wks_a"] {
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.text() == value)), "missing {value} at {width}");
+            }
+        }
     }
 
     fn config_setting(name: &str, value: &str) -> ConfigSetting {

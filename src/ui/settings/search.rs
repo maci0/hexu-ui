@@ -213,7 +213,7 @@ const GROUPS: &[Destination] = &[
     group(
         LocalDaemon,
         "Resource limits and hexu config",
-        "launcher memory cpu ram mounts swap tasks sandbox configuration reset workspace containment cgroup systemd job process group ulimit tmpfs bind var tmp npm scratch cache ugit worktrees root",
+        "launcher memory cpu ram mounts swap tasks sandbox configuration reset workspace containment cgroup systemd job process group ulimit tmpfs bind directory shadows .agents skills bubblewrap read-only var tmp npm scratch cache ugit worktrees root",
     ),
     group(LocalDaemon, "Logs and diagnostics", "daemon logs lines doctor migration check safe fixes copy refresh"),
     group(LocalDaemon, "Installed releases", "local versions release history roll back rollback"),
