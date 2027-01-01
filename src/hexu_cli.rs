@@ -352,6 +352,8 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub listen: Option<String>,
     #[serde(default)]
+    pub server_id: Option<String>,
+    #[serde(default)]
     pub limits: Option<DaemonLimits>,
     #[serde(default)]
     pub status: Option<String>,

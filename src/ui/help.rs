@@ -13,7 +13,6 @@ use crate::ui::widgets::{
 use egui::{Align, Color32, Layout, Pos2, Rect, Response, RichText, Sense, Ui, Vec2};
 use fastframe_fonts::Weight;
 use std::fmt::Write as _;
-use std::path::Path;
 
 const PANEL_WIDTH: f32 = 268.0;
 /// Room for the value at the right of a trace, so that the bars stay put as it changes.
@@ -88,42 +87,16 @@ fn facts(state: &AppState) -> Vec<Fact> {
     facts
 }
 
-/// The release of the hexu server at the other end, or its name while that is unknown.
+/// Prefer the connected daemon's release. The local status cache is useful only
+/// if it identifies that same daemon and it has finished switching releases.
 fn hexu_server_release(state: &AppState, info: &ServerInfo) -> String {
     info.hexu_tag()
-        .map(str::to_owned)
-        .or_else(|| local_hexu_release(state, info.version.trim()))
-        .unwrap_or_else(|| "hexu-server".to_owned())
-}
-
-/// The release that the hexu server of this computer runs, with `version` as its backend.
-fn local_hexu_release(state: &AppState, version: &str) -> Option<String> {
-    if !crate::local_diff::is_local_daemon(&state.daemon_url) {
-        return None;
-    }
-    if let Some(tag) = state.hexu_updates.running_hexu_daemon() {
-        return tag.map(str::to_owned);
-    }
-    if let Some(tag) = state.daemon_control.running_hexu_daemon() {
-        return tag.filter(|_| !state.hexu_updates.daemon_needs_restart()).map(str::to_owned);
-    }
-    // Tests must not depend on what their computer has installed.
-    if cfg!(test) { None } else { installed_release(&crate::hexu_cli::releases_folder(), version) }
-}
-
-/// The release that `opt/hexu` records, unless its backend is not the `version` that runs.
-fn installed_release(opt: &Path, version: &str) -> Option<String> {
-    let current = opt.join("current");
-    // Windows has a file with the name of the folder in place of a link.
-    let current = std::fs::read_link(&current)
-        .map(|folder| folder.to_string_lossy().into_owned())
-        .or_else(|_| std::fs::read_to_string(&current))
-        .ok()?;
-    if !current.contains(version) {
-        return None;
-    }
-    let tag = std::fs::read_to_string(opt.join("release")).ok()?;
-    Some(tag.trim().to_owned()).filter(|tag| !tag.is_empty())
+        .or_else(|| {
+            state.daemon_control.running_hexu_daemon(&info.server_id)
+                .filter(|_| !state.hexu_updates.daemon_needs_restart())
+        })
+        .unwrap_or("Version unavailable")
+        .to_owned()
 }
 
 fn format_ui_version(release_tag: Option<&str>, pkg_version: &str, revision: &str) -> String {
@@ -419,7 +392,7 @@ mod tests {
         state.daemon_url = "ws://speedy3.lan:6767/ws".into();
         for (info, server) in [
             (r#"{"hostname":"speedy3.lan","version":"0.23.0"}"#, None),
-            (r#"{"hostname":"speedy3.lan","version":"0.23.0","features":{"turbopaseo":3}}"#, Some("hexu-server")),
+            (r#"{"hostname":"speedy3.lan","version":"0.23.0","features":{"turbopaseo":3}}"#, Some("Version unavailable")),
             (
                 r#"{"hostname":"speedy3.lan","version":"0.23.0","hexuTag":"hexu-server-v1.0.0","features":{"turbopaseo":3}}"#,
                 Some("hexu-server-v1.0.0"),
@@ -443,81 +416,14 @@ mod tests {
     }
 
     #[test]
-    fn an_installed_release_counts_only_for_the_backend_that_runs() {
-        let opt = std::env::temp_dir().join(format!("hexu-ui-installed-release-{}", std::process::id()));
-        std::fs::create_dir_all(&opt).unwrap();
-        assert_eq!(installed_release(&opt, "0.23.2"), None);
-        std::fs::write(opt.join("current"), "paseo-0.23.2-porffor-linux-x64\n").unwrap();
-        std::fs::write(opt.join("release"), "hexu-server-v1.0.0\n").unwrap();
-        assert_eq!(installed_release(&opt, "0.23.2").as_deref(), Some("hexu-server-v1.0.0"));
-        assert_eq!(installed_release(&opt, "0.23.1"), None);
-        std::fs::remove_dir_all(&opt).unwrap();
-    }
-
-    #[test]
-    fn uses_local_hexu_tag_only_for_current_local_daemon() {
+    fn an_unverified_loopback_connection_does_not_inherit_the_local_release() {
         let (_, mut state) = test_ctx_and_state();
-        let make_snap = |needs_restart: bool| crate::ui::settings::updates::HexuUpdateSnapshot {
-            local: crate::hexu_cli::Local {
-                report: crate::hexu_cli::Report {
-                    prefix: "/home/u/.local".into(),
-                    tag: Some("v0.23.0-hexu-12".into()),
-                    daemon: Some(crate::hexu_cli::Daemon {
-                        pid: Some(42),
-                        listen: Some("127.0.0.1:6767".into()),
-                    }),
-                    executable: Some("/home/u/.local/opt/hexu/current/hexud".into()),
-                    issues: if needs_restart {
-                        vec!["daemon is running an older release; run hexu reload".into()]
-                    } else {
-                        Vec::new()
-                    },
-                    ..Default::default()
-                },
-                service: None,
-                earlier: None,
-            },
-            check: None,
-            checked_at: String::new(),
-            earlier_server: None,
-            earlier_cli: None,
-        };
-
         connect(
             &mut state,
-            r#"{"hostname":"localbox","version":"0.23.0","features":{"turbopaseo":3}}"#,
+            r#"{"serverId":"remote","hostname":"devbox","version":"0.23.0","features":{"turbopaseo":3}}"#,
         );
-        state.hexu_updates.snapshot = Some(Ok(make_snap(false)));
-
-        // Local daemon picks up the cached hexu release tag.
         state.daemon_url = "ws://127.0.0.1:6767/ws".into();
-        assert!(
-            diagnostics(&state).contains("hexu server: v0.23.0-hexu-12\n"),
-            "{}",
-            diagnostics(&state)
-        );
-
-        // Remote daemon must never inherit the local machine's hexu tag.
-        state.daemon_url = "ws://speedy3.lan:6767/ws".into();
-        assert!(
-            diagnostics(&state).contains("hexu server: hexu-server\n"),
-            "{}",
-            diagnostics(&state)
-        );
-
-        // When the local daemon has not yet reloaded into a newly installed release, omit the newer tag.
-        state.daemon_url = "ws://127.0.0.1:6767/ws".into();
-        state.hexu_updates.snapshot = Some(Ok(make_snap(true)));
-        assert!(
-            diagnostics(&state).contains("hexu server: hexu-server\n"),
-            "{}",
-            diagnostics(&state)
-        );
-
-        // A cached local release must not relabel a newly connected Standard daemon.
-        connect(&mut state, r#"{"hostname":"localbox","version":"0.23.0"}"#);
-        assert!(diagnostics(&state).contains("Server backend: Paseo 0.23.0\n"));
-        assert!(!diagnostics(&state).contains("hexu server:"));
+        assert!(diagnostics(&state).contains("hexu server: Version unavailable\n"));
     }
 
     #[test]

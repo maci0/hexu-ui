@@ -450,26 +450,6 @@ impl HexuUpdatesState {
             && (self.daemon_updated_since_restart || local.report.daemon_needs_restart())
     }
 
-    /// Cached local hexu daemon detection (`Some(tag)` when `hexu` sees a running
-    /// hexu daemon, with `None` for the tag if the running process predates an update).
-    pub(crate) fn running_hexu_daemon(&self) -> Option<Option<&str>> {
-        let local = self.local()?;
-        if !local.report.runs_hexu() {
-            return None;
-        }
-        let tag = (!self.daemon_needs_restart())
-            .then(|| {
-                local
-                    .report
-                    .tag
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|tag| !tag.is_empty())
-            })
-            .flatten();
-        Some(tag)
-    }
-
     /// Test helper: injects a progress/done channel for deterministic unit tests.
     #[cfg(test)]
     fn attach_update_channel(&mut self) -> crossbeam_channel::Sender<UpdateEvent> {
