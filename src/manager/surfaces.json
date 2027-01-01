@@ -330,6 +330,8 @@
   },
   "USER_ONLY_SURFACES": {
     "ask::Ask": {
+      "SetRelay": "Changes whether the local host is accessible through a relay.",
+      "CheckRelay": "Polls relay status during interactive pairing.",
       "PairingOffer": "Needs a PIN, password or other credential of the user.",
       "ListRemoteDevices": "Lists devices that hold access credentials.",
       "RevokeRemoteDevice": "Takes away the access of a paired device.",
@@ -460,6 +462,7 @@
     "ui/remote_devices::Action": "Access credentials of paired devices stay with the user.",
     "ui/schedules::RowAction": "manager_schedule_action and manager_builtin_action schedule_logs.",
     "ui/session_import::Action": "manager_builtin_action import_list and import_sessions.",
+    "ui/settings/doctor/findings::Action": "Manager can open settings. Installing the local service and repairing relay credentials stay with the user.",
     "ui/settings/pairing::Action": "Pairing needs a secret of the user.",
     "ui/settings/pairing::View": "Pairing needs a secret of the user.",
     "ui/setup/daemon::Action": "First setup, before Manager runs.",
