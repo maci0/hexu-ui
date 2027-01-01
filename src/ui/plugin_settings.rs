@@ -20,7 +20,7 @@ use crate::ui::settings::{
     section_heading, setting_row,
 };
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, IconButton, TextButton, Tone, busy_button, card, confirm_removal, copy_button, hairline, muted,
+    ButtonKind, IconButton, TextButton, Tone, busy_button, card, confirm_removal, copy_button, hairline, muted,
     notice, paint_cached_text, paint_focus_ring, paint_hover, paint_icon, paint_truncated_text, pointer_in,
     search_field, segmented_control, titled_block, toggle_switch, tool_chip, tooltip,
     wrapped_galley,
@@ -1124,7 +1124,9 @@ fn show_drawer(
     } else if shown.loaded.is_some() {
         ui.label(muted(p, "Compiled UI loaded"));
     }
-    show_details(ui, config, p, entry, &shown, error.is_some(), open, action);
+    show_details(
+        ui, config, p, entry, &shown, error.is_some(), view.features.plugin_storage, open, action,
+    );
     show_storage(ui, p, entry.id, view, open, action);
     if open.logs.as_deref() == Some(entry.id) {
         ui.add_space(16.0);
@@ -1247,6 +1249,7 @@ fn show_details(
     entry: &Entry<'_>,
     shown: &Shown<'_>,
     failed: bool,
+    retains_settings: bool,
     open: &mut Open,
     action: &mut SettingsAction,
 ) {
@@ -1299,7 +1302,21 @@ fn show_details(
     }
     if entry.plugin.is_some() || page.is_some() {
         ui.add_space(12.0);
-        show_buttons(ui, config, p, entry, shown, page, failed, open, action);
+        if open.removing.as_deref() == Some(entry.id)
+            && entry.plugin.is_some_and(|plugin| plugin.required != Some(true))
+        {
+            ui.label(muted(p, format!("Remove {} from the daemon?", entry.title)));
+            // The storage RPC shipped after the backend started retaining settings on removal.
+            if retains_settings {
+                ui.label(muted(p, "Saved settings stay in place. Reinstall this plugin to use them again."));
+            }
+            if let Some(remove) = ui.horizontal(|ui| confirm_removal(ui, p, "Remove")).inner {
+                open.removing = None;
+                action.plugin_action = remove.then(|| PluginAction::Remove(entry.id.to_owned()));
+            }
+        } else {
+            show_buttons(ui, config, p, entry, shown, page, failed, open, action);
+        }
     }
 }
 
@@ -1493,18 +1510,6 @@ fn show_buttons(
     open: &mut Open,
     action: &mut SettingsAction,
 ) {
-    if open.removing.as_deref() == Some(entry.id) && entry.plugin.is_some_and(|plugin| plugin.required != Some(true)) {
-        ui.horizontal_wrapped(|ui| {
-            ui.set_min_height(ui_row(CONTROL_HEIGHT));
-            ui.label(muted(p, format!("Remove {} from the daemon?", entry.title)));
-            ui.add_space(6.0);
-            if let Some(remove) = confirm_removal(ui, p, "Remove") {
-                open.removing = None;
-                action.plugin_action = remove.then(|| PluginAction::Remove(entry.id.to_owned()));
-            }
-        });
-        return;
-    }
     let mut picked = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(6.0);
@@ -1844,6 +1849,7 @@ mod tests {
         changed: bool,
         time: f64,
         updates: bool,
+        plugin_storage: bool,
         connected: bool,
         theme: crate::theme::ThemeKind,
     }
@@ -2066,6 +2072,7 @@ mod tests {
                 changed: false,
                 time: 0.0,
                 updates: true,
+                plugin_storage: false,
                 connected: true,
                 theme: crate::theme::ThemeKind::Light,
             };
@@ -2097,6 +2104,7 @@ mod tests {
                     plugin_registry: true,
                     plugin_source_installation: true,
                     plugin_source_updates: self.updates,
+                    plugin_storage: self.plugin_storage,
                     ..Default::default()
                 },
                 plugins: &self.plugins,
@@ -2286,13 +2294,17 @@ mod tests {
 
     #[test]
     fn a_plugin_is_removed_only_after_a_question() {
+        let note = "Saved settings stay in place. Reinstall this plugin to use them again.";
         let mut section = Section::new();
         section.click("Alias details");
         section.click("Remove");
         assert!(section.actions.is_empty(), "{:?}", section.actions);
+        assert!(!section.has(note));
         section.click("Keep");
         assert!(section.actions.is_empty(), "{:?}", section.actions);
+        section.plugin_storage = true;
         section.click("Remove");
+        assert!(section.has(note));
         section.click("Remove");
         assert!(matches!(&section.actions[..], [PluginAction::Remove(id)] if id == "paseo-alias"));
     }
@@ -2405,6 +2417,7 @@ mod tests {
         for width in [330.0, 460.0, 660.0] {
             let plugins = vec![failed.clone()];
             let mut section = Section::with_settings(AppConfig::default(), plugins, width);
+            section.plugin_storage = true;
             section.click("Alias details");
             section.click("Show the log");
             section.click("Remove");
