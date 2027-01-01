@@ -429,6 +429,7 @@ pub struct LanConnectionView<'a> {
     pub pairing: &'a mut pairing::Pairing,
     pub(super) remote_devices: &'a mut super::remote_devices::RemoteDevices,
     pub pairing_supported: bool,
+    pub(super) remote_devices_supported: bool,
     pub state: &'a mut LanPairingState,
     pub clipboard_sync_supported: bool,
     pub clipboard_sync_paused: bool,
@@ -3209,7 +3210,7 @@ fn show_connection_section(
     );
 
     section_gap(ui);
-    action.remote_devices = lan_view.remote_devices.show(ui, p, tone, lan_view.pairing_supported);
+    action.remote_devices = lan_view.remote_devices.show(ui, p, tone, lan_view.remote_devices_supported);
 
     // Cross-host clipboard sync (opt-in, off by default for privacy)
     section_gap(ui);

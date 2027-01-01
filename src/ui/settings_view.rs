@@ -149,6 +149,7 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
             pairing: &mut state.pairing,
             remote_devices: &mut state.remote_devices,
             pairing_supported: features.daemon_status_rpc,
+            remote_devices_supported: features.daemon_accounts,
             standard_paseo: matches!(&state.connection, ConnectionState::Connected(info) if !info.is_hexu_daemon()),
             current_daemon_url: &state.daemon_url,
             relay_status: state

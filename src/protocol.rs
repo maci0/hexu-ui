@@ -75,6 +75,8 @@ pub struct ServerFeatures {
     #[serde(default)]
     pub daemon_status_rpc: bool,
     #[serde(default)]
+    pub daemon_accounts: bool,
+    #[serde(default)]
     pub terminals_survive_restart: bool,
     #[serde(default)]
     pub agents_survive_restart: bool,

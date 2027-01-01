@@ -308,7 +308,7 @@ mod tests {
     ) {
         let (mut state, sent) = crate::session_import::tests::connected(&[]);
         state.connection = ConnectionState::Connected(
-            serde_json::from_value(json!({"features":{"daemonStatusRpc":true}})).unwrap(),
+            serde_json::from_value(json!({"features":{"daemonStatusRpc":true,"daemonAccounts":true}})).unwrap(),
         );
         state.active_view = ActiveView::Settings;
         state.config.animate_interface = false;

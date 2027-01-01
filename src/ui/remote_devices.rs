@@ -243,7 +243,7 @@ impl RemoteDevices {
 
 impl AppState {
     pub(super) fn apply_remote_device_action(&mut self, ctx: &egui::Context, action: Action) {
-        if self.features().daemon_status_rpc
+        if self.features().daemon_accounts
             && let Some(ask) = self.remote_devices.begin(action, Instant::now())
         {
             self.ask(ask);
