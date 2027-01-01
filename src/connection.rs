@@ -27,6 +27,16 @@ pub struct Connection {
     disposition: EndpointDisposition,
 }
 
+impl From<Endpoint> for Connection {
+    fn from(endpoint: Endpoint) -> Self {
+        Self {
+            url: endpoint.url,
+            relay: endpoint.relay,
+            disposition: endpoint.disposition,
+        }
+    }
+}
+
 struct Ui;
 
 impl Plugin for Ui {
@@ -129,18 +139,10 @@ impl Connection {
     }
 
     pub fn parse(input: &str) -> Result<Self, &'static str> {
-        let Endpoint {
-            url,
-            relay,
-            disposition,
-        } = endpoint_resolver()?
+        endpoint_resolver()?
             .parse(input)
-            .map_err(ParseError::as_str)?;
-        Ok(Self {
-            url,
-            relay,
-            disposition,
-        })
+            .map(Self::from)
+            .map_err(ParseError::as_str)
     }
 
     /// The server ID in the address of a relay without the daemon key. A relay drops such clients.
