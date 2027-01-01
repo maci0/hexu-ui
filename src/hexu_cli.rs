@@ -217,21 +217,20 @@ pub(crate) fn bundled_skills(home: &Path) -> PathBuf {
     current.join("skills")
 }
 
-/// `hexu` with `words` as the user types it.
-pub fn typed(report: &Report, words: &str) -> String {
-    typed_in(Path::new(&report.prefix), &std::env::home_dir().unwrap_or_default(), words)
+/// Targets the inspected installation for a command the user can copy into a shell.
+pub fn doctor_fix(report: &Report, command: &str) -> String {
+    doctor_fix_in(Path::new(&report.prefix), &std::env::home_dir().unwrap_or_default(), command)
 }
 
-fn typed_in(folder: &Path, home: &Path, words: &str) -> String {
-    if cfg!(windows) || folder == home.join(".local") {
-        return format!("hexu {words}");
+fn doctor_fix_in(folder: &Path, home: &Path, command: &str) -> String {
+    if cfg!(windows) || folder.as_os_str().is_empty() || folder == home.join(".local") || !command.starts_with("hexu ") {
+        return command.to_owned();
     }
-    // An installation elsewhere is seldom on the PATH, and has to be told its folder.
-    let folder = match folder.strip_prefix(home) {
-        Ok(rest) => format!("$HOME/{}", rest.display()),
-        Err(_) => folder.display().to_string(),
-    };
-    format!("HEXU_PREFIX=\"{folder}\" \"{folder}/bin/hexu\" {words}")
+    // Every step must use the inspected executable, even if another Hexu is on PATH.
+    let prefix = crate::clipboard::shell_escape_path(&folder.to_string_lossy());
+    let script = format!(r#"hexu() {{ "$HEXU_PREFIX/bin/hexu" "$@"; }}; {command}"#);
+    let script = crate::clipboard::shell_escape_path(&script);
+    format!("HEXU_PREFIX={prefix} sh -c {script}")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2111,12 +2110,29 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn a_typed_command_names_an_unusual_folder() {
-        let typed = |folder: &str| typed_in(Path::new(folder), Path::new("/home/me"), "stop");
-        assert_eq!(typed("/home/me/.local"), "hexu stop");
-        let apart = r#"HEXU_PREFIX="$HOME/.local/trial" "$HOME/.local/trial/bin/hexu" stop"#;
-        assert_eq!(typed("/home/me/.local/trial"), apart);
-        assert_eq!(typed("/opt/my tools"), r#"HEXU_PREFIX="/opt/my tools" "/opt/my tools/bin/hexu" stop"#);
+    fn a_copied_doctor_fix_preserves_the_prefix_for_every_step() {
+        let home = Path::new("/home/me");
+        let typed = |folder: &Path, command| doctor_fix_in(folder, home, command);
+        assert_eq!(typed(&home.join(".local"), "hexu stop"), "hexu stop");
+        assert_eq!(typed(Path::new(""), "hexu stop"), "hexu stop");
+        assert_eq!(typed(Path::new("/opt/hexu"), "cargo install x"), "cargo install x");
+
+        let folder = std::env::temp_dir().join(format!("hexu doctor's files $ - {}", std::process::id()));
+        let bin = folder.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("hexu");
+        std::fs::write(&program, "#!/bin/sh\nprintf '%s\\t%s\\n' \"$HEXU_PREFIX\" \"$*\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fix = typed(&folder, "hexu stop; hexu service install && hexu service start");
+        let result = std::process::Command::new("sh").args(["-c", &fix]).output();
+        std::fs::remove_dir_all(&folder).unwrap();
+        let result = result.unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let expected = ["stop", "service install", "service start"]
+            .map(|step| format!("{}\t{step}\n", folder.display()))
+            .concat();
+        assert_eq!(String::from_utf8(result.stdout).unwrap(), expected);
     }
 
     #[test]
