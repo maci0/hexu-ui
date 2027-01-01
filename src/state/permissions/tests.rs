@@ -13,7 +13,7 @@ fn yolo_mode_warns_first_then_auto_approves_permissions_without_touching_questio
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -160,7 +160,7 @@ fn switching_hosts_clears_yolo_authority_and_deduplication() {
     let mut state = AppState::new(
         "ws://host-a/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),

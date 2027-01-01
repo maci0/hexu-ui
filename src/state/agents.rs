@@ -264,12 +264,12 @@ impl AppState {
     }
 
     pub(super) fn status_with_subagents(&self, id: &str, own: AgentStatus) -> AgentStatus {
-        let with_paseo = if self.lists_subagents() {
+        let with_hexu = if self.lists_subagents() {
             own
         } else {
             self.subagents.status(id, own)
         };
-        crate::subagents::provider_status(with_paseo, self.provider_subagents_of(id))
+        crate::subagents::provider_status(with_hexu, self.provider_subagents_of(id))
     }
 
     /// The agent under which lists show `id`: itself, or the one it is a subagent of.

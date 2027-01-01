@@ -1415,7 +1415,7 @@ mod tests {
     #[test]
     fn live_and_replay_pixels_in_both_themes() {
         let Some(render) = offscreen::render_state() else { return };
-        for kind in [ThemeKind::PaseoDark, ThemeKind::Light] {
+        for kind in [ThemeKind::HexuDark, ThemeKind::Light] {
             let mut app = Fixture::new(kind);
             let frame = app.draw(vec![]);
             let live = offscreen::pixels(&app.ctx, &render, frame, SIZE, eframe::wgpu::Color::default());
@@ -1431,7 +1431,7 @@ mod tests {
 
     #[test]
     fn click_and_double_click_follow_the_original_tower_during_flight() {
-        let mut app = Fixture::new(ThemeKind::PaseoDark);
+        let mut app = Fixture::new(ThemeKind::HexuDark);
         let at = text_at(&app.frame(vec![]), "Compiler").unwrap();
         app.click(at);
         assert_eq!(app.state.graph.view.selected.as_deref(), Some("b"));
@@ -1526,7 +1526,7 @@ mod tests {
 
     #[test]
     fn pan_orbit_zoom_and_fit_from_the_canvas() {
-        let mut app = Fixture::new(ThemeKind::PaseoDark);
+        let mut app = Fixture::new(ThemeKind::HexuDark);
         app.frame(vec![]);
         let mut at = pos2(110.0, 230.0);
         for kind in [PointerButton::Primary, PointerButton::Secondary] {

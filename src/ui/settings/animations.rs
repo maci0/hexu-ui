@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn disabled_or_hidden_previews_do_not_schedule_animation_frames() {
         let ctx = egui::Context::default();
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         for (master, individual, visible) in [
             (false, true, true),
             (true, false, true),

@@ -552,7 +552,7 @@ pub fn run() {
                     if ((i - warm) / 22) % 2 == 0 {
                         crate::theme::ThemeKind::Midnight
                     } else {
-                        crate::theme::ThemeKind::PaseoDark
+                        crate::theme::ThemeKind::HexuDark
                     }
                 });
                 let mut out = app.ctx.run_ui(input, |ui| {

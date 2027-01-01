@@ -29,7 +29,7 @@ pub struct IsolatedBrowserProfile {
     pub prompt_draft: Option<(String, String)>,
 }
 
-/// UI state for the embedded Paseo Browser tab and MCP browser host.
+/// UI state for the embedded hexu Browser tab and MCP browser host.
 #[derive(Default)]
 pub struct BrowserUiState {
     pub handle: Option<crate::browser::BrowserHandle>,
@@ -305,7 +305,7 @@ impl AppState {
     }
 
     /// Opens a URL in an embedded browser workspace tab using the default hexu-ui browser profile.
-    pub fn open_in_paseo_browser(&mut self, raw_url: String) {
+    pub fn open_in_hexu_browser(&mut self, raw_url: String) {
         let Some(url) = crate::browser::normalize_browser_url(&raw_url) else {
             self.show_toast(Toast::warning("This address cannot be opened").detail(raw_url));
             return;
@@ -388,8 +388,8 @@ impl AppState {
     /// other widgets asked for in the embedded browser.
     pub fn poll_browser_events(&mut self, ctx: &egui::Context) {
         self.drain_pending_isolated_browser_open(ctx);
-        if let Some(url) = crate::browser::take_pending_open_in_paseo_browser(ctx) {
-            self.open_in_paseo_browser(url);
+        if let Some(url) = crate::browser::take_pending_open_in_hexu_browser(ctx) {
+            self.open_in_hexu_browser(url);
         }
         if self.last_reported_browser_workspace != self.selected_workspace_id {
             self.last_reported_browser_workspace = self.selected_workspace_id.clone();
@@ -495,7 +495,7 @@ impl AppState {
                         tex.set(image, egui::TextureOptions::LINEAR);
                     } else {
                         let tex = ctx.load_texture(
-                            format!("paseo_browser_{}", frame.browser_id),
+                            format!("hexu_browser_{}", frame.browser_id),
                             image,
                             egui::TextureOptions::LINEAR,
                         );
@@ -573,7 +573,7 @@ impl AppState {
                             tex.set(image, egui::TextureOptions::LINEAR);
                         } else {
                             let tex = ctx.load_texture(
-                                format!("paseo_browser_iso_{}_{}", key_tag, frame.browser_id),
+                                format!("hexu_browser_iso_{}_{}", key_tag, frame.browser_id),
                                 image,
                                 egui::TextureOptions::LINEAR,
                             );

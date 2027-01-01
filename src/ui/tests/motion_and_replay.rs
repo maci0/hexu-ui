@@ -84,7 +84,7 @@ fn a_panel_that_is_reversed_on_its_way_never_jumps() {
             (step, at) = (next - at, next);
         }
     }
-    for theme in [ThemeKind::Light, ThemeKind::Midnight, ThemeKind::Light, ThemeKind::PaseoDark] {
+    for theme in [ThemeKind::Light, ThemeKind::Midnight, ThemeKind::Light, ThemeKind::HexuDark] {
         state.set_theme(&ctx, theme);
         run_pass(&ctx, &mut state, Vec::new());
         frame(&mut state);

@@ -878,7 +878,7 @@ fn display_menu(ui: &mut Ui, p: &Palette, d: &mut Display, hide: bool) -> bool {
 pub fn show_subscriptions_screen(ui: &mut Ui, state: &mut AppState) {
     let p = state.palette;
     if !state.plugins_listed || !state.has_plugin("subscriptions") {
-        page(ui, "paseo_subscriptions_screen", PAGE_WIDTH, |ui| {
+        page(ui, "hexu_subscriptions_screen", PAGE_WIDTH, |ui| {
             page_header(ui, &p, "Subscriptions", "", |_| {});
             if !show_unconnected(ui, state, &p) {
                 let (title, detail) = if state.plugins_listed {
@@ -903,7 +903,7 @@ pub fn show_subscriptions_screen(ui: &mut Ui, state: &mut AppState) {
     let mut read_order = false;
     let now = jiff::Timestamp::now().as_second();
     crate::pane::changes_in(60 - now.rem_euclid(60));
-    page(ui, "paseo_subscriptions_screen", PAGE_WIDTH, |ui| {
+    page(ui, "hexu_subscriptions_screen", PAGE_WIDTH, |ui| {
         let wide = ui.available_width() >= ui_row(700.0);
         let columns = if wide { 2 } else { 1 };
         dash.prepare(subs, state.subscriptions_revision, columns, &state.account_changes.order, now);

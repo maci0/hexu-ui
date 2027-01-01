@@ -2243,7 +2243,7 @@ pub(super) mod tests {
         state: &mut DaemonControlState,
         local_agents: LocalAgents,
     ) -> egui::FullOutput {
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),
             events,
@@ -2298,7 +2298,7 @@ pub(super) mod tests {
     fn missing_hexu_offers_download_and_shows_install_errors() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let mut state = seeded_state(false);
         state.status = Some(Err(Trouble::Missing));
         let mut installer = crate::self_install::Installer::default();
@@ -2372,7 +2372,7 @@ pub(super) mod tests {
         };
         let mut out = ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                show_config_card(ui, &Palette::for_theme(ThemeKind::PaseoDark), state);
+                show_config_card(ui, &Palette::for_theme(ThemeKind::HexuDark), state);
             });
         });
         out.textures_delta.clear();
@@ -2500,7 +2500,7 @@ pub(super) mod tests {
         let frame = |events, expected: Option<&str>| {
             let mut commits = Vec::new();
             let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
-                let p = Palette::for_theme(ThemeKind::PaseoDark);
+                let p = Palette::for_theme(ThemeKind::HexuDark);
                 ui.horizontal(|ui| {
                     if let Some(value) = percent_slider(ui, &p, "Memory", 80) {
                         commits.push(value);

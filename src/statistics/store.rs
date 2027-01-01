@@ -33,7 +33,7 @@ const TABLES: &str = "
     ) WITHOUT ROWID;
 ";
 
-/// What Paseo and the folders themselves say about the counts. Either can be gone later. An older
+/// What the server and the folders themselves say about the counts. Either can be gone later. An older
 /// version of this app has no use for these, so they do not raise [`LAYOUT`].
 const NAMES: &str = "
     CREATE TABLE IF NOT EXISTS agents (
@@ -56,7 +56,7 @@ const PROMPTS: &str = "
 
 #[derive(Debug, Default)]
 pub struct Names {
-    /// The agent in Paseo that had a session, and its title.
+    /// The agent on the server that had a session, and its title.
     pub agents: HashMap<String, (String, String)>,
     /// The project of each folder.
     pub projects: HashMap<String, String>,

@@ -1,4 +1,4 @@
-//! Sessions that agent CLIs kept on the daemon's host and Paseo does not list, and bringing them in.
+//! Sessions that agent CLIs kept on the daemon's host and it does not list, and bringing them in.
 
 pub(crate) mod live;
 mod review;
@@ -47,7 +47,7 @@ pub struct Session {
     folder_key: String,
     /// It ran in a folder for temporary files, as the runs of scripts and tests do.
     is_temporary: bool,
-    /// It was started from within Paseo (Paseo-managed folder or Paseo prompt marker).
+    /// It was started from within hexu (hexu-managed folder or hexu prompt marker).
     is_paseo: bool,
     /// What a search looks through, in lower case.
     text: String,
@@ -217,7 +217,7 @@ fn is_temporary_in(folder: &str, xdg_cache: Option<&str>) -> bool {
         || has_segment(&path, |seg| seg == ".cache")
 }
 
-/// Whether a folder belongs to Paseo's own managed state (e.g. `~/.paseo/workspaces`, `~/.paseo/worktrees`, or `PASEO_HOME`).
+/// Whether a folder belongs to the server's own managed state (e.g. `~/.paseo/workspaces`, `~/.paseo/worktrees`, or `PASEO_HOME`).
 fn is_paseo_folder(folder: &str) -> bool {
     is_paseo_folder_in(folder, local_paseo_home().as_deref())
 }
@@ -254,7 +254,7 @@ fn has_antigravity_swarm_worker_marker(
     })
 }
 
-/// Whether raw session metadata carries a Paseo-injected prompt or envelope marker.
+/// Whether raw session metadata carries a hexu-injected prompt or envelope marker.
 fn has_paseo_marker(title: Option<&str>, first: Option<&str>, last: Option<&str>) -> bool {
     const METADATA_PROMPT: &str = "Generate metadata for a coding agent based on the user prompt.";
     const SYSTEM_BANNER: &str = "You are running in Paseo, a graphical user interface for agents.";
@@ -290,13 +290,13 @@ fn collect_snapshot_handles(snapshot: &AgentSnapshot, out: &mut HashSet<String>)
     }
 }
 
-/// Reads all provider session handles recorded in a local Paseo daemon's `paseo.db` (read-only).
+/// Reads all provider session handles recorded in a local daemon's `paseo.db` (read-only).
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn read_paseo_db_handles(_db_path: &Path) -> HashSet<String> {
     HashSet::new()
 }
 
-/// Reads all provider session handles recorded in a local Paseo daemon's `paseo.db` (read-only).
+/// Reads all provider session handles recorded in a local daemon's `paseo.db` (read-only).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_paseo_db_handles(db_path: &Path) -> HashSet<String> {
     let mut handles = HashSet::new();
@@ -364,7 +364,7 @@ enum Progress {
 struct Listing {
     provider: String,
     sessions: Vec<Arc<Session>>,
-    /// How many the daemon left out because Paseo has them.
+    /// How many the daemon left out because it has them.
     in_paseo: usize,
     progress: Progress,
     pending: Option<mpsc::Receiver<Parsed>>,
@@ -440,17 +440,17 @@ pub struct SessionImport {
     waiting: VecDeque<Arc<Session>>,
     running: Option<(Arc<Session>, Instant)>,
     /// What `rows` and the counts were made for: the provider, the text, and whether temporary folders
-    /// are left out. `None` if a list or known Paseo handles changed.
+    /// are left out. `None` if a list or known server handles changed.
     arranged: Option<(Option<String>, String, bool, Filters, i64, bool)>,
     rows: Vec<Arc<Session>>,
     counts: Vec<(String, usize)>,
     temporary: usize,
-    /// Sessions hidden client-side because they originated in Paseo.
-    paseo_hidden: usize,
-    /// Provider session keys (`provider\0handle`) from active Paseo agents.
+    /// Sessions hidden client-side because they originated in hexu.
+    started_here: usize,
+    /// Provider session keys (`provider\0handle`) from active hexu agents.
     active_handles: HashSet<String>,
     active_revision: Option<u64>,
-    /// Provider session keys (`provider\0handle`) from archived Paseo agents.
+    /// Provider session keys (`provider\0handle`) from archived hexu agents.
     archived_handles: HashSet<String>,
     archived_revision: Option<u64>,
     /// Provider session keys (`provider\0handle`) read asynchronously from the local `paseo.db`.
@@ -533,7 +533,7 @@ impl SessionImport {
         !self.with_temporary && !self.only_here
     }
 
-    /// Whether `session` originated from within Paseo and should be excluded from import.
+    /// Whether `session` originated from within hexu and should be excluded from import.
     fn is_from_paseo(&self, session: &Session) -> bool {
         if matches!(self.jobs.get(&session.key), Some(Job::Done { .. })) {
             return false;
@@ -645,7 +645,7 @@ impl SessionImport {
     }
 
     pub fn in_paseo(&self) -> usize {
-        self.listings.iter().map(|listing| listing.in_paseo).sum::<usize>() + self.paseo_hidden
+        self.listings.iter().map(|listing| listing.in_paseo).sum::<usize>() + self.started_here
     }
 
     /// Whether a provider filled its page, so that it may have more.
@@ -730,12 +730,12 @@ impl SessionImport {
         self.counts.clear();
         self.rows.clear();
         self.temporary = 0;
-        self.paseo_hidden = 0;
+        self.started_here = 0;
         for listing in &self.listings {
             let before = self.rows.len();
             for session in listing.sessions.iter().filter(finds) {
                 if session.is_paseo || (!self.review && self.is_from_paseo(session)) {
-                    self.paseo_hidden += 1;
+                    self.started_here += 1;
                     continue;
                 }
                 self.temporary += usize::from(session.is_temporary);
@@ -792,7 +792,7 @@ impl AppState {
         }
     }
 
-    /// Keeps `session_import` in sync with active/archived Paseo agents and local `paseo.db` handles.
+    /// Keeps `session_import` in sync with active/archived hexu agents and local `paseo.db` handles.
     fn sync_import_known_paseo(&mut self, ctx: &egui::Context) {
         self.ensure_archived_agents_listed(ctx);
         let server_id = match &self.connection {
@@ -831,7 +831,7 @@ impl AppState {
             let expected_server = server_id.clone();
             let repaint_ctx = ctx.clone();
             let started = std::thread::Builder::new()
-                .name("import-paseo-db".into())
+                .name("import-server-db".into())
                 .spawn(move || {
                     let Some(home) = crate::places::paseo_home() else {
                         return;
@@ -1098,7 +1098,7 @@ pub mod tests {
         let (_, event_rx) = crossbeam_channel::unbounded();
         let client = Some(DaemonClientHandle { cmd_tx, event_rx });
         let text = fastframe_text::detect();
-        let mut state = AppState::new(String::new(), None, ThemeKind::PaseoDark, text, client, AppConfig::default());
+        let mut state = AppState::new(String::new(), None, ThemeKind::HexuDark, text, client, AppConfig::default());
         let info = json!({ "features": { "importSessionSearch": true } });
         state.connection = ConnectionState::Connected(serde_json::from_value(info).unwrap());
         state.providers = providers
@@ -1310,7 +1310,7 @@ pub mod tests {
     #[test]
     fn paseo_started_sessions_are_excluded_while_external_sessions_remain() {
         let (mut state, _sent) = connected(&["opencode", "claude"]);
-        // Active Paseo agent with runtime session ID.
+        // Active hexu agent with runtime session ID.
         let active: AgentSnapshot = serde_json::from_value(json!({
             "id": "agent-active",
             "provider": "claude",
@@ -1319,7 +1319,7 @@ pub mod tests {
         })).unwrap();
         let listed = state.agent_entry(active, None);
         state.agents.insert(listed.snapshot.id.clone(), listed);
-        // Archived Paseo agent (e.g. Agent Arena "Judge: hi") with persistence sessionId.
+        // Archived hexu agent (e.g. Agent Arena "Judge: hi") with persistence sessionId.
         let archived: AgentSnapshot = serde_json::from_value(json!({
             "id": "agent-judge",
             "provider": "opencode",
@@ -1386,7 +1386,7 @@ pub mod tests {
         assert_eq!(titles(&mut state), ["External terminal session", "External paseo repo work"]);
         assert_eq!(state.session_import.in_paseo(), 6);
 
-        // Paseo sessions stay hidden even when Temporary folders is ticked.
+        // hexu sessions stay hidden even when Temporary folders is ticked.
         state.session_import.with_temporary = true;
         assert_eq!(titles(&mut state), ["External terminal session", "External paseo repo work"]);
     }

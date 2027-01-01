@@ -10,7 +10,7 @@ fn a_workspace_opens_the_agent_that_did_something_last() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),
@@ -91,7 +91,7 @@ fn creation_changes_match_a_full_sort_with_logarithmic_key_lookups() {
 #[test]
 fn rebuilding_a_large_workspace_reuses_ids_and_removes_stale_agents() {
     let mut state = AppState::new(
-        String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(), None, AppConfig::default(),
+        String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(), None, AppConfig::default(),
     );
     for i in 0..128 {
         let snapshot = AgentSnapshot {
@@ -155,7 +155,7 @@ fn distinct_timestamp_seconds_skip_string_comparisons() {
 #[test]
 fn agent_orders_match_lexical_sort_with_ties_and_irregular_timestamps() {
     let mut state = AppState::new(
-        String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(), None, AppConfig::default(),
+        String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(), None, AppConfig::default(),
     );
     let stamp = |n: usize| (n % 7 != 0).then(|| format!("2026-12-01T00:00:{:02}.{}Z", n % 11, n % 3));
     for i in 0..128 {
@@ -199,7 +199,7 @@ fn lists_are_in_the_order_of_a_plain_comparison() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),
@@ -280,7 +280,7 @@ fn a_workspace_adds_up_what_its_agents_wait_for() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -338,7 +338,7 @@ fn an_agent_has_the_name_of_its_project_however_it_arrives() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -364,7 +364,7 @@ fn pinned_workspace_state() -> AppState {
     let mut state = AppState::new(
         "ws://127.0.0.1:1/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),
@@ -469,7 +469,7 @@ fn selecting_last_unread_agent_clears_workspace_green_dot_immediately() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -557,7 +557,7 @@ fn loaded_agents_override_stale_attention_workspace_status_and_unloaded_fall_bac
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),

@@ -476,7 +476,7 @@ pub struct SettingsAction {
     pub test_alert: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub install_hexu_ui_skills: bool,
-    pub install_paseo_skills: bool,
+    pub install_hexu_skills: bool,
     pub plugin_action: Option<PluginAction>,
     pub bug_report: Option<crate::bug_reports::Action>,
     pub clipboard_sync_changed: bool,
@@ -703,7 +703,7 @@ pub(super) fn show_settings_screen(
     mcp: &mut super::mcp_settings::State,
     plugins_view: PluginsView<'_>,
     lan_view: LanConnectionView<'_>,
-    paseo_skills_host: Option<&str>,
+    hexu_skills_host: Option<&str>,
     bug_reports: super::bug_reports::SettingsView<'_>,
     daemon_control: &mut daemon_control::DaemonControlState,
     local_agents: LocalAgents,
@@ -727,7 +727,7 @@ pub(super) fn show_settings_screen(
         }
     }
 
-    page(ui, "paseo_settings_screen", PAGE_WIDTH, |ui| {
+    page(ui, "hexu_settings_screen", PAGE_WIDTH, |ui| {
         let prev_spacing_y = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
         let header_key = {
@@ -805,7 +805,7 @@ pub(super) fn show_settings_screen(
                 mcp,
                 plugins_view,
                 lan_view,
-                paseo_skills_host,
+                hexu_skills_host,
                 bug_reports,
                 daemon_control,
                 local_agents,
@@ -877,7 +877,7 @@ pub(super) fn show_settings_screen(
                 mcp,
                 plugins_view,
                 lan_view,
-                paseo_skills_host,
+                hexu_skills_host,
                 bug_reports,
                 daemon_control,
                 local_agents,
@@ -1052,7 +1052,7 @@ fn show_section_body(
     mcp: &mut super::mcp_settings::State,
     plugins_view: PluginsView<'_>,
     lan_view: LanConnectionView<'_>,
-    paseo_skills_host: Option<&str>,
+    hexu_skills_host: Option<&str>,
     bug_view: super::bug_reports::SettingsView<'_>,
     daemon_control_state: &mut daemon_control::DaemonControlState,
     local_agents: LocalAgents,
@@ -1117,7 +1117,7 @@ fn show_section_body(
             action.voice_action = outcome.action;
         }
         SettingsSection::Skills => {
-            show_skills_section(ui, p, connection.0, paseo_skills_host, action)
+            show_skills_section(ui, p, connection.0, hexu_skills_host, action)
         }
         SettingsSection::Budgets => show_budgets_section(ui, config, p, action),
         SettingsSection::Git => show_git_section(ui, p, &config.daemon_url, daemon, action),
@@ -2621,7 +2621,7 @@ fn show_skills_section(
     ui: &mut Ui,
     p: &Palette,
     connection: ConnectionTone,
-    paseo_skills_host: Option<&str>,
+    hexu_skills_host: Option<&str>,
     action: &mut SettingsAction,
 ) {
     group_heading(ui, p, Icon::Blocks, "Skills", "Choose where to install agent instructions.");
@@ -2631,12 +2631,12 @@ fn show_skills_section(
     let (destination, status_color) = match connection {
         ConnectionTone::Offline => ("Daemon offline", p.foreground_muted),
         ConnectionTone::Connecting => ("Connecting to daemon", p.dot_warning),
-        ConnectionTone::Connected => match paseo_skills_host {
+        ConnectionTone::Connected => match hexu_skills_host {
             Some(host) => (host, p.dot_success),
             None => ("Skill management unavailable", p.dot_warning),
         },
     };
-    let mut paseo_card = |ui: &mut Ui| {
+    let mut hexu_card = |ui: &mut Ui| {
         card(ui, p, |ui| {
             skill_card_heading(ui, p, "Built-in skills", Icon::Server, p.foreground_muted);
             ui.label(muted(
@@ -2644,8 +2644,8 @@ fn show_skills_section(
                 "Help, plugins, orchestration, and workspace boards for agents on the daemon.",
             ));
             skill_card_footer(ui, p, destination, status_color);
-            ui.add_enabled_ui(paseo_skills_host.is_some(), |ui| {
-                action.install_paseo_skills |=
+            ui.add_enabled_ui(hexu_skills_host.is_some(), |ui| {
+                action.install_hexu_skills |=
                     TextButton::new(ButtonKind::Secondary, "Install built-in skills")
                         .show(ui, p)
                         .clicked();
@@ -2676,17 +2676,17 @@ fn show_skills_section(
             ui.columns(2, |columns| {
                 // The layout of a column stretches its texts.
                 columns[0].with_layout(egui::Layout::top_down(Align::Min), &mut hexu_ui_card);
-                columns[1].with_layout(egui::Layout::top_down(Align::Min), &mut paseo_card);
+                columns[1].with_layout(egui::Layout::top_down(Align::Min), &mut hexu_card);
             });
         } else {
             hexu_ui_card(ui);
             ui.add_space(12.0);
-            paseo_card(ui);
+            hexu_card(ui);
         }
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    paseo_card(ui);
+    hexu_card(ui);
 }
 
 fn skill_card_heading(ui: &mut Ui, p: &Palette, title: &str, icon: Icon, color: Color32) {

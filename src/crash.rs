@@ -79,7 +79,7 @@ pub enum Kind {
     #[default]
     Panic,
     Signal,
-    /// Of the Paseo daemon on this computer.
+    /// Of the daemon on this computer.
     Daemon,
     Cli,
 }

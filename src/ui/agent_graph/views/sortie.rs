@@ -1291,7 +1291,7 @@ mod tests {
 
     #[test]
     fn rewind_filters_creation_traffic_archive_and_live_only_telemetry() {
-        let mut lab = Lab::new(ThemeKind::PaseoDark);
+        let mut lab = Lab::new(ThemeKind::HexuDark);
         lab.frame(vec![]);
         let graph = &mut lab.state.graph;
         let g = &graph.galaxy;
@@ -1379,7 +1379,7 @@ mod tests {
 
     #[test]
     fn pinch_zoom_survives_history_refresh_but_refits_a_project() {
-        let mut lab = Lab::new(ThemeKind::PaseoDark);
+        let mut lab = Lab::new(ThemeKind::HexuDark);
         let initial = lab.frame(vec![]);
         let anchor = label(&initial, "Spectrum").unwrap();
         lab.frame(vec![Event::PointerMoved(anchor), Event::Zoom(1.7)]);
@@ -1435,7 +1435,7 @@ mod tests {
     fn dark_and_light_cluster_frames_reach_the_renderer() {
         let Some(render) = offscreen::render_state() else { return };
         // Switch themes on the same window so retained galleys keep their font atlas.
-        let mut lab = Lab::new(ThemeKind::PaseoDark);
+        let mut lab = Lab::new(ThemeKind::HexuDark);
         let size = lab.size;
         let mut picture = |theme| {
             lab.state.palette = Palette::for_theme(theme);
@@ -1458,7 +1458,7 @@ mod tests {
             }
             pixels
         };
-        let dark = picture(ThemeKind::PaseoDark);
+        let dark = picture(ThemeKind::HexuDark);
         let light = picture(ThemeKind::Light);
         let (mean, _) = offscreen::compare("sortie", &dark, &light, size);
         assert!(mean > 75.0);

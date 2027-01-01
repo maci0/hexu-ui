@@ -723,7 +723,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires HEXU_UI_TEST_URL pointing to a running Paseo daemon"]
+    #[ignore = "requires HEXU_UI_TEST_URL pointing to a running daemon"]
     fn read_only_daemon() {
         exchange("connect", &std::env::var("HEXU_UI_TEST_URL").unwrap(), "");
         let start = Instant::now();

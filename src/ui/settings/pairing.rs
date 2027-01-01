@@ -381,7 +381,7 @@ mod tests {
         assert!(label(&shown, LINK).is_none());
         let first = texture_id(&state);
         for theme in [
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             ThemeKind::LiquidGlass,
             ThemeKind::VistaAero,
             ThemeKind::WinXp,

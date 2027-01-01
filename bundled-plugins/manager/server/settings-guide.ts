@@ -219,7 +219,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     pingTarget: "settings.agents",
     configPath: "~/.paseo/config.json",
     configKey: "agents / providers / appendSystemPrompt / agentShell / agentProfiles / terminalProfiles",
-    cli: "paseo config",
+    cli: "hexu config",
     shortcut: "Ctrl+N (new workspace/agent)",
     summary:
       "AI providers (Claude, Codex, Antigravity, OpenCode, etc.), default shell, custom agent profiles, terminal profiles, resume-on-startup, global system prompt.",
@@ -303,7 +303,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     pingTarget: "settings.plugins",
     configPath: "~/.paseo/config.json & ~/.hexu/ui/config.json",
     configKey: "pluginsEnabled / plugins.<id>.enabled / builtinPluginUis",
-    cli: "hexu plugins sync | paseo plugin list",
+    cli: "hexu plugins sync | hexu plugin list",
     shortcut: null,
     summary:
       "Enable, disable, reload, remove, browse, or inspect logs of plugins. Target one with settings.plugin.<id> (for example settings.plugin.sortie).",
@@ -317,7 +317,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     pingTarget: "settings.connection",
     configPath: "~/.hexu/ui/config.json & ~/.paseo/hosts.json",
     configKey: "daemonUrl / hosts / relay / clipboardSync",
-    cli: "paseo host list",
+    cli: "hexu ssh --list | hexu pair",
     shortcut: null,
     summary:
       "Switch between local and remote daemons, pair LAN peers with PIN, configure encrypted relay connections, sync the clipboard.",
@@ -331,7 +331,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     pingTarget: "settings.local_daemon",
     configPath: "~/.paseo/config.json",
     configKey: "daemon.listen / idleRuntimeCleanup",
-    cli: "hexu status | hexu doctor | paseo daemon status",
+    cli: "hexu status | hexu doctor",
     shortcut: null,
     summary:
       "Local daemon status, port, logs, and SQLite database compaction. Never restart port 6767 while active agents rely on it without user confirmation.",

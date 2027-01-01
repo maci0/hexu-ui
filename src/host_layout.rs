@@ -158,7 +158,7 @@ mod tests {
         let mut state = AppState::new(
             LOCAL.into(),
             None,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             fastframe_text::detect(),
             Some(DaemonClientHandle { cmd_tx, event_rx }),
             AppConfig::default(),

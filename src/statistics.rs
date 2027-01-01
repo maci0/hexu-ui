@@ -1,6 +1,6 @@
 //! What coding agents have used on this computer: tokens, what those cost at list prices, and the
 //! lines that they have written. It is counted from their own transcripts, and kept when those are
-//! deleted. What the user has sent them is counted from the history of Paseo.
+//! deleted. What the user has sent them is counted from the history of the server.
 
 pub mod prices;
 mod prompts;
@@ -175,12 +175,12 @@ pub struct Data {
     /// The oldest first.
     pub rows: Vec<Row>,
     pub prompts: Prompts,
-    /// The agent in Paseo that had a session, and its title.
+    /// The agent on the server that had a session, and its title.
     pub agents: HashMap<String, (String, String)>,
 }
 
 impl Data {
-    /// Names that are new are kept in the store, for when Paseo or a folder is gone.
+    /// Names that are new are kept in the store, for when the server or a folder is gone.
     #[cfg(not(target_arch = "wasm32"))]
     fn load(store: &mut Store, known: &Known) -> rusqlite::Result<Self> {
         let (contexts, rows, prompts) = store.load()?;
@@ -212,7 +212,7 @@ impl Data {
     }
 }
 
-/// The project of a folder as Paseo knows it, else the one that was `kept`, else the repository that
+/// The project of a folder as the server knows it, else the one that was `kept`, else the repository that
 /// the folder is in.
 #[cfg(not(target_arch = "wasm32"))]
 fn project_of(projects: &Places, kept: Option<&String>, folder: &str) -> Option<String> {
@@ -500,7 +500,7 @@ fn run(
     let mark_of = |path: &Path| path.to_str().and_then(|path| marks.get(path));
     sources.retain(|source| match mark_of(&source.path) {
         Some(mark) => (mark.size, mark.modified) != (source.size, source.modified),
-        // The first look at the history of Paseo reads all of it, so it waits for the page.
+        // The first look at the history of the server reads all of it, so it waits for the page.
         None => is_shown || source.format != readers::Format::Paseo,
     });
     if sources.is_empty() {

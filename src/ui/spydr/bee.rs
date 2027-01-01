@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn each_mood_has_a_posture_of_its_own_in_every_role_and_theme() {
-        for theme in [ThemeKind::PaseoDark, ThemeKind::Light, ThemeKind::VistaAero, ThemeKind::LiquidGlass] {
+        for theme in [ThemeKind::HexuDark, ThemeKind::Light, ThemeKind::VistaAero, ThemeKind::LiquidGlass] {
             for role in Role::ALL {
                 for is_queen in [false, true] {
                     let all = Mood::ALL.map(|mood| places(&draw(1.0, &Pose { role, is_queen, ..pose(mood) }, theme)));
@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn a_bee_keeps_its_size_and_stands_on_its_feet() {
         for mood in [Mood::Busy, Mood::Idle] {
-            let space = bounds(&draw(2.0, &pose(mood), ThemeKind::PaseoDark));
+            let space = bounds(&draw(2.0, &pose(mood), ThemeKind::HexuDark));
             assert!((44.0..=76.0).contains(&space.width()), "{space:?}");
             assert!((space.bottom() - AT.y - LEGS * 2.0).abs() < 3.0, "{space:?}");
         }
@@ -565,20 +565,20 @@ mod tests {
 
     #[test]
     fn a_small_bee_has_far_fewer_points_and_the_queen_is_longer() {
-        let all = draw(1.0, &pose(Mood::Busy), ThemeKind::PaseoDark);
-        let small = draw(0.25, &pose(Mood::Busy), ThemeKind::PaseoDark);
+        let all = draw(1.0, &pose(Mood::Busy), ThemeKind::HexuDark);
+        let small = draw(0.25, &pose(Mood::Busy), ThemeKind::HexuDark);
         assert!(small.vertices.len() * 2 < all.vertices.len(), "{} {}", small.vertices.len(), all.vertices.len());
         assert!(all.vertices.len() < 2_200, "{}", all.vertices.len());
-        let queen = draw(1.0, &Pose { is_queen: true, ..pose(Mood::Busy) }, ThemeKind::PaseoDark);
+        let queen = draw(1.0, &Pose { is_queen: true, ..pose(Mood::Busy) }, ThemeKind::HexuDark);
         assert!(bounds(&queen).width() > bounds(&all).width() + 2.0);
     }
 
     #[test]
     fn wings_beat_and_a_bee_at_rest_holds_still() {
-        let at = |mood: Mood, beat: f32, clock: f32| places(&draw(1.0, &Pose { beat, clock, ..pose(mood) }, ThemeKind::PaseoDark));
+        let at = |mood: Mood, beat: f32, clock: f32| places(&draw(1.0, &Pose { beat, clock, ..pose(mood) }, ThemeKind::HexuDark));
         assert_ne!(at(Mood::Busy, 0.4, 0.0), at(Mood::Busy, 1.9, 0.0));
         // Closed eyes are part of a stamp, so they have to be part of its key.
-        let points = |clock: f32| draw(1.0, &Pose { clock, ..pose(Mood::Busy) }, ThemeKind::PaseoDark).vertices.len();
+        let points = |clock: f32| draw(1.0, &Pose { clock, ..pose(Mood::Busy) }, ThemeKind::HexuDark).vertices.len();
         assert!(points(2.76) < points(2.4) && points(2.4) == points(2.5));
         assert_eq!(at(Mood::Rests, 0.4, 0.0), at(Mood::Rests, 1.9, 0.0));
         assert_eq!(Mood::Rests.beat(), 0.0);

@@ -1,4 +1,4 @@
-//! Interactive embedded Paseo Browser workspace tab.
+//! Interactive embedded hexu Browser workspace tab.
 
 use super::workspace_tab::{Action, Rail, Tab};
 use crate::browser::{
@@ -336,7 +336,7 @@ pub fn rail(ui: &Ui, state: &AppState, available: f32, others: impl FnOnce() -> 
 }
 
 pub fn open_blank_tab(state: &mut AppState) {
-    state.open_in_paseo_browser("about:blank".into());
+    state.open_in_hexu_browser("about:blank".into());
     state.browser.focus_url_bar = state.browser.handle.is_some();
 }
 
@@ -375,7 +375,7 @@ pub fn show_rail(ui: &mut Ui, state: &mut AppState, p: &Palette, left: f32, rail
             split_pane_id,
         }
     });
-    let clicked = rail.show(ui, state, p, "paseo_browser_tabs_scroll", (left, cy), entries);
+    let clicked = rail.show(ui, state, p, "hexu_browser_tabs_scroll", (left, cy), entries);
     if let Some((kept, Action::CloseMore(which))) = clicked {
         let ids = tabs.iter().enumerate().filter(|(place, _)| which.takes(kept, *place));
         let ids: Vec<String> = ids.map(|(_, (tab, _))| tab.browser_id.clone()).collect();
@@ -429,8 +429,8 @@ fn show_navigation_bar_for(
     pane_id: Option<u64>,
 ) {
     let url_id = match pane_id {
-        Some(pid) => Id::unique(("paseo_browser_url_bar", pid)),
-        None => Id::unique("paseo_browser_url_bar"),
+        Some(pid) => Id::unique(("hexu_browser_url_bar", pid)),
+        None => Id::unique("hexu_browser_url_bar"),
     };
     let url_focused = ui.memory(|m| m.has_focus(url_id));
     let (draft_ref, synced_ref) = match pane_id {
@@ -596,7 +596,7 @@ fn show_navigation_bar_for(
                     });
                 }
             } else {
-                state.open_in_paseo_browser(url);
+                state.open_in_hexu_browser(url);
             }
         } else if !draft.trim().is_empty() {
             state.show_toast(Toast::warning("Enter the address of a web page").detail("It begins with http:// or https://"));
@@ -659,7 +659,7 @@ fn show_empty_browser(ui: &mut Ui, state: &mut AppState, p: &Palette, pane_id: O
                 });
             }
         } else {
-            state.open_in_paseo_browser("http://localhost:3000".into());
+            state.open_in_hexu_browser("http://localhost:3000".into());
         }
     }
 }
@@ -676,7 +676,7 @@ fn show_viewport_for(
     let vp_w = avail.x.max(1.0);
     let vp_h = avail.y.max(1.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(vp_w, vp_h), Sense::click_and_drag());
-    let vp_id = Id::unique(("paseo_browser_viewport", pane_id, &tab.browser_id));
+    let vp_id = Id::unique(("hexu_browser_viewport", pane_id, &tab.browser_id));
     let interact = ui.interact(rect, vp_id, Sense::click_and_drag());
     let dragging_tab = crate::ui::tab_drag::is_active(ui.ctx());
     if pane_id.is_some() && !dragging_tab {
@@ -1046,7 +1046,7 @@ fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: Pat
     }
 
     // Navigation bar wired to the isolated profile engine.
-    let url_id = Id::unique(("paseo_isolated_browser_url_bar", &profile_dir));
+    let url_id = Id::unique(("hexu_isolated_browser_url_bar", &profile_dir));
     let url_focused = ui.memory(|m| m.has_focus(url_id));
     let mut back_clicked = false;
     let mut fwd_clicked = false;
@@ -1244,7 +1244,7 @@ fn show_isolated_viewport(
     let vp_w = avail.x.max(1.0);
     let vp_h = avail.y.max(1.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(vp_w, vp_h), Sense::click_and_drag());
-    let vp_id = Id::unique(("paseo_isolated_browser_viewport", profile_dir, &tab.browser_id));
+    let vp_id = Id::unique(("hexu_isolated_browser_viewport", profile_dir, &tab.browser_id));
     let interact = ui.interact(rect, vp_id, Sense::click_and_drag());
     let dragging_tab = crate::ui::tab_drag::is_active(ui.ctx());
 

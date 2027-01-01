@@ -453,7 +453,7 @@ fn another_window_that_read_a_file_first_is_not_counted_twice() {
     assert_eq!(rows.iter().map(|row| row.amount.requests).sum::<u64>(), 2);
 }
 
-/// The history of Paseo with agents of the user (1 and 2), one of another agent, one of a schedule
+/// The history of the server with agents of the user (1 and 2), one of another agent, one of a schedule
 /// and a subagent of the first.
 fn paseo_history(temp: &Temp) -> Connection {
     let db = Connection::open(temp.write(".paseo/paseo.db", "")).expect("database");
@@ -872,7 +872,7 @@ fn a_run_that_failed_is_not_repeated_at_once() {
 
 fn state() -> AppState {
     let url = "ws://127.0.0.1:6767/ws".to_owned();
-    let (theme, text) = (crate::theme::ThemeKind::PaseoDark, fastframe_text::detect());
+    let (theme, text) = (crate::theme::ThemeKind::HexuDark, fastframe_text::detect());
     AppState::new(url, None, theme, text, None, crate::config::AppConfig::default())
 }
 

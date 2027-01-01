@@ -101,7 +101,7 @@ impl App {
         let mut state = AppState::new(
             "ws://127.0.0.1:1/ws".into(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             AppConfig::default(),

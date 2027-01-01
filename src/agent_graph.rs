@@ -114,7 +114,7 @@ fn seconds(iso: &str) -> Option<i64> {
 /// The writer of a message.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Speaker {
-    /// The person who uses Paseo.
+    /// The person who uses hexu.
     You,
     Agent(String),
     /// Reports carry the agent's title, or its ID when it has none.
@@ -325,13 +325,13 @@ type Asked = (i64, bool, Option<usize>);
 #[derive(Default)]
 pub struct AgentGraph {
     pub archived: HashMap<String, AgentEntry>,
-    /// All read agents (retained after Paseo stops listing them).
+    /// All read agents (retained after the server stops listing them).
     known: HashMap<String, AgentEntry>,
     /// The daemon whose agents these are.
     server: Option<String>,
     memory: Option<Memory>,
     is_recalling: bool,
-    /// True once Paseo lists non-archived agents.
+    /// True once the server lists non-archived agents.
     is_listed: bool,
     /// Last full archive listing (Unix seconds) and when it was requested.
     looked: Option<i64>,
@@ -399,7 +399,7 @@ impl AgentGraph {
         self.revision += 1;
     }
 
-    /// Paseo has listed the agents that are not archived, so others that are known are.
+    /// The server has listed the agents that are not archived, so others that are known are.
     pub fn agents_listed(&mut self) {
         self.is_listed = true;
         self.revision += 1;
@@ -2040,7 +2040,7 @@ mod tests {
         // Re-listing an agent preserves its history.
         kept.keep(vec![(store::retired(&agents["b"]), None)], 78);
 
-        // Paseo lists none but a new one.
+        // The server lists none but a new one.
         agents.retain(|_, _| false);
         agents.extend(self::agents(&[("new", "p", None)]).into_inner());
         let mut graph = temp.recall("here");

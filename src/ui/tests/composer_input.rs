@@ -526,7 +526,7 @@ fn manager_dictation_shortcut_captures_context_and_reviews_before_sending() {
     state.connection = ConnectionState::Connected(Default::default());
     state.plugins.push(crate::plugins::PluginListItem {
         id: crate::manager::PLUGIN.into(),
-        name: Some("Paseo Manager".into()),
+        name: Some("hexu Manager".into()),
         enabled: true,
         status: "running".into(),
         ..Default::default()

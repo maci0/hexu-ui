@@ -41,7 +41,7 @@ fn a_live_system_change_switches_auto_to_the_chosen_theme_of_that_side() {
     let (ctx, mut state) = test_ctx_and_state();
     let look = |kind| Palette::for_theme(kind);
     state.set_theme(&ctx, ThemeKind::Auto);
-    for (system, kind) in [(LIGHT, ThemeKind::Light), (DARK, ThemeKind::PaseoDark), (LIGHT, ThemeKind::Light)] {
+    for (system, kind) in [(LIGHT, ThemeKind::Light), (DARK, ThemeKind::HexuDark), (LIGHT, ThemeKind::Light)] {
         run_on(&ctx, &mut state, system, Vec::new());
         assert_eq!(state.palette, look(kind), "the default pair");
     }
@@ -68,7 +68,7 @@ fn auto_shows_a_plugin_theme_once_its_plugin_is_loaded() {
     state.config.auto_dark_theme = ThemeChoice::Plugin("night".into());
     state.set_theme(&ctx, ThemeKind::Auto);
     run_on(&ctx, &mut state, DARK, Vec::new());
-    assert_eq!(state.palette, Palette::for_theme(ThemeKind::PaseoDark));
+    assert_eq!(state.palette, Palette::for_theme(ThemeKind::HexuDark));
     state.aot_plugins.show_output("extra-themes", serde_json::json!({
         "themes": [{ "id": "night", "name": "Night", "appearance": "dark", "colors": { "background": "#010203" } }],
     }));
@@ -123,7 +123,7 @@ fn settings_tell_a_plugin_theme_from_a_built_in_one_of_the_same_name() {
         (ThemeChoice::Builtin(ThemeKind::Zinc), "Zinc"),
         (ThemeChoice::Plugin("twin".into()), "Zinc (plugin)"),
     ] {
-        state.config.auto_dark_theme = ThemeChoice::Builtin(ThemeKind::PaseoDark);
+        state.config.auto_dark_theme = ThemeChoice::Builtin(ThemeKind::HexuDark);
         let texts = run_on(&ctx, &mut state, DARK, Vec::new());
         let title = texts.iter().find(|(text, _)| text == "Dark theme").expect("the dark side").1;
         let field = texts.iter()

@@ -100,7 +100,7 @@ impl QuickLaunch {
             Self::Browser => {
                 state.open_browser_view();
                 if state.browser.handle.is_some() {
-                    state.open_in_paseo_browser("https://hexu.ai/".to_owned());
+                    state.open_in_hexu_browser("https://hexu.ai/".to_owned());
                 }
             }
             Self::Sortie => {
@@ -128,7 +128,7 @@ const TOUR_THEMES: [ThemeKind; 6] = [
     ThemeKind::Light,
     ThemeKind::VistaAero,
     ThemeKind::WinXp,
-    ThemeKind::PaseoDark,
+    ThemeKind::HexuDark,
     ThemeKind::LiquidGlass,
     ThemeKind::Windows2000,
 ];
@@ -137,7 +137,7 @@ const TOUR_THEMES: [ThemeKind; 6] = [
 fn tour_themes(own: ThemeKind) -> [ThemeKind; 6] {
     let mut themes = TOUR_THEMES;
     if !themes.contains(&own) {
-        let plain = if own.is_dark() { ThemeKind::PaseoDark } else { ThemeKind::Light };
+        let plain = if own.is_dark() { ThemeKind::HexuDark } else { ThemeKind::Light };
         themes = themes.map(|kind| if kind == plain { own } else { kind });
     }
     themes
@@ -1631,11 +1631,11 @@ fn theme_name(kind: ThemeKind, plugin: Option<&str>) -> &'static str {
 
 fn theme(ui: &mut Ui, p: &Palette, d: &mut AppConfig, state: &AppState) {
     let light = Palette::for_theme(ThemeKind::Light);
-    let dark = Palette::for_theme(ThemeKind::PaseoDark);
+    let dark = Palette::for_theme(ThemeKind::HexuDark);
     let mut themes: Vec<(ThemeKind, Option<String>, Vec<Palette>)> = vec![
         (ThemeKind::Auto, None, state.auto_palettes().to_vec()),
         (ThemeKind::Light, None, vec![light]),
-        (ThemeKind::PaseoDark, None, vec![dark]),
+        (ThemeKind::HexuDark, None, vec![dark]),
     ];
     // Another theme is only there if the window has it already or was picked in Explore.
     let own = (state.config.theme, state.config.active_plugin_theme.clone());
@@ -1845,7 +1845,7 @@ mod tests {
                     let draft = &mut wizard.draft;
                     draft.settings_level = level;
                     draft.density = density;
-                    draft.theme = [ThemeKind::Light, ThemeKind::Auto, ThemeKind::PaseoDark][i];
+                    draft.theme = [ThemeKind::Light, ThemeKind::Auto, ThemeKind::HexuDark][i];
                     draft.set_alert_mode(AlertMode::ALL[i]);
                     draft.send_shortcut = if enabled { SendShortcut::Enter } else { SendShortcut::ModEnter };
                     draft.alerts.sound = enabled;
@@ -2252,7 +2252,7 @@ mod tests {
     #[test]
     fn feature_tour_live_theme_switch_and_quick_launch() {
         let (ctx, mut state) = super::super::tests::test_ctx_and_state();
-        state.config.theme = ThemeKind::PaseoDark;
+        state.config.theme = ThemeKind::HexuDark;
         state.config.builtin_plugin_uis.enabled = true;
         state.config.builtin_plugin_uis.statistics = true;
         state.config.builtin_plugin_uis.agent_graph = true;
@@ -2264,7 +2264,7 @@ mod tests {
 
         tour.draft.theme = ThemeKind::LiquidGlass;
         tour.draft.active_plugin_theme = None;
-        assert_eq!(state.config.theme, ThemeKind::PaseoDark);
+        assert_eq!(state.config.theme, ThemeKind::HexuDark);
 
         ctx.run_ui(Default::default(), |ui| {
             tour.finish_tour(ui, &mut state, Some(QuickLaunch::Statistics));

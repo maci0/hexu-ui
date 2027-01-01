@@ -528,7 +528,7 @@ mod tests {
         let text = fastframe_text::detect();
         let url = "ws://127.0.0.1:1/ws".to_owned();
         let config = AppConfig::default();
-        let mut state = AppState::new(url, None, ThemeKind::PaseoDark, text, None, config);
+        let mut state = AppState::new(url, None, ThemeKind::HexuDark, text, None, config);
         for (id, folder) in [("w1", "/w/app"), ("w2", "/w/trees/fix")] {
             let workspace = WorkspaceDescriptor {
                 id: id.into(),

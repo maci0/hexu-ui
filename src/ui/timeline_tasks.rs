@@ -3321,7 +3321,7 @@ mod tests {
 
     #[test]
     fn context_bar_color_escalates_with_utilization() {
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         assert_eq!(context_bar_color(0.72, &p), p.meter());
         assert_eq!(context_bar_color(0.75, &p), p.dot_warning);
         assert_eq!(context_bar_color(0.95, &p), p.dot_danger);

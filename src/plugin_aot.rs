@@ -4669,7 +4669,7 @@ mod tests {
     fn a_build_that_finishes_after_plugins_are_disabled_clears_progress_without_loading() {
         use crate::pane::{Changes, Pane};
         let mut state = crate::state::AppState::new(
-            String::new(), None, crate::theme::ThemeKind::PaseoDark,
+            String::new(), None, crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(), None, AppConfig::default(),
         );
         state.config.experimental_aot_plugins = false;
@@ -5512,7 +5512,7 @@ mod tests {
 
     #[test]
     fn choices_that_share_a_row_have_the_same_size() {
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let ctx = egui::Context::default();
         ctx.set_fonts(fastframe_fonts::FontSetup::default().definitions());
         let choice = |label: &str, fill: &str| {
@@ -5703,7 +5703,7 @@ mod tests {
 
     #[test]
     fn segmented_tab_strips_and_badge_tones_are_recognized() {
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let hex = |c: Color32| {
             let c = opaque(&p, c);
             format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())

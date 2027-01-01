@@ -21,7 +21,7 @@ fn the_plugins_see_the_app_again_only_after_a_change() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         config,
@@ -61,7 +61,7 @@ fn daybreak_chat() -> (AppState, tokio::sync::mpsc::UnboundedReceiver<UiCommand>
     let (cmd_tx, sent) = tokio::sync::mpsc::unbounded_channel();
     let (_, event_rx) = crossbeam_channel::unbounded();
     let mut state = AppState::new(
-        String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(),
+        String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }), AppConfig::default(),
     );
     state.connection = ConnectionState::Connected(ServerInfo::default());
@@ -215,7 +215,7 @@ fn the_compiled_page_of_computer_use_gets_its_own_answers() {
     let (cmd_tx, _sent) = tokio::sync::mpsc::unbounded_channel();
     let (events, event_rx) = crossbeam_channel::unbounded();
     let mut state = AppState::new(
-        String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(),
+        String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }), AppConfig::default(),
     );
     state.connection = ConnectionState::Connected(Default::default());
@@ -264,7 +264,7 @@ fn a_request_of_a_plugin_is_always_answered() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -315,7 +315,7 @@ fn a_plugin_hears_what_it_listens_to_on_each_connection() {
     let config = AppConfig { experimental_aot_plugins: true, ..AppConfig::default() };
     let client = Some(DaemonClientHandle { cmd_tx, event_rx });
     let url = "ws://127.0.0.1:6767/ws".to_owned();
-    let mut state = AppState::new(url, None, ThemeKind::PaseoDark, fastframe_text::detect(), client, config);
+    let mut state = AppState::new(url, None, ThemeKind::HexuDark, fastframe_text::detect(), client, config);
     let ctx = egui::Context::default();
     let mut subs = |state: &mut AppState| {
         state.sync_aot_subscriptions();
@@ -383,7 +383,7 @@ fn a_plugin_sends_a_message_to_an_agent() {
     let client = Some(DaemonClientHandle { cmd_tx, event_rx });
     let url = "ws://127.0.0.1:6767/ws".to_owned();
     let text = fastframe_text::detect();
-    let mut state = AppState::new(url, None, ThemeKind::PaseoDark, text, client, AppConfig::default());
+    let mut state = AppState::new(url, None, ThemeKind::HexuDark, text, client, AppConfig::default());
     let info = serde_json::from_value(json!({ "status": "server_info", "serverId": "s", "hostname": "h" }));
     state.connection = ConnectionState::Connected(info.expect("info"));
     let agent = AgentSnapshot { id: "a".into(), provider: "claude".into(), ..Default::default() };
@@ -405,22 +405,22 @@ fn a_plugin_opens_only_web_pages_in_the_built_in_browser() {
     let ctx = egui::Context::default();
     let url = "ws://127.0.0.1:6767/ws".to_owned();
     let text = fastframe_text::detect();
-    let mut state = AppState::new(url, None, ThemeKind::PaseoDark, text, None, AppConfig::default());
+    let mut state = AppState::new(url, None, ThemeKind::HexuDark, text, None, AppConfig::default());
     let open = |url: &str| {
         let effect = json!({ "kind": "openBrowser", "url": url });
         vec![serde_json::from_value(effect).expect("effect")]
     };
     let link = "http://127.0.0.1:7777/login#secret";
     state.apply_aot_effects("sortie", open(link), &ctx);
-    assert_eq!(crate::browser::take_pending_open_in_paseo_browser(&ctx).as_deref(), Some(link));
+    assert_eq!(crate::browser::take_pending_open_in_hexu_browser(&ctx).as_deref(), Some(link));
     assert!(state.toast.is_none());
     for invalid in ["http://127.0.0.1:7777@evil.test/login#secret", "http://127.0.0.1:65536/login#secret",
                     "https://example.org/login#secret", "http://127.0.0.1:7777/login#"] {
         state.apply_aot_effects("sortie", open(invalid), &ctx);
-        assert_eq!(crate::browser::take_pending_open_in_paseo_browser(&ctx), None);
+        assert_eq!(crate::browser::take_pending_open_in_hexu_browser(&ctx), None);
     }
     state.apply_aot_effects("sortie", open("file:///etc/passwd#secret"), &ctx);
-    assert_eq!(crate::browser::take_pending_open_in_paseo_browser(&ctx), None);
+    assert_eq!(crate::browser::take_pending_open_in_hexu_browser(&ctx), None);
     assert!(state.toast_text().is_some_and(|toast| !toast.contains("secret")));
 }
 
@@ -429,7 +429,7 @@ fn a_plugin_describes_itself_in_one_sentence() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),
@@ -452,7 +452,7 @@ fn a_compiled_page_waits_for_the_daemon_and_leaves_without_its_plugin() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         config,
@@ -474,7 +474,7 @@ fn a_compiled_plugin_is_listed_once_its_built_in_screen_is_off() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig {
@@ -505,7 +505,7 @@ fn yolo_plugin_ui_mode_switches_away_from_standalone_auto_approval() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig {
@@ -545,7 +545,7 @@ fn cleanup_routes_sessions_to_their_scanner() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -651,7 +651,7 @@ fn disabling_plugin_ui_components_uses_builtin_when_available_and_keeps_daemon_p
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig {
@@ -831,7 +831,7 @@ fn standard_paseo_waits_for_plugins_and_skips_remote_snapshots() {
     let (cmd_tx, mut sent) = tokio::sync::mpsc::unbounded_channel();
     let (events, event_rx) = crossbeam_channel::unbounded();
     let mut state = AppState::new(
-        "ws://remote.test:6770/ws".into(), None, ThemeKind::PaseoDark, fastframe_text::detect(),
+        "ws://remote.test:6770/ws".into(), None, ThemeKind::HexuDark, fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }), AppConfig::default(),
     );
     let ctx = egui::Context::default();
@@ -878,7 +878,7 @@ fn account_changes_made_by_the_plugin_are_fetched() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -924,7 +924,7 @@ fn subscriptions_usage_refresh_tracks_in_flight_state_across_pings_errors_and_di
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -1021,7 +1021,7 @@ fn aliases_that_a_daemon_does_not_have_are_no_error() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -1050,7 +1050,7 @@ fn a_failed_background_read_of_the_accounts_keeps_them_and_stays_quiet() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -1114,7 +1114,7 @@ fn a_failed_background_read_of_the_accounts_keeps_them_and_stays_quiet() {
 #[test]
 fn sortie_requires_confirmation_and_cancels_when_the_page_closes() {
     let mut state = AppState::new(
-        String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(), None, AppConfig::default(),
+        String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(), None, AppConfig::default(),
     );
     state.connection = ConnectionState::Connected(Default::default());
     let ctx = egui::Context::default();
@@ -1150,7 +1150,7 @@ fn compiled_subscriptions_plugin_routes_isolated_login_and_open_profile_to_in_ap
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),

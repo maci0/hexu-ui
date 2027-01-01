@@ -173,7 +173,7 @@ mod tests {
     #[test]
     fn busy_and_failed_skill_updates_show_feedback() {
         let (ctx, _state) = crate::ui::tests::test_ctx_and_state();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let job = Job {
             updating: true,
             ..Job::default()
@@ -213,7 +213,7 @@ mod tests {
             }
         }
         let (ctx, _state) = crate::ui::tests::test_ctx_and_state();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let job = Job::default();
         assert!(
             job.result

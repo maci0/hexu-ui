@@ -691,13 +691,13 @@ mod tests {
             muted: false,
         };
         let mut md = CachedMarkdown::from_text(
-            "Visit [Paseo Docs](https://paseo.sh/docs) for details.".into(),
+            "Visit [hexu docs](https://hexu.ai/docs) for details.".into(),
         );
         let mut time = 0.0;
 
         let out = run_frame(&ctx, &mut time, vec![], |ui| md.render(ui, &p, style, None));
         let link_pos =
-            find_text_containing(&out, "Paseo Docs").expect("markdown link should be painted");
+            find_text_containing(&out, "hexu docs").expect("markdown link should be painted");
 
         // 1. Right-click opens menu with Open in and Copy link; default is External browser.
         let out = pointer_click(&ctx, &mut time, link_pos, PointerButton::Secondary, |ui| {
@@ -748,7 +748,7 @@ mod tests {
             ],
             |ui| md.render(ui, &p, style, None),
         );
-        assert_eq!(copied_texts(&out), vec!["https://paseo.sh/docs".to_owned()]);
+        assert_eq!(copied_texts(&out), vec!["https://hexu.ai/docs".to_owned()]);
         assert_eq!(browser::take_pending_toast(&ctx).map(|toast| toast.text()).as_deref(), Some("Copied link"));
         assert!(!egui::Popup::is_any_open(&ctx));
 
@@ -771,8 +771,8 @@ mod tests {
             md.render(ui, &p, style, None);
         });
         assert_eq!(
-            browser::take_pending_open_in_paseo_browser(&ctx).as_deref(),
-            Some("https://paseo.sh/docs"),
+            browser::take_pending_open_in_hexu_browser(&ctx).as_deref(),
+            Some("https://hexu.ai/docs"),
         );
 
         // 3. Open in -> External browser calls scheme-checked external opener.
@@ -791,7 +791,7 @@ mod tests {
         });
         assert_eq!(
             browser::take_test_opened_external(),
-            vec!["https://paseo.sh/docs".to_owned()],
+            vec!["https://hexu.ai/docs".to_owned()],
         );
 
         // 4. Open in -> Settings requests Settings focused on Links.
@@ -819,7 +819,7 @@ mod tests {
             muted: false,
         };
         let mut md = CachedMarkdown::from_text(
-            "Plain words before [Paseo](https://paseo.sh) link.".into(),
+            "Plain words before [hexu](https://hexu.ai) link.".into(),
         );
         let mut time = 0.0;
 

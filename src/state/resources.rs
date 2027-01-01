@@ -122,7 +122,7 @@ pub(super) fn parse_remote_resources_payload(
                         .unwrap_or("script")
                         .to_owned(),
                 },
-                _ => Owner::Paseo,
+                _ => Owner::Hexu,
             };
             let cpu = item.get("cpu").and_then(serde_json::Value::as_f64).unwrap_or(0.0) as f32;
             let memory = item.get("memory").and_then(serde_json::Value::as_u64).unwrap_or(0);
@@ -659,7 +659,7 @@ impl AppState {
                         .is_some_and(|(_, a)| a.snapshot.workspace_id.as_ref() == Some(workspace))
                 })
             }
-            Owner::Paseo => None,
+            Owner::Hexu => None,
         };
         id.map(String::as_str)
     }
@@ -713,9 +713,9 @@ impl AppState {
             return Vec::new();
         }
         let procs = &self.processes.snapshot.processes;
-        let paseo_pids: std::collections::HashSet<u32> = procs
+        let daemon_pids: std::collections::HashSet<u32> = procs
             .iter()
-            .filter(|p| matches!(p.owner, Owner::Paseo))
+            .filter(|p| matches!(p.owner, Owner::Hexu))
             .map(|p| p.pid)
             .collect();
         fn norm_dir(s: &str) -> &str {
@@ -734,8 +734,8 @@ impl AppState {
                 let Owner::Agent { id, cwd, workspace } = &p.owner else {
                     return false;
                 };
-                // Exclude the agent process itself (direct child of the Paseo daemon/launcher).
-                if paseo_pids.contains(&p.parent) {
+                // Exclude the agent process itself (direct child of the daemon/launcher).
+                if daemon_pids.contains(&p.parent) {
                     return false;
                 }
                 let entry = self.resource_agent(id).map(|(_, entry)| entry);
@@ -958,7 +958,7 @@ impl AppState {
                     Owner::Terminal { workspace } | Owner::Script { workspace, .. } => {
                         workspace.as_deref()
                     }
-                    Owner::Paseo => None,
+                    Owner::Hexu => None,
                 };
                 if let Some(ws_id) = ws_id {
                     *use_by_ws.entry(ws_id.to_owned()).or_default() += process.cpu;

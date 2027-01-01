@@ -1,4 +1,4 @@
-//! Finds crashes of the Paseo daemon in the log that it keeps. An error that ends it is written down
+//! Finds crashes of the daemon in the log that it keeps. An error that ends it is written down
 //! by the daemon itself. When a signal ends it, the process that watches over it notes that, below what
 //! the runtime had to say.
 

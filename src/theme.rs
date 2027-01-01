@@ -66,8 +66,10 @@ pub fn ui_mono(size: f32) -> FontId {
 pub enum ThemeKind {
     Light,
     #[default]
-    #[serde(alias = "dark", alias = "paseo", alias = "paseo-dark")]
-    PaseoDark,
+    /// Saved as `paseoDark`: hexu-ui 1.1.17 and older know no other name, and an unknown one costs
+    /// them all settings after a rollback.
+    #[serde(rename = "paseoDark", alias = "hexuDark", alias = "hexu-dark", alias = "dark", alias = "paseo", alias = "paseo-dark")]
+    HexuDark,
     #[serde(alias = "system")]
     Auto,
     Zinc,
@@ -134,7 +136,7 @@ impl ThemeKind {
     pub const ALL: [Self; 28] = [
         Self::Auto,
         Self::Light,
-        Self::PaseoDark,
+        Self::HexuDark,
         Self::Zinc,
         Self::Midnight,
         Self::Claude,
@@ -165,7 +167,7 @@ impl ThemeKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Light => "Light",
-            Self::PaseoDark => "Dark",
+            Self::HexuDark => "Dark",
             Self::Auto => "Auto",
             Self::Zinc => "Zinc",
             Self::Midnight => "Midnight",
@@ -204,7 +206,7 @@ impl ThemeKind {
     pub fn from_name(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "light" => Some(Self::Light),
-            "dark" | "paseo" | "paseo-dark" | "paseodark" => Some(Self::PaseoDark),
+            "dark" | "hexu-dark" | "hexudark" | "paseo" | "paseo-dark" | "paseodark" => Some(Self::HexuDark),
             "auto" | "system" => Some(Self::Auto),
             "zinc" => Some(Self::Zinc),
             "midnight" => Some(Self::Midnight),
@@ -267,7 +269,7 @@ impl ThemeKind {
     pub const fn swatch(self) -> Color32 {
         match self {
             Self::Light => Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            Self::PaseoDark => Color32::from_rgb(0x2D, 0x8B, 0x62),
+            Self::HexuDark => Color32::from_rgb(0x2D, 0x8B, 0x62),
             Self::Auto => Color32::from_rgb(0x71, 0x75, 0x74),
             Self::Zinc => Color32::from_rgb(0x80, 0x80, 0x80),
             Self::Midnight => Color32::from_rgb(0x4A, 0x6B, 0xA8),
@@ -303,7 +305,7 @@ impl ThemeKind {
         match self {
             Self::Auto => {
                 if system_dark {
-                    Self::PaseoDark
+                    Self::HexuDark
                 } else {
                     Self::Light
                 }
@@ -341,7 +343,7 @@ impl ThemeKind {
             | Self::GruvboxLight
             | Self::RosePineDawn
             | Self::EInk => Some(ThemeGroup::Light),
-            Self::PaseoDark
+            Self::HexuDark
             | Self::Zinc
             | Self::Midnight
             | Self::Claude
@@ -682,7 +684,7 @@ impl Palette {
     pub const fn for_theme_resolved(kind: ThemeKind, system_dark: bool) -> Self {
         match kind.resolve(system_dark) {
             ThemeKind::Light => Self::light(),
-            ThemeKind::PaseoDark | ThemeKind::Auto => Self::paseo_dark(),
+            ThemeKind::HexuDark | ThemeKind::Auto => Self::hexu_dark(),
             ThemeKind::Zinc => Self::zinc(),
             ThemeKind::Midnight => Self::midnight(),
             ThemeKind::Claude => Self::claude(),
@@ -1074,7 +1076,7 @@ impl Palette {
             high_contrast: false,
             nextstep: false,
             eink: false,
-            swatch: ThemeKind::PaseoDark.swatch(),
+            swatch: ThemeKind::HexuDark.swatch(),
             glass: None,
             surface0: Color32::from_rgb(0x18, 0x1B, 0x1A),
             surface_sidebar: Color32::from_rgb(0x14, 0x17, 0x16),
@@ -1115,8 +1117,8 @@ impl Palette {
         }
     }
 
-    /// Paseo Dark: subtle teal-green tint (default).
-    const fn paseo_dark() -> Self {
+    /// hexu Dark: subtle teal-green tint (default).
+    const fn hexu_dark() -> Self {
         Self::dark_base()
     }
 
@@ -1702,7 +1704,7 @@ pub const PROFILE_COLORS: [(&str, Color32, Color32); 10] = [
     ("blue", Color32::from_rgb(0x60, 0xA5, 0xFA), Color32::from_rgb(0x25, 0x63, 0xEB)),
 ];
 
-/// Deterministic hash matching project/host name to one of the 10 Paseo identity colors.
+/// Deterministic hash matching project/host name to one of the 10 hexu identity colors.
 pub fn identity_color(key: &str) -> Color32 {
     let mut hash: u32 = 2166136261;
     for b in key.bytes() {
@@ -1712,7 +1714,7 @@ pub fn identity_color(key: &str) -> Color32 {
     IDENTITY_SQUARE_FILLS[(hash as usize) % IDENTITY_SQUARE_FILLS.len()]
 }
 
-/// Applies the Paseo palette to `egui::Context` and `fastframe_ui`.
+/// Applies the hexu palette to `egui::Context` and `fastframe_ui`.
 /// Resolves `ThemeKind::Auto` against the OS theme reported by `egui::Context`.
 pub fn apply_theme(
     ctx: &egui::Context,
@@ -1723,7 +1725,7 @@ pub fn apply_theme(
     apply_theme_resolved(ctx, kind, system_dark, text_rendering);
 }
 
-/// Applies the Paseo palette with an explicit `system_dark` resolution for `ThemeKind::Auto`.
+/// Applies the hexu palette with an explicit `system_dark` resolution for `ThemeKind::Auto`.
 pub fn apply_theme_resolved(
     ctx: &egui::Context,
     kind: ThemeKind,
@@ -2334,6 +2336,16 @@ mod tests {
     }
 
     #[test]
+    fn hexu_dark_reads_every_name_and_is_saved_as_older_versions_know_it() {
+        let kind = ThemeKind::HexuDark;
+        for name in ["hexuDark", "hexu-dark", "paseoDark", "paseo-dark", "paseo", "dark"] {
+            assert_eq!(ThemeKind::from_name(name), Some(kind), "{name}");
+            assert_eq!(serde_json::from_value::<ThemeKind>(name.into()).unwrap(), kind, "{name}");
+        }
+        assert_eq!(serde_json::to_value(kind).unwrap(), "paseoDark");
+    }
+
+    #[test]
     fn macos9_aliases_and_contrast() {
         let kind = ThemeKind::MacOs9;
         assert_eq!(ThemeKind::WinXp.next(), kind);
@@ -2452,7 +2464,7 @@ mod tests {
     fn default_terminal_theme_is_white_on_black_across_all_app_themes() {
         for kind in [
             ThemeKind::Light,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             ThemeKind::VistaAero,
             ThemeKind::LiquidGlass,
             ThemeKind::Windows2000,
@@ -2498,7 +2510,7 @@ mod tests {
     fn terminal_theme_presets_have_valid_contrast_and_match_app_follows_app_theme() {
         for kind in [
             ThemeKind::Light,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             ThemeKind::VistaAero,
             ThemeKind::LiquidGlass,
             ThemeKind::Windows2000,

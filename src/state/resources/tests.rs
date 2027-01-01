@@ -14,7 +14,7 @@ fn one_remote_sample_per_source_and_one_row_per_process() {
     let mut state = AppState::new(
         "wss://example.test/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -101,7 +101,7 @@ fn one_remote_sample_per_source_and_one_row_per_process() {
 #[test]
 fn local_and_remote_collectors_do_not_feed_the_same_history() {
     let mut state = AppState::new(
-        "ws://127.0.0.1:1/ws".into(), None, ThemeKind::PaseoDark,
+        "ws://127.0.0.1:1/ws".into(), None, ThemeKind::HexuDark,
         fastframe_text::detect(), None, AppConfig::default(),
     );
     let hostname = state.processes.hostname().to_owned();
@@ -203,7 +203,7 @@ fn a_remote_answer_without_filesystems_keeps_the_known_ones() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -289,7 +289,7 @@ fn the_busy_total_counts_agents_that_no_list_shows() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),
@@ -329,7 +329,7 @@ fn transient_disconnect_keeps_sees_processes_stable() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),

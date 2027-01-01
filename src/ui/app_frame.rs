@@ -509,7 +509,7 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
                 let bar_id = ui.scope_id();
                 let sidebar_hidden = !state.show_left_sidebar || state.focus_mode || state.zen_panels.in_zen();
                 let retain_rail = !state.zen_panels.flying()
-                    && !motion::is_settling(egui::Id::unique("paseo_card"), panels)
+                    && !motion::is_settling(egui::Id::unique("hexu_card"), panels)
                     && !(state.yolo_mode && sidebar_hidden)
                     && !(state.vibe.shows_dock_orb() && sidebar_hidden)
                     && !egui::Popup::is_id_open(ui.ctx(), bar_id.with("new_tab_menu"));
@@ -538,7 +538,7 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
             let left_visibility = if sidebar_available || left_tabs_available { chrome } else { 0.0 };
             card.min.x += (CARD_MARGIN * (1.0 - left_visibility)).round();
             // Where the card is on its way after a panel at its side opened or closed.
-            let shown = motion::settle(egui::Id::unique("paseo_card"), panels, card);
+            let shown = motion::settle(egui::Id::unique("hexu_card"), panels, card);
             let window = ui.ctx().viewport_rect();
             let mut painter = ui.painter().clone();
             if shown != card {

@@ -854,7 +854,7 @@ mod tests {
             let mut state = AppState::new(
                 "ws://elsewhere.invalid/ws".into(),
                 None,
-                crate::theme::ThemeKind::PaseoDark,
+                crate::theme::ThemeKind::HexuDark,
                 fastframe_text::detect(),
                 Some(DaemonClientHandle { cmd_tx, event_rx }),
                 crate::config::AppConfig::default(),

@@ -3471,7 +3471,7 @@ mod tests {
         let o_old = Owner::Agent { id: "archived-99".into(), cwd: Some("/repo".into()), workspace: Some("ws-1".into()) };
 
         state.processes.snapshot.processes = vec![
-            test_proc(10, 1, "paseo-bun", "daemon", Owner::Paseo, 0.5, 50_000_000, vec![]),
+            test_proc(10, 1, "paseo-bun", "daemon", Owner::Hexu, 0.5, 50_000_000, vec![]),
             test_proc(20, 10, "claude", "", o1.clone(), 2.0, 100_000_000, vec![]),
             test_proc(21, 20, "cargo", "build", o1.clone(), 20.0, 200_000_000, vec![]),
             test_proc(22, 21, "rustc", "--crate-name hexu-ui", o1, 60.0, 500_000_000, vec![]),
@@ -3537,7 +3537,7 @@ mod tests {
         let o1 = Owner::Agent { id: "a1".into(), cwd: Some("/repo".into()), workspace: Some("ws-1".into()) };
 
         let mut procs = vec![
-            test_proc(10, 1, "paseo-bun", "daemon", Owner::Paseo, 0.0, 10_000_000, vec![]),
+            test_proc(10, 1, "paseo-bun", "daemon", Owner::Hexu, 0.0, 10_000_000, vec![]),
             test_proc(20, 10, "claude", "", o1.clone(), 0.0, 10_000_000, vec![]),
         ];
         for i in 0..15u32 {
@@ -3626,7 +3626,7 @@ mod tests {
         let o3 = Owner::Agent { id: "a3".into(), cwd: Some("/repo".into()), workspace: Some("ws-1".into()) };
 
         let mut procs = vec![
-            test_proc(10, 1, "paseo-bun", "daemon", Owner::Paseo, 0.0, 10_000_000, vec![]),
+            test_proc(10, 1, "paseo-bun", "daemon", Owner::Hexu, 0.0, 10_000_000, vec![]),
             test_proc(20, 10, "claude", "", o1.clone(), 0.0, 10_000_000, vec![]),
             test_proc(30, 10, "claude", "", o2.clone(), 0.0, 10_000_000, vec![]),
             test_proc(40, 10, "claude", "", o3.clone(), 0.0, 10_000_000, vec![]),
@@ -3761,7 +3761,7 @@ mod tests {
         state.selected_agent_id = Some("a1".into());
         let o1 = Owner::Agent { id: "a1".into(), cwd: Some("/repo".into()), workspace: Some("ws-1".into()) };
         state.processes.snapshot.processes = vec![
-            test_proc(10, 1, "paseo-bun", "daemon", Owner::Paseo, 0.0, 10_000_000, vec![]),
+            test_proc(10, 1, "paseo-bun", "daemon", Owner::Hexu, 0.0, 10_000_000, vec![]),
             test_proc(20, 10, "claude", "", o1.clone(), 0.0, 10_000_000, vec![]),
             test_proc(21, 20, "cargo", "test", o1.clone(), 2.0, 200_000_000, vec![]),
             test_proc(22, 20, "vite", "--port 5173", o1, 30.0, 100_000_000, vec![5173]),
@@ -3914,7 +3914,7 @@ mod tests {
         let ctx = egui::Context::default();
         let state = test_state();
         let p = Palette::for_theme(crate::theme::ThemeKind::Windows2000);
-        let info = test_proc(20, 1, "vite", "--port 5173", Owner::Paseo, 0.0, 10_000_000, vec![]);
+        let info = test_proc(20, 1, "vite", "--port 5173", Owner::Hexu, 0.0, 10_000_000, vec![]);
         let row = WorkspaceProcessRow {
             key: "p20".into(),
             depth: 1,
@@ -3963,7 +3963,7 @@ mod tests {
         // Use non-existent high PIDs so even if kill ran it cannot touch real processes,
         // and verify double-click NEVER even triggers termination!
         state.processes.snapshot.processes = vec![
-            test_proc(10, 1, "paseo-bun", "daemon", Owner::Paseo, 0.0, 10_000_000, vec![]),
+            test_proc(10, 1, "paseo-bun", "daemon", Owner::Hexu, 0.0, 10_000_000, vec![]),
             test_proc(20, 10, "claude", "", o1.clone(), 0.0, 10_000_000, vec![]),
             test_proc(999_001, 20, "opencode", "serve --hostname 127.0.0.1 --port 0", o1.clone(), 0.0, 100_000_000, vec![41001]),
             test_proc(999_002, 20, "opencode", "serve --hostname 127.0.0.1 --port 0", o1.clone(), 0.0, 100_000_000, vec![41002]),

@@ -588,7 +588,7 @@ pub fn show_schedules_screen(ui: &mut Ui, state: &mut AppState) {
     let mut refresh = false;
     let mut action: Option<RowAction> = None;
 
-    page(ui, "paseo_schedules_screen", PAGE_WIDTH, |ui| {
+    page(ui, "hexu_schedules_screen", PAGE_WIDTH, |ui| {
         let subtitle = "Start or resume agents on a schedule.";
         page_header(ui, &p, "Schedules", subtitle, |ui| {
             let narrow = ui.available_width() < ui_row(250.0);

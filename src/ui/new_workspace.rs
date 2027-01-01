@@ -47,7 +47,7 @@ pub fn show_new_workspace(ui: &mut Ui, state: &mut AppState) -> f32 {
     }
     let p = state.palette;
     let mut create = false;
-    let composer = egui::Panel::bottom("paseo_new_composer_panel")
+    let composer = egui::Panel::bottom("hexu_new_composer_panel")
         .frame(egui::Frame::new().fill(p.surface0))
         .show_separator_line(false)
         .show(ui, |ui| {

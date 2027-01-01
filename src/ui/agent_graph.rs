@@ -643,7 +643,7 @@ pub fn show_agent_graph(ui: &mut Ui, state: &mut AppState) {
             ui.ctx().request_repaint_after(delay);
         }
     }
-    let dark = Palette::for_theme(ThemeKind::PaseoDark);
+    let dark = Palette::for_theme(ThemeKind::HexuDark);
     let p = if state.palette.dark { state.palette } else { dark };
     let mut open = None;
     let mut mode = state.config.agent_graph_mode;
@@ -2856,7 +2856,7 @@ mod tests {
                 .definitions();
             text_rendering.apply_to(&mut fonts);
             ctx.set_fonts(fonts);
-            let theme = ThemeKind::PaseoDark;
+            let theme = ThemeKind::HexuDark;
             crate::theme::apply_theme(&ctx, theme, &text_rendering);
             let url = "ws://127.0.0.1:1/ws".to_owned();
             let mut state = AppState::new(url, None, theme, text_rendering, None, AppConfig::default());

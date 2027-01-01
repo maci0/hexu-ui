@@ -703,7 +703,7 @@ mod tests {
 
     #[test]
     fn honey_rises_with_the_level_and_never_leaves_the_cell() {
-        let look = Look::new(crate::theme::Palette::for_theme(crate::theme::ThemeKind::PaseoDark));
+        let look = Look::new(crate::theme::Palette::for_theme(crate::theme::ThemeKind::HexuDark));
         let frame = Frame::flat(Pos2::ZERO, 1.0);
         let mut last = f32::INFINITY;
         for level in [0.02, 0.2, 0.5, 0.8, 1.0] {

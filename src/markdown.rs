@@ -4891,7 +4891,7 @@ mod tests {
 
     #[test]
     fn a_block_of_code_is_laid_out_again_for_the_colours_of_catppuccin() {
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let catppuccin = Palette { catppuccin: true, ..p };
         assert_ne!(LayoutCacheKey::new(&p, 13.0), LayoutCacheKey::new(&catppuccin, 13.0));
     }
@@ -4929,7 +4929,7 @@ mod tests {
         let mut cache = CachedJob::default();
         let output = ctx.run_ui(Default::default(), |ui| {
             crate::ui::widgets::begin_frame(ui.ctx());
-            let mut p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+            let mut p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
             let spans = [InlineSpan::Text("one two three ".repeat(12)), InlineSpan::Code("code".into())];
             for (width, size, changed) in [(240.0, 14.0, false), (90.0, 14.0, false), (90.0, 16.0, false), (90.0, 16.0, true)] {
                 if changed {
@@ -4951,7 +4951,7 @@ mod tests {
     fn zen_motion_only_fades_the_new_glyphs_as_a_reply_streams() {
         let ctx = egui::Context::default();
         ctx.set_fonts(crate::theme::fonts_of(false));
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let mut md = CachedMarkdown::from_text("Old".into());
         let alphas = |md: &mut CachedMarkdown| {
             let out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -4996,7 +4996,7 @@ mod tests {
     #[test]
     fn code_that_is_being_written_looks_like_code_shown_at_once() {
         let ctx = egui::Context::default();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let code = "/* a comment\n over lines */\n\nfn next(cart: &Cart) -> bool {\n    \"é\n  text\"\n}\n\n";
         for lang in ["rust", "ts", "no such language"] {
             while !is_ready(lang, code, &ctx) {
@@ -5026,7 +5026,7 @@ mod tests {
     fn known_code_is_shown_in_other_colours_and_sizes_without_parsing_it_again() {
         use crate::highlight::LINES;
         let ctx = egui::Context::default();
-        let [dark, light] = [crate::theme::ThemeKind::PaseoDark, crate::theme::ThemeKind::Light].map(Palette::for_theme);
+        let [dark, light] = [crate::theme::ThemeKind::HexuDark, crate::theme::ThemeKind::Light].map(Palette::for_theme);
         assert!(dark.dark != light.dark);
         let code = "fn shown(again: &str) {\n    // twice\n}\nlet end = 1;";
         while !is_ready("rust", code, &ctx) {
@@ -5076,7 +5076,7 @@ mod tests {
             Arc::make_mut(data).tweak.scale = 1.5;
         }
         ctx.set_fonts(wide);
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let style = MdStyle { font_size: 13.0, code_font_size: 13.0, muted: false };
         let source = "| Step | Before |\n|---|---|\n| Address | 1840 ms |\n";
         let widths = |md: &CachedMarkdown| -> Vec<f32> {
@@ -5105,7 +5105,7 @@ mod tests {
     #[test]
     fn a_growing_code_block_keeps_only_lines_that_still_hold() {
         let ctx = egui::Context::default();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         while !is_ready("rust", "fn a() {}", &ctx) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -5524,19 +5524,19 @@ mod tests {
             let cache = md.blocks[0].table_cache.as_ref().unwrap();
             ((cache.widths.clone(), cache.row_heights.clone(), md.blocks[0].height), cache.laid_out)
         };
-        use crate::theme::ThemeKind::{Light, PaseoDark};
+        use crate::theme::ThemeKind::{Light, HexuDark};
         let header = "| Task | State |\n|---|---|\n";
         let row = "| a longer task that can wrap across several lines | done |\n";
         let mut md = CachedMarkdown::from_text(format!("{header}{}| a | b", row.repeat(128)));
-        show(&mut md, 480.0, 14.0, PaseoDark);
+        show(&mut md, 480.0, 14.0, HexuDark);
         for (delta, width, size, theme, reuse) in [
-            (" |\n", 480.0, 14.0, PaseoDark, true),
-            (row, 480.0, 14.0, PaseoDark, true),
-            ("| a | [b](https://example.com/a/very/long/path/that/will/disappear", 480.0, 14.0, PaseoDark, false),
-            (") |\n", 480.0, 14.0, PaseoDark, false),
-            ("| a | a new widest value in the second column |\n", 480.0, 14.0, PaseoDark, false),
-            (row, 300.0, 14.0, PaseoDark, false),
-            (row, 300.0, 17.0, PaseoDark, false),
+            (" |\n", 480.0, 14.0, HexuDark, true),
+            (row, 480.0, 14.0, HexuDark, true),
+            ("| a | [b](https://example.com/a/very/long/path/that/will/disappear", 480.0, 14.0, HexuDark, false),
+            (") |\n", 480.0, 14.0, HexuDark, false),
+            ("| a | a new widest value in the second column |\n", 480.0, 14.0, HexuDark, false),
+            (row, 300.0, 14.0, HexuDark, false),
+            (row, 300.0, 17.0, HexuDark, false),
             (row, 300.0, 17.0, Light, false),
         ] {
             md.append(delta);
@@ -5560,7 +5560,7 @@ mod tests {
             assert!(start.elapsed().as_secs() < 30);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let dark = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let dark = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let mut job = CachedJob::default();
             for p in [dark, Palette { tokyo_night: true, ..dark }] {

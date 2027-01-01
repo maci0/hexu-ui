@@ -245,7 +245,7 @@ mod tests {
         let text = fastframe_text::detect();
         let url = "ws://127.0.0.1:1/ws".to_owned();
         let config = AppConfig::default();
-        let state = AppState::new(url, None, ThemeKind::PaseoDark, text, None, config);
+        let state = AppState::new(url, None, ThemeKind::HexuDark, text, None, config);
         let units = [
             unit("a.service", "/w/web", UnitState::Running),
             unit("b.service", "/w/app", UnitState::Failed),

@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(format_running_tool_badge(Some(125)), "Running · 2m 5s");
 
         let ctx = egui::Context::default();
-        let p = crate::theme::Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = crate::theme::Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let opts = TimelineOpts {
             content_width: ContentWidthPreset::default(),
             user_bubble_percent: 82,

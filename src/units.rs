@@ -281,7 +281,7 @@ fn started_unit(name: &str, source: &Source) -> Option<String> {
 /// First workspace folder referenced in text.
 struct Finder {
     home: String,
-    /// Paseo worktrees (may be deleted with the workspace).
+    /// hexu worktrees (may be deleted with the workspace).
     worktrees: Option<PathBuf>,
     /// As written, with links followed, and the project.
     places: Vec<(PathBuf, PathBuf, String)>,
@@ -829,7 +829,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn units_that_name_a_workspace_are_found_with_what_starts_them() {
-        let root = std::env::temp_dir().join(format!("paseo-units-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("hexu-units-{}", std::process::id()));
         let root = TempDir(root);
         let _ = std::fs::remove_dir_all(&root.0);
         let (home, dir) = (root.0.join("home"), root.0.join("units"));

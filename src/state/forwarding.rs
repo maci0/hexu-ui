@@ -66,7 +66,7 @@ impl AppState {
                 && matches!(existing.status, crate::port_forward::PortForwardStatus::Active)
             {
                 let url = existing.local_http_url();
-                self.open_in_paseo_browser(url);
+                self.open_in_hexu_browser(url);
                 return;
             }
         }
@@ -141,7 +141,7 @@ impl AppState {
                     }
                 }
                 crate::port_forward::PortForwardEvent::ReadyToOpen { url, .. } => {
-                    self.open_in_paseo_browser(url);
+                    self.open_in_hexu_browser(url);
                 }
                 crate::port_forward::PortForwardEvent::Toast(msg) => {
                     self.show_toast(msg);

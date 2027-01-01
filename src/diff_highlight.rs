@@ -1680,7 +1680,7 @@ mod tests {
         let mut fonts = egui::FontDefinitions::default();
         crate::mono_font::add_to(&mut fonts, crate::mono_font::INCLUDED);
         ctx.set_fonts(fonts);
-        let base_p = Palette::for_theme(ThemeKind::PaseoDark);
+        let base_p = Palette::for_theme(ThemeKind::HexuDark);
         let line = "pub fn count(n: usize) -> usize { n + 1 }";
         let mut hl = LineHighlighter::new("rs").expect("rust");
         let spans_rs = hl.next_line(line);

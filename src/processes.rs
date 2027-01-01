@@ -143,7 +143,7 @@ pub enum Owner {
         name: String,
     },
     /// The daemon, its plugins and this window.
-    Paseo,
+    Hexu,
 }
 
 /// Bytes that went from and to disks. Data served from memory is not part of it.
@@ -415,7 +415,7 @@ impl ProcessSnapshot {
             let program = above.last().filter(|top| {
                 by_pid
                     .get(&top.parent)
-                    .is_some_and(|up| up.owner == Owner::Paseo)
+                    .is_some_and(|up| up.owner == Owner::Hexu)
             });
             let is_non_command = |p: &ProcessInfo| {
                 program.is_some_and(|program| p.pid == program.pid || p.is_part_of(program))
@@ -475,7 +475,7 @@ impl ProcessSnapshot {
             // The daemon starts only the program of the agent. The rest lost the parent it had.
             let program = above
                 .last()
-                .filter(|top| by_pid.get(&top.parent).is_some_and(|up| up.owner == Owner::Paseo));
+                .filter(|top| by_pid.get(&top.parent).is_some_and(|up| up.owner == Owner::Hexu));
             let is_helper = |p: &ProcessInfo| {
                 program.is_some_and(|program| {
                     p.started_at - program.started_at <= HELPER_SECS
@@ -683,7 +683,7 @@ fn is_daemon_command(name: &str, args: &str) -> bool {
         || ((name.contains("paseo") || args.contains("paseo")) && DAEMON_MARKS.iter().any(|mark| args.contains(mark)))
 }
 
-/// Whether the command of `pid` starts a daemon of Paseo.
+/// Whether the command of `pid` starts a hexu daemon.
 pub fn is_daemon(proc: &Path, pid: u32) -> bool {
     let cmdline = std::fs::read(proc.join(pid.to_string()).join("cmdline")).unwrap_or_default();
     let (name, args) = parse_command(&cmdline, "");
@@ -802,7 +802,7 @@ impl Sampler {
     fn cpu_limits(&mut self, processes: &[ProcessInfo]) -> Vec<CpuLimit> {
         let mut found = std::mem::take(&mut self.groups);
         let mut limits = Vec::new();
-        for process in processes.iter().filter(|p| p.owner == Owner::Paseo && !p.listening_ports.is_empty()) {
+        for process in processes.iter().filter(|p| p.owner == Owner::Hexu && !p.listening_ports.is_empty()) {
             let Some((path, cores)) = cpu_limit::read(&self.root, process.pid) else { continue };
             let is_daemon = |pid| self.known.get(&pid).is_some_and(Known::is_daemon);
             let known = found.remove(&path).or_else(|| self.groups.get(&path).cloned());
@@ -1045,7 +1045,7 @@ fn collect_linux_workspace_cgroups(
 ) -> Vec<WorkspaceCgroupStat> {
     let mut ws_roots: Vec<PathBuf> = Vec::new();
     for p in processes {
-        if !matches!(p.owner, Owner::Paseo) {
+        if !matches!(p.owner, Owner::Hexu) {
             continue;
         }
         let Ok(cg_text) = std::fs::read_to_string(proc_root.join(p.pid.to_string()).join("cgroup"))
@@ -1341,7 +1341,7 @@ fn find_owners(known: &HashMap<u32, Known>) -> HashMap<u32, Option<Owner>> {
             let parent = known.get(&process.stat.parent);
             let none = Ids::default();
             let owner = if process.is_daemon() || pid == own_pid {
-                Some(Owner::Paseo)
+                Some(Owner::Hexu)
             } else {
                 process
                     .ids
@@ -1711,7 +1711,7 @@ impl ProcessMonitor {
         for p in &latest.processes {
             let key = match &p.owner {
                 Owner::Agent { id, .. } => format!("agent {id}"),
-                Owner::Paseo => "paseo".to_owned(),
+                Owner::Hexu => "paseo".to_owned(),
                 Owner::Terminal { .. } => "agent Terminal".to_owned(),
                 Owner::Script { name, .. } => format!("agent {name}"),
             };
@@ -2158,7 +2158,7 @@ mod tests {
         let mut app = crate::state::AppState::new(
             "ws://127.0.0.1:6767/ws".into(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             crate::config::AppConfig::default(),
@@ -2275,7 +2275,7 @@ mod tests {
             (15, process(14, 0, 0, "", "helper")),
         ]);
         let owners = find_owners(&known);
-        assert_eq!(owners[&11], Some(Owner::Paseo));
+        assert_eq!(owners[&11], Some(Owner::Hexu));
         assert_eq!(owners[&12], Some(Owner::Terminal { workspace: None }));
         assert_eq!(owners[&13], agent("first"));
         assert_eq!(owners[&14], agent("second"));
@@ -2301,7 +2301,7 @@ mod tests {
             cwd: None,
             workspace: Some("ws-1".into()),
         });
-        assert_eq!(owners[&10], Some(Owner::Paseo));
+        assert_eq!(owners[&10], Some(Owner::Hexu));
         assert_eq!(owners[&20], agent_a);
         assert_eq!(owners[&22], agent_a);
         assert_eq!(owners[&30], agent("b"));
@@ -2341,7 +2341,7 @@ mod tests {
             (13, process(10, 0, 0, "PASEO_AGENT_ID=new", "claude")),
         ]);
         let owners = find_owners(&known);
-        assert_eq!(owners[&11], Some(Owner::Paseo));
+        assert_eq!(owners[&11], Some(Owner::Hexu));
         assert_eq!(
             owners[&12],
             Some(Owner::Terminal {
@@ -2569,7 +2569,7 @@ mod tests {
         let terminal = Owner::Terminal { workspace: None };
         let snapshot = ProcessSnapshot {
             processes: vec![
-                info(10, 1, 20.0, Owner::Paseo, "paseo daemon run"),
+                info(10, 1, 20.0, Owner::Hexu, "paseo daemon run"),
                 info(20, 10, 9.0, of("a"), "claude"),
                 info(21, 20, 8.999, of("a"), "node playwright-mcp"),
                 // The browser of an MCP server came later than the server.
@@ -2705,7 +2705,7 @@ mod tests {
         let of = |id: &str| Owner::Agent { id: id.into(), cwd: None, workspace: None };
         let snapshot = ProcessSnapshot {
             processes: vec![
-                info(10, 1, 1000, Owner::Paseo, "paseo"),
+                info(10, 1, 1000, Owner::Hexu, "paseo"),
                 info(20, 10, 1001, of("a"), "codex"),
                 info(21, 20, 1002, of("a"), "codex-code-mode-host"),
                 info(22, 20, 1003, of("a"), "playwright-mcp --port 9"),

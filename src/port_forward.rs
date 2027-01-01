@@ -1,4 +1,4 @@
-//! Multiplexed remote and reverse TCP port forwarding over Paseo's network tunnel.
+//! Multiplexed remote and reverse TCP port forwarding over the server's network tunnel.
 //!
 //! Forward tunnels bind a local `127.0.0.1:<ephemeral_port>` listener and proxy connections to a
 //! remote daemon's `127.0.0.1:<remote_port>`. Reverse tunnels ask the remote daemon to bind a
@@ -2179,7 +2179,7 @@ mod tests {
         );
     }
 
-    /// Minimal mock Paseo network-tunnel WebSocket server supporting forward echo, reverse
+    /// Minimal mock hexu network-tunnel WebSocket server supporting forward echo, reverse
     /// forwarding, and forced disconnect for auto-reconnect testing.
     async fn spawn_mock_tunnel_daemon(
         remote_http_body: &'static str,

@@ -1,4 +1,4 @@
-//! What the user has sent to agents, from the history that Paseo keeps on this computer. The
+//! What the user has sent to agents, from the history that the server keeps on this computer. The
 //! transcripts of agents do not say whether a message is from the user, another agent or a schedule.
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,11 +21,11 @@ use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
-/// How many rows are read at once. Paseo cannot shorten its log while a query runs.
+/// How many rows are read at once. The server cannot shorten its log while a query runs.
 const PAGE: i64 = 20_000;
 /// How much of a prompt is kept to show it, in characters.
 const SHOWN: usize = 300;
-/// What Paseo sends after a restart unless another text is set, and what its plugin for
+/// What the server sends after a restart unless another text is set, and what its plugin for
 /// subscriptions sends after a change of accounts. Nothing else tells them from the user's own.
 const AUTOMATIC: [&str; 2] = ["Resume working.", "Continue exactly where you left off."];
 
@@ -58,7 +58,7 @@ impl Prompt {
 mod native_prompts {
 use super::*;
 
-/// The text that Paseo is set to send after a restart.
+/// The text that the server is set to send after a restart.
 fn resume_prompt(home: &Path) -> Option<String> {
     let config = std::fs::read(home.join("config.json")).ok()?;
     let config: serde_json::Value = serde_json::from_slice(&config).ok()?;
@@ -120,7 +120,7 @@ pub fn read(
 /// What is read from the rows, and what they share.
 struct Messages<'a> {
     history: &'a History,
-    /// The keys of what Paseo sends on its own.
+    /// The keys of what the server sends on its own.
     automatic: &'a [i64],
     contexts: HashMap<i64, Option<Context>>,
     shared_contexts: HashMap<(i64, String), Arc<Context>>,
@@ -142,7 +142,7 @@ impl Messages<'_> {
         let Ok(sent) = serde_json::from_str::<Sent>(row) else { return Ok(()) };
         let Ok(at) = sent.timestamp.parse::<jiff::Timestamp>() else { return Ok(()) };
         let text = sent.item.text.trim_start();
-        // Paseo puts its own notes in tags and one at the end of what an agent sends. `/loop` sends
+        // The server puts its own notes in tags and one at the end of what an agent sends. `/loop` sends
         // the same again and again.
         let is_from_agent = text.contains("\n\n<paseo-message ");
         if is_from_agent || text.starts_with('<') || text.starts_with("/loop ") {

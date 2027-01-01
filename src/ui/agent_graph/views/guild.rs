@@ -1286,7 +1286,7 @@ mod tests {
 
     #[test]
     fn seeking_hides_future_heroes_lineage_and_live_badges() {
-        let mut party = Party::new(ThemeKind::PaseoDark);
+        let mut party = Party::new(ThemeKind::HexuDark);
         party.state.graph.view.selected = Some("Finch".into());
         let live = party.frame(vec![]);
         assert!(label(&live, "!").is_some() && label(&live, "Open agent").is_some());
@@ -1334,7 +1334,7 @@ mod tests {
 
     #[test]
     fn the_seal_tracks_the_message_and_vanishes_on_rewind() {
-        let mut party = Party::new(ThemeKind::PaseoDark);
+        let mut party = Party::new(ThemeKind::HexuDark);
         party.state.graph.view.time = Some((FIRST + 105) as f64);
         let out = party.frame(vec![]);
         let graph = &party.state.graph;
@@ -1378,7 +1378,7 @@ mod tests {
                 assert!(seat.at.distance(other.at) > 110.0);
             }
         }
-        let mut party = Party::new(ThemeKind::PaseoDark);
+        let mut party = Party::new(ThemeKind::HexuDark);
         party.frame(vec![]);
         let graph = &party.state.graph;
         let map = &graph.view.roster.guild.map;
@@ -1417,7 +1417,7 @@ mod tests {
 
     #[test]
     fn pointer_anchor_pan_and_double_click_open_the_projected_hero() {
-        let mut party = Party::new(ThemeKind::PaseoDark);
+        let mut party = Party::new(ThemeKind::HexuDark);
         let live = party.frame(vec![]);
         let field = party.state.graph.view.roster.guild.paper.as_ref().unwrap().rect;
         let start = field.min + Vec2::splat(45.0);
@@ -1447,7 +1447,7 @@ mod tests {
         let mut slot = None;
         ctx.run_ui(Default::default(), |ui| {
             let pen = ui.painter();
-            let dark = Palette::for_theme(ThemeKind::PaseoDark);
+            let dark = Palette::for_theme(ThemeKind::HexuDark);
             let light = Palette::for_theme(ThemeKind::Light);
             let rect = Rect::from_min_size(Pos2::ZERO, SIZE);
             let a = Paper::mesh(&mut slot, pen, rect, dark);
@@ -1467,7 +1467,7 @@ mod tests {
     fn guild_renders_and_replays_in_dark_and_light() {
         use crate::ui::shader::offscreen;
         let Some(render) = offscreen::render_state() else { return };
-        for (theme, name) in [(ThemeKind::PaseoDark, "guild-dark"), (ThemeKind::Light, "guild-light")] {
+        for (theme, name) in [(ThemeKind::HexuDark, "guild-dark"), (ThemeKind::Light, "guild-light")] {
             let mut party = Party::new(theme);
             let live = party.render(vec![]);
             assert!(label(&live, "Northwatch").is_some() && label(&live, "Ember Vale").is_some());

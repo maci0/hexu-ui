@@ -111,7 +111,7 @@ impl Consumer {
             Owner::Script { workspace, .. } | Owner::Terminal { workspace } => {
                 (None, workspace.as_deref())
             }
-            Owner::Paseo => (None, None),
+            Owner::Hexu => (None, None),
         };
         // Process names can come from caller-controlled argv[0]. Retain only fixed labels.
         const PROGRAMS: &[&str] = &[

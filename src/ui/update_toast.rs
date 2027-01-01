@@ -21,8 +21,8 @@ const REMEMBERED: usize = 12;
 const WIDTH: f32 = 320.0;
 const CLOSE: f32 = 24.0;
 const FADE: f64 = 0.15;
-pub(super) const CARD: &str = "paseo_update_toast_card";
-pub(super) const CLOSE_BUTTON: &str = "paseo_update_toast_close";
+pub(super) const CARD: &str = "hexu_update_toast_card";
+pub(super) const CLOSE_BUTTON: &str = "hexu_update_toast_close";
 
 /// What a click on the notice does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,7 +304,7 @@ pub(super) fn show(ctx: &egui::Context, state: &mut AppState, sidebar: Option<Re
     }
     let anim_time = state.anim_time();
     let (mut is_clicked, mut is_closed) = (false, false);
-    let area = egui::Area::new(Id::unique("paseo_update_toast"))
+    let area = egui::Area::new(Id::unique("hexu_update_toast"))
         .order(egui::Order::Middle)
         .movable(false)
         .pivot(Align2::LEFT_BOTTOM)

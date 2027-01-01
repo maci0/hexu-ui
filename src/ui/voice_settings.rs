@@ -1,4 +1,4 @@
-//! Voice and transcription settings managed by the connected Paseo daemon.
+//! Voice and transcription settings managed by the connected daemon.
 
 use crate::config::AppConfig;
 use crate::icons::Icon;

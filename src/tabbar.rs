@@ -488,7 +488,7 @@ mod tests {
         let mut state = AppState::new(
             String::new(),
             None,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             AppConfig::default(),
@@ -538,7 +538,7 @@ mod tests {
         let mut state = AppState::new(
             "ws://127.0.0.1:6767/ws".into(),
             None,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             AppConfig::default(),

@@ -278,7 +278,7 @@ mod tests {
         ] {
             let p = Palette::for_theme(kind);
             let terminal = TerminalPalette::resolve(TerminalTheme::MatchApp, &p);
-            assert_eq!(terminal, TerminalPalette::resolve(preset, &Palette::for_theme(ThemeKind::PaseoDark)));
+            assert_eq!(terminal, TerminalPalette::resolve(preset, &Palette::for_theme(ThemeKind::HexuDark)));
             assert_eq!((terminal.background, terminal.foreground), (p.terminal_bg(), p.terminal_fg()));
             for (token, color) in [
                 (Token::Keyword, rgb(mauve)),

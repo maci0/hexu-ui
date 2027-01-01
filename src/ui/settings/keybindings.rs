@@ -232,7 +232,7 @@ mod tests {
             events: keys.iter().map(press).collect(),
             ..Default::default()
         };
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let mut changed = false;
         let output = ctx.run_ui(input, |ui| changed |= show(ui, config, &p, recorder));
         fn texts(shape: &egui::Shape, all: &mut Vec<String>) {
@@ -284,7 +284,7 @@ mod tests {
 
     /// Draws the page and clicks the control named `label`. Returns whether the shortcuts changed.
     fn click(ctx: &egui::Context, config: &mut KeybindingsConfig, label: &str) -> bool {
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let mut changed = false;
         let mut pass = |events: Vec<egui::Event>| -> Vec<(String, Pos2)> {
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0)));

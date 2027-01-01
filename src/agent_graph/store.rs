@@ -1,4 +1,4 @@
-//! The graph keeps its own database because Paseo lists only recent archives and older transcripts may
+//! The graph keeps its own database because the server lists only recent archives and older transcripts may
 //! disappear.
 
 use super::{Heard, History, HistoryRead, Speaker};
@@ -27,7 +27,7 @@ const TABLES: &str = "
     CREATE TABLE looks (server TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
 ";
 
-/// An agent as the graph shows it once Paseo no longer lists it.
+/// An agent as the graph shows it once the server no longer lists it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Agent {
@@ -87,7 +87,7 @@ impl Agent {
     }
 }
 
-/// `entry` as it is once Paseo no longer lists it.
+/// `entry` as it is once the server no longer lists it.
 pub(super) fn retired(entry: &AgentEntry) -> AgentEntry {
     Agent::of(entry).entry(entry.snapshot.id.clone())
 }

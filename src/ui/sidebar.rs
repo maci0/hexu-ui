@@ -378,7 +378,7 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
             state.sidebar_drop_rect = Some(visible);
         }
     } else {
-        let id = "paseo_left_sidebar";
+        let id = "hexu_left_sidebar";
         let frame = egui::Frame::new()
             .fill(if p.glass.is_some() { egui::Color32::TRANSPARENT } else { p.surface_sidebar })
             .inner_margin(egui::Margin { right: 1, ..egui::Margin::ZERO });
@@ -5342,7 +5342,7 @@ mod tests {
             let texts = (0..60).map(|_| frame(state, height, Vec::new())).last().expect("frames");
             texts.iter().any(|(text, rect, clip)| text == name && clip.contains_rect(*rect))
         };
-        for theme in [crate::theme::ThemeKind::Windows2000, crate::theme::ThemeKind::PaseoDark] {
+        for theme in [crate::theme::ThemeKind::Windows2000, crate::theme::ThemeKind::HexuDark] {
             state.palette = Palette::for_theme(theme);
             ctx.data_mut(|data| data.clear());
             assert!(!is_shown(&mut state, 600.0, "YOLO mode"), "the list is long enough to hide its last row");
@@ -6057,7 +6057,7 @@ mod tests {
         let mut state = AppState::new(
             crate::config::DEFAULT_DAEMON_URL.into(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             Default::default(),
@@ -6065,7 +6065,7 @@ mod tests {
         state.connection = ConnectionState::Connected(Default::default());
         state.plugins.push(crate::plugins::PluginListItem {
             id: crate::manager::PLUGIN.into(),
-            name: Some("Paseo Manager".into()),
+            name: Some("hexu Manager".into()),
             enabled: true,
             status: "running".into(),
             ..Default::default()
@@ -6854,7 +6854,7 @@ mod tests {
         state.config.clipboard_sync.enabled = true;
         let mut time = 0.0;
         let themes = [
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             ThemeKind::Windows2000,
             ThemeKind::MacOs9,
             ThemeKind::NextStep,

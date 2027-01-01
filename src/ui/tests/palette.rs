@@ -21,7 +21,7 @@ fn a_palette_closed_by_a_click_opens_above_its_backdrop() {
     for _ in 0..3 {
         run_pass(&ctx, &mut state, Vec::new());
     }
-    let panel = egui::Id::unique("paseo_cmd_panel");
+    let panel = egui::Id::unique("hexu_cmd_panel");
     let at = ctx.memory(|m| m.area_rect(panel)).expect("the palette").center();
     let top = ctx.memory(|m| m.layer_id_at(at));
     assert_eq!(top, Some(egui::LayerId::new(egui::Order::Foreground, panel)));
@@ -73,7 +73,7 @@ fn palette_fits_a_300px_window() {
         let mut out = ctx.run_ui(short.clone(), |ui| render_app(ui, &mut state));
         out.textures_delta.clear();
     }
-    let panel = egui::Id::unique("paseo_cmd_panel");
+    let panel = egui::Id::unique("hexu_cmd_panel");
     let rect = ctx.memory(|m| m.area_rect(panel)).expect("the palette");
     assert!(rect.top() >= 0.0 && rect.bottom() <= 300.0, "palette rect {rect:?} overflows 300px");
 }

@@ -519,7 +519,7 @@ fn paint_sidebar_drop_overlay(ctx: &egui::Context, state: &AppState, sidebar_rec
             "You will be asked to confirm before creating",
         )
     };
-    egui::Area::new(egui::Id::unique("paseo_sidebar_drop_overlay"))
+    egui::Area::new(egui::Id::unique("hexu_sidebar_drop_overlay"))
         .order(egui::Order::Tooltip)
         .fixed_pos(sidebar_rect.min)
         .default_size(sidebar_rect.size())
@@ -632,7 +632,7 @@ pub(super) fn handle_file_drag_drop(ctx: &egui::Context, state: &mut AppState) {
             }
         };
         let screen = ctx.viewport_rect();
-        egui::Area::new(egui::Id::unique("paseo_drop_overlay"))
+        egui::Area::new(egui::Id::unique("hexu_drop_overlay"))
             .order(egui::Order::Tooltip)
             .fixed_pos(screen.min)
             .interactable(false)

@@ -101,7 +101,7 @@ pub enum DiffMinimapMark {
     Header = 4,
 }
 
-/// Compact diff line count matching Paseo (`0`, `141`, `1k`, `67.3k`, `1.2m`).
+/// Compact diff line count, like the server's (`0`, `141`, `1k`, `67.3k`, `1.2m`).
 pub fn format_diff_count(value: u32) -> String {
     if value < 1_000 {
         return value.to_string();

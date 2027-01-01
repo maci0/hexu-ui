@@ -1,4 +1,4 @@
-//! Which agents were started by other agents. Paseo keeps such subagents with the agent that
+//! Which agents were started by other agents. The server keeps such subagents with the agent that
 //! started them, so the lists leave them out unless the settings ask for them.
 
 use crate::protocol::{AgentSnapshot, AgentStatus, ProviderSubagentDescriptor, ToolCallDetail};
@@ -262,14 +262,14 @@ pub enum InternalSubagentAction {
     Swarm,
 }
 
-/// Classification of a provider-internal (non-Paseo) subagent tool call.
+/// Classification of a provider-internal (non-hexu) subagent tool call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InternalSubagentCall {
     pub action: InternalSubagentAction,
     pub label: String,
 }
 
-/// Paseo's own orchestration tools manage separate Paseo agents rather than provider-internal
+/// The server's own orchestration tools manage separate hexu agents rather than provider-internal
 /// subagents, so they must never be classified as internal subagent tool calls.
 pub fn is_paseo_orchestration_tool(name: &str) -> bool {
     let trimmed = name.trim();
@@ -373,7 +373,7 @@ fn action_from_label(label: &str) -> InternalSubagentAction {
     }
 }
 
-/// Recognizes provider-internal (non-Paseo) subagent tool calls across Claude Code, Codex,
+/// Recognizes provider-internal (non-hexu) subagent tool calls across Claude Code, Codex,
 /// Antigravity, OpenCode, Microagent, Pi, OMP, Muse, and generic ACP providers.
 pub fn classify_internal_subagent_call(
     name: &str,
@@ -891,7 +891,7 @@ mod tests {
             Some(InternalSubagentAction::Wait)
         );
 
-        // Paseo orchestration tools MUST NEVER be classified as provider-internal subagents
+        // hexu orchestration tools MUST NEVER be classified as provider-internal subagents
         for paseo_tool in [
             "create_agent",
             "paseo.create_agent",

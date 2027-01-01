@@ -229,7 +229,7 @@ fn the_notice_covers_neither_the_composer_nor_the_sidebar_footer() {
         ] {
             state.show_toast(toast);
             settle(&ctx, &mut state);
-            let toast = ctx.memory(|memory| memory.area_rect(Id::unique("paseo_toast"))).expect("a toast");
+            let toast = ctx.memory(|memory| memory.area_rect(Id::unique("hexu_toast"))).expect("a toast");
             assert_eq!(toast.height() > 100.0, is_tall, "{toast:?}");
             let beside = place(&ctx, CARD).expect("the notice");
             assert!(!beside.intersects(toast), "{beside:?} on {toast:?}");

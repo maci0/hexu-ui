@@ -274,7 +274,7 @@ fn slash_works_on_the_empty_page_that_names_it() {
 #[test]
 fn a_tooltip_gives_each_of_its_keys_a_cap() {
     let ctx = egui::Context::default();
-    let p = Palette::for_theme(ThemeKind::PaseoDark);
+    let p = Palette::for_theme(ThemeKind::HexuDark);
     for (keys, caps) in [("Ctrl+K or /", &["Ctrl+K", "/"][..]), ("", &[])] {
         let mut out = ctx.run_ui(raw_input(Vec::new()), |ui| {
             widgets::tooltip_text(ui, &p, "Command palette", Some(keys));

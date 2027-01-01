@@ -162,7 +162,7 @@ pub fn show_dictation_strip(ui: &mut Ui, state: &mut AppState, p: &Palette, list
 
             // Right: confirm (Enter) and cancel (Esc) controls.
             let mut right_x = rect.right() - 12.0;
-            let id = egui::Id::unique("paseo_dictation_strip").with(ui.layer_id());
+            let id = egui::Id::unique("hexu_dictation_strip").with(ui.layer_id());
             let mut stop = IconButton::new(Icon::X, "Cancel dictation").small();
             if escape {
                 stop = stop.shortcut("Esc");

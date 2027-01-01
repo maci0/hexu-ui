@@ -240,7 +240,7 @@ mod tests {
             started_at: 0,
             name: "node".into(),
             args: " server.js ".into(),
-            owner: Owner::Paseo,
+            owner: Owner::Hexu,
             cpu: 0.0,
             memory: 0,
             disk: DiskUse::default(),

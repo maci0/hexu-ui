@@ -13,7 +13,7 @@ fn new_chat_pasted_image_stays_previewable_through_creation_and_reload() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -161,7 +161,7 @@ fn dropping_files_in_new_chat_attaches_to_new_workspace() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),
@@ -181,7 +181,7 @@ fn dropping_files_in_new_chat_attaches_to_new_workspace() {
 #[test]
 fn a_file_of_the_agents_folder_is_mentioned_by_its_path_there() {
     let text = fastframe_text::detect();
-    let mut state = AppState::new(String::new(), None, ThemeKind::PaseoDark, text, None, AppConfig::default());
+    let mut state = AppState::new(String::new(), None, ThemeKind::HexuDark, text, None, AppConfig::default());
     let agent = serde_json::json!({ "id": "a", "title": "a", "status": "idle", "cwd": "/repo" });
     let agent = AgentEntry::from_snapshot(serde_json::from_value(agent).expect("agent"), None);
     state.agents.insert("a".into(), agent);
@@ -198,7 +198,7 @@ fn local_terminal_drop_inserts_escaped_path_instantly_and_remote_drop_uploads() 
     let mut local_state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -221,7 +221,7 @@ fn local_terminal_drop_inserts_escaped_path_instantly_and_remote_drop_uploads() 
     let mut remote_state = AppState::new(
         "ws://192.168.1.50:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -297,7 +297,7 @@ fn opt_in_clipboard_sync_publishes_and_applies_without_ping_pong() {
     let mut state = AppState::new(
         "ws://192.168.1.50:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         cfg,
@@ -348,7 +348,7 @@ fn sidebar_folder_drop_offloads_inspection_and_creates_workspace_with_project_id
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -436,7 +436,7 @@ fn sidebar_folder_drop_create_failed_shows_workspace_not_created() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -467,7 +467,7 @@ fn sidebar_folder_drop_guards_remote_host_disconnected_and_non_directories() {
     let mut remote_state = AppState::new(
         "ws://192.168.1.50:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -484,7 +484,7 @@ fn sidebar_folder_drop_guards_remote_host_disconnected_and_non_directories() {
     let mut disconnected_state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         None,
         AppConfig::default(),
@@ -497,7 +497,7 @@ fn sidebar_folder_drop_guards_remote_host_disconnected_and_non_directories() {
     let mut local_state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         None,
         AppConfig::default(),
@@ -523,7 +523,7 @@ fn wayland_dnd_tracks_pointer_position_and_routes_drops_by_sidebar_rect() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         None,
         AppConfig::default(),

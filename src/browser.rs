@@ -1,4 +1,4 @@
-//! Embedded Chromium/CDP browser engine, Paseo MCP browser automation host, and cross-platform
+//! Embedded Chromium/CDP browser engine, hexu MCP browser automation host, and cross-platform
 //! external URL/file opener for hexu-ui.
 
 use crate::toast::Toast;
@@ -34,7 +34,7 @@ const MAX_EVALUATE_PREVIEW_LEN: usize = 4_000;
 const TRUNCATION_MARKER: &str = "- text: \"Snapshot truncated.\"";
 const ARIA_SNAPSHOT_SCRIPT_MARKER: &str = "__PASEO_ARIA_SNAPSHOT__";
 
-/// Stable identity advertised to the Paseo daemon for this hexu-ui window.
+/// Stable identity advertised to the daemon for this hexu-ui window.
 #[derive(Clone, Debug)]
 pub struct BrowserHostIdentity {
     pub instance_id: String,
@@ -347,7 +347,7 @@ pub fn spawn_browser_engine_with_profile(
 // Cross-platform external URL / file opener + in-app browser handoff
 // ---------------------------------------------------------------------------
 
-const PENDING_OPEN_IN_BROWSER_KEY: &str = "hexu_ui_pending_open_in_paseo_browser";
+const PENDING_OPEN_IN_BROWSER_KEY: &str = "hexu_ui_pending_open_in_hexu_browser";
 const PENDING_ISOLATED_PROFILE_OPEN_KEY: &str = "hexu_ui_pending_isolated_profile_open";
 const LINK_OPEN_TARGET_KEY: &str = "hexu_ui_link_open_target";
 const REMOTE_HOST_KEY: &str = "hexu_ui_is_remote_host";
@@ -500,7 +500,7 @@ pub fn validate_isolated_profile_dir(raw: &Path) -> Result<PathBuf, String> {
         return Err("Isolated browser profile cannot share the default browser profile".to_owned());
     }
 
-    // Refuse CLI credential homes and Paseo root folders.
+    // Refuse CLI credential homes and hexu root folders.
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
@@ -528,7 +528,7 @@ pub fn validate_isolated_profile_dir(raw: &Path) -> Result<PathBuf, String> {
         return Err("Isolated browser profile cannot live inside subscription CLI homes".to_owned());
     }
 
-    // Must be directly inside Paseo's subscriptions browser-profiles directory (or a local
+    // Must be directly inside the subscriptions browser-profiles directory (or a local
     // `browser-profiles` directory for custom PASEO_HOME / isolated test roots).
     let expected_root = subscriptions_browser_profiles_dir();
     let expected_canonical =
@@ -610,15 +610,15 @@ pub fn take_pending_isolated_profile_open(
 }
 
 /// Queues a URL or `file://` URI to be opened inside hexu-ui's embedded Browser tab on the next pass.
-pub fn request_open_in_paseo_browser(ctx: &egui::Context, url: String) {
+pub fn request_open_in_hexu_browser(ctx: &egui::Context, url: String) {
     ctx.data_mut(|d| {
         d.insert_temp(egui::Id::unique(PENDING_OPEN_IN_BROWSER_KEY), url);
     });
     ctx.request_repaint();
 }
 
-/// Consumes any URL queued via [`request_open_in_paseo_browser`].
-pub fn take_pending_open_in_paseo_browser(ctx: &egui::Context) -> Option<String> {
+/// Consumes any URL queued via [`request_open_in_hexu_browser`].
+pub fn take_pending_open_in_hexu_browser(ctx: &egui::Context) -> Option<String> {
     ctx.data_mut(|d| {
         let id = egui::Id::unique(PENDING_OPEN_IN_BROWSER_KEY);
         let url = d.get_temp::<String>(id);
@@ -894,7 +894,7 @@ pub fn open_link_in_built_in_browser(ctx: &egui::Context, raw: &str) -> Result<(
     let Some(url) = safe_web_url(trimmed) else {
         return Err(format!("Unsupported URL scheme: {trimmed}"));
     };
-    request_open_in_paseo_browser(ctx, url);
+    request_open_in_hexu_browser(ctx, url);
     Ok(())
 }
 
@@ -923,7 +923,7 @@ fn browser_file_worker() -> Option<&'static crossbeam_channel::Sender<BrowserFil
                         }
                         match std::fs::metadata(&job.path) {
                             Ok(meta) if meta.is_file() => {
-                                request_open_in_paseo_browser(&job.ctx, path_to_file_url(&job.path));
+                                request_open_in_hexu_browser(&job.ctx, path_to_file_url(&job.path));
                             }
                             Ok(meta) if meta.is_dir() => {
                                 crate::markdown::request_file_preview(&job.ctx, job.path);
@@ -979,7 +979,7 @@ pub fn open_file_in_built_in_browser(ctx: &egui::Context, path: &Path) -> Result
     if !path.exists() {
         return Err(format!("File does not exist: {}", path.display()));
     }
-    request_open_in_paseo_browser(ctx, path_to_file_url(path));
+    request_open_in_hexu_browser(ctx, path_to_file_url(path));
     Ok(())
 }
 
@@ -998,7 +998,7 @@ pub fn open_file_in_built_in_browser_async(ctx: &egui::Context, path: PathBuf) {
     {
         return;
     }
-    request_open_in_paseo_browser(ctx, path_to_file_url_no_io(&path));
+    request_open_in_hexu_browser(ctx, path_to_file_url_no_io(&path));
 }
 
 /// Converts a local filesystem path into a `file://` URL, canonicalizing on disk when possible.
@@ -1136,7 +1136,7 @@ pub fn open_link(
                 && link_open_target(ctx) == crate::config::LinkOpenTarget::BuiltInBrowser
                 && let Some(url) = safe_web_url(trimmed)
             {
-                request_open_in_paseo_browser(ctx, url);
+                request_open_in_hexu_browser(ctx, url);
                 Ok(())
             } else {
                 open_external_url(trimmed)
@@ -2836,7 +2836,7 @@ impl Engine {
     }
 
     // -----------------------------------------------------------------------
-    // Paseo MCP Browser Automation execution (all 22 commands)
+    // hexu MCP Browser Automation execution (all 22 commands)
     // -----------------------------------------------------------------------
 
     async fn execute_automation(
@@ -4341,7 +4341,7 @@ fn resolve_upload_paths(file_paths: &[String], cwd: Option<&str>) -> Result<Vec<
     Ok(resolved)
 }
 
-/// Renders `ARIA_SNAPSHOT_SCRIPT` JSON as Paseo `aria-yaml`.
+/// Renders `ARIA_SNAPSHOT_SCRIPT` JSON as the `aria-yaml` of the server.
 pub fn format_aria_snapshot(raw: &Value) -> (String, bool, Value, HashMap<String, Value>) {
     let mut refs = HashMap::new();
     if let Some(arr) = raw.get("refs").and_then(Value::as_array) {
@@ -4788,13 +4788,13 @@ mod tests {
         assert_eq!(link_open_target(&ctx), crate::config::LinkOpenTarget::ExternalBrowser);
         open_link(&ctx, "https://paseo.sh/docs", None, false).unwrap();
         assert_eq!(take_test_opened_external(), vec!["https://paseo.sh/docs"]);
-        assert_eq!(take_pending_open_in_paseo_browser(&ctx), None);
+        assert_eq!(take_pending_open_in_hexu_browser(&ctx), None);
 
         // Switching default to Built-in Browser routes normal web clicks into embedded browser.
         set_link_open_target(&ctx, crate::config::LinkOpenTarget::BuiltInBrowser);
         open_link(&ctx, "https://paseo.sh/docs", None, false).unwrap();
         assert_eq!(
-            take_pending_open_in_paseo_browser(&ctx).as_deref(),
+            take_pending_open_in_hexu_browser(&ctx).as_deref(),
             Some("https://paseo.sh/docs"),
         );
         assert!(take_test_opened_external().is_empty());
@@ -4802,12 +4802,12 @@ mod tests {
         // Ctrl/Cmd-click (external = true) still forces External Browser.
         open_link(&ctx, "https://paseo.sh/docs", None, true).unwrap();
         assert_eq!(take_test_opened_external(), vec!["https://paseo.sh/docs"]);
-        assert_eq!(take_pending_open_in_paseo_browser(&ctx), None);
+        assert_eq!(take_pending_open_in_hexu_browser(&ctx), None);
 
         // mailto: always goes to the external handler even when Built-in Browser is default.
         open_link(&ctx, "mailto:dev@example.com", None, false).unwrap();
         assert_eq!(take_test_opened_external(), vec!["mailto:dev@example.com"]);
-        assert_eq!(take_pending_open_in_paseo_browser(&ctx), None);
+        assert_eq!(take_pending_open_in_hexu_browser(&ctx), None);
 
         // Unsafe or non-web schemes are rejected for the built-in browser opener.
         for bad in [
@@ -4822,7 +4822,7 @@ mod tests {
             assert!(open_link_in_built_in_browser(&ctx, bad).is_err(), "{bad}");
         }
         assert!(open_link(&ctx, "javascript:alert(1)", None, false).is_err());
-        assert_eq!(take_pending_open_in_paseo_browser(&ctx), None);
+        assert_eq!(take_pending_open_in_hexu_browser(&ctx), None);
         assert!(take_test_opened_external().is_empty());
     }
 
@@ -4994,7 +4994,7 @@ mod tests {
             open_link(&ctx, target_url, None, false).unwrap();
             wait_for_browser_file_worker();
             assert_eq!(
-                take_pending_open_in_paseo_browser(&ctx).as_deref(),
+                take_pending_open_in_hexu_browser(&ctx).as_deref(),
                 Some(expected.as_str()),
             );
             assert!(take_test_opened_external().is_empty());
@@ -5200,7 +5200,7 @@ mod tests {
                 json!({
                     "type": "browser.automation.execute.request",
                     "requestId": "req-4",
-                    "command": { "command": "fill", "args": { "browserId": browser_id, "ref": "@e1", "value": "Paseo" } }
+                    "command": { "command": "fill", "args": { "browserId": browser_id, "ref": "@e1", "value": "hexu" } }
                 }),
                 None,
             )
@@ -5233,7 +5233,7 @@ mod tests {
             .blocking_recv()
             .expect("eval reply");
         assert_eq!(eval["ok"], true, "eval failed: {eval}");
-        assert_eq!(eval["result"]["resultJson"], "\"Hi Paseo\"");
+        assert_eq!(eval["result"]["resultJson"], "\"Hi hexu\"");
 
         let shot = handle
             .execute_automation(

@@ -45,7 +45,7 @@ pub const CLIPBOARD_SYNC_SIZE_PRESETS_KIB: [u32; 4] = [64, 256, 512, 1024];
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ClipboardSyncConfig {
-    /// Whether copying text broadcasts to other opted-in clients on the connected Paseo daemon.
+    /// Whether copying text broadcasts to other opted-in clients on the connected daemon.
     pub enabled: bool,
     /// Maximum UTF-8 payload size to sync in KiB.
     pub max_kib: u32,
@@ -1700,7 +1700,7 @@ impl Default for AppConfig {
             setup_calm: false,
             dismiss_self_install: false,
             dismissed_updates: Vec::new(),
-            theme: ThemeKind::PaseoDark,
+            theme: ThemeKind::HexuDark,
             auto_light_theme: ThemeChoice::auto_default(false),
             auto_dark_theme: ThemeChoice::auto_default(true),
             titlebar_style: TitlebarStyle::Custom,
@@ -2050,7 +2050,7 @@ impl AppConfig {
         }
     }
 
-    /// Clamps numeric fields to valid Paseo bounds.
+    /// Clamps numeric fields to valid bounds.
     pub fn clamp(&mut self) {
         if !SidebarSection::ALL.iter().all(|section| self.sidebar.order.contains(section)) {
             self.sidebar.order = SidebarSection::ALL;

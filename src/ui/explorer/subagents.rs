@@ -35,10 +35,10 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         );
         return;
     };
-    let paseo_children: Vec<String> = state.subagents.of(&agent_id).to_vec();
+    let hexu_children: Vec<String> = state.subagents.of(&agent_id).to_vec();
     let provider_children: Vec<ProviderSubagentDescriptor> =
         state.provider_subagents_of(&agent_id).to_vec();
-    let total = paseo_children.len() + provider_children.len();
+    let total = hexu_children.len() + provider_children.len();
     if total == 0 {
         empty_state(
             ui,
@@ -101,12 +101,12 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(MARGIN as i8, 6))
                 .show(ui, |ui| {
-                    let has_both = !paseo_children.is_empty() && !provider_children.is_empty();
-                    if !paseo_children.is_empty() {
+                    let has_both = !hexu_children.is_empty() && !provider_children.is_empty();
+                    if !hexu_children.is_empty() {
                         if has_both {
-                            section_heading(ui, p, "hexu subagents", paseo_children.len());
+                            section_heading(ui, p, "hexu subagents", hexu_children.len());
                         }
-                        for id in paseo_children.iter().rev() {
+                        for id in hexu_children.iter().rev() {
                             if let Some(link) = child_row(ui, state, p, id) {
                                 action = Some(PanelAction::Link(link));
                             }

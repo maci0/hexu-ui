@@ -1,4 +1,4 @@
-//! Native, off-thread Mermaid diagram rendering with Paseo theme matching and interactive
+//! Native, off-thread Mermaid diagram rendering with hexu theme matching and interactive
 //! inline and fullscreen zoom/pan viewports.
 
 use crate::icons::Icon;
@@ -314,7 +314,7 @@ impl CompiledDiagram {
         }
         rasters.ready.push(Raster {
             longest,
-            texture: ctx.load_texture("paseo-mermaid", image, TextureOptions::LINEAR),
+            texture: ctx.load_texture("hexu-mermaid", image, TextureOptions::LINEAR),
             last_used: ctx.cumulative_pass_nr(),
         });
     }
@@ -700,7 +700,7 @@ struct FullscreenState {
 }
 
 fn fullscreen_id() -> Id {
-    Id::unique("paseo_mermaid_fullscreen")
+    Id::unique("hexu_mermaid_fullscreen")
 }
 
 /// Whether the fullscreen Mermaid viewer covers the window.
@@ -748,9 +748,9 @@ pub fn show_mermaid_viewer(
     code_font_size: f32,
 ) {
     let trimmed = source.trim();
-    let mode_id = ui.make_persistent_id(("paseo_mermaid_mode", &id_salt));
-    let view_id = ui.make_persistent_id(("paseo_mermaid_view", &id_salt));
-    let last_good_id = ui.make_persistent_id(("paseo_mermaid_last_good", &id_salt));
+    let mode_id = ui.make_persistent_id(("hexu_mermaid_mode", &id_salt));
+    let view_id = ui.make_persistent_id(("hexu_mermaid_view", &id_salt));
+    let last_good_id = ui.make_persistent_id(("hexu_mermaid_last_good", &id_salt));
 
     let preview_active = shows_preview(mode_id);
     let fit = Fit::inline(ui.available_width());
@@ -1437,7 +1437,7 @@ mod tests {
     use crate::time::Instant;
 
     #[test]
-    fn renders_all_paseo_themes_with_crisp_pixels() {
+    fn renders_all_themes_with_crisp_pixels() {
         let source = "flowchart LR\n  A[Prompt] --> B{Mermaid}\n  B -->|Fast| C[Native GPU]";
         for kind in ThemeKind::ALL {
             let p = Palette::for_theme(kind);
@@ -1483,7 +1483,7 @@ mod tests {
 
     #[test]
     fn renders_major_diagram_families_fast() {
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let cases = [
             (
                 "flowchart",
@@ -1515,7 +1515,7 @@ mod tests {
             ),
             (
                 "mindmap",
-                "mindmap\n  root((Paseo))\n    Native\n      Fast\n      Crisp\n    Mermaid",
+                "mindmap\n  root((hexu))\n    Native\n      Fast\n      Crisp\n    Mermaid",
             ),
             (
                 "gitGraph",
@@ -1547,7 +1547,7 @@ mod tests {
 
     #[test]
     fn invalid_mermaid_returns_clean_diagnostic() {
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let err = render_sync_for_test("not a valid diagram at all @@@", &p).unwrap_err();
         assert!(!err.is_empty());
         assert!(!err.contains('\n'));
@@ -1557,7 +1557,7 @@ mod tests {
 
     #[test]
     fn renders_real_world_llm_diagrams_with_subgraphs_and_br() {
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let samples = [
             (
                 "subgraph_br",
@@ -1573,7 +1573,7 @@ mod tests {
             ),
             (
                 "sequence_rich",
-                "sequenceDiagram\n  autonumber\n  actor User\n  participant UI as Paseo UI\n  participant Worker as Mermaid Thread\n  User->>UI: Open chat\n  activate UI\n  UI->>Worker: Compile diagram\n  alt Cache hit\n    Worker-->>UI: Instant Texture\n  else Cache miss\n    Worker->>Worker: Layout + Rasterize\n    Worker-->>UI: Crisp HiDPI Texture\n  end\n  Note over UI,Worker: Zero main-thread stalls\n  deactivate UI",
+                "sequenceDiagram\n  autonumber\n  actor User\n  participant UI as hexu UI\n  participant Worker as Mermaid Thread\n  User->>UI: Open chat\n  activate UI\n  UI->>Worker: Compile diagram\n  alt Cache hit\n    Worker-->>UI: Instant Texture\n  else Cache miss\n    Worker->>Worker: Layout + Rasterize\n    Worker-->>UI: Crisp HiDPI Texture\n  end\n  Note over UI,Worker: Zero main-thread stalls\n  deactivate UI",
             ),
         ];
         for (name, src) in samples {

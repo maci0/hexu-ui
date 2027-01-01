@@ -2862,7 +2862,7 @@ mod tests {
         let mut state = AppState::new(
             url.into(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             Some(DaemonClientHandle { cmd_tx, event_rx: crossbeam_channel::never() }),
             crate::config::AppConfig::default(),
@@ -2931,7 +2931,7 @@ mod tests {
         let mut state = AppState::new(
             "ws://127.0.0.1:1/ws".into(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             Some(DaemonClientHandle { cmd_tx, event_rx }),
             crate::config::AppConfig::default(),

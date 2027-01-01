@@ -266,7 +266,7 @@ mod tests {
 
     fn tree(n: usize, chain: bool) -> AppState {
         let mut state = AppState::new(
-            String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(), None, Default::default(),
+            String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(), None, Default::default(),
         );
         for i in 0..=n {
             let snapshot = AgentSnapshot {

@@ -425,7 +425,7 @@ impl HexuApp {
         );
         state.attach_browser(browser_handle, browser_event_rx);
         state.build_time = build_time;
-        // 5. Apply exact Paseo theme palette + fastframe-ui look
+        // 5. Apply the exact hexu theme palette + fastframe-ui look
         let initial_bare =
             !ui::titlebar::uses_native_decorations(drawn, state.config.titlebar_style);
         ui::titlebar::init_decorations(&cc.egui_ctx, initial_bare);
@@ -1073,7 +1073,7 @@ fn parse_args_from(iter: impl IntoIterator<Item = String>) -> CliArgs {
     }
 }
 
-/// Smoke-tests the live Paseo daemon WebSocket handshake, agent listing, and provider snapshot.
+/// Smoke-tests the live daemon WebSocket handshake, agent listing, and provider snapshot.
 fn run_daemon_smoke_test(url: String, password: Option<String>) {
     let ctx = egui::Context::default();
     let handle = spawn_daemon_client(url.clone(), password, ctx, None);
@@ -1496,7 +1496,7 @@ fn run_headless_bench(bench_theme: ThemeKind) {
             }
         }
         for round in 0..20 {
-            let theme = if round % 2 == 0 { ThemeKind::Midnight } else { ThemeKind::PaseoDark };
+            let theme = if round % 2 == 0 { ThemeKind::Midnight } else { ThemeKind::HexuDark };
             heavy.preview_theme(&ctx, theme);
             for _ in 0..24 {
                 curtain = (curtain.0 + run(&mut heavy).0, curtain.1 + 1);
@@ -1668,7 +1668,7 @@ pub fn run_native() -> eframe::Result {
     let drawn = config.startup_theme(theme);
 
     if args.bench {
-        run_headless_bench(args.theme.unwrap_or(ThemeKind::PaseoDark));
+        run_headless_bench(args.theme.unwrap_or(ThemeKind::HexuDark));
         return Ok(());
     }
     if let Some(only) = args.bench_scale {

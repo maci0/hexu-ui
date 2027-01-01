@@ -14,7 +14,7 @@ fn a_late_answer_for_another_workspace_leaves_the_explorer_alone() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -62,7 +62,7 @@ fn incremental_diff_bodies_hydrate_individual_files_before_end_and_keep_subscrip
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -215,7 +215,7 @@ fn scopes_with_the_same_live_comparison_keep_the_current_diff() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),
@@ -252,7 +252,7 @@ fn default_all_diff_scope_waits_for_checkout_status_and_uses_merge_base() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -350,7 +350,7 @@ fn tp3_diff_chunk_streams_hunks_directly_into_explorer() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -421,7 +421,7 @@ fn incremental_diff_after_interrupted_revision_keeps_committed_hunks() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -539,7 +539,7 @@ fn incremental_diff_without_committed_hunks_forces_resync_and_drops_stale_end() 
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -645,7 +645,7 @@ fn switching_to_files_workspace_or_pending_status_releases_diff_subscription() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -700,7 +700,7 @@ fn stale_diff_finished_from_previous_epoch_after_force_refresh_is_dropped() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -760,7 +760,7 @@ fn explorer_prefetch_warms_directory_and_file_without_selecting_them() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),

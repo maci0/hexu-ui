@@ -17,7 +17,7 @@ fn atomicity_harness() -> (
     let state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -311,7 +311,7 @@ fn atomicity_send_prompt_to_agent_does_not_broadcast_and_clear_host_state_clears
 #[test]
 fn animations_have_one_time_per_frame_that_runs_with_the_frames() {
     let text = fastframe_text::TextRendering::default();
-    let mut state = AppState::new(String::new(), None, ThemeKind::PaseoDark, text, None, AppConfig::default());
+    let mut state = AppState::new(String::new(), None, ThemeKind::HexuDark, text, None, AppConfig::default());
     state.tick_animations(100.0);
     let first = state.anim_time();
     std::thread::sleep(Duration::from_millis(2));

@@ -858,7 +858,7 @@ pub fn show_aliases_screen(ui: &mut Ui, state: &mut AppState) {
         )
     };
 
-    page(ui, "paseo_aliases_screen", PAGE_WIDTH, |ui| {
+    page(ui, "hexu_aliases_screen", PAGE_WIDTH, |ui| {
         let subtitle = "Turn slash commands into prompts. Use {args} to insert the text after the command.";
         page_header(ui, &p, "Aliases", subtitle, |ui| {
             let button = if compressing {
@@ -1268,7 +1268,7 @@ pub fn show_cleanup_screen(ui: &mut Ui, state: &mut AppState) {
     };
 
     let mut to_connection = false;
-    page(ui, "paseo_cleanup_screen", PAGE_WIDTH, |ui| {
+    page(ui, "hexu_cleanup_screen", PAGE_WIDTH, |ui| {
         let subtitle = "End stuck subagents, and archive what was quiet for a week.";
         page_header(ui, &p, "Cleanup", subtitle, |ui| {
             let label = if scanning { "Scanning" } else { "Rescan" };
@@ -1761,7 +1761,7 @@ pub fn show_aot_plugin_screen(ui: &mut Ui, state: &mut AppState) {
         ui.ctx().request_repaint();
     }
 
-    page(ui, "paseo_aot_plugin_screen", page_width, |ui| {
+    page(ui, "hexu_aot_plugin_screen", page_width, |ui| {
         let title = screen
             .map(|s| s.title.as_str())
             .filter(|t| !t.is_empty())

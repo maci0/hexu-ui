@@ -1339,7 +1339,7 @@ fn show_additions(
     } else if shown.live || shown.problem.is_some() && !shown.adds.is_empty() {
         ""
     } else if entry.id == "nested-workspaces" && mode == PluginUiMode::Plugin {
-        "The plugin only rearranges the web page of Paseo. Once its interface is loaded, this app nests the projects in its own sidebar."
+        "The plugin only rearranges the web app. Once its interface is loaded, this app nests the projects in its own sidebar."
     } else if entry.id == "nested-workspaces" && mode == PluginUiMode::BuiltIn {
         "Turned off in Settings → Sidebar."
     } else if !entry.runs() {
@@ -1951,7 +1951,7 @@ mod tests {
     #[test]
     fn filters_and_details_fit_all_six_palettes() {
         use crate::theme::ThemeKind::*;
-        for theme in [Light, PaseoDark, VistaAero, LiquidGlass, Windows2000, WinXp] {
+        for theme in [Light, HexuDark, VistaAero, LiquidGlass, Windows2000, WinXp] {
             let mut section = Section::with_settings(AppConfig::default(), vec![alias()], 330.);
             section.theme = theme;
             section.pass(vec![]);

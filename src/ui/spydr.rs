@@ -2791,7 +2791,7 @@ mod tests {
         let only = std::env::var("HEXU_UI_SCENES").unwrap_or_default();
         let Some(render) = crate::ui::shader::offscreen::render_state() else { return };
         let scale = 1.5;
-        for theme in [ThemeKind::PaseoDark, ThemeKind::Light, ThemeKind::VistaAero, ThemeKind::LiquidGlass] {
+        for theme in [ThemeKind::HexuDark, ThemeKind::Light, ThemeKind::VistaAero, ThemeKind::LiquidGlass] {
             for scene in ["hive", "hover", "tree", "text", "phone", "far", "near", "form", "large", "done"] {
                 let name = format!("{scene}-{theme:?}");
                 if !only.is_empty() && !only.split(',').any(|part| name.starts_with(part)) {

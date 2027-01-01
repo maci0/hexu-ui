@@ -524,7 +524,7 @@ fn setup_custom_titlebar(kind: theme::ThemeKind) -> (egui::Context, AppState, Po
 #[test]
 fn titlebar_first_click_drag_works_on_focused_and_newly_focused_windows() {
     for kind in [
-        theme::ThemeKind::PaseoDark,
+        theme::ThemeKind::HexuDark,
         theme::ThemeKind::LiquidGlass,
         theme::ThemeKind::Windows2000,
         theme::ThemeKind::WinXp,
@@ -681,7 +681,7 @@ fn titlebar_first_click_drag_works_on_focused_and_newly_focused_windows() {
 #[test]
 fn consecutive_titlebar_drags_without_release_start_on_first_click() {
     for kind in [
-        theme::ThemeKind::PaseoDark,
+        theme::ThemeKind::HexuDark,
         theme::ThemeKind::Windows2000,
         theme::ThemeKind::WinXp,
         theme::ThemeKind::MacOs9,
@@ -858,7 +858,7 @@ fn consecutive_titlebar_drags_without_release_start_on_first_click() {
 #[test]
 fn titlebar_double_click_toggles_maximize_without_breaking_subsequent_drags() {
     for kind in [
-        theme::ThemeKind::PaseoDark,
+        theme::ThemeKind::HexuDark,
         theme::ThemeKind::Windows2000,
         theme::ThemeKind::WinXp,
         theme::ThemeKind::MacOs9,
@@ -933,7 +933,7 @@ fn titlebar_double_click_toggles_maximize_without_breaking_subsequent_drags() {
 #[test]
 fn clicking_or_dragging_titlebar_caption_buttons_never_starts_window_drag() {
     for kind in [
-        theme::ThemeKind::PaseoDark,
+        theme::ThemeKind::HexuDark,
         theme::ThemeKind::LiquidGlass,
         theme::ThemeKind::Windows2000,
         theme::ThemeKind::WinXp,

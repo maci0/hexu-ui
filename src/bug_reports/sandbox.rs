@@ -30,7 +30,7 @@ pub fn problem(provider: &str, check: Option<&Check>, features: ServerFeatures) 
     if provider != "claude" {
         Some("Only Claude Code can be kept in a sandbox")
     } else if !features.tool_policy_evaluation {
-        Some("The sandbox needs Paseo 0.21 or newer")
+        Some("The sandbox needs server version 0.21 or newer")
     } else if check.is_none_or(|check| !check.met) {
         Some("The sandbox does not work on this computer yet, as the requirements in the settings show")
     } else {

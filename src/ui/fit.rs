@@ -189,7 +189,7 @@ mod tests {
         /// Two agents with the titles `titles`, and the panels at the sides.
         fn new(titles: [&str; 2]) -> Self {
             let (ctx, mut state) = test_ctx_and_state();
-            crate::theme::apply_theme(&ctx, crate::theme::ThemeKind::PaseoDark, &fastframe_text::detect());
+            crate::theme::apply_theme(&ctx, crate::theme::ThemeKind::HexuDark, &fastframe_text::detect());
             state.config.animate_interface = false;
             state.agents.clear();
             state.open_tabs.clear();

@@ -1222,7 +1222,7 @@ mod tests {
 
     #[test]
     fn historical_windows_shade_rewind_and_reuse_the_layout_between_events() {
-        let mut app = Fixture::new(ThemeKind::PaseoDark);
+        let mut app = Fixture::new(ThemeKind::HexuDark);
         assert!(text_at(&app.seek(9.9), "Compiler").is_none());
         assert!(text_at(&app.seek(10.0), "Compiler").is_some());
         assert!(text_at(&app.seek(59.9), "> Build ready").is_none());
@@ -1250,7 +1250,7 @@ mod tests {
 
     #[test]
     fn ipc_respects_direction_and_message_time_on_a_paused_or_reversed_clock() {
-        let mut app = Fixture::new(ThemeKind::PaseoDark);
+        let mut app = Fixture::new(ThemeKind::HexuDark);
         app.seek(63.0);
         let g = &app.state.graph.galaxy;
         let to = g.find("b").unwrap();
@@ -1317,7 +1317,7 @@ mod tests {
 
     #[test]
     fn drag_and_pointer_zoom_move_the_hit_target_and_double_click_opens_it() {
-        let mut app = Fixture::new(ThemeKind::PaseoDark);
+        let mut app = Fixture::new(ThemeKind::HexuDark);
         let at = text_at(&app.frame(vec![]), "Compiler").unwrap();
         let origin = pos2(25.0, 72.0);
         let delta = vec2(50.0, 36.0);
@@ -1411,7 +1411,7 @@ mod tests {
     fn live_and_replay_render_across_classic_glass_light_and_dark_themes() {
         let Some(render) = offscreen::render_state() else { return };
         for kind in
-            [ThemeKind::PaseoDark, ThemeKind::Light, ThemeKind::MacOs9, ThemeKind::VistaAero, ThemeKind::LiquidGlass]
+            [ThemeKind::HexuDark, ThemeKind::Light, ThemeKind::MacOs9, ThemeKind::VistaAero, ThemeKind::LiquidGlass]
         {
             let mut app = Fixture::new(kind);
             app.state.graph.view.selected = Some("b".into());

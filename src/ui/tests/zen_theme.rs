@@ -41,7 +41,7 @@ fn zen_mode_shows_e_ink_and_gives_back_the_theme_without_a_mixed_frame() {
         (ThemeKind::Light, None),
         (ThemeKind::Auto, None),
         (ThemeKind::EInk, None),
-        (ThemeKind::PaseoDark, Some(PLUGIN)),
+        (ThemeKind::HexuDark, Some(PLUGIN)),
     ] {
         for animate in [true, false] {
             let (ctx, mut state) = quiet();
@@ -103,7 +103,7 @@ fn a_window_that_starts_in_zen_mode_begins_on_paper_and_remembers_its_theme() {
     let (ctx, mut state) = test_ctx_and_state();
     state.config.zen_mode = true;
     state.sync_theme(&ctx);
-    let own = Palette::for_theme(ThemeKind::PaseoDark).surface0;
+    let own = Palette::for_theme(ThemeKind::HexuDark).surface0;
     for _ in 0..3 {
         assert_eq!(grounds(&ctx, &mut state, &[own, PAPER]), [PAPER]);
     }
@@ -190,7 +190,7 @@ fn a_theme_is_tried_out_in_color_in_zen_mode() {
     assert_eq!(state.palette, Palette::for_theme(ThemeKind::Midnight));
     assert_eq!(motion::desaturation(), 0.0);
     assert!(!motion::is_on() && state.config.zen_mode);
-    assert_eq!(state.config.theme, ThemeKind::PaseoDark);
+    assert_eq!(state.config.theme, ThemeKind::HexuDark);
     run_pass(&ctx, &mut state, key_press(Key::Escape));
     for _ in 0..4 {
         run_pass(&ctx, &mut state, Vec::new());

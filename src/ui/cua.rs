@@ -2305,7 +2305,7 @@ mod tests {
     #[test]
     fn the_row_after_a_command_starts_below_it() {
         let ctx = egui::Context::default();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let output = ctx.run_ui(Default::default(), |ui| {
             let top = ui.cursor().top();
             command_box(ui, &p, "one\ntwo\nthree");
@@ -2319,7 +2319,7 @@ mod tests {
         let mut state = AppState::new(
             String::new(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             Default::default(),

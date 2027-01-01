@@ -2967,7 +2967,7 @@ mod tests {
     /// A window with agent `a` chosen in a tab, and what it sends.
     fn window() -> (AppState, Sent) {
         let config = crate::config::AppConfig::default();
-        let theme = crate::theme::ThemeKind::PaseoDark;
+        let theme = crate::theme::ThemeKind::HexuDark;
         let (cmd_tx, sent) = tokio::sync::mpsc::unbounded_channel();
         let client = DaemonClientHandle { cmd_tx, event_rx: crossbeam_channel::unbounded().1 };
         let url = "ws://127.0.0.1:1/ws".to_owned();
@@ -3737,7 +3737,7 @@ mod tests {
         let (mut state, _sent) = window();
         state.enter_vibe_mode(&ctx);
         frame(&ctx, &mut state, 1.0, &[Key::P]);
-        for (theme, dark) in [(ThemeKind::Light, false), (ThemeKind::PaseoDark, true), (ThemeKind::AntigravityLight, false)] {
+        for (theme, dark) in [(ThemeKind::Light, false), (ThemeKind::HexuDark, true), (ThemeKind::AntigravityLight, false)] {
             state.palette = Palette::for_theme_resolved(theme, dark);
             frame(&ctx, &mut state, 1.1, &[]);
             assert_eq!(state.vibe.panel.as_ref().unwrap().is_dark(), dark);
@@ -4136,7 +4136,7 @@ mod tests {
         let mut state = AppState::new(
             url,
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             Some(client),
             crate::config::AppConfig::default(),

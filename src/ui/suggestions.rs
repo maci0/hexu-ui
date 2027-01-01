@@ -487,7 +487,7 @@ fn suggestions(state: &AppState, scan_caches: bool) -> Vec<Suggestion> {
     // 1. Process-based suggestions (leftover archived agents, idle agents still busy, runaways)
     for tree in process_root_trees(&snapshot.processes) {
         let p = tree.root;
-        if matches!(p.owner, Owner::Paseo) {
+        if matches!(p.owner, Owner::Hexu) {
             continue;
         }
         let agent_id = state.agent_of(&p.owner);
@@ -537,7 +537,7 @@ fn suggestions(state: &AppState, scan_caches: bool) -> Vec<Suggestion> {
                     None,
                     workspace.clone(),
                 ),
-                Owner::Paseo => continue,
+                Owner::Hexu => continue,
             };
             let severity = if tree.cpu >= 100.0 || tree.memory >= GIB {
                 Severity::High
@@ -586,7 +586,7 @@ fn suggestions(state: &AppState, scan_caches: bool) -> Vec<Suggestion> {
             Owner::Agent { workspace, .. }
             | Owner::Terminal { workspace }
             | Owner::Script { workspace, .. } => workspace.clone(),
-            Owner::Paseo => None,
+            Owner::Hexu => None,
         });
 
         if !entry.snapshot.is_running()
@@ -1527,7 +1527,7 @@ pub fn show_cleanup_confirm_modal(
     }
 
     let screen = ctx.viewport_rect();
-    let panel = egui::Id::unique("paseo_cleanup_confirm_panel");
+    let panel = egui::Id::unique("hexu_cleanup_confirm_panel");
     let (mut close, mut send) = (dialog_backdrop(ctx, p, panel), false);
 
     let width = (screen.width() - 32.0).min(WIDTH).floor();
@@ -1601,7 +1601,7 @@ mod tests {
         AppState::new(
             "ws://127.0.0.1:1/ws".into(),
             None,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             text,
             None,
             AppConfig::default(),

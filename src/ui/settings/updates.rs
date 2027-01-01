@@ -1197,7 +1197,7 @@ pub(crate) mod tests {
 
     /// The texts of the cards of the app, the server and the CLI.
     fn cards(ctx: &egui::Context, config: &mut AppConfig, updates: &mut HexuUpdatesState) -> [(Component, Vec<String>); 3] {
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let build = Build { updates_itself: false, managed_by_hexu: true, ..standalone() };
         [Component::App, Component::Server, Component::Cli].map(|component| {
             let shown = texts(ctx, Vec::new(), |ui| match component {
@@ -1244,7 +1244,7 @@ pub(crate) mod tests {
     #[test]
     fn each_component_has_its_own_version_and_buttons() {
         let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let mut updates = found("hexu-server-v1.0.3", "hexu-server-v1.0.4", SkippedReleases::default());
         let Some(Ok(snapshot)) = &mut updates.snapshot else { unreachable!() };
         (snapshot.earlier_server, snapshot.earlier_cli) = (Some("hexu-server-v1.0.2".into()), None);
@@ -1285,7 +1285,7 @@ pub(crate) mod tests {
     #[test]
     fn one_switch_updates_and_restarts() {
         let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let build = Build {
             time: None,
             update_ready: false,
@@ -1316,7 +1316,7 @@ pub(crate) mod tests {
     #[test]
     fn a_version_that_was_rolled_back_can_be_tried_again() {
         let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let skipped: Skipped = serde_json::from_value(serde_json::json!({
             "tag": "hexu-ui-v1.4.0", "restored": "hexu-ui-v1.3.0", "reason": "it ended before its window was ready", "at": "now",
         }))
@@ -1349,7 +1349,7 @@ pub(crate) mod tests {
     #[test]
     fn a_daemon_that_was_rolled_back_is_named_with_its_reason() {
         let (ctx, _) = crate::ui::tests::test_ctx_and_state();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let daemon = Skipped { tag: "v2".into(), restored: Some("v1".into()), reason: "it stopped".into(), ..Default::default() };
         let mut updates = found("v1", "v1", SkippedReleases { daemon: Some(daemon), ..Default::default() });
         let shown = texts(&ctx, Vec::new(), |ui| show_server_card(ui, &p, &mut updates));
@@ -1476,7 +1476,7 @@ pub(crate) mod tests {
         assert!(!updates.is_restarting_daemon(), "must wait for confirmation dialog");
 
         // Escape cancels the confirmation dialog without restarting.
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let mut input = egui::RawInput::default();
         input.events.push(egui::Event::Key {
             key: egui::Key::Escape,
@@ -1502,7 +1502,7 @@ pub(crate) mod tests {
     #[test]
     fn retry_replaces_the_previous_timeout_until_the_new_result_arrives() {
         let (ctx, _) = crate::ui::tests::test_ctx_and_state();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let mut failed = snapshot_running("v1", "v1", false);
         failed.check = Some(Err("timed out".into()));
         let mut updates = HexuUpdatesState { snapshot: Some(Ok(failed)), ..Default::default() };
@@ -1534,7 +1534,7 @@ pub(crate) mod tests {
     #[test]
     fn hexu_managed_hexu_ui_shows_update_controls_in_settings() {
         let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let mut hexu_updates = HexuUpdatesState {
             snapshot: Some(Ok(snapshot_running("v0.23.0-hexu-8", "v0.23.0-hexu-9", false))),
             ..Default::default()
@@ -1560,7 +1560,7 @@ pub(crate) mod tests {
     #[test]
     fn the_row_of_the_build_tells_what_became_of_an_update() {
         let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let mut texts = |updates_itself: bool, status: ReleaseStatus| {
             let build = Build {
                 time: None,
@@ -1631,7 +1631,7 @@ pub(crate) mod tests {
     #[test]
     fn available_status_still_offers_check_for_updates_and_ignores_daemon_check_busy() {
         let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let build = Build {
             time: None,
             update_ready: false,

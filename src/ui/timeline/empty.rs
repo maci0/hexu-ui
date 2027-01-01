@@ -193,7 +193,7 @@ mod tests {
             state.agents.insert(entry.snapshot.id.clone(), entry);
         }
         state.rebuild_sorted_agents();
-        for theme in [crate::theme::ThemeKind::Light, crate::theme::ThemeKind::PaseoDark] {
+        for theme in [crate::theme::ThemeKind::Light, crate::theme::ThemeKind::HexuDark] {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 320.0))),
                 ..Default::default()

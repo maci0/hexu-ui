@@ -32,7 +32,7 @@ fn take_send_keys(ui: &Ui, config: &AppConfig) -> Option<SendBehavior> {
 
 /// Persistent widget ID of the conversation composer text editor.
 pub fn composer_id() -> egui::Id {
-    egui::Id::unique("paseo_composer_textarea")
+    egui::Id::unique("hexu_composer_textarea")
 }
 
 /// Alias expansion preview above composer.

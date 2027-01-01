@@ -239,7 +239,7 @@ pub struct ProcessUsage {
     pub threads: u64,
 }
 
-/// Resident memory of the connected local Paseo daemon and its helper workers.
+/// Resident memory of the connected local daemon and its helper workers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DaemonMemory {
     /// Total resident memory (RSS) in bytes across the daemon process and its helper workers
@@ -344,7 +344,7 @@ fn resolve_pid_from_pidfile(json: &str, target: &DaemonTarget) -> Option<u32> {
     Some(parsed.pid)
 }
 
-/// Returns whether a process is part of the Paseo daemon itself (supervisor, worker, native plugin,
+/// Returns whether a process is part of the daemon itself (supervisor, worker, native plugin,
 /// terminal/speech worker) rather than a spawned agent, terminal shell, or user script.
 fn is_daemon_helper(comm: &str, cmdline: &[u8]) -> bool {
     let text = String::from_utf8_lossy(cmdline);

@@ -221,7 +221,7 @@ fn a_toast_stands_above_the_message_box_that_made_room_for_the_overview() {
     }
     let (_, page) = shapes_and_page(&mut state, &ctx);
     let message_box = ctx.read_response(composer::composer_id()).expect("the message box").rect;
-    let toast = ctx.memory(|m| m.area_rect(egui::Id::unique("paseo_toast"))).expect("the toast");
+    let toast = ctx.memory(|m| m.area_rect(egui::Id::unique("hexu_toast"))).expect("the toast");
     assert!((message_box.center().x - page.center().x).abs() > 20.0);
     assert!((toast.center().x - message_box.center().x).abs() <= 1.0, "{toast:?} above {message_box:?}");
 }

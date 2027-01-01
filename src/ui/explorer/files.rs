@@ -2499,7 +2499,7 @@ mod tests {
 
     #[test]
     fn files_tree_and_folder_views_render_ignored_rows_distinctly_with_cues() {
-        for theme in [crate::theme::ThemeKind::Light, crate::theme::ThemeKind::PaseoDark] {
+        for theme in [crate::theme::ThemeKind::Light, crate::theme::ThemeKind::HexuDark] {
             let ctx = egui::Context::default();
             let mut state = AppState::new(
                 "ws://127.0.0.1:6767/ws".into(),

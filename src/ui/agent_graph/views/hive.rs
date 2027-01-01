@@ -1203,7 +1203,7 @@ mod tests {
 
     #[test]
     fn lattice_reuses_one_mesh_until_the_camera_size_or_material_changes() {
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let mut key = Lattice {
             area: Rect::from_min_size(Pos2::ZERO, vec2(750.0, 420.0)),
             camera: Camera2d { scale: 50.0, focus: Vec2::ZERO },
@@ -1374,7 +1374,7 @@ mod tests {
 
     #[test]
     fn rewind_hides_future_cells_messages_and_selection_and_reuses_geometry() {
-        let mut app = Fixture::new(ThemeKind::PaseoDark);
+        let mut app = Fixture::new(ThemeKind::HexuDark);
         app.state.graph.view.selected = Some("Saffron".into());
         let live = app.frame(vec![]);
         assert!(find(&live, "Waiting for you").is_some());
@@ -1458,7 +1458,7 @@ mod tests {
         let Some(render) = offscreen::render_state() else {
             return;
         };
-        for (name, theme) in [("hive-dark", ThemeKind::PaseoDark), ("hive-light", ThemeKind::Light)] {
+        for (name, theme) in [("hive-dark", ThemeKind::HexuDark), ("hive-light", ThemeKind::Light)] {
             let mut app = Fixture::new(theme);
             let mut pixels = |time| {
                 app.state.graph.view.time = time;
@@ -1470,7 +1470,7 @@ mod tests {
             let (mean, changed) = offscreen::compare(name, &live, &past, SIZE);
             assert!(mean > 0.4 && changed > 5000);
             let corner = &live[4 * 1280 * 300..][..3];
-            assert_eq!(corner[0] < 128, theme == ThemeKind::PaseoDark);
+            assert_eq!(corner[0] < 128, theme == ThemeKind::HexuDark);
         }
     }
 }

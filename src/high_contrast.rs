@@ -463,7 +463,7 @@ mod tests {
             }
             assert!(contrast(own.muted_foreground(), own.background) >= TEXT, "{kind:?}");
         }
-        set_active(&Palette::for_theme(ThemeKind::PaseoDark));
+        set_active(&Palette::for_theme(ThemeKind::HexuDark));
         assert!(!is_active());
     }
 
@@ -532,7 +532,7 @@ mod tests {
             assert_eq!(rings(false), [(place.expand(FOCUS_WIDTH), FOCUS_WIDTH)], "{kind:?}");
             assert_ne!(p.hover_border(), p.border_focus, "{kind:?}: hover looks like the focus");
         }
-        set_active(&Palette::for_theme(ThemeKind::PaseoDark));
+        set_active(&Palette::for_theme(ThemeKind::HexuDark));
     }
 
     #[test]

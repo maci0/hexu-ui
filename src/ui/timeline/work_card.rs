@@ -765,7 +765,7 @@ mod tests {
     #[test]
     fn idle_work_card_shows_unfinished_badge_instead_of_running_spinner() {
         let ctx = egui::Context::default();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let agents: HashMap<String, AgentEntry> = HashMap::new();
         let remote_images: HashMap<String, RemoteImageState> = HashMap::new();
         let opts = TimelineOpts {

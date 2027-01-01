@@ -886,7 +886,7 @@ pub fn end_pass(ctx: &egui::Context, skip: &[LayerId]) {
                 return;
             }
             motion::keep_moving();
-            let list = g.entry(LayerId::new(Order::Foreground, Id::unique("paseo_leaving")));
+            let list = g.entry(LayerId::new(Order::Foreground, Id::unique("hexu_leaving")));
             for leaving in &f.leaving {
                 let left = 1.0 - (now - leaving.since + LEAD) as f32 / (LEAVE_TIME + LEAD as f32);
                 let rect = leaving.shapes.iter().fold(Rect::NOTHING, |all, s| all.union(bounds(s)));

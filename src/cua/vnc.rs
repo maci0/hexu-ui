@@ -22,7 +22,7 @@ const MAX_DIMENSION: usize = 8192;
 /// Maximum queued partial patches in the mailbox before coalescing to a full-frame refresh.
 const MAX_MAILBOX_PATCHES: usize = 16;
 
-/// Encodes a Paseo binary plugin RPC input frame (`0x22`).
+/// Encodes a hexu binary plugin RPC input frame (`0x22`).
 /// Wire format: `[0x22][req_id_len: u8][req_id][header_len_be: u16][header_json][payload]`.
 pub fn encode_plugin_input_frame(
     request_id: &str,
@@ -49,7 +49,7 @@ pub fn encode_plugin_input_frame(
     Some(out)
 }
 
-/// Decodes a Paseo binary plugin subscription event frame (`0x20`).
+/// Decodes a hexu binary plugin subscription event frame (`0x20`).
 /// Wire format: `[0x20][sub_id_len: u8][sub_id][payload]`.
 pub fn decode_plugin_event_frame(frame: &[u8]) -> Option<(&str, &[u8])> {
     if frame.len() < 2 || frame[0] != PLUGIN_OPCODE_EVENT {

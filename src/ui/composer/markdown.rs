@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn inline_styles_and_delimiters() {
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let job = job("`foo` **bar** __bold__ *baz* _italic_ ~~strike~~", p);
         assert_eq!(at(&job, "foo").font_id, inline_code_font(14.0));
         assert_eq!(at(&job, "foo").background, p.surface2);
@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn incomplete_delimiters_and_identifiers_stay_plain() {
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         for text in [
             "`foo",
             "**bar",
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn nesting_restores_outer_styles_and_leaves_code_literal() {
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let job = job(
             "***both*** **bold `*literal*` still bold** ~~gone _gone italic_~~ plain",
             p,
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn fences_and_unicode_preserve_exact_byte_ranges() {
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let job = job(
             "🌱 **café**\r\n  ````rs\r\n```\n_猫_ 👩‍🔬\n  ```` \r\n_再見_\n~~~\n*raw*\n~~~",
             p,
@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn long_unmatched_runs_and_sparse_spans_keep_section_count_small() {
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let text = format!("{}\n{}\n**end**", "x_".repeat(32_768), "`".repeat(32_768));
         // The long bare backtick run opens a fence.
         assert_eq!(job(&text, p).sections.len(), 1);

@@ -118,7 +118,7 @@ pub enum Ask {
     MarkWorkspaceRead { workspace_id: String },
     MarkWorkspaceUnread { workspace_id: String },
     ChangeFile { cwd: String, change: FileChange },
-    /// Sessions of a provider that Paseo does not list, for the search that `generation` counts.
+    /// Sessions of a provider that the server does not list, for the search that `generation` counts.
     ImportableSessions { provider: String, cwd: Option<String>, query: String, limit: u32, generation: u64 },
     DiscoverLiveSessions { generation: u64 },
     HandoffLiveSession { token: String, stop_external: bool },

@@ -400,7 +400,7 @@ mod tests {
     #[test]
     fn cached_art_reuses_meshes_and_invalidates_each_key_input() {
         let ctx = egui::Context::default();
-        let pal_dark = Palette::for_theme(ThemeKind::PaseoDark);
+        let pal_dark = Palette::for_theme(ThemeKind::HexuDark);
         let pal_light = Palette::for_theme(ThemeKind::Light);
         let rect_a = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 260.0));
         let rect_b = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 260.0));

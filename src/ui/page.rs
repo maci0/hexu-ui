@@ -434,7 +434,7 @@ pub(super) fn show_active_view(ui: &mut Ui, state: &mut AppState, p: &Palette, b
                     }
                     h.finish()
                 };
-                let composer = egui::Panel::bottom("paseo_composer_panel")
+                let composer = egui::Panel::bottom("hexu_composer_panel")
                     .frame(egui::Frame::new().fill(composer_fill))
                     .show_separator_line(false)
                     .show(ui, |ui| {

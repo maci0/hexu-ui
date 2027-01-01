@@ -22,7 +22,7 @@ impl App {
         let url = "ws://127.0.0.1:1/ws".to_owned();
         let text = fastframe_text::detect();
         let config = AppConfig::default();
-        let mut state = AppState::new(url, None, ThemeKind::PaseoDark, text, None, config);
+        let mut state = AppState::new(url, None, ThemeKind::HexuDark, text, None, config);
         state.on_agents = OnAgents::Nothing;
         let snapshot = AgentSnapshot {
             id: "agent-1".into(),

@@ -69,7 +69,7 @@ pub struct Item {
     pub archived: bool,
     /// How many subagents are counted in.
     pub subagents: usize,
-    /// The agent in Paseo whose session it is.
+    /// The agent on the server whose session it is.
     pub agent: Option<String>,
     /// The id that the provider gave a session. For [`Kind::Other`] the folder of the provider.
     pub id: String,
@@ -318,7 +318,7 @@ impl Index {
     }
 }
 
-/// What Paseo knows about sessions and folders.
+/// What the server knows about sessions and folders.
 #[derive(Debug, Default)]
 pub struct Known {
     /// Folders with the folder of their project.
@@ -338,7 +338,7 @@ fn uuid_in(text: &str) -> Option<&str> {
     (0..text.len()).filter_map(|at| text.get(at..at + 36)).find(is_uuid)
 }
 
-/// The id of a session in the handle that Paseo keeps. Plugins wrap theirs in JSON, and some
+/// The id of a session in the handle that the server keeps. Plugins wrap theirs in JSON, and some
 /// providers go by the path of the transcript.
 pub(crate) fn session_id(handle: &str) -> Option<String> {
     if let Some(json) = handle.strip_prefix("plugin:") {
@@ -407,7 +407,7 @@ impl Known {
         Ok(())
     }
 
-    /// Paseo keeps the worktrees of a project in one folder, so one that is known tells whose the
+    /// The server keeps the worktrees of a project in one folder, so one that is known tells whose the
     /// others there were.
     fn adopt_siblings(&mut self, worktrees: &Path) {
         let shared = self.projects.iter().filter_map(|(folder, project)| {
@@ -1616,7 +1616,7 @@ mod tests {
         let mut state = AppState::new(
             "ws://127.0.0.1:1/ws".into(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             crate::config::AppConfig::default(),
@@ -1955,12 +1955,12 @@ mod tests {
 
     #[test]
     fn a_session_takes_the_title_of_its_agent() {
-        let agents = HashMap::from([("s".to_owned(), ("a1".to_owned(), "Named in Paseo".to_owned()))]);
+        let agents = HashMap::from([("s".to_owned(), ("a1".to_owned(), "Named in hexu".to_owned()))]);
         let known = Known { projects: Places::new(), agents, ..Known::default() };
         let items = [item(Kind::Session, "codex", "s", Some("/w/none"), 5), item(Kind::Memory, "codex", "s", None, 1)];
         let listing = arrange(&items, &Index::default(), &known, &mut Folders::default());
         let one = &listing.items[0];
-        assert_eq!((one.agent.as_deref(), one.title.as_str(), one.gone), (Some("a1"), "Named in Paseo", true));
+        assert_eq!((one.agent.as_deref(), one.title.as_str(), one.gone), (Some("a1"), "Named in hexu", true));
         assert_eq!(listing.items[1].agent, None);
         assert_eq!(listing.groups[1].owner, Owner::Provider("codex"));
         assert_eq!(listing.totals, [("codex", 6)]);

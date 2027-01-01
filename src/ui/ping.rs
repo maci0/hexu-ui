@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn ping_lifecycle_clamps_stall_steps_and_expires_after_duration() {
         let ctx = egui::Context::default();
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
 
         trigger(&ctx, "settings.terminal_font_size", Some("Terminal font size".into()));
         assert_eq!(active_target(&ctx).as_deref(), Some("settings.terminal_font_size"));

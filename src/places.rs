@@ -97,7 +97,7 @@ mod tests {
         let text = fastframe_text::detect();
         let url = "ws://127.0.0.1:1/ws".to_owned();
         let config = AppConfig::default();
-        let mut state = AppState::new(url, None, ThemeKind::PaseoDark, text, None, config);
+        let mut state = AppState::new(url, None, ThemeKind::HexuDark, text, None, config);
         let workspace = |id: &str, folder: &str, project_id: &str| WorkspaceDescriptor {
             id: id.into(),
             project_id: Some(project_id.into()),

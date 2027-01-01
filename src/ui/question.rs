@@ -744,7 +744,7 @@ mod tests {
         ]));
         let mut f = form(&req);
         let ctx = egui::Context::default();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let style = MdStyle { font_size: 14.0, code_font_size: 13.0, muted: false };
 
         let press = |key: Key, modifiers: Modifiers| egui::RawInput {

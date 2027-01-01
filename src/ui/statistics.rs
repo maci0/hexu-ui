@@ -341,7 +341,7 @@ fn prompt_cell(favorites: &Favorites) -> FavoriteCell {
         None if favorites.prompts_unknown => {
             ("Not known".into(), "for one model or thinking level".into())
         }
-        // Also true before the history of Paseo is read, and when it cannot be.
+        // Also true before the history of the server is read, and when it cannot be.
         None => ("None yet".into(), "no repeated prompt found".into()),
     };
     let line = |(text, count): &(String, u64)| {
@@ -454,7 +454,7 @@ fn page_content(
     let p = state.palette;
     let progress = state.statistics.progress().filter(|progress| *progress > 0.0);
     let mut action = None;
-    page(ui, "paseo_statistics_screen", PAGE_WIDTH, |ui| {
+    page(ui, "hexu_statistics_screen", PAGE_WIDTH, |ui| {
         let subtitle = "Usage and activity from agent transcripts on this computer.";
         page_header(ui, &p, "Statistics", subtitle, |ui| {
             if let Some(progress) = progress {

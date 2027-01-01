@@ -229,11 +229,11 @@ mod tests {
     }
 
     #[test]
-    fn auto_uses_light_and_paseo_dark_until_a_pair_is_chosen() {
+    fn auto_uses_light_and_hexu_dark_until_a_pair_is_chosen() {
         let old: AppConfig = serde_json::from_str(r#"{"theme":"auto"}"#).unwrap();
         assert_eq!(old.theme, ThemeKind::Auto);
         assert_eq!(old.auto_theme(false, |_| None), ThemeRef::Builtin(ThemeKind::Light));
-        assert_eq!(old.auto_theme(true, |_| None), ThemeRef::Builtin(ThemeKind::PaseoDark));
+        assert_eq!(old.auto_theme(true, |_| None), ThemeRef::Builtin(ThemeKind::HexuDark));
         assert_eq!(old.startup_theme(ThemeKind::Zinc), ThemeKind::Zinc);
 
         let config: AppConfig =
@@ -263,7 +263,7 @@ mod tests {
         let night = plugin("night", "dark");
         assert_eq!(config.auto_theme(true, |id| (id == "night").then_some(&night)), ThemeRef::Plugin(&night));
         for other in [None, Some(plugin("night", "light")), Some(plugin("night", ""))] {
-            assert_eq!(config.auto_theme(true, |_| other.as_ref()), ThemeRef::Builtin(ThemeKind::PaseoDark));
+            assert_eq!(config.auto_theme(true, |_| other.as_ref()), ThemeRef::Builtin(ThemeKind::HexuDark));
         }
     }
 

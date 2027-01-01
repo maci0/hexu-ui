@@ -323,7 +323,7 @@ mod tests {
     #[test]
     fn a_plugin_theme_with_the_text_of_gruvbox_keeps_the_normal_colors() {
         let hex = |c: Color32| format!("#{:06x}", crate::theme::packed_rgb(c));
-        for (kind, normal) in BOTH.into_iter().zip([ThemeKind::PaseoDark, ThemeKind::Light]) {
+        for (kind, normal) in BOTH.into_iter().zip([ThemeKind::HexuDark, ThemeKind::Light]) {
             let own = Palette::for_theme(kind);
             let theme = crate::plugin_aot::AotPluginTheme {
                 appearance: if own.dark { "dark" } else { "light" }.into(),

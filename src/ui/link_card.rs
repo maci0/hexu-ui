@@ -654,7 +654,7 @@ mod tests {
             assert_eq!(actual.text, expected.text);
             ctx.run_ui(Default::default(), |ui| {
                 ui.set_max_width(320.0);
-                show_card(ui, &Palette::for_theme(crate::theme::ThemeKind::PaseoDark), target);
+                show_card(ui, &Palette::for_theme(crate::theme::ThemeKind::HexuDark), target);
                 assert!(ui.min_size().x <= 320.0);
             })
             .drop_without_applying_deltas();

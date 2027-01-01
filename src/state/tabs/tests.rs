@@ -15,7 +15,7 @@ fn a_closed_tab_stays_closed_when_its_agent_is_missing_from_the_first_list() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -60,7 +60,7 @@ fn restored_tab_group_order_survives_agents_arriving_before_workspaces() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -107,7 +107,7 @@ fn closing_workspace_tabs_updates_strip_and_selects_neighbour() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),
@@ -199,7 +199,7 @@ fn closing_workspace_tabs_updates_strip_and_selects_neighbour() {
 fn closing_many_tabs_preserves_pins_groups_broadcast_and_split_order() {
     let setup = || {
         let mut state = AppState::new(
-            String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(), None, AppConfig::default(),
+            String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(), None, AppConfig::default(),
         );
         state.open_tabs = (0..128).map(|i| format!("a{i}")).collect();
         let id = state.tab_groups.create_group(None, None);
@@ -238,7 +238,7 @@ fn bulk_close_only_forgets_newly_closed_tabs() {
 
     for prior in [false, true] {
         let mut state = AppState::new(
-            String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(), None, AppConfig::default(),
+            String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(), None, AppConfig::default(),
         );
         state.open_tabs = vec!["stay".into(), "long-name".into(), "x".into()];
         if prior {
@@ -266,7 +266,7 @@ fn bulk_close_only_forgets_newly_closed_tabs() {
 #[test]
 fn palette_tab_count_agrees_with_open_tabs_after_selection_filtering_and_grouping() {
     let mut state = AppState::new(
-        String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(), None, AppConfig::default(),
+        String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(), None, AppConfig::default(),
     );
     for id in ["a", "b", "c", "other"] {
         let snapshot = AgentSnapshot {
@@ -304,7 +304,7 @@ fn bulk_tab_close_keeps_running_tabs_open() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),
@@ -356,7 +356,7 @@ fn closed_tab_reopens_when_agent_is_running_or_starts_running() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -412,7 +412,7 @@ fn closed_tab_reopens_when_agent_is_running_or_starts_running() {
 #[test]
 fn reopening_a_batch_moves_working_ids_in_order_and_keeps_cancellations() {
     let mut state = AppState::new(
-        String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(), None, AppConfig::default(),
+        String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(), None, AppConfig::default(),
     );
     for i in 0..128 {
         let id = format!("a{i}");
@@ -441,7 +441,7 @@ fn broadcast_filters_once_and_later_subscriptions_recheck_removed_agents() {
     let (cmd_tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
     let (_events, event_rx) = crossbeam_channel::unbounded();
     let mut state = AppState::new(
-        String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(),
+        String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }), AppConfig::default(),
     );
     let ids: Vec<_> = (0..128).map(|i| format!("a{i}")).collect();
@@ -476,7 +476,7 @@ fn broadcast_sends_same_message_to_multiple_tabs_at_once() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),
@@ -550,7 +550,7 @@ fn split_panes_and_tab_grouping_sync_selection_and_cleanup() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),
@@ -611,7 +611,7 @@ fn split_panes_and_tab_grouping_sync_selection_and_cleanup() {
 #[test]
 fn a_dropped_tab_is_on_screen_once() {
     let text = fastframe_text::detect();
-    let mut state = AppState::new(String::new(), None, ThemeKind::PaseoDark, text, None, AppConfig::default());
+    let mut state = AppState::new(String::new(), None, ThemeKind::HexuDark, text, None, AppConfig::default());
     for id in ["a1", "a2", "a3"] {
         let snap = AgentSnapshot { id: id.into(), workspace_id: Some("ws1".into()), ..Default::default() };
         state.agents.insert(id.into(), AgentEntry::from_snapshot(snap, None));

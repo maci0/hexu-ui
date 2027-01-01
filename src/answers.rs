@@ -1177,7 +1177,7 @@ mod tests {
         let mut state = AppState::new(
             "ws://127.0.0.1:6767/ws".into(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             Some(DaemonClientHandle { cmd_tx, event_rx }),
             crate::config::AppConfig::default(),

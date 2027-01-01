@@ -425,7 +425,7 @@ pub(super) fn show_yolo_confirm_modal(ctx: &egui::Context, state: &mut AppState)
         }
     };
     let enable = TextButton::new(ButtonKind::Danger, "Enable YOLO mode").icon(Icon::Zap);
-    match confirm_dialog(ctx, &p, "paseo_yolo_confirm_panel", 460.0, "Enable YOLO mode?", content, enable) {
+    match confirm_dialog(ctx, &p, "hexu_yolo_confirm_panel", 460.0, "Enable YOLO mode?", content, enable) {
         Some(true) => state.enable_yolo_mode_for(minutes),
         Some(false) => state.yolo_confirm_open = false,
         None => {}

@@ -399,7 +399,7 @@ fn builtin_schedule_view_runs_with_plugin_ui_disabled_and_failed_pause_restores_
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig {

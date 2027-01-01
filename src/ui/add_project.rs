@@ -36,7 +36,7 @@ const MOST_ROWS: f32 = 8.0;
 
 enum Mark {
     Icon(Icon),
-    /// The picture of a project that Paseo knows.
+    /// The picture of a project that the server knows.
     Project(Option<(String, Arc<[u8]>)>),
 }
 
@@ -74,7 +74,7 @@ pub fn show_add_project(ctx: &egui::Context, state: &mut AppState) {
 
     let p = state.palette;
     let screen = ctx.viewport_rect();
-    let panel = egui::Id::unique("paseo_add_project_panel");
+    let panel = egui::Id::unique("hexu_add_project_panel");
     let mut close = dialog_backdrop(ctx, &p, panel);
 
     let choices = choices(state);

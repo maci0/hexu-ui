@@ -1,4 +1,4 @@
-//! Lists the sessions that agent CLIs kept on the daemon's host, to go on with them in Paseo.
+//! Lists the sessions that agent CLIs kept on the daemon's host, to go on with them in hexu.
 
 pub(super) mod live;
 use crate::display::{plural, provider_name, provider_name_cow, relative_time};

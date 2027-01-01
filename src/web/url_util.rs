@@ -216,7 +216,7 @@ mod tests {
     fn parses_all_desktop_theme_query_params() {
         assert_eq!(resolve_initial_theme(""), ThemeKind::Light);
         assert_eq!(resolve_initial_theme("?demo"), ThemeKind::Light);
-        assert_eq!(resolve_initial_theme("?demo&theme=dark"), ThemeKind::PaseoDark);
+        assert_eq!(resolve_initial_theme("?demo&theme=dark"), ThemeKind::HexuDark);
         assert_eq!(resolve_initial_theme("?demo&theme=midnight"), ThemeKind::Midnight);
         assert_eq!(resolve_initial_theme("?demo&theme=liquid-glass"), ThemeKind::LiquidGlass);
         assert_eq!(resolve_initial_theme("?demo&theme=vista-aero"), ThemeKind::VistaAero);

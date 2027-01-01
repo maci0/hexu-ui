@@ -676,7 +676,7 @@ fn toast_markdown_galley(
 }
 
 fn toast_area() -> egui::Id {
-    egui::Id::unique("paseo_toast")
+    egui::Id::unique("hexu_toast")
 }
 
 /// Where `show_toast` put the toast in this frame.
@@ -952,7 +952,7 @@ pub(super) fn show_chord_indicator(ctx: &egui::Context, state: &AppState, anchor
     let p = state.palette;
     let toast = ctx.memory(|m| m.area_rect(toast_area())).filter(|_| state.toast.is_some());
     let pos = toast.map_or(anchor, |toast| Pos2::new(anchor.x, toast.top() - 8.0));
-    egui::Area::new(egui::Id::unique("paseo_chord_indicator"))
+    egui::Area::new(egui::Id::unique("hexu_chord_indicator"))
         .order(egui::Order::Tooltip)
         .interactable(false)
         .pivot(Align2::CENTER_BOTTOM)

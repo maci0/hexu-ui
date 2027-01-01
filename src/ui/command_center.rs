@@ -2389,7 +2389,7 @@ pub fn lists_themes() -> bool {
 
 /// The ID of the field to search in.
 pub fn field_id() -> egui::Id {
-    egui::Id::unique("paseo_cmd_query")
+    egui::Id::unique("hexu_cmd_query")
 }
 
 /// How long after the last letter a theme that was found is previewed, in seconds. The whole window is
@@ -2504,7 +2504,7 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
 
     let p = state.palette;
     let screen = ctx.viewport_rect();
-    let panel = egui::Id::unique("paseo_cmd_panel");
+    let panel = egui::Id::unique("hexu_cmd_panel");
     if dialog_backdrop(ctx, &p, panel) {
         state.close_command_center(ctx);
         return;
@@ -4062,7 +4062,7 @@ mod tests {
         let config = crate::config::AppConfig::default();
         let text = fastframe_text::detect();
         let url = "ws://127.0.0.1:6767/ws".to_owned();
-        AppState::new(url, None, ThemeKind::PaseoDark, text, None, config)
+        AppState::new(url, None, ThemeKind::HexuDark, text, None, config)
     }
 
     fn prefetch_fixture() -> (egui::Context, AppState, tokio::sync::mpsc::UnboundedReceiver<UiCommand>) {
@@ -4232,7 +4232,7 @@ mod tests {
             let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
             let mut out = ctx.run_ui(input, |ui| crate::ui::render_app(ui, &mut state));
             out.textures_delta.clear();
-            let panel = ctx.memory(|m| m.area_rect(egui::Id::unique("paseo_cmd_panel"))).expect("the palette");
+            let panel = ctx.memory(|m| m.area_rect(egui::Id::unique("hexu_cmd_panel"))).expect("the palette");
             let last = out.platform_output.accesskit_update.take().expect("accessible names").nodes.iter()
                 .filter_map(|(_, node)| node.bounds())
                 .filter(|b| b.x0 as f32 > panel.left() && b.width() as f32 == panel.width() - 2.0 * LIST_PAD - 2.0)
@@ -4502,7 +4502,7 @@ mod tests {
 
     #[test]
     fn texts_a_row_does_not_show_match_only_by_whole_words_or_parts() {
-        let find = |query: &str| Matcher::new(query).candidate_words("Restart Paseo", &["reload update relaunch"]);
+        let find = |query: &str| Matcher::new(query).candidate_words("Restart hexu", &["reload update relaunch"]);
         assert!(find("upd").is_some());
         assert!(find("paseo relo").is_some(), "words from both texts, in any order");
         assert!(find("arch").is_none(), "letters from here and there");

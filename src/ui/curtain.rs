@@ -174,7 +174,7 @@ pub fn show(ctx: &egui::Context, p: &Palette) {
         crate::bench::render::record_curtain_reveal();
         if curtain.fades {
             let opacity = 1.0 - part * part * (3.0 - 2.0 * part);
-            let layer = LayerId::new(Order::Debug, Id::unique("paseo_curtain"));
+            let layer = LayerId::new(Order::Debug, Id::unique("hexu_curtain"));
             if !std::mem::replace(&mut curtain.tried_acceleration, true) {
                 // `None` with OpenGL, and for a frame with a texture of someone else.
                 curtain.snapshot = snapshot::Snapshot::bake(curtain).ok();
@@ -219,7 +219,7 @@ pub fn show(ctx: &egui::Context, p: &Palette) {
         let fade = 1.0 - part;
         let light = p.accent_bright.gamma_multiply(if p.eink { 0.0 } else { 0.32 * fade });
         let frame_stroke = Stroke::new(1.0, p.accent_bright.gamma_multiply(0.65 * fade));
-        let layer = LayerId::new(Order::Debug, Id::unique("paseo_curtain"));
+        let layer = LayerId::new(Order::Debug, Id::unique("hexu_curtain"));
         let draw = || ctx.graphics_mut(|g| {
             let list = g.entry(layer);
             #[cfg(feature = "bench")]

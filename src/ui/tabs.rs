@@ -336,7 +336,7 @@ pub fn show_left_tabs(ui: &mut Ui, state: &mut AppState) {
     let margin = egui::Margin { right: 0, ..egui::Margin::same(LEFT_TABS_MARGIN as i8) };
     let mut hovered_collapsed_group: Option<String> = None;
 
-    let id = "paseo_left_tabs";
+    let id = "hexu_left_tabs";
     let frame = egui::Frame::new().fill(if p.glass.is_some() { Color32::TRANSPARENT } else { p.surface_sidebar }).inner_margin(margin);
     let panel = egui::Panel::left(id)
         .default_size(240.0)
@@ -3563,7 +3563,7 @@ mod tests {
     /// Two workspaces of a project with `count` agents each, all with an open tab.
     fn state_with_workspaces(count: usize) -> (egui::Context, AppState) {
         let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
-        crate::theme::apply_theme(&ctx, crate::theme::ThemeKind::PaseoDark, &fastframe_text::detect());
+        crate::theme::apply_theme(&ctx, crate::theme::ThemeKind::HexuDark, &fastframe_text::detect());
         state.config.animate_interface = false;
         state.agents.clear();
         state.open_tabs.clear();
@@ -4134,7 +4134,7 @@ mod tests {
         state.connection = crate::state::ConnectionState::Connected(Default::default());
         state.plugins.push(crate::plugins::PluginListItem {
             id: crate::manager::PLUGIN.into(),
-            name: Some("Paseo Manager".into()),
+            name: Some("hexu Manager".into()),
             enabled: true,
             status: "running".into(),
             ..Default::default()

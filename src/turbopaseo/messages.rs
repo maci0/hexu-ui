@@ -51,7 +51,7 @@ pub enum TpInboundMessage {
         slot: u8,
         data: Vec<u8>,
     },
-    /// TP3 embedded Paseo binary frame (terminal control or diff stream).
+    /// TP3 embedded hexu binary frame (terminal control or diff stream).
     RawBinary(Vec<u8>),
     /// TP3 native `agent_stream` `turn_completed` metrics event.
     TurnCompleted {
@@ -309,7 +309,7 @@ pub enum TpC2sOp {
 }
 
 impl TpC2sOp {
-    /// Serialize to legacy Paseo JSON text frame (used only when connected to non-TP daemons).
+    /// Serialize to a legacy JSON text frame (used only when connected to non-TP daemons).
     pub fn to_legacy_json(&self) -> String {
         match self {
             Self::Ping { request_id, client_sent_at } => {

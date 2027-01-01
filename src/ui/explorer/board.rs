@@ -2204,7 +2204,7 @@ mod tests {
         let mut state = AppState::new(
             String::new(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             Default::default(),

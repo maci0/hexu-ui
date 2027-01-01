@@ -36,7 +36,7 @@ impl Home {
         let mut state = AppState::new(
             "ws://localhost:6789/ws".into(),
             None,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             fastframe_text::detect(),
             Some(DaemonClientHandle { cmd_tx, event_rx }),
             config,

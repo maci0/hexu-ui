@@ -285,7 +285,7 @@ impl AppState {
         }
     }
 
-    /// Derives the displayed state of a schedule, matching Paseo's own precedence:
+    /// Derives the displayed state of a schedule, matching the server's own precedence:
     /// expiry and missing agent target take precedence over stored status.
     pub fn schedule_derived_state(&self, schedule: &ScheduleSummary) -> ScheduleDerivedState {
         if let Some(expires_at) = schedule.expires_at.as_deref()

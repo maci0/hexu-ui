@@ -813,7 +813,7 @@ mod tests {
         let mut highlighter = LineHighlighter::new("rust").expect("a grammar");
         let spans = highlighter.next_line(line);
         let mut job = LayoutJob::default();
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         append_line(&mut job, line, &spans, &TextFormat::default(), &p);
         assert_eq!(job.text, line);
         assert!(highlighter.next_line(&"x".repeat(MAX_LINE + 1)).is_empty());

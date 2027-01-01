@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 /// Layer id of the bottom-right FPS counter HUD (excluded from static bake, painted dynamically).
 pub fn hud_layer_id() -> LayerId {
-    LayerId::new(Order::Foreground, Id::unique("paseo_fps_hud_br"))
+    LayerId::new(Order::Foreground, Id::unique("hexu_fps_hud_br"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2567,7 +2567,7 @@ mod tests {
         let mut state = AppState::new(
             "ws://127.0.0.1:6767/ws".into(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             tr,
             None,
             crate::config::AppConfig::default(),
@@ -2586,7 +2586,7 @@ mod tests {
         state.theme = crate::theme::ThemeKind::Light;
         let k_theme = compute_frame_key(1, screen, 1.0f32.to_bits(), 0, &state);
         assert_ne!(k0, k_theme);
-        state.theme = crate::theme::ThemeKind::PaseoDark;
+        state.theme = crate::theme::ThemeKind::HexuDark;
         // The own look of a built-in theme, where a plugin's theme has the same surfaces
         let plain = state.palette;
         for own_look in [
@@ -2665,7 +2665,7 @@ mod tests {
         let state = AppState::new(
             "ws://127.0.0.1:6767/ws".into(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             tr,
             None,
             crate::config::AppConfig::default(),
@@ -2702,11 +2702,11 @@ mod tests {
         let tr = fastframe_text::detect();
         tr.apply_to(&mut fonts);
         ctx.set_fonts(fonts);
-        crate::theme::apply_theme(&ctx, crate::theme::ThemeKind::PaseoDark, &tr);
+        crate::theme::apply_theme(&ctx, crate::theme::ThemeKind::HexuDark, &tr);
         let mut state = AppState::new(
             "ws://127.0.0.1:6767/ws".into(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             tr,
             None,
             crate::config::AppConfig::default(),
@@ -2865,7 +2865,7 @@ mod tests {
         };
         let themes = [
             ThemeKind::Light,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             ThemeKind::VistaAero,
             ThemeKind::LiquidGlass,
             ThemeKind::Windows2000,

@@ -300,7 +300,7 @@ pub struct WorkspaceSandboxSettings {
     pub tasks: Option<u32>,
 }
 
-/// The tools that Paseo and its plugins give to agents.
+/// The tools that the server and its plugins give to agents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ToolSettings {
@@ -3201,7 +3201,7 @@ impl ScheduleSummary {
     }
 }
 
-/// All Paseo browser automation commands advertised by the embedded hexu-ui browser host.
+/// All hexu browser automation commands advertised by the embedded hexu-ui browser host.
 pub const BROWSER_AUTOMATION_COMMANDS: &[&str] = &[
     "list_tabs",
     "new_tab",
@@ -3396,7 +3396,7 @@ pub fn build_hello_with_device(
     msg.to_string()
 }
 
-/// Registers this window as a Paseo browser automation host on daemons with `owned_subscriptions`.
+/// Registers this window as a hexu browser automation host on daemons with `owned_subscriptions`.
 pub fn build_browser_host_register(request_id: &str, label: &str, instance_id: &str) -> String {
     wrap_session(json!({
         "type": "browser.host.register.request",

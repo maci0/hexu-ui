@@ -1,5 +1,5 @@
 //! Native microphone capture, real-time spectral analysis, and streaming dictation controller
-//! backed by Paseo's `dictation_stream_*` WebSocket protocol.
+//! backed by the server's `dictation_stream_*` WebSocket protocol.
 
 pub mod context_bias;
 
@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use crate::time::{Duration, Instant};
 
-/// PCM capture sample rate required by Paseo dictation.
+/// PCM capture sample rate required by hexu dictation.
 pub const SAMPLE_RATE: f32 = 16_000.0;
 /// Samples per 40 ms analysis frame (16 kHz * 0.04 s).
 const FRAME_SAMPLES: usize = 640;
@@ -960,7 +960,7 @@ struct ActiveStream {
 }
 
 /// Manages microphone capture, voice activity detection, live visualizer levels, and the
-/// Paseo `dictation_stream_*` lifecycle.
+/// The server's `dictation_stream_*` lifecycle.
 pub struct DictationController {
     capture: Option<MicCapture>,
     input_device: Option<String>,
@@ -1898,7 +1898,7 @@ mod tests {
             let mut state = crate::state::AppState::new(
                 "ws://127.0.0.1:1/ws".to_owned(),
                 None,
-                crate::theme::ThemeKind::PaseoDark,
+                crate::theme::ThemeKind::HexuDark,
                 fastframe_text::detect(),
                 Some(DaemonClientHandle { cmd_tx, event_rx }),
                 crate::config::AppConfig::default(),
@@ -1940,7 +1940,7 @@ mod tests {
             let mut state = AppState::new(
                 "ws://127.0.0.1:1/ws".into(),
                 None,
-                crate::theme::ThemeKind::PaseoDark,
+                crate::theme::ThemeKind::HexuDark,
                 fastframe_text::detect(),
                 Some(DaemonClientHandle { cmd_tx, event_rx }),
                 crate::config::AppConfig::default(),

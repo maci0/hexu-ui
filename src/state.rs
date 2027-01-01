@@ -492,7 +492,7 @@ pub struct AppState {
     /// Per-terminal OSC 133 / OSC 633 command lifecycle and exit-code tracking.
     pub(crate) microvm_install: microvm_install::MicrovmInstall,
     pub terminal_commands: HashMap<String, crate::terminal_osc::TerminalCommandTracker>,
-    /// Active remote and reverse TCP port forwards over Paseo's network tunnel.
+    /// Active remote and reverse TCP port forwards over the server's network tunnel.
     pub port_forwards: crate::port_forward::PortForwardState,
     /// Split pane waiting for a newly created terminal to be assigned to it.
     pub pending_terminal_pane: Option<u64>,
@@ -715,7 +715,7 @@ pub struct AppState {
     pub(crate) positioned_file_drops: Vec<crate::desktop_dnd::PositionedDrop>,
     /// Visible screen rect of the workspaces left sidebar when shown, for folder drag-and-drop.
     pub sidebar_drop_rect: Option<egui::Rect>,
-    /// Embedded Paseo Browser pane + MCP browser host state.
+    /// Embedded hexu Browser pane + MCP browser host state.
     pub browser: BrowserUiState,
     /// Last workspace id pushed to the WebSocket client for browser automation fallback.
     last_reported_browser_workspace: Option<String>,

@@ -104,7 +104,7 @@ fn setup_wizard_click_through_and_discard() {
 fn feature_tour_click_through_live_themes_and_relaunch() {
     let (ctx, mut state) = test_ctx_and_state();
     state.config.animate_interface = false;
-    state.config.theme = crate::theme::ThemeKind::PaseoDark;
+    state.config.theme = crate::theme::ThemeKind::HexuDark;
     state.active_view = ActiveView::Settings;
     let click = |label: &str, state: &mut AppState| {
         let mut output = ctx.run_ui(raw_input(vec![]), |ui| render_app(ui, state));
@@ -126,7 +126,7 @@ fn feature_tour_click_through_live_themes_and_relaunch() {
     click("Windows Vista Aero", &mut state);
     click("Discard theme", &mut state);
     assert!(state.setup.is_none());
-    assert_eq!(state.config.theme, crate::theme::ThemeKind::PaseoDark);
+    assert_eq!(state.config.theme, crate::theme::ThemeKind::HexuDark);
 
     // Re-open, switch to Liquid Glass, click another feature card, and save via Done.
     click("Feature tour", &mut state);
@@ -469,7 +469,7 @@ fn a_preview_matches_fresh_paint_after_scrolling_or_changing_the_grid() {
         }).collect::<Vec<_>>();
         (paints, triangles)
     };
-    let dark = ThemeKind::PaseoDark;
+    let dark = ThemeKind::HexuDark;
     for (x, y, width, bottom, theme) in [
         (10.0, 20.0, 420.0, 300.0, dark),
         (11.0, 20.0, 420.0, 300.0, dark),
@@ -520,7 +520,7 @@ fn a_preview_follows_colors_that_change_under_the_same_name() {
         });
         (paints, meshes.collect::<Vec<_>>())
     };
-    let [light, dark, zinc] = [ThemeKind::Light, ThemeKind::PaseoDark, ThemeKind::Zinc].map(Palette::for_theme);
+    let [light, dark, zinc] = [ThemeKind::Light, ThemeKind::HexuDark, ThemeKind::Zinc].map(Palette::for_theme);
     for colors in [&[light, dark][..], &[light, zinc], &[zinc, light], &[zinc]] {
         let (painted, first) = paint(colors, false);
         assert_eq!(painted, 1);

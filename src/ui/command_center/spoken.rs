@@ -581,7 +581,7 @@ fn read_theme(state: &AppState, words: &[String], at: usize) -> Option<(usize, S
         "switch|change|go [over] [back] to", "use", "apply", "turn|switch on", "enable", "activate", "set", "give me", "try", "show me",
     ];
     const ALIASES: &[(&str, ThemeKind)] = &[
-        ("dark", ThemeKind::PaseoDark),
+        ("dark", ThemeKind::HexuDark),
         ("light", ThemeKind::Light),
         ("system", ThemeKind::Auto),
         ("black", ThemeKind::PureBlack),

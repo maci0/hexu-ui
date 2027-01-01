@@ -10,7 +10,7 @@ fn schedule_failure_keeps_the_editor_and_board_failure_keeps_the_reply() {
     let (events, event_rx) = crossbeam_channel::unbounded();
     let ctx = egui::Context::default();
     let mut state = AppState::new(
-        String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(),
+        String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }), AppConfig::default(),
     );
     state.schedules.editor = Some(crate::state::ScheduleDraft {
@@ -50,7 +50,7 @@ fn a_closed_client_restores_chat_and_terminal_rename_drafts() {
     let (cmd_tx, commands) = tokio::sync::mpsc::unbounded_channel();
     let (_, event_rx) = crossbeam_channel::unbounded();
     let mut state = AppState::new(
-        String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(),
+        String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }), AppConfig::default(),
     );
     state.connection = crate::state::ConnectionState::Connected(ServerInfo::default());
@@ -86,7 +86,7 @@ fn first_workspace_opens_when_it_arrives_after_an_empty_agent_list() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -121,7 +121,7 @@ fn empty_projects_event_preserves_workspace_and_agent_baselines() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -213,7 +213,7 @@ fn agent_created_after_leaving_page_still_opens_tab() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -245,7 +245,7 @@ fn a_new_status_of_another_agent_concerns_only_its_rows_and_the_tabs() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -300,7 +300,7 @@ fn an_update_of_a_workspace_that_is_not_open_concerns_only_its_row() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -330,7 +330,7 @@ fn preview_and_schedule_replies_invalidate_only_their_consumers() {
     let mut state = AppState::new(
         "ws://127.0.0.1:49328/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -368,7 +368,7 @@ fn what_no_panel_shows_changes_none() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -392,7 +392,7 @@ fn a_loaded_history_concerns_only_what_shows_it() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -428,7 +428,7 @@ fn daemon_hot_reload_reconnect_preserves_drafts_tabs_and_refreshes_timelines() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -486,7 +486,7 @@ fn failed_host_settings_roll_back_and_report_the_error() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -513,7 +513,7 @@ fn an_offline_host_stays_offline_while_the_daemon_retries() {
     let (events, event_rx) = crossbeam_channel::unbounded();
     let ctx = egui::Context::default();
     let mut state = AppState::new(
-        String::new(), None, ThemeKind::PaseoDark, fastframe_text::detect(),
+        String::new(), None, ThemeKind::HexuDark, fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }), AppConfig::default(),
     );
     let mut info = ServerInfo::default();

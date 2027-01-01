@@ -128,7 +128,7 @@ async fn the_window_works_with_another_backend_and_moves_between_both() {
     let mut state = AppState::new(
         ADDRESS.into(),
         None,
-        crate::theme::ThemeKind::PaseoDark,
+        crate::theme::ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         crate::config::AppConfig::default(),

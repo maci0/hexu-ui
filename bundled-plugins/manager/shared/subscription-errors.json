@@ -28,7 +28,8 @@
     "Failed to acquire switch lock."
   ],
   "prefixes": [
-    ["Paseo couldn't say what the agent is doing (", "Paseo couldn't determine the agent's status. Check the agent before retrying."],
+    ["The server couldn't say what the agent is doing (", "The server couldn't determine the agent's status. Check the agent before retrying."],
+    ["Paseo couldn't say what the agent is doing (", "The server couldn't determine the agent's status. Check the agent before retrying."],
     ["Already active on ", "The requested account is already active."]
   ],
   "suffixes": [

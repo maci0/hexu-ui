@@ -20,7 +20,7 @@ pub enum Under {
 fastframe_icons::icons! {
     /// Lucide interface icons and provider marks, drawn in white and tinted at paint time.
     pub enum Icon {
-        prefix: "paseo-icon-",
+        prefix: "hexu-icon-",
         directory: "../assets/icons/",
         Activity => "lucide/activity",
         Archive => "lucide/archive",
@@ -194,7 +194,7 @@ fastframe_icons::icons! {
 fastframe_icons::icons! {
     /// Provider and model-family marks painted in their brand colours.
     pub enum BrandIcon {
-        prefix: "paseo-brand-icon-",
+        prefix: "hexu-brand-icon-",
         directory: "../assets/icons/brands-color/",
         Antigravity => "antigravity",
         Claude => "claude",
@@ -216,7 +216,7 @@ fastframe_icons::icons! {
 fastframe_icons::icons! {
     /// Material file-type icons, painted in their own colours.
     pub enum FileIcon {
-        prefix: "paseo-file-icon-",
+        prefix: "hexu-file-icon-",
         directory: "../assets/icons/files/",
         Astro => "astro",
         C => "c",

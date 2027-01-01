@@ -1347,12 +1347,12 @@ mod tests {
 
     #[test]
     fn native_decorations_follow_theme_and_titlebar_style() {
-        assert!(!uses_native_decorations(ThemeKind::PaseoDark, TitlebarStyle::Custom));
+        assert!(!uses_native_decorations(ThemeKind::HexuDark, TitlebarStyle::Custom));
         assert!(!uses_native_decorations(ThemeKind::VistaAero, TitlebarStyle::Custom));
         assert!(!uses_native_decorations(ThemeKind::LiquidGlass, TitlebarStyle::Custom));
         assert!(!uses_native_decorations(ThemeKind::Light, TitlebarStyle::Custom));
 
-        assert!(uses_native_decorations(ThemeKind::PaseoDark, TitlebarStyle::System));
+        assert!(uses_native_decorations(ThemeKind::HexuDark, TitlebarStyle::System));
         assert!(uses_native_decorations(ThemeKind::VistaAero, TitlebarStyle::System));
         assert!(uses_native_decorations(ThemeKind::LiquidGlass, TitlebarStyle::System));
         assert!(uses_native_decorations(ThemeKind::Light, TitlebarStyle::System));
@@ -1380,7 +1380,7 @@ mod tests {
     fn window_theme_mapping_tracks_dark_light_and_auto() {
         // Explicit dark themes map to SystemTheme::Dark.
         for kind in [
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             ThemeKind::Zinc,
             ThemeKind::Midnight,
             ThemeKind::VistaAero,
@@ -1530,13 +1530,13 @@ mod tests {
     fn sync_toggles_decorations_and_window_theme_without_flickering_on_preview() {
         let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
         state.config.titlebar_style = TitlebarStyle::System;
-        state.set_theme(&ctx, ThemeKind::PaseoDark);
+        state.set_theme(&ctx, ThemeKind::HexuDark);
 
         let commands_from = |out: &egui::FullOutput| {
             out.viewport_output[&egui::ViewportId::ROOT].commands.clone()
         };
 
-        // Frame 1: System titlebar on PaseoDark -> emits SetTheme(Dark), no Decorations(false).
+        // Frame 1: System titlebar on HexuDark -> emits SetTheme(Dark), no Decorations(false).
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             sync(ui.ctx(), &state);
         });

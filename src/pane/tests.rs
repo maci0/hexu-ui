@@ -28,7 +28,7 @@ struct Window {
 
 impl Window {
     fn new() -> Self {
-        let (ctx, theme) = (egui::Context::default(), crate::theme::ThemeKind::PaseoDark);
+        let (ctx, theme) = (egui::Context::default(), crate::theme::ThemeKind::HexuDark);
         let (url, text, config) = ("ws://127.0.0.1:6767/ws".into(), fastframe_text::detect(), Default::default());
         let mut state = AppState::new(url, None, theme, text, None, config);
         state.selected_agent_id = Some("agent".into());
@@ -1584,7 +1584,7 @@ fn floating_scrollbar_does_not_flicker_after_retained_frames_and_collapses_on_ex
     let mut window = Window::new();
     crate::theme::apply_theme_resolved(
         &window.ctx,
-        crate::theme::ThemeKind::PaseoDark,
+        crate::theme::ThemeKind::HexuDark,
         true,
         &Default::default(),
     );

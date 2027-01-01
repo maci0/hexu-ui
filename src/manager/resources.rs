@@ -647,7 +647,7 @@ impl AppState {
             return true;
         }
         match &process.owner {
-            Owner::Paseo => true,
+            Owner::Hexu => true,
             Owner::Agent { id, .. } => self.is_manager_agent_id(id),
             Owner::Terminal { .. } | Owner::Script { .. } => false,
         }
@@ -1018,7 +1018,7 @@ impl AppState {
                 let mut direct_agent = self.agent_of(&p.owner).map(str::to_owned);
                 // If this process has no active owner (e.g. spawned under an active agent tree
                 // without matching active env), inherit the nearest active agent ancestor.
-                if direct_agent.is_none() && !matches!(p.owner, Owner::Paseo) {
+                if direct_agent.is_none() && !matches!(p.owner, Owner::Hexu) {
                     let mut cur = p.parent;
                     let mut seen = HashSet::new();
                     for _ in 0..64 {
@@ -1028,7 +1028,7 @@ impl AppState {
                         let Some(up) = by_pid.get(&cur) else {
                             break;
                         };
-                        if matches!(up.owner, Owner::Paseo) {
+                        if matches!(up.owner, Owner::Hexu) {
                             break;
                         }
                         if let Some(aid) = self.agent_of(&up.owner) {
@@ -1044,7 +1044,7 @@ impl AppState {
                         Owner::Agent { .. } => ("agent", None, None),
                         Owner::Terminal { .. } => ("terminal", None, None),
                         Owner::Script { .. } => ("script", None, None),
-                        Owner::Paseo => ("paseo", None, None),
+                        Owner::Hexu => ("paseo", None, None),
                     }
                 } else {
                     match &p.owner {
@@ -1055,7 +1055,7 @@ impl AppState {
                         ),
                         Owner::Terminal { .. } => ("terminal", None, None),
                         Owner::Script { .. } => ("script", None, None),
-                        Owner::Paseo => ("paseo", None, None),
+                        Owner::Hexu => ("paseo", None, None),
                     }
                 };
                 let workspace_id = direct_agent
@@ -1066,7 +1066,7 @@ impl AppState {
                         Owner::Agent { workspace, .. }
                         | Owner::Terminal { workspace }
                         | Owner::Script { workspace, .. } => workspace.clone(),
-                        Owner::Paseo => None,
+                        Owner::Hexu => None,
                     });
                 let cwd = p
                     .live_cwd
@@ -1531,13 +1531,13 @@ impl AppState {
             .collect();
 
         // Compact owner-kind breakdown (mirrors hexu-ui Running tab root groups).
-        let (mut paseo_cnt, mut paseo_cpu, mut paseo_mem) = (0usize, 0f32, 0u64);
+        let (mut daemon_cnt, mut daemon_cpu, mut daemon_mem) = (0usize, 0f32, 0u64);
         let (mut leftover_cnt, mut leftover_cpu, mut leftover_mem) = (0usize, 0f32, 0u64);
         for ap in &attributed {
             if matches!(ap.owner_kind, "paseo") {
-                paseo_cnt += 1;
-                paseo_cpu += ap.info.cpu;
-                paseo_mem = paseo_mem.saturating_add(ap.info.memory);
+                daemon_cnt += 1;
+                daemon_cpu += ap.info.cpu;
+                daemon_mem = daemon_mem.saturating_add(ap.info.memory);
             } else if ap.agent_id.is_none() {
                 leftover_cnt += 1;
                 leftover_cpu += ap.info.cpu;
@@ -1614,9 +1614,9 @@ impl AppState {
             "cgroupCount": snapshot.workspace_cgroups.len(),
             "ownerGroups": {
                 "paseo": {
-                    "processCount": paseo_cnt,
-                    "cpu": avail.cpu.then_some(round_tenth(paseo_cpu)),
-                    "memory": avail.memory.then_some(paseo_mem),
+                    "processCount": daemon_cnt,
+                    "cpu": avail.cpu.then_some(round_tenth(daemon_cpu)),
+                    "memory": avail.memory.then_some(daemon_mem),
                 },
                 "leftover": {
                     "processCount": leftover_cnt,
@@ -2447,7 +2447,7 @@ mod tests {
         let mut state = AppState::new(
             "ws://127.0.0.1:1/ws".into(),
             None,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             text,
             None,
             AppConfig::default(),

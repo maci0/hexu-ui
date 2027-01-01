@@ -1766,7 +1766,7 @@ fn occupied_projects<'a>(
     move |id, root| index.0.contains(id) || (!root.is_empty() && index.1.contains(root))
 }
 
-/// Depth-first directory containment nesting matching the Paseo `nested-workspaces` plugin.
+/// Depth-first directory containment nesting matching the `nested-workspaces` plugin.
 fn nest_projects<T>(projects: &[ProjectGroup<T>]) -> Vec<(usize, u8)> {
     let mut scopes: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
     for (idx, proj) in projects.iter().enumerate() {
@@ -1866,7 +1866,7 @@ pub fn normalize_folder_path(path: &str) -> String {
     normalize_folder_path_cow(path).into_owned()
 }
 
-/// Parses a Paseo host project key (`host:<serverId>:<absolute_directory>`).
+/// Parses a hexu host project key (`host:<serverId>:<absolute_directory>`).
 pub fn parse_host_scope(project_id: &str) -> Option<(&str, &str)> {
     let rest = project_id.strip_prefix(HOST_KEY_PREFIX)?;
     let cut = rest.find(':')?;
@@ -1988,7 +1988,7 @@ mod tests {
         let mut state = AppState::new(
             "ws://127.0.0.1:6767/ws".into(),
             None,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             crate::config::AppConfig::default(),

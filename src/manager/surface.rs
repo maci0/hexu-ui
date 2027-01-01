@@ -502,14 +502,14 @@ impl AppState {
 
     fn manager_open_web(&mut self, ctx: &egui::Context, url: &str) -> Reply {
         // Consume this command before a second request can change the target workspace.
-        let pending = browser::take_pending_open_in_paseo_browser(ctx);
+        let pending = browser::take_pending_open_in_hexu_browser(ctx);
         let result = open_web(ctx, url);
-        let link = browser::take_pending_open_in_paseo_browser(ctx);
+        let link = browser::take_pending_open_in_hexu_browser(ctx);
         if let Some(pending) = pending {
-            browser::request_open_in_paseo_browser(ctx, pending);
+            browser::request_open_in_hexu_browser(ctx, pending);
         }
         result?;
-        self.open_in_paseo_browser(link.ok_or("Browser request unavailable.")?);
+        self.open_in_hexu_browser(link.ok_or("Browser request unavailable.")?);
         Ok(json!({}))
     }
 
@@ -1747,7 +1747,7 @@ mod tests {
         let mut state = AppState::new(
             crate::config::DEFAULT_DAEMON_URL.into(),
             None,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             fastframe_text::detect(),
             Some(DaemonClientHandle { cmd_tx, event_rx }),
             AppConfig::default(),
@@ -1779,6 +1779,18 @@ mod tests {
             }
         }
         reply.expect("expected manager.ui.reply")
+    }
+
+    #[test]
+    fn an_unknown_agent_status_names_the_server() {
+        for name in ["Paseo", "The server"] {
+            let error = subscription_error(&format!("Error: {name} couldn't say what the agent is doing (timeout)"));
+            assert_eq!(
+                error.as_deref(),
+                Some("The server couldn't determine the agent's status. Check the agent before retrying."),
+                "{name}"
+            );
+        }
     }
 
     #[test]

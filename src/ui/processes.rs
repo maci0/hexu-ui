@@ -279,7 +279,7 @@ enum RowKind {
         folder: String,
     },
     /// The daemon, its plugins and this window.
-    Paseo,
+    Hexu,
     /// Processes of agents that are no longer listed.
     Leftover,
     Agent {
@@ -313,7 +313,7 @@ struct Row {
     open: Option<bool>,
 }
 
-/// The use of one project, of Paseo or of the leftover agents, for the share bar.
+/// The use of one project, of the server or of the leftover agents, for the share bar.
 #[derive(Clone, Debug)]
 struct ResourceShare {
     kind: RowKind,
@@ -576,7 +576,7 @@ fn build_tree(state: &AppState) -> Vec<Node> {
             Owner::Agent { id, cwd, .. } => (id.as_str(), cwd.as_deref()),
             Owner::Terminal { .. } => ("Terminal", None),
             Owner::Script { name, .. } => (name.as_str(), None),
-            Owner::Paseo => {
+            Owner::Hexu => {
                 paseo.push(process);
                 continue;
             }
@@ -649,7 +649,7 @@ fn build_tree(state: &AppState) -> Vec<Node> {
         let nodes = process_nodes(&paseo);
         let (sd, sn) = owner_session("paseo");
         roots.push(Node::with_session(
-            RowKind::Paseo,
+            RowKind::Hexu,
             "paseo".into(),
             "Daemon".into(),
             nodes,
@@ -662,7 +662,7 @@ fn build_tree(state: &AppState) -> Vec<Node> {
 
 impl ProcessPage {
     fn compare(&self, a: &Node, b: &Node) -> Ordering {
-        match (matches!(a.kind, RowKind::Paseo), matches!(b.kind, RowKind::Paseo)) {
+        match (matches!(a.kind, RowKind::Hexu), matches!(b.kind, RowKind::Hexu)) {
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,
             _ => {}
@@ -704,7 +704,7 @@ impl ProcessPage {
             let by_default = match self.fold_depth {
                 Some(limit) => depth < limit,
                 None => match node.kind {
-                    RowKind::Agent { .. } | RowKind::LeftoverAgent { .. } | RowKind::Paseo => {
+                    RowKind::Agent { .. } | RowKind::LeftoverAgent { .. } | RowKind::Hexu => {
                         self.agents_open || !query.is_empty()
                     }
                     _ => true,
@@ -844,12 +844,12 @@ pub(crate) enum PortPillAction {
 }
 
 /// Applies a [`PortPillAction`] against `state`, routing local ports directly to the built-in
-/// browser and remote ports through the auto-reconnecting Paseo network tunnel.
+/// browser and remote ports through the auto-reconnecting hexu network tunnel.
 pub(crate) fn apply_port_pill_action(ui: &Ui, state: &mut AppState, action: PortPillAction) {
     match action {
         PortPillAction::OpenInBrowser { port, label } => {
             if state.is_local_host() {
-                state.open_in_paseo_browser(format!("http://127.0.0.1:{port}"));
+                state.open_in_hexu_browser(format!("http://127.0.0.1:{port}"));
             } else {
                 state.start_forward_port(ui.ctx(), port, true, label);
             }
@@ -1381,7 +1381,7 @@ pub fn show_processes_screen(ui: &mut Ui, state: &mut AppState) {
     let mut daemon_compact = None;
     let mut refresh = false;
 
-    page(ui, "paseo_processes_screen", PAGE_WIDTH, |ui| {
+    page(ui, "hexu_processes_screen", PAGE_WIDTH, |ui| {
         let here = state.sees_processes();
         let remote = !here && state.is_remote_resources();
         let available = here || remote;
@@ -3600,7 +3600,7 @@ fn show_listening_ports_bar(
             let owner_label = match agent_id.as_deref().and_then(|id| state.agents.get(id)) {
                 Some(entry) => entry.snapshot.display_title().to_owned(),
                 None => match &proc.owner {
-                    Owner::Paseo => "Daemon".to_owned(),
+                    Owner::Hexu => "Daemon".to_owned(),
                     Owner::Terminal { .. } => "Terminal".to_owned(),
                     Owner::Script { name, .. } => name.clone(),
                     Owner::Agent { id, .. } => id.clone(),
@@ -3792,7 +3792,7 @@ fn show_footprint_bar(ui: &mut Ui, p: &Palette, view: &mut ProcessPage) {
         }
         let (label, filter_key, color) = match &share.kind {
             RowKind::Project { label, .. } => (label.clone(), label.clone(), identity_color(label)),
-            RowKind::Paseo => ("Daemon".to_owned(), "paseo".to_owned(), p.accent_bright),
+            RowKind::Hexu => ("Daemon".to_owned(), "paseo".to_owned(), p.accent_bright),
             RowKind::Leftover => (
                 "Not in the sidebar".to_owned(),
                 "not in the sidebar".to_owned(),
@@ -4378,7 +4378,7 @@ fn show_row(
     let name = match &row.kind {
         RowKind::Process { info, is_root } => {
             pid = Some(info.pid);
-            if hovered && list.can_end && info.owner != Owner::Paseo {
+            if hovered && list.can_end && info.owner != Owner::Hexu {
                 let id = (info.pid, info.started);
                 let asked = list.confirming == Some(id);
                 *still_asking |= asked;
@@ -4448,7 +4448,7 @@ fn show_row(
             paint_name(ui, p, name_at, cy, right, text, Weight::Medium);
             text.0
         }
-        RowKind::Paseo => {
+        RowKind::Hexu => {
             paint_icon(ui, Icon::Server, icon_at, 16.0, p.foreground_muted);
             let title = "Daemon";
             let detail = if list.can_end { "with plugins and hexu" } else { "with plugins" };
@@ -5688,7 +5688,7 @@ mod tests {
         let mut state = AppState::new(
             "ws://127.0.0.1:6767/ws".into(),
             None,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             crate::config::AppConfig::default(),
@@ -5826,7 +5826,7 @@ mod tests {
             RowKind::Project { label, .. } | RowKind::LeftoverAgent { label } => label.clone(),
             RowKind::Agent { id } => id.clone(),
             RowKind::Leftover => "leftover".into(),
-            RowKind::Paseo => "paseo".into(),
+            RowKind::Hexu => "paseo".into(),
             RowKind::Process { info, .. } => info.name.clone(),
         };
         page.rows.iter().map(|r| (r.depth, name(r), r.cpu)).collect()
@@ -5850,10 +5850,10 @@ mod tests {
     }
 
     #[test]
-    fn paseo_row_is_always_pinned_to_top() {
+    fn daemon_row_is_always_pinned_to_top() {
         let mut state = state();
         let mut daemon = process(999, 1, "paseo", "paseo-daemon", 0.1);
-        daemon.owner = Owner::Paseo;
+        daemon.owner = Owner::Hexu;
         state.processes.snapshot.processes.push(daemon);
         for column in [
             SortColumn::Name,
@@ -5869,8 +5869,8 @@ mod tests {
                 let mut page = ProcessPage { column, reversed, ..ProcessPage::default() };
                 page.rebuild(&state);
                 assert!(
-                    matches!(page.rows.first().map(|r| &r.kind), Some(RowKind::Paseo)),
-                    "Paseo row should stay pinned first for {column:?} reversed={reversed}"
+                    matches!(page.rows.first().map(|r| &r.kind), Some(RowKind::Hexu)),
+                    "Daemon row should stay pinned first for {column:?} reversed={reversed}"
                 );
             }
         }

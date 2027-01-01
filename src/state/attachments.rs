@@ -145,7 +145,7 @@ impl UserImage {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 self.id.hash(&mut h);
                 self.path.hash(&mut h);
-                format!("bytes://paseo-user-img-{:016x}.{}", h.finish(), self.extension_hint())
+                format!("bytes://hexu-user-img-{:016x}.{}", h.finish(), self.extension_hint())
             };
             return Some((uri, Some(Arc::clone(bytes))));
         }
@@ -154,7 +154,7 @@ impl UserImage {
             self.id.hash(&mut h);
             self.path.hash(&mut h);
             let uri = format!(
-                "bytes://paseo-remote-img-{:016x}.{}",
+                "bytes://hexu-remote-img-{:016x}.{}",
                 h.finish(),
                 self.extension_hint()
             );
@@ -292,7 +292,7 @@ impl AppState {
         let id = self.next_pasted_image_id;
         self.next_pasted_image_id += 1;
         let base64_png = base64::engine::general_purpose::STANDARD.encode(&png_vec);
-        let uri = format!("bytes://paseo-dropped-img-{id}.png");
+        let uri = format!("bytes://hexu-dropped-img-{id}.png");
         let target = if self.active_view == ActiveView::NewWorkspace && !self.creating {
             &mut self.new_workspace_images
         } else if self.active_view == ActiveView::BugReports && self.bug_reports.form.open {

@@ -843,7 +843,7 @@ impl App {
         let text_rendering = fastframe_text::detect();
         text_rendering.apply_to(&mut fonts);
         ctx.set_fonts(fonts);
-        theme::apply_theme(&ctx, ThemeKind::PaseoDark, &text_rendering);
+        theme::apply_theme(&ctx, ThemeKind::HexuDark, &text_rendering);
         let (daemon, event_rx) = Replay::new();
         let (cmd_tx, _) = tokio::sync::mpsc::unbounded_channel();
         let mut config = AppConfig::default();
@@ -853,7 +853,7 @@ impl App {
         config.show_fps_hud &= !NONE_RUNS.load(Relaxed);
         config.show_cpu_use &= !NONE_RUNS.load(Relaxed);
         let client = Some(DaemonClientHandle { cmd_tx, event_rx });
-        let mut state = AppState::new(String::new(), None, ThemeKind::PaseoDark, text_rendering, client, config);
+        let mut state = AppState::new(String::new(), None, ThemeKind::HexuDark, text_rendering, client, config);
         state.panes = crate::pane::Panes::for_renderer();
         Self { ctx, state, daemon, time: 1.0 }
     }

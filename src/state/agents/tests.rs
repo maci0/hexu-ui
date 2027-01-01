@@ -41,7 +41,7 @@ fn closed_rate_limited_agents_keep_workspace_rate_limited_instead_of_unread_or_f
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),
@@ -118,7 +118,7 @@ fn failed_provider_subagents_probe_tail_and_mark_quota_stops_as_rate_limited() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(crate::client::DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -244,7 +244,7 @@ fn archiving_from_another_page_stays_on_it() {
     use crate::plugin_aot::PluginEffect;
     let url = "ws://127.0.0.1:6767/ws".to_owned();
     let text = fastframe_text::detect();
-    let mut state = AppState::new(url, None, ThemeKind::PaseoDark, text, None, AppConfig::default());
+    let mut state = AppState::new(url, None, ThemeKind::HexuDark, text, None, AppConfig::default());
     for id in ["w1", "w2", "w3"] {
         let ws = serde_json::from_value(json!({ "id": id, "name": id, "projectId": "p" })).expect("workspace");
         state.workspaces.insert(id.into(), ws);
@@ -265,7 +265,7 @@ fn agent_status_reflects_running_provider_internal_subagents() {
     let mut state = AppState::new(
         "ws://127.0.0.1:1/ws".into(),
         None,
-        crate::theme::ThemeKind::PaseoDark,
+        crate::theme::ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         crate::config::AppConfig::default(),
@@ -303,7 +303,7 @@ fn detaching_focuses_a_standalone_workspace_tab() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -353,7 +353,7 @@ fn detaching_focuses_a_standalone_workspace_tab() {
 #[test]
 fn a_subagent_keeps_its_tab_where_the_user_put_it() {
     let text = fastframe_text::detect();
-    let mut state = AppState::new(String::new(), None, ThemeKind::PaseoDark, text, None, AppConfig::default());
+    let mut state = AppState::new(String::new(), None, ThemeKind::HexuDark, text, None, AppConfig::default());
     for (id, labels) in [("parent", json!({})), ("child", json!({"paseo.parent-agent-id": "parent"}))] {
         let snapshot = json!({ "id": id, "cwd": "/w", "status": "idle", "workspaceId": "w1", "labels": labels });
         let snapshot = serde_json::from_value(snapshot).expect("snapshot");
@@ -377,7 +377,7 @@ fn a_subagent_keeps_its_tab_where_the_user_put_it() {
 fn archiving_a_subagent_leaves_the_closed_tab_of_its_parent_closed() {
     for closed in [false, true] {
         let text = fastframe_text::detect();
-        let mut state = AppState::new(String::new(), None, ThemeKind::PaseoDark, text, None, AppConfig::default());
+        let mut state = AppState::new(String::new(), None, ThemeKind::HexuDark, text, None, AppConfig::default());
         for (id, labels) in [("parent", json!({})), ("child", json!({"paseo.parent-agent-id": "parent"}))] {
             let snapshot = json!({ "id": id, "cwd": "/w", "status": "idle", "workspaceId": "w1", "labels": labels });
             let snapshot = serde_json::from_value(snapshot).expect("snapshot");
@@ -403,7 +403,7 @@ fn only_finished_subagents_are_archived_together() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -580,7 +580,7 @@ fn budget_updates_warn_and_cancel_only_with_opt_in() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         config,
@@ -625,7 +625,7 @@ fn agent_quiet_secs_reports_silence_only_for_running_agents() {
     let mut state = AppState::new(
         "http://127.0.0.1:6767".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         None,
         AppConfig::default(),
@@ -666,7 +666,7 @@ fn control_requests_revert_optimistic_state_on_error_and_timeout_without_clobber
     let mut state = AppState::new(
         "http://127.0.0.1:6767".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -730,7 +730,7 @@ fn foreground_wait_detects_running_shell_and_tool_calls_and_tracks_warning() {
     let mut state = AppState::new(
         "http://127.0.0.1:6767".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         None,
         AppConfig::default(),
@@ -919,7 +919,7 @@ fn foreground_wait_falls_back_to_process_telemetry_and_jump_expands_row() {
     let mut state = AppState::new(
         "http://127.0.0.1:6767".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         None,
         AppConfig::default(),
@@ -961,7 +961,7 @@ fn foreground_wait_falls_back_to_process_telemetry_and_jump_expands_row() {
         }
     };
     state.processes.snapshot.processes = vec![
-        make_proc(10, 1, t0 - 60, "paseo", "", Owner::Paseo),
+        make_proc(10, 1, t0 - 60, "paseo", "", Owner::Hexu),
         make_proc(
             20,
             10,
@@ -1034,7 +1034,7 @@ fn timeline_stream_tool_call_invalidates_composer_pane() {
     let mut state = AppState::new(
         "http://127.0.0.1:6767".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -1084,7 +1084,7 @@ fn request_set_option_works_for_modern_and_legacy_daemons_across_harnesses() {
     let mut state = AppState::new(
         "http://127.0.0.1:6767".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),

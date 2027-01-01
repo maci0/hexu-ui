@@ -1750,7 +1750,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         for (p, width) in [
-            (Palette::for_theme(crate::theme::ThemeKind::PaseoDark), 780.0_f32),
+            (Palette::for_theme(crate::theme::ThemeKind::HexuDark), 780.0_f32),
             (Palette::for_theme(crate::theme::ThemeKind::Light), 360.0_f32),
         ] {
             let raw = egui::RawInput {

@@ -1415,7 +1415,7 @@ mod tests {
             for _ in 0..2 {
                 ctx.run_ui(Default::default(), |_| {}).drop_without_applying_deltas();
             }
-            let p = Palette::for_theme(ThemeKind::PaseoDark);
+            let p = Palette::for_theme(ThemeKind::HexuDark);
             let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0));
             let mut patch = HudPatchState::default();
             let mut patched_mesh = Mesh::default();
@@ -1532,7 +1532,7 @@ mod tests {
         let mut state = AppState::new(
             "ws://127.0.0.1:6767/ws".into(),
             None,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             text,
             None,
             config,

@@ -2451,7 +2451,7 @@ impl AppState {
                     };
                     self.project_icons_version = self.project_icons_version.wrapping_add(1);
                     let uri = format!(
-                        "bytes://paseo-prj-icon-{project_id}-{}.{ext}",
+                        "bytes://hexu-prj-icon-{project_id}-{}.{ext}",
                         self.project_icons_version
                     );
                     if let Some(color) = color {

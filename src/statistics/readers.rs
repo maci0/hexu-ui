@@ -1,4 +1,4 @@
-//! Reads what coding agents keep about their requests and edits, and Paseo about what the user has
+//! Reads what coding agents keep about their requests and edits, and the server about what the user has
 //! sent them. Nothing there is changed.
 
 use crate::agent_data::Homes;
@@ -66,7 +66,7 @@ pub struct Source {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Mark {
     /// Bytes of a file, milliseconds since 1970 in a database that is read by time, or the last row
-    /// of the history of Paseo.
+    /// of the history of the server.
     pub offset: i64,
     pub size: u64,
     pub modified: i64,
@@ -162,7 +162,7 @@ fn log_of(path: &Path) -> PathBuf {
     log.into()
 }
 
-/// Everything in the folders of agents that can hold token counts, and the history of Paseo.
+/// Everything in the folders of agents that can hold token counts, and the history of the server.
 pub fn sources(homes: &Homes) -> Vec<Source> {
     let mut lister = Lister { sources: Vec::new(), seen: HashSet::new() };
     let lines = |format| move |name: &str| name.ends_with(".jsonl").then_some(format);

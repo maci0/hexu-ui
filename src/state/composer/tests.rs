@@ -18,7 +18,7 @@ fn a_refused_message_returns_to_the_composer() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -74,7 +74,7 @@ fn staged_provider_switch_dispatches_and_recovers_pre_and_post_commit() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -217,7 +217,7 @@ fn create_new_agent_forwards_thinking_and_valid_subscription_account() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -277,7 +277,7 @@ fn a_codex_draft_sends_the_daybreak_switch_only_after_it_was_used() {
     let mut state = AppState::new(
         "ws://elsewhere.invalid/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -313,7 +313,7 @@ fn a_workspace_keeps_its_message_until_the_agent_has_it() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -384,7 +384,7 @@ fn a_refused_first_message_moves_with_its_image_into_the_new_chat() {
     let mut state = AppState::new(
         String::new(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         None,
         AppConfig::default(),
@@ -419,7 +419,7 @@ fn the_first_message_of_a_new_agent_is_shown_once() {
             let mut state = AppState::new(
                 String::new(),
                 None,
-                ThemeKind::PaseoDark,
+                ThemeKind::HexuDark,
                 fastframe_text::detect(),
                 Some(DaemonClientHandle { cmd_tx, event_rx }),
                 AppConfig::default(),
@@ -481,7 +481,7 @@ fn draft_chat_caches_controls_reconciles_on_model_switch_and_sends_options_acros
     let mut state = AppState::new(
         "http://127.0.0.1:6767".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),
@@ -644,7 +644,7 @@ fn timeline_keeps_stream_intact_when_a_sent_message_is_queued() {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::detect(),
         Some(DaemonClientHandle { cmd_tx, event_rx }),
         AppConfig::default(),

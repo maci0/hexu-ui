@@ -840,7 +840,7 @@ mod tests {
 
     #[test]
     fn a_folder_counts_each_file_once_and_follows_no_link() {
-        let root = std::env::temp_dir().join(format!("paseo-folder-size-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("hexu-folder-size-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let inner = root.join("inner");
         std::fs::create_dir_all(&inner).unwrap();
@@ -872,7 +872,7 @@ mod tests {
     #[test]
     fn linked_git_worktrees_are_included_without_double_counting() {
         let base =
-            std::env::temp_dir().join(format!("paseo-folder-wt-{}", std::process::id()));
+            std::env::temp_dir().join(format!("hexu-folder-wt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let main_repo = base.join("main-repo");
         let ext_wt = base.join("external-wt");

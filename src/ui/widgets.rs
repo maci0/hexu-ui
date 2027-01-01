@@ -5661,7 +5661,7 @@ mod tests {
 
     #[test]
     fn a_disabled_main_action_keeps_a_readable_label() {
-        for theme in [ThemeKind::Light, ThemeKind::PaseoDark, ThemeKind::Zinc, ThemeKind::LiquidGlass] {
+        for theme in [ThemeKind::Light, ThemeKind::HexuDark, ThemeKind::Zinc, ThemeKind::LiquidGlass] {
             let p = Palette::for_theme(theme);
             let draw = |kind| {
                 let ctx = egui::Context::default();
@@ -6049,8 +6049,8 @@ mod tests {
         {
             let case = format!("control at {top} of {window}, row below: {has_row_below}");
             let ctx = egui::Context::default();
-            crate::theme::apply_theme(&ctx, ThemeKind::PaseoDark, &fastframe_text::detect());
-            let p = Palette::for_theme(ThemeKind::PaseoDark);
+            crate::theme::apply_theme(&ctx, ThemeKind::HexuDark, &fastframe_text::detect());
+            let p = Palette::for_theme(ThemeKind::HexuDark);
             let models: Vec<_> = (0..30)
                 .map(|i| AgentModelDefinition { id: format!("model-{i}"), ..Default::default() })
                 .collect();
@@ -6612,7 +6612,7 @@ mod tests {
                 egui::TextEdit::singleline(text).id(id).show(ui)
             });
         };
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         spelling::configure(&ctx, false);
         let out = run_step(&ctx, &mut time, vec![], |ui| render(ui, &p, &mut text));
         assert!(spellcheck_waves(&out, &p).is_empty());
@@ -7088,7 +7088,7 @@ mod tests {
             vec![Icon::ShieldCheck, Icon::FolderPen, Icon::TriangleAlert, Icon::Eye, Icon::KeyRound]
         );
         // Attended dangerous "auto" stays neutral in the toolbar pill and warns in the menu.
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         assert_eq!(permission_mode_tone(&antigravity[2]), Tone::Warning);
         assert_eq!(permission_mode_pill_tint(&p, &antigravity[2]), None);
         assert_eq!(

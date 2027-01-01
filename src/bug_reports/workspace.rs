@@ -1,4 +1,4 @@
-//! Organizes Bug Reports workspaces under a single Paseo project named
+//! Organizes Bug Reports workspaces under a single hexu project named
 //! "hexu Bug Triage", with one workspace per bug case inside that project.
 
 use super::Case;
@@ -7,7 +7,7 @@ use crate::protocol::{ProjectDescriptor, WorkspaceDescriptor};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-/// Canonical Paseo project name for all Bug Reports / Crash Triage workspaces.
+/// Canonical hexu project name for all Bug Reports / Crash Triage workspaces.
 pub const TRIAGE_PROJECT_NAME: &str = "hexu Bug Triage";
 
 /// Read-only view of the daemon's current projects and workspaces.

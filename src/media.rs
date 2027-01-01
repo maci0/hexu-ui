@@ -1742,7 +1742,7 @@ struct CachedSvg {
 }
 
 fn lightbox_id() -> Id {
-    Id::unique("paseo_image_lightbox")
+    Id::unique("hexu_image_lightbox")
 }
 
 fn hash_bytes(data: &[u8]) -> u64 {
@@ -2601,7 +2601,7 @@ pub fn image_menu(resp: &egui::Response, p: &Palette, copy: impl FnOnce() -> boo
 }
 
 fn notice_id() -> Id {
-    Id::unique("paseo_image_notice")
+    Id::unique("hexu_image_notice")
 }
 
 /// What an image menu has to say since the last call.
@@ -3306,7 +3306,7 @@ fn get_or_cache_svg(svg_source: &str) -> CachedSvg {
     };
 
     let entry = CachedSvg {
-        uri: format!("bytes://paseo-inline-svg-{hash:016x}.svg"),
+        uri: format!("bytes://hexu-inline-svg-{hash:016x}.svg"),
         bytes,
     };
     cache.insert(hash, entry.clone());
@@ -3338,7 +3338,7 @@ pub fn show_inline_svg(
     p: &Palette,
     code_font_size: f32,
 ) {
-    let mode_id = ui.make_persistent_id(("paseo_svg_preview_mode", &id_salt));
+    let mode_id = ui.make_persistent_id(("hexu_svg_preview_mode", &id_salt));
     titled_block(
         ui,
         p,
@@ -3374,7 +3374,7 @@ pub fn show_html_viewer(
     p: &Palette,
     code_font_size: f32,
 ) {
-    let mode_id = ui.make_persistent_id(("paseo_html_preview_mode", &id_salt));
+    let mode_id = ui.make_persistent_id(("hexu_html_preview_mode", &id_salt));
     titled_block(
         ui,
         p,
@@ -3385,7 +3385,7 @@ pub fn show_html_viewer(
             if open_embedded.show(ui, p).clicked()
                 && let Some(target) = prepare_html_preview_file(source, file_path)
             {
-                crate::browser::request_open_in_paseo_browser(
+                crate::browser::request_open_in_hexu_browser(
                     ui.ctx(),
                     crate::browser::path_to_file_url(&target),
                 );
@@ -3429,7 +3429,7 @@ fn prepare_html_preview_file(html_source: &str, file_path: Option<&str>) -> Opti
         return Some(PathBuf::from(fp));
     }
     let hash = hash_bytes(html_source.as_bytes());
-    let name = format!("paseo-html-preview-{hash:016x}.html");
+    let name = format!("hexu-html-preview-{hash:016x}.html");
     let dir = crate::session::state_dir()
         .map(|d| d.join("html-previews"))
         .unwrap_or_else(std::env::temp_dir);
@@ -4168,7 +4168,7 @@ mod tests {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 ui.interact(ui.max_rect(), field, Sense::focusable_noninteractive());
-                show_lightbox_if_open(ui.ctx(), &Palette::for_theme(ThemeKind::PaseoDark));
+                show_lightbox_if_open(ui.ctx(), &Palette::for_theme(ThemeKind::HexuDark));
             });
             output.textures_delta.clear();
         };
@@ -4840,7 +4840,7 @@ mod tests {
     fn lightbox_scrollwheel_zooms_and_blocks_background_scroll() {
         let ctx = egui::Context::default();
         install_fast_image_loaders(&ctx);
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0));
         let pixel = egui::ColorImage::new([200, 150], vec![Color32::from_rgb(40, 120, 200); 200 * 150]);
         let img = crate::clipboard::pasted_image_from_color_image(1, &pixel).unwrap();

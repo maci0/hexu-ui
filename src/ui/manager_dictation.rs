@@ -305,11 +305,11 @@ mod tests {
     fn manager_dictation_removes_an_individual_attachment_through_the_overlay() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let palette = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let palette = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let state = AppState::new(
             crate::config::DEFAULT_DAEMON_URL.into(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             Default::default(),

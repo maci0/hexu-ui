@@ -694,7 +694,7 @@ fn it_is_said_whether_the_agent_is_in_a_sandbox() {
         content(&mut screen, Vec::new());
         content(&mut screen, Vec::new());
         let is_question = screen.find("Not now").is_some();
-        let expected = if is_question { "Claude, M, without a sandbox" } else { "Paseo 0.21 or newer. So hexu asks you before an agent begins." };
+        let expected = if is_question { "Claude, M, without a sandbox" } else { "server version 0.21 or newer. So hexu asks you before an agent begins." };
         assert!(screen.texts.contains(expected), "{expected} in {}", screen.texts);
     }
     with_tool_policy(&mut screen);

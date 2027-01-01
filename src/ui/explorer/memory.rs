@@ -833,7 +833,7 @@ mod tests {
         state.connection = ConnectionState::Connected(Default::default());
         state.plugins.push(PluginListItem {
             id: crate::manager::PLUGIN.into(),
-            name: Some("Paseo Manager".into()),
+            name: Some("hexu Manager".into()),
             enabled: true,
             status: "running".into(),
             ..Default::default()

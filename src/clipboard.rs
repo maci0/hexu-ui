@@ -175,7 +175,7 @@ fn pasted_image_from_rgba(
         .write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png)
         .ok()?;
     let base64_png = base64::engine::general_purpose::STANDARD.encode(&png_buf);
-    let uri = format!("bytes://paseo-pasted-img-{next_id}.png");
+    let uri = format!("bytes://hexu-pasted-img-{next_id}.png");
     Some(PastedImage {
         id: next_id,
         width,
@@ -206,7 +206,7 @@ pub fn pasted_image_from_encoded_bytes(
             return None;
         }
         let base64_png = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        let uri = format!("bytes://paseo-pasted-img-{next_id}.png");
+        let uri = format!("bytes://hexu-pasted-img-{next_id}.png");
         return Some(PastedImage {
             id: next_id,
             width,
@@ -227,7 +227,7 @@ pub fn pasted_image_from_encoded_bytes(
         .write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png)
         .ok()?;
     let base64_png = base64::engine::general_purpose::STANDARD.encode(&png_buf);
-    let uri = format!("bytes://paseo-pasted-img-{next_id}.png");
+    let uri = format!("bytes://hexu-pasted-img-{next_id}.png");
     Some(PastedImage {
         id: next_id,
         width,
@@ -574,7 +574,7 @@ pub fn read_clipboard_for_terminal(next_id: u64) -> Option<ClipboardTerminalPast
     None
 }
 
-/// Reads an image from the system clipboard and encodes it to PNG + base64 for Paseo
+/// Reads an image from the system clipboard and encodes it to PNG + base64 for the server
 /// `ImageAttachment`.
 #[cfg(not(any(target_os = "ios", target_arch = "wasm32")))]
 pub fn read_clipboard_image(next_id: u64) -> Option<PastedImage> {

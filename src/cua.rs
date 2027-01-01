@@ -428,7 +428,7 @@ pub enum CuaActiveTransport {
     Shm,
     /// Optional external TailRemote WebRTC viewer on a remote host.
     TailRemote,
-    /// Binary WebSocket VNC stream over Paseo.
+    /// Binary WebSocket VNC stream through the server.
     Vnc,
     /// Screenshot polling fallback (`capture_preview`).
     Preview,
@@ -1949,7 +1949,7 @@ mod tests {
         let mut state = AppState::new(
             String::new(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             Default::default(),
@@ -2260,7 +2260,7 @@ mod tests {
         let mut state = AppState::new(
             "ws://127.0.0.1:6767/ws".into(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             Default::default(),

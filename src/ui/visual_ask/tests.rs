@@ -13,7 +13,7 @@ fn test_state(client: Option<DaemonClientHandle>) -> AppState {
     AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         fastframe_text::TextRendering::default(),
         client,
         crate::config::AppConfig::default(),
@@ -52,7 +52,7 @@ fn base_input() -> RawInput {
 
 #[test]
 fn all_seven_widgets_render_without_panics_across_themes() {
-    let themes = [ThemeKind::PaseoDark, ThemeKind::Light, ThemeKind::LiquidGlass];
+    let themes = [ThemeKind::HexuDark, ThemeKind::Light, ThemeKind::LiquidGlass];
     for theme in themes {
         let p = Palette::for_theme(theme);
         for kind in VisualAskKind::ALL {
@@ -345,7 +345,7 @@ fn nudger_updates_tokens_resets_and_serializes_exact_map() {
 #[test]
 fn tradeoff_pad_click_interaction_and_nearest_anchor() {
     let ctx = egui::Context::default();
-    let p = Palette::for_theme(ThemeKind::PaseoDark);
+    let p = Palette::for_theme(ThemeKind::HexuDark);
     let mut session = VisualAskSession::playground(VisualAskKind::Tradeoff);
 
     // First frame to lay out widgets
@@ -484,7 +484,7 @@ fn motion_curve_respects_motion_is_on_and_evaluates_presets() {
     motion::tick_effects(1.0, false, crate::config::AnimationEffects::default());
     assert!(!motion::is_on());
     let ctx = egui::Context::default();
-    let p = Palette::for_theme(ThemeKind::PaseoDark);
+    let p = Palette::for_theme(ThemeKind::HexuDark);
     let mut session = VisualAskSession::playground(VisualAskKind::MotionCurve);
     let (full, _) = run_frame(&ctx, base_input(), |ui| render_widget(ui, &p, &mut session));
     assert!(!full.shapes.is_empty());
@@ -502,7 +502,7 @@ fn motion_curve_respects_motion_is_on_and_evaluates_presets() {
 fn accessibility_widget_info_emitted_for_interactive_controls() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
-    let p = Palette::for_theme(ThemeKind::PaseoDark);
+    let p = Palette::for_theme(ThemeKind::HexuDark);
 
     for kind in VisualAskKind::ALL {
         let mut session = VisualAskSession::playground(kind);

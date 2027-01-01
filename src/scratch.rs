@@ -1968,7 +1968,7 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("paseo-{name}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("hexu-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
@@ -2295,7 +2295,7 @@ mod tests {
         let text = fastframe_text::detect();
         let url = "ws://127.0.0.1:1/ws".to_owned();
         let config = crate::config::AppConfig::default();
-        let theme = crate::theme::ThemeKind::PaseoDark;
+        let theme = crate::theme::ThemeKind::HexuDark;
         let mut state = AppState::new(url, None, theme, text, None, config);
         for (id, folder) in [("a", "/w/app"), ("b", "/w/one/"), ("c", "/w/two"), ("d", "/w/two")] {
             let workspace = WorkspaceDescriptor {
@@ -2472,7 +2472,7 @@ mod tests {
         let root = TempDir::new("scratch-git-wt");
         let repo = root.0.join("myrepo");
         let wt_meta = repo.join(".git/worktrees/wt1");
-        let tmp_wt = std::env::temp_dir().join(format!("paseo-wt-dir-{}", std::process::id()));
+        let tmp_wt = std::env::temp_dir().join(format!("hexu-wt-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_wt);
         std::fs::create_dir_all(&wt_meta).unwrap();
         std::fs::create_dir_all(&tmp_wt).unwrap();

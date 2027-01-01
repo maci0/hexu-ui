@@ -134,7 +134,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
     let mut form_text = std::mem::take(&mut state.bug_reports.form.text);
     let mut pictures = std::mem::take(&mut state.bug_reports.form.pictures);
     let open = state.bug_reports.open_case.clone().filter(|id| state.bug_reports.case(id).is_some());
-    page(ui, "paseo_bug_reports", PAGE_WIDTH, |ui| match &open {
+    page(ui, "hexu_bug_reports", PAGE_WIDTH, |ui| match &open {
         Some(id) => {
             if let Some(case) = state.bug_reports.case(id) {
                 show_case(ui, &p, state, case, &mut todo);

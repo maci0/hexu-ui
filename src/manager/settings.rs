@@ -131,7 +131,8 @@ fn choices(key: &str, plugin_themes: &[AotPluginTheme]) -> Value {
         encode(themes.filter(|theme| theme.suits(dark)).map(ThemeRef::choice).collect::<Vec<_>>())
     };
     match key {
-        "theme" => encode(ThemeKind::ALL),
+        // `hexuDark` is another name of `paseoDark`.
+        "theme" => encode(ThemeKind::ALL.iter().map(encode).chain([json!("hexuDark")]).collect::<Vec<_>>()),
         "activePluginTheme" => encode(plugin_themes.iter().map(|theme| &theme.id).collect::<Vec<_>>()),
         "autoLightTheme" => for_auto(false),
         "autoDarkTheme" => for_auto(true),
@@ -1121,6 +1122,14 @@ mod tests {
     }
 
     #[test]
+    fn manager_sets_the_default_dark_theme_by_either_name() {
+        let light = AppConfig { theme: ThemeKind::Light, ..AppConfig::default() };
+        for name in ["hexuDark", "paseoDark"] {
+            assert_eq!(change_config(&light, "theme", &json!(name), &[]).unwrap().theme, ThemeKind::HexuDark, "{name}");
+        }
+    }
+
+    #[test]
     fn manager_covers_preferences_and_cli_catalog() {
         let doc = local_document(&AppConfig::default(), false);
         let rows = local_rows(&doc, &[], "");
@@ -1420,7 +1429,7 @@ esac
         let mut state = AppState::new(
             config::DEFAULT_DAEMON_URL.into(),
             None,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             AppConfig::default(),

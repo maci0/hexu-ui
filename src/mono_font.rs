@@ -369,7 +369,7 @@ mod tests {
         const MODEL: &str = "Example model";
         const THINKING: &str = "Extra high";
 
-        for target in [ThemeKind::Light, ThemeKind::PaseoDark] {
+        for target in [ThemeKind::Light, ThemeKind::HexuDark] {
             let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
             ctx.options_mut(|options| options.max_passes = std::num::NonZeroUsize::MIN);
             state.config.animate_interface = false;

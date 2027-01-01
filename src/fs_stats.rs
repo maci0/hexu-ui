@@ -201,9 +201,9 @@ impl NvmeHealth {
 pub struct InotifyStats {
     pub max_user_watches: u64,
     pub max_user_instances: u64,
-    /// Number of inotify fd instances held by tracked agent/Paseo processes.
+    /// Number of inotify fd instances held by tracked agent/hexu processes.
     pub tracked_instances: u64,
-    /// Total inotify watches held by tracked agent/Paseo processes.
+    /// Total inotify watches held by tracked agent/hexu processes.
     pub tracked_watches: u64,
 }
 
@@ -592,7 +592,7 @@ impl MountedFs {
     }
 }
 
-/// How a Git worktree was linked back to a Paseo workspace, agent, or subagent.
+/// How a Git worktree was linked back to a hexu workspace, agent, or subagent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreeLink {
     Workspace {
@@ -731,7 +731,7 @@ pub struct GitGcResult {
     pub error: Option<String>,
 }
 
-/// Active Paseo metadata passed cheaply to the background worktree linker.
+/// Active hexu metadata passed cheaply to the background worktree linker.
 #[derive(Clone, Debug, Default)]
 pub struct WorktreeContext {
     pub places: Places,
@@ -3386,7 +3386,7 @@ const AGENT_WORKTREE_ROOTS: &[&str] = &[
 struct WorktreeCatalog {
     /// Canonical/normalized path -> WorktreeLink (active takes precedence over archived).
     by_path: HashMap<String, WorktreeLink>,
-    /// Paseo worktree slug -> workspace link (only when unique).
+    /// hexu worktree slug -> workspace link (only when unique).
     by_slug: HashMap<String, Option<WorktreeLink>>,
     /// (repo_root, branch) -> workspace link (only when unique in that repo).
     by_repo_branch: HashMap<(String, String), Option<WorktreeLink>>,
@@ -3723,7 +3723,7 @@ impl WorktreeCatalog {
                 }
             }
         }
-        // 3. Unique Paseo worktree slug match.
+        // 3. Unique hexu worktree slug match.
         if let Some(Some(link)) = self.by_slug.get(wt_name) {
             return Some(link.clone());
         }
@@ -3805,7 +3805,7 @@ fn discover_worktree_repos(home: &Path, places: &Places, shared: &[PathBuf]) -> 
         }
     };
 
-    // 1. All projects and folders that Paseo knows, without a walk.
+    // 1. All projects and folders that the server knows, without a walk.
     let projects: BTreeSet<&str> = places.values().map(String::as_str).collect();
     for project in projects {
         let p = Path::new(project);
@@ -4310,7 +4310,7 @@ mod tests {
 
     #[test]
     fn worktree_index_header_and_linking_heuristics() {
-        let root = std::env::temp_dir().join(format!("paseo-wt-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("hexu-wt-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let repo = root.join("repo");
         let wt = root.join("wt-fix");
@@ -4408,7 +4408,7 @@ mod tests {
         let state = AppState::new(
             "ws://127.0.0.1:6767/ws".into(),
             None,
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             crate::config::AppConfig::default(),

@@ -53,7 +53,7 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
     let previous_experimental = settings::experimental_state_fingerprint(&state.config);
     let previous_vsync = state.config.vsync;
     let previous_max_fps = state.config.effective_max_fps();
-    let paseo_skills_host = match &state.connection {
+    let hexu_skills_host = match &state.connection {
         ConnectionState::Connected(info) if info.features.skill_management => {
             Some(if info.hostname.is_empty() {
                 "Connected daemon"
@@ -169,7 +169,7 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
             clipboard_sync_paused: state.clipboard_sync.paused,
             clipboard_sync_summary,
         },
-        paseo_skills_host,
+        hexu_skills_host,
         bug_reports::SettingsView { reports: &state.bug_reports, obstacle: bug_obstacle.as_deref(), features },
         &mut state.daemon_control,
         local_agents,
@@ -224,7 +224,7 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         }
         settings::skills::refresh(ui.ctx());
     }
-    if action.install_paseo_skills {
+    if action.install_hexu_skills {
         state.send_cmd(UiCommand::ReconcileAgentSkills);
     }
     if let Some(pa) = action.plugin_action {

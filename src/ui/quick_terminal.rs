@@ -861,7 +861,7 @@ mod tests {
         assert!(dark_fill.r() < 40 && dark_fill.g() < 40 && dark_fill.b() < 40, "{dark_fill:?}");
 
         // Switching to Light terminal theme renders a light canvas even on a dark app theme.
-        window.state.palette = Palette::for_theme(ThemeKind::PaseoDark);
+        window.state.palette = Palette::for_theme(ThemeKind::HexuDark);
         window.state.config.terminal_theme = TerminalTheme::Light;
         let (_, light_fill) = window.frame(Vec::new()).expect("quick terminal visible");
         assert!(light_fill.r() > 200 && light_fill.g() > 200 && light_fill.b() > 200, "{light_fill:?}");

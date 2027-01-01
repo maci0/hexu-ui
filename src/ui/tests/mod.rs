@@ -35,7 +35,7 @@ pub fn test_ctx_and_state() -> (egui::Context, AppState) {
     let mut state = AppState::new(
         "ws://127.0.0.1:6767/ws".into(),
         None,
-        ThemeKind::PaseoDark,
+        ThemeKind::HexuDark,
         tr,
         None,
         AppConfig::default(),

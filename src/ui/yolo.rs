@@ -91,7 +91,7 @@ pub fn show_yolo_screen(ui: &mut Ui, state: &mut AppState) {
     let mut filter: AuditFilter = recall("yolo/audit_filter").unwrap_or_default();
     let mut action: Option<YoloPageAction> = None;
 
-    page(ui, "paseo_yolo_screen", PAGE_WIDTH, |ui| {
+    page(ui, "hexu_yolo_screen", PAGE_WIDTH, |ui| {
         let subtitle = "Choose whether agents ask before they run commands or change files.";
         page_header(ui, &p, "YOLO mode", subtitle, |_| {});
         if let Some(plugin) = state.yolo_plugin.as_ref().filter(|plugin| plugin.enabled) {
@@ -816,7 +816,7 @@ mod tests {
         let mut state = AppState::new(
             "ws://host-a/ws".into(),
             None,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             fastframe_text::detect(),
             Some(DaemonClientHandle { cmd_tx, event_rx }),
             AppConfig::default(),
@@ -879,7 +879,7 @@ mod tests {
         let mut state = AppState::new(
             "ws://127.0.0.1:6767/ws".into(),
             None,
-            ThemeKind::PaseoDark,
+            ThemeKind::HexuDark,
             fastframe_text::detect(),
             None,
             AppConfig::default(),

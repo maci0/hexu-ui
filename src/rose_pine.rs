@@ -390,7 +390,7 @@ mod tests {
         for (kind, preset) in KINDS.into_iter().zip([TerminalTheme::RosePine, TerminalTheme::RosePineDawn]) {
             let app = Palette::for_theme(kind);
             let matched = TerminalPalette::resolve(TerminalTheme::MatchApp, &app);
-            let own = TerminalPalette::resolve(preset, &Palette::for_theme(ThemeKind::PaseoDark));
+            let own = TerminalPalette::resolve(preset, &Palette::for_theme(ThemeKind::HexuDark));
             assert_eq!(matched.ansi, own.ansi);
             assert_eq!(matched.background, own.background);
             assert_eq!(own.dark, kind.is_dark());

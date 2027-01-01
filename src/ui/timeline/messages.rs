@@ -1686,7 +1686,7 @@ mod tests {
         };
 
         // 1. Collapsed by default: no JSON parse, raw JSON not painted, accessible disclosure.
-        let (collapsed, toggled) = run_frame(crate::theme::ThemeKind::PaseoDark, Vec::new());
+        let (collapsed, toggled) = run_frame(crate::theme::ThemeKind::HexuDark, Vec::new());
         assert!(!toggled);
         let (texts, _) = collect_text_and_colors(&collapsed.shapes);
         assert!(texts.iter().any(|t| t.contains("Open settings")), "texts={texts:?}");
@@ -1741,13 +1741,13 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ];
-        let (_, toggled) = run_frame(crate::theme::ThemeKind::PaseoDark, click);
+        let (_, toggled) = run_frame(crate::theme::ThemeKind::HexuDark, click);
         assert!(toggled, "clicking disclosure must toggle row");
         assert!(crate::session::recall_context_open(row_id));
 
         // 3. Expanded in Dark & Light themes: pretty-printed JSON with multiple Palette syntax colors.
         for theme in [
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             crate::theme::ThemeKind::Light,
         ] {
             let (expanded, _) = run_frame(theme, Vec::new());
@@ -1816,7 +1816,7 @@ mod tests {
             }]
         };
         let (focused, _) = run_frame(
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             key_press(egui::Key::Tab),
         );
         let focus_tree = focused.platform_output.accesskit_update.expect("accesskit update");
@@ -1831,14 +1831,14 @@ mod tests {
         );
 
         let (_, toggled) = run_frame(
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             key_press(egui::Key::Space),
         );
         assert!(toggled, "Space on focused disclosure must collapse");
         assert!(!crate::session::recall_context_open(row_id));
 
         let (_, toggled) = run_frame(
-            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::HexuDark,
             key_press(egui::Key::Enter),
         );
         assert!(toggled, "Enter on focused disclosure must expand");
@@ -1855,7 +1855,7 @@ mod tests {
         let msg = "Check\n\n<hexu-ui-context>\nNote line\n{not-valid-json-payload-with-a-very-long-token-to-wrap}\n</hexu-ui-context>";
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(340.0, 480.0));
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let agents = std::collections::HashMap::new();
         let remote_images = std::collections::HashMap::new();
         let toggled = std::cell::Cell::new(false);

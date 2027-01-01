@@ -139,7 +139,7 @@ pub struct Settings {
     /// Whether the agent is kept in a sandbox where that is possible, and begins without the user only
     /// there.
     pub sandbox: bool,
-    /// Whether Paseo daemon crashes and ugit failures count too.
+    /// Whether daemon crashes and ugit failures count too.
     pub daemon: bool,
     pub repository: String,
     /// Where checkouts go. Empty for a folder in the home folder.
@@ -362,7 +362,7 @@ pub struct Case {
     /// The attempt that has the diagnosis.
     diagnosis: u32,
     pub place: PathBuf,
-    /// The Paseo workspace for this bug inside the "hexu Bug Triage" project.
+    /// The hexu workspace for this bug inside the "hexu Bug Triage" project.
     pub workspace_id: Option<String>,
     base: String,
     /// The daemon that has the agent.

@@ -65,7 +65,7 @@ const MIN_WIDTH: f32 = 310.0;
 
 /// Where [`with_explorer_state`] keeps the view state of the explorer.
 pub fn view_id() -> Id {
-    Id::unique("paseo_right_explorer_view")
+    Id::unique("hexu_right_explorer_view")
 }
 
 /// Whether the shown tab has something open that Escape closes.
@@ -84,7 +84,7 @@ pub(in crate::ui) fn has_open_part(state: &AppState) -> bool {
 /// The resizable dock with the selected workspace's files, changes and terminals.
 pub fn show_right_explorer(ui: &mut Ui, state: &mut AppState) {
     let p = state.palette;
-    let id = "paseo_right_explorer";
+    let id = "hexu_right_explorer";
     let width = state.right_explorer_width;
     let visibility = state.zen_panels.visibility();
     let frame = egui::Frame::new()
@@ -1998,7 +1998,7 @@ pub fn show_diff_popup(ctx: &egui::Context, state: &mut AppState) {
     let p = state.palette;
     let screen = ctx.viewport_rect();
     let historical = turn.is_some();
-    let panel = if historical { Id::new("turn_diff_popup") } else { Id::unique("paseo_diff_popup") };
+    let panel = if historical { Id::new("turn_diff_popup") } else { Id::unique("hexu_diff_popup") };
     let can_scroll_id = panel.with("can_scroll");
     let mut close = dialog_backdrop(ctx, &p, panel);
     let mut open_file = false;
@@ -3814,7 +3814,7 @@ mod tests {
     fn resetting_review_marks_asks_first() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let frame = |events: Vec<egui::Event>| {
             let mut cleared = false;
             let input = egui::RawInput {
@@ -4663,8 +4663,8 @@ mod tests {
         let archived1 = Owner::Agent { id: "old".into(), cwd: Some("/repo".into()), workspace: Some("ws-1".into()) };
         state.processes.snapshot.cores = 8;
         state.processes.snapshot.processes = vec![
-            // Paseo daemon itself.
-            test_process(10, 1, "paseo-bun", "daemon-worker.js", Owner::Paseo, 1.0, vec![]),
+            // The daemon itself.
+            test_process(10, 1, "paseo-bun", "daemon-worker.js", Owner::Hexu, 1.0, vec![]),
             // Agent 1 itself (direct child of daemon) -> excluded.
             test_process(20, 10, "claude", "--output-format stream-json", agent1.clone(), 5.0, vec![]),
             // Child and grandchild spawned by Agent 1 -> included.
@@ -4761,7 +4761,7 @@ mod tests {
         let owner = Owner::Agent { id: "a1".into(), cwd: Some("/repo".into()), workspace: Some("ws-1".into()) };
         state.processes.snapshot.cores = 8;
         state.processes.snapshot.processes = vec![
-            test_process(10, 1, "paseo-bun", "daemon-worker.js", Owner::Paseo, 0.5, vec![]),
+            test_process(10, 1, "paseo-bun", "daemon-worker.js", Owner::Hexu, 0.5, vec![]),
             test_process(20, 10, "claude", "--stream", owner.clone(), 4.0, vec![]),
         ];
         with_explorer_state(view_id(), |view| view.process_filter.clear());
@@ -4855,7 +4855,7 @@ mod tests {
     #[test]
     fn a_changed_row_offers_what_its_state_allows() {
         let ctx = egui::Context::default();
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let file = |name: &str, status| DiffTreeRow::File {
             file_idx: 0, path: format!("src/{name}"), name: name.into(), status, additions: 1, deletions: 0, depth: 1,
         };
@@ -4897,7 +4897,7 @@ mod tests {
 
     #[test]
     fn a_diff_line_is_copied_from_its_menu() {
-        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let p = Palette::for_theme(crate::theme::ThemeKind::HexuDark);
         let file: crate::protocol::ParsedDiffFile = serde_json::from_value(serde_json::json!({
             "path": "notes.txt",
             "hunks": [{ "oldStart": 1, "oldCount": 1, "newStart": 1, "newCount": 2, "lines": [

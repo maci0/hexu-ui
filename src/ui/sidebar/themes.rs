@@ -223,7 +223,7 @@ mod tests {
         menu.press(Key::ArrowDown);
         assert!(matches!(menu.preview(), Some(ThemeChoice::Builtin(_))));
         menu.press(Key::Escape);
-        assert_eq!((menu.preview(), menu.state.theme), (None, ThemeKind::PaseoDark));
+        assert_eq!((menu.preview(), menu.state.theme), (None, ThemeKind::HexuDark));
         assert!(!egui::Popup::is_any_open(&menu.ctx));
 
         let mut menu = Menu::open(ROOMY, 0);
@@ -297,7 +297,7 @@ mod tests {
                 node.label() == Some(kind.name()) && node.role() == egui::accesskit::Role::RadioButton
             });
             let toggled = node.unwrap_or_else(|| panic!("{kind:?} has no name")).toggled();
-            assert_eq!(toggled == Some(egui::accesskit::Toggled::True), kind == ThemeKind::PaseoDark, "{kind:?}");
+            assert_eq!(toggled == Some(egui::accesskit::Toggled::True), kind == ThemeKind::HexuDark, "{kind:?}");
         }
     }
 }

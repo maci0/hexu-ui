@@ -1826,7 +1826,7 @@ mod tests {
         clear_cache();
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(460.0, 600.0));
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         let detail = ToolCallDetail {
             kind: "mcp".into(),
             input: Some(ToolInput::from(serde_json::json!({
@@ -1938,7 +1938,7 @@ mod tests {
         let ctx = egui::Context::default();
         let json_a = r#"{"ok":true,"msg":"hello world from hexu block details"}"#;
         let json_b = r#"{"ok":false,"msg":"different payload"}"#;
-        let dark = Palette::for_theme(ThemeKind::PaseoDark);
+        let dark = Palette::for_theme(ThemeKind::HexuDark);
         let light = Palette::for_theme(ThemeKind::Light);
 
         let galley_snapshot = |g: &Galley| {
@@ -2017,7 +2017,7 @@ mod tests {
     fn detail_cache_is_strictly_bounded() {
         clear_cache();
         let ctx = egui::Context::default();
-        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let p = Palette::for_theme(ThemeKind::HexuDark);
         for i in 0..200 {
             let json = format!(r#"{{"index":{i},"text":"payload-{i}"}}"#);
             let _ = cached_parsed_json(&json, MAX_DETAIL_LINES);
