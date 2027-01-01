@@ -156,6 +156,7 @@ export async function smoke(buildScript = path.join(import.meta.dir, "build.ts")
         "--enable-features=Vulkan", "--use-vulkan=swiftshader", "--disable-vulkan-surface",
       ],
     });
+    await checkStartupRecovery(browser, address);
     const relay = `relay://127.0.0.1:${daemon.port}/srv_smoke?key=${encodeURIComponent(exportPublicKey(keyPair.publicKey))}`;
     const cases = [
       { name: "auto", query: "?demo", backend: "WebGL2" },
@@ -213,7 +214,7 @@ export async function smoke(buildScript = path.join(import.meta.dir, "build.ts")
       }
       try {
         await page.goto(address + test.query);
-        await page.waitForSelector("#hexu-ui-boot[hidden], #hexu-ui-boot-error:not([hidden])", {
+        await page.waitForSelector("#hexu-ui-boot[hidden], #hexu-ui-boot-actions:not([hidden])", {
           state: "attached", timeout: 60_000,
         });
         assert.equal(await page.locator("#hexu-ui-boot").getAttribute("hidden"), "");
@@ -265,6 +266,35 @@ export async function smoke(buildScript = path.join(import.meta.dir, "build.ts")
     child.kill();
     await child.exited;
     daemon.stop(true);
+  }
+}
+
+async function checkStartupRecovery(browser: import("playwright").Browser, address: string) {
+  const page = await browser.newPage({ colorScheme: "dark", viewport: { width: 320, height: 480 } });
+  try {
+    const inventory = "**/wasm-plugins.json";
+    await page.route(inventory, (route) => route.fulfill({ status: 503 }));
+    await page.goto(address + "?renderer=webgl2&demo");
+    const reload = page.getByRole("button", { name: "Reload page" });
+    await reload.waitFor({ timeout: 60_000 });
+    const failure = page.getByRole("status");
+    assert.equal(await failure.textContent(), "Hexu could not start in this browser.");
+    const detail = page.getByText("Could not read the browser plugin inventory.");
+    assert.equal(await detail.isVisible(), false);
+    await page.keyboard.press("Tab");
+    assert.equal(await reload.evaluate((button) => button === document.activeElement), true);
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Enter");
+    assert.equal(await detail.isVisible(), true);
+
+    await page.unroute(inventory);
+    await reload.click();
+    await page.locator('#hexu_ui_canvas[data-renderer="WebGL2"]').waitFor({ timeout: 60_000 });
+    assert.equal(await failure.isVisible(), false);
+    assert.equal(await page.locator("#hexu-ui-stage").getAttribute("inert"), null);
+    console.log("Startup failure: technical details and keyboard navigation work, and reload recovers");
+  } finally {
+    await page.close();
   }
 }
 

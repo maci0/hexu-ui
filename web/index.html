@@ -3,19 +3,36 @@
 <head>
   <meta charset="utf-8" />
   <meta name="referrer" content="no-referrer" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
   <title>hexu</title>
+  <noscript><style>#hexu-ui-boot-status { display: none; }</style></noscript>
   <link rel="icon" href="data:,">
   <style>
-    html, body {
-      margin: 0;
-      padding: 0;
-      width: 100%;
-      height: 100%;
-      overflow: hidden;
-      background: #ffffff;
-      color: #1a1a1e;
+    :root {
+      --page: #ffffff;
+      --ink: #0d1425;
+      --quiet: #55607a;
+      --pane: #edf0f6;
+      --accent: #ffb41f;
+      --accent-ink: #0a1122;
+      background: var(--page);
+      color: var(--ink);
       font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page: #03060d;
+        --ink: #edf1fa;
+        --quiet: #a3afc8;
+        --pane: #0d1527;
+      }
+    }
+
+    body {
+      margin: 0;
+      overflow: hidden;
     }
 
     #hexu-ui-stage {
@@ -36,72 +53,102 @@
     #hexu-ui-boot {
       position: fixed;
       inset: 0;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      gap: 10px;
-      padding: 24px;
-      text-align: center;
-      background: #ffffff;
-      color: #1a1a1e;
       z-index: 10;
+      display: flex;
+      overflow: auto;
+      padding: 24px;
+      background: var(--page);
     }
 
     #hexu-ui-boot[hidden] {
       display: none;
     }
 
-    #hexu-ui-boot .badge {
-      display: inline-block;
-      padding: 4px 10px;
-      border-radius: 999px;
-      font-size: 12px;
-      font-weight: 600;
-      letter-spacing: 0.01em;
-      background: #20744a;
-      color: #ffffff;
+    .boot-content {
+      width: min(100%, 28rem);
+      min-width: 0;
+      margin: auto;
+      text-align: center;
     }
 
-    #hexu-ui-boot .status {
-      font-size: 14px;
-      color: #5c5c65;
-      max-width: 520px;
+    .boot-content h1 {
+      margin: 0 0 0.5rem;
+      font-size: 1.5rem;
+    }
+
+    .boot-content p {
+      margin: 0;
+      color: var(--quiet);
       line-height: 1.5;
     }
 
-    #hexu-ui-boot .error {
-      color: #9d433b;
-      white-space: pre-wrap;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 12px;
-      max-width: 640px;
-      text-align: left;
-      background: #fafafa;
-      border: 1px solid rgba(26, 26, 30, 0.14);
+    .boot-actions button {
+      margin: 1rem 0;
+      padding: 0.5rem 1rem;
+      min-height: 44px;
+      border: 0;
       border-radius: 8px;
+      color: var(--accent-ink);
+      background: var(--accent);
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .boot-actions summary {
+      display: inline list-item;
+      min-height: 28px;
+      cursor: pointer;
+    }
+
+    .boot-actions :focus-visible {
+      outline: 2px solid var(--ink);
+      outline-offset: 3px;
+    }
+
+    #hexu-ui-boot-error {
+      max-height: 12rem;
+      overflow: auto;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+      text-align: left;
       padding: 12px;
+      border-radius: 8px;
+      background: var(--pane);
     }
   </style>
 </head>
 <body>
-  <div id="hexu-ui-stage">
-    <canvas id="hexu_ui_canvas" aria-label="hexu Workspace"></canvas>
+  <div id="hexu-ui-stage" inert>
+    <canvas id="hexu_ui_canvas" aria-label="Hexu workspace"></canvas>
   </div>
-  <div id="hexu-ui-boot" role="status" aria-live="polite">
-    <span class="badge">hexu</span>
-    <div id="hexu-ui-boot-status" class="status">Starting workspace...</div>
-    <pre id="hexu-ui-boot-error" class="error" hidden></pre>
+  <div id="hexu-ui-boot">
+    <main class="boot-content">
+      <h1>hexu</h1>
+      <p id="hexu-ui-boot-status" role="status">Starting workspace…</p>
+      <noscript><p>Enable JavaScript and reload this page to open Hexu.</p></noscript>
+      <div class="boot-actions" id="hexu-ui-boot-actions" hidden>
+        <button id="hexu-ui-boot-reload" type="button">Reload page</button>
+        <details>
+          <summary>Technical details</summary>
+          <pre id="hexu-ui-boot-error"></pre>
+        </details>
+      </div>
+    </main>
   </div>
   <script type="module">
+    const stage = document.getElementById("hexu-ui-stage");
     const boot = document.getElementById("hexu-ui-boot");
     const statusEl = document.getElementById("hexu-ui-boot-status");
     const errorEl = document.getElementById("hexu-ui-boot-error");
+    const actions = document.getElementById("hexu-ui-boot-actions");
+
+    document.getElementById("hexu-ui-boot-reload").addEventListener("click", () => location.reload());
 
     function showError(message) {
-      statusEl.textContent = "hexu could not start in this browser.";
+      statusEl.textContent = "Hexu could not start in this browser.";
       errorEl.textContent = message;
-      errorEl.hidden = false;
+      actions.hidden = false;
     }
 
     async function bootApp() {
@@ -118,6 +165,7 @@
         const backend = await start_hexu_ui_web("hexu_ui_canvas", plugins);
         document.getElementById("hexu_ui_canvas").dataset.renderer = backend;
         boot.hidden = true;
+        stage.inert = false;
         console.info("[hexu-ui-web] started with graphics backend:", backend);
       } catch (err) {
         const text = err instanceof Error ? (err.stack || err.message) : String(err);

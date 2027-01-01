@@ -78,8 +78,9 @@ Or directly:
 cargo test --locked web::
 ```
 
-Run the real-browser smoke test on Linux with Chromium dependencies, a virtual
-display, and Mesa Vulkan installed.
+Build the bundle with `make web` before running the smoke test. The test uses
+Chromium on Linux with a virtual display and Mesa Vulkan. It checks startup
+recovery, both renderers, fallback, and WebSocket connections.
 
 ```sh
 npm install --no-save --no-package-lock playwright@1.60.0 @getpaseo/relay@0.23.3
