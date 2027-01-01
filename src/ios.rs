@@ -70,6 +70,11 @@ pub fn set_keyboard_height(height: f32) {
     mobile::repaint();
 }
 
+/// Called when the workspace scene resigns active status.
+pub fn workspace_deactivated() {
+    mobile::invalidate_terminal_lifecycle();
+}
+
 pub(crate) fn show_connection() {
     if let Some(host) = HOST.get() {
         host.show_connection();

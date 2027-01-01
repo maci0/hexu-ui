@@ -24,7 +24,7 @@ pub trait Host: Send + Sync {
     fn show_connection(&self);
     fn connection_changed(&self, attempt: u64, status: ConnectionStatus);
 
-    fn set_keyboard(&self, _visible: bool) {}
+    fn set_keyboard(&self, _visible: bool, _terminal: bool) {}
 
     fn open_web_url(&self, _url: &str) -> bool {
         false
@@ -54,7 +54,7 @@ static IME_INPUT: LazyLock<(Sender<ImeInput>, Receiver<ImeInput>)> =
 static IME_DISMISSED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    static KEYBOARD_VISIBLE: Cell<bool> = const { Cell::new(false) };
+    static KEYBOARD: Cell<Option<egui::IMEPurpose>> = const { Cell::new(None) };
     static DISMISS_AFTER_INPUT: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -152,7 +152,12 @@ fn queue_ime(input: ImeInput) -> bool {
 
 pub fn keyboard_dismissed() {
     IME_DISMISSED.store(true, Ordering::Release);
-    mobile::repaint();
+    mobile::invalidate_terminal_lifecycle();
+}
+
+/// Called when the workspace activity pauses.
+pub fn workspace_paused() {
+    mobile::invalidate_terminal_lifecycle();
 }
 
 pub(crate) fn update_ime(input: &mut egui::RawInput) {
@@ -178,7 +183,7 @@ pub(crate) fn update_ime(input: &mut egui::RawInput) {
 
 pub(crate) fn sync_keyboard(ctx: &egui::Context) {
     // Kotlin owns the input connection. Prevent winit from showing its separate keyboard.
-    let mut visible = ctx.output_mut(|output| output.ime.take().is_some());
+    let mut purpose = ctx.output_mut(|output| output.ime.take().map(|ime| ime.purpose));
     if ctx.will_discard() {
         return;
     }
@@ -188,12 +193,15 @@ pub(crate) fn sync_keyboard(ctx: &egui::Context) {
                 memory.surrender_focus(id);
             }
         });
-        visible = false;
+        purpose = None;
     }
-    if KEYBOARD_VISIBLE.replace(visible) != visible
+    if KEYBOARD.replace(purpose) != purpose
         && let Some(host) = host()
     {
-        host.set_keyboard(visible);
+        host.set_keyboard(
+            purpose.is_some(),
+            purpose == Some(egui::IMEPurpose::Terminal),
+        );
     }
 }
 

@@ -1,6 +1,11 @@
 pub(super) mod navigation;
 mod tools;
 
+#[cfg(all(target_os = "android", hexu_ui_ghostty))]
+pub(super) fn tools_open(ctx: &egui::Context) -> bool {
+    tools::is_open(ctx)
+}
+
 use crate::icons::Icon;
 use crate::protocol::AgentStatus;
 use crate::state::{ActiveView, AppState, ConnectionState};

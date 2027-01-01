@@ -3,11 +3,13 @@
   "instances": [
     { "id": "endpoint", "plugin": "endpoint", "provides": { "connectivity.endpoint": 1 } },
     { "id": "navigation", "plugin": "navigation", "provides": { "workspace.navigation": 1 } },
+    { "id": "terminal-keys", "plugin": "terminal-keys", "provides": { "terminal.keys": 1 } },
     {
       "id": "ui", "plugin": "ui",
       "needs": {
         "connectivity.endpoint": { "version": 1, "provider": "endpoint" },
-        "workspace.navigation": { "version": 1, "provider": "navigation" }
+        "workspace.navigation": { "version": 1, "provider": "navigation" },
+        "terminal.keys": { "version": 1, "provider": "terminal-keys" }
       }
     }
   ]

@@ -768,6 +768,14 @@ fn render_app_for_layout<const PHONE: bool>(ui: &mut Ui, state: &mut AppState) {
         state.poll_clipboard_sync_frame(&ctx, focused);
     }
 
+    #[cfg(all(target_os = "android", hexu_ui_ghostty))]
+    {
+        let terminal_can_own_focus = phone_pane(state) == PhonePane::Active
+            && !phone::tools_open(&ctx)
+            && ctx.input(|input| input.focused);
+        state.reset_unfocused_terminal_keys(&ctx, terminal_can_own_focus);
+    }
+
     if replay_active {
         crate::render_cache::finish_full_frame(
             &ctx,

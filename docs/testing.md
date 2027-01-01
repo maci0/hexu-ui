@@ -10,11 +10,16 @@ actions from the source and looks each one up in `src/manager/surfaces.json`:
 - `USER_ONLY_SURFACES`: controls that stay with the user, each with the reason.
 - `PAGE_CONTROLS`: enums of a single page that are not listed one by one. Their
   daemon requests are checked as `UiCommand` and `Ask`.
+- `WIDGET_CONTROLS` maps the terminal accessory render functions by
+  `file::function`. The strip gets its controls from the Core terminal keys
+  service. Its `manager_action` names the route for sending terminal input.
+  Each entry records why the remaining behavior stays with the user in
+  `user_only`. The widget test checks that the functions and route still exist.
 
 Views, tabs and settings pages need no entry if the Manager can open them by
 name. A settings page also needs an entry in the plugin's `settings-guide.ts`.
-The check sees enums and settings fields. It does not see a button that only
-changes local state without one.
+The general coverage check discovers enums and settings fields. Add a targeted
+check for widget functions whose controls have no UI action enum.
 
 ```sh
 gust cargo test --locked --lib manager::coverage

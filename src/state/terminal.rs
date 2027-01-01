@@ -209,6 +209,12 @@ pub struct TerminalDock {
     /// The next size and colours that go to the daemon take the terminal over.
     pub claim: bool,
     pub window_focused: bool,
+    #[cfg(hexu_ui_ghostty)]
+    pub mobile_keys: hexu_navigation_api::TerminalModifiers,
+    #[cfg(hexu_ui_ghostty)]
+    pub mobile_keys_attachment: Option<(u64, u64, u64)>,
+    #[cfg(hexu_ui_ghostty)]
+    pub mobile_keyboard_hidden: bool,
     /// When the last key went to the terminal, in seconds.
     pub typed_at: f64,
     /// The colours that the daemon has from this window.
@@ -419,6 +425,22 @@ impl AppState {
             return Some(TerminalSlot::Main);
         }
         None
+    }
+
+    /// Android can replay a terminal pane even after its containing phone view loses focus.
+    #[cfg(all(target_os = "android", hexu_ui_ghostty))]
+    pub(crate) fn reset_unfocused_terminal_keys(&mut self, ctx: &egui::Context, view_active: bool) {
+        let focused = view_active.then(|| self.focused_terminal_slot(ctx)).flatten();
+        let reset = |slot, dock: &mut TerminalDock| {
+            if focused != Some(slot) {
+                dock.mobile_keys = Default::default();
+            }
+        };
+        reset(TerminalSlot::Main, &mut self.terminal_dock);
+        reset(TerminalSlot::Quick, &mut self.quick_terminal.dock);
+        for (&pane, dock) in &mut self.split_terminal_docks {
+            reset(TerminalSlot::SplitPane(pane), dock);
+        }
     }
 
     /// Returns the terminal slot whose inline find bar input currently owns keyboard focus, if any.

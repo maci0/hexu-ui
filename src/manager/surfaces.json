@@ -491,5 +491,14 @@
     "ui/widgets::TextEditMenuAction": "Cut, copy and paste in a text field.",
     "ui/workspace_tab::Action": "manager_terminal_action, manager_browser_action and manager_layout_action.",
     "ui/yolo::YoloPageAction": "manager_inbox_action respond_permission and manager_views_action yolo_set."
+  },
+  "WIDGET_CONTROLS": {
+    "ui/terminal/key_bar::show": {
+      "manager_action": "manager_terminal_action.send",
+      "user_only": "One-shot modifiers, native keyboard visibility and the private clipboard belong to the user."
+    },
+    "ui/terminal/key_bar::floating_copy": {
+      "user_only": "Copies selected terminal text into the user's clipboard."
+    }
   }
 }

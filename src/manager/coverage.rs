@@ -2,7 +2,8 @@
 //!
 //! `reachable` names the Manager action for each control. `USER_ONLY_SURFACES` has the reason for each control
 //! that stays with the user. `PAGE_CONTROLS` has the enums of a single page that are not listed one by one: what
-//! they ask of the daemon is in `UiCommand` and `Ask`, which are.
+//! they ask of the daemon is in `UiCommand` and `Ask`, which are. `WIDGET_CONTROLS` maps widgets whose
+//! actions are supplied outside the UI source or handled directly by a widget function.
 
 use super::{parse_active_view, parse_explorer_tab};
 use crate::state::{ActiveView, ExplorerTab};
@@ -290,6 +291,40 @@ fn every_enum_of_controls_has_an_entry() {
             if !routes.contains(tool) {
                 wrong.push(format!("{name}: the Manager has no tool {tool}"));
             }
+        }
+    }
+    assert_none(wrong);
+}
+
+/// Terminal widgets use controls supplied by Core and have no UI action enum.
+#[test]
+fn terminal_widgets_have_current_manager_coverage() {
+    let expected = [
+        ("ui/terminal/key_bar::show", Some("manager_terminal_action.send")),
+        ("ui/terminal/key_bar::floating_copy", None),
+    ];
+    let manifest = manifest();
+    let widgets = manifest["WIDGET_CONTROLS"].as_object().expect("WIDGET_CONTROLS");
+    let routes = routes();
+    let mut wrong = Vec::new();
+    for (widget, expected_route) in expected {
+        let (file, function) = widget.split_once("::").expect("file::function");
+        let source = std::fs::read_to_string(source_root().join(format!("{file}.rs"))).unwrap_or_default();
+        if !source.contains(&format!("fn {function}(")) {
+            wrong.push(format!("- {widget} no longer exists"));
+        }
+        let entry = &manifest["WIDGET_CONTROLS"][widget];
+        let route = entry["manager_action"].as_str();
+        if route != expected_route || route.is_some_and(|route| !routes.contains(route)) {
+            wrong.push(format!("{widget}: invalid Manager action {route:?}, expected {expected_route:?}"));
+        }
+        if entry["user_only"].as_str().is_none_or(|reason| reason.trim().is_empty()) {
+            wrong.push(format!("{widget}: WIDGET_CONTROLS has no user-only reason"));
+        }
+    }
+    for widget in widgets.keys() {
+        if !expected.iter().any(|&(name, _)| name == widget) {
+            wrong.push(format!("- {widget} is not a registered widget"));
         }
     }
     assert_none(wrong);

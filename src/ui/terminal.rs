@@ -1,3 +1,6 @@
+#[cfg(hexu_ui_ghostty)]
+mod key_bar;
+
 use super::workspace_tab::{Action, Rail, Tab};
 use crate::toast::Toast;
 use crate::{
@@ -409,7 +412,15 @@ fn show_session_in_slot(
     let chrome = state.palette;
     let term = look.terminal;
     let metrics = CodeMetrics::new(ui.ctx(), state.config.terminal_font_size);
-    let pane = ui.available_rect_before_wrap();
+    let full_pane = ui.available_rect_before_wrap();
+    let mut pane = full_pane;
+    let viewport_width = ui.ctx().content_rect().width();
+    let key_service = key_bar::MOBILE
+        .then(crate::connection::terminal_keys)
+        .transpose()
+        .expect("mobile workspace requires terminal key service")
+        .filter(|keys| keys.should_show_key_bar(true, viewport_width < 660.0));
+    let key_bar = key_service.map(|keys| key_bar::reserve(keys, viewport_width, &mut pane));
     let area = cell_area(ui.ctx(), pane);
     let (rows, cols) = metrics.size_in(area);
     let connected = matches!(state.connection, ConnectionState::Connected(_));
@@ -455,6 +466,12 @@ fn show_session_in_slot(
         .unwrap_or_default();
     let anim_time = state.anim_time();
     let next_paste_id = state.next_pasted_image_id;
+    let accepts_keys = !state.features().terminal_handoff
+        || !state.terminal_tabs.entries.iter().any(|terminal| {
+            terminal.id == id && terminal.handoff.as_ref().is_some_and(|handoff| {
+                handoff.owner == crate::protocol::TerminalControlOwner::Agent
+            })
+        });
     let dock = state.dock_for_slot_mut(slot);
     let reconnecting = !connected || dock.reconnecting;
     if reconnecting {
@@ -467,12 +484,10 @@ fn show_session_in_slot(
         return;
     };
     grid.set_colors(theme_colors(&term));
-    ui.allocate_space(pane.size());
-    let response = ui.interact(
-        area,
-        ui.scope_id().with(("terminal", slot, &id)),
-        Sense::click_and_drag(),
-    );
+    ui.allocate_space(full_pane.size());
+    let canvas_id = ui.scope_id().with(("terminal", slot, &id));
+    let canvas_had_focus = ui.memory(|memory| memory.has_focus(canvas_id));
+    let response = ui.interact(area, canvas_id, Sense::click_and_drag());
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let pointer_in_find_bar = dock
         .find
@@ -516,6 +531,49 @@ fn show_session_in_slot(
     {
         response.request_focus();
     }
+    let mut mobile_action = hexu_navigation_api::TerminalAction::None;
+    if let (Some(keys), Some((bar, rows))) = (key_service, key_bar) {
+        let frame = ui.ctx().cumulative_frame_nr();
+        let lifecycle = key_bar::lifecycle_epoch();
+        let attachment = (dock.generation, frame, lifecycle);
+        let attachment_changed = key_bar::attachment_changed(
+            dock.mobile_keys_attachment,
+            attachment,
+            cfg!(target_os = "android"),
+        );
+        dock.mobile_keys_attachment = Some(attachment);
+        let bar_pointer = ui.input(|input| {
+            input.pointer.interact_pos().is_some_and(|pos| bar.contains(pos))
+                && (input.pointer.any_pressed() || input.pointer.any_released())
+        });
+        let has_focus = (response.has_focus() || (canvas_had_focus && bar_pointer)) && !find_input_focused;
+        let host_accepts_input = ui.input(|input| input.focused) && !egui::Popup::is_any_open(ui.ctx());
+        if attachment_changed || !has_focus || !host_accepts_input || !accepts_keys || reconnecting {
+            keys.reset(&mut dock.mobile_keys);
+        }
+        if attachment_changed || !has_focus || pressed_down {
+            dock.mobile_keyboard_hidden = false;
+        }
+        let can_type = host_accepts_input && auto_focus && accepts_keys && !reconnecting && dock.ready;
+        let (control, pointer_down) = key_bar::show(
+            ui, bar, rows, &chrome, dock.mobile_keys,
+            has_focus && !dock.mobile_keyboard_hidden,
+            can_type,
+            can_type && keys.should_show_paste(true),
+        );
+        if auto_focus && host_accepts_input && (control.is_some() || (pointer_down && has_focus)) {
+            let was_visible = has_focus && !dock.mobile_keyboard_hidden;
+            response.request_focus();
+            mobile_action = control.map_or(hexu_navigation_api::TerminalAction::None, |control| {
+                keys.press(&mut dock.mobile_keys, control)
+            });
+            dock.mobile_keyboard_hidden = if mobile_action == hexu_navigation_api::TerminalAction::KeyboardToggle {
+                was_visible
+            } else {
+                !was_visible
+            };
+        }
+    }
     // The shell takes the size and colours of the device that someone uses last. A window that only
     // lays out again leaves them to a phone with the same terminal.
     let (window_focused, typed, now) = ui.input(|input| {
@@ -535,6 +593,7 @@ fn show_session_in_slot(
     // Clear stale IME preedit on blur, window unfocus, popup open, or screen clear.
     if !response.has_focus()
         || !window_focused
+        || (key_bar::MOBILE && !accepts_keys)
         || egui::Popup::is_any_open(ui.ctx())
         || dock
             .ime_preedit
@@ -822,7 +881,9 @@ fn show_session_in_slot(
             shortcut: paste_shortcut,
             ..Default::default()
         };
-        let row = ui.add_enabled_ui(dock.ready, |ui| menu_row(ui, &chrome, paste)).inner;
+        let row = ui.add_enabled_ui(dock.ready && (!key_bar::MOBILE || accepts_keys), |ui| {
+            menu_row(ui, &chrome, paste)
+        }).inner;
         if row.clicked()
             && let Some(pasted) = crate::clipboard::read_clipboard_for_terminal(next_paste_id)
         {
@@ -848,7 +909,9 @@ fn show_session_in_slot(
         context_menu(&response, menu);
     }
     let can_encode_input = dock.ready || reconnecting;
-    if response.has_focus() && !find_input_focused && !egui::Popup::is_any_open(ui.ctx()) {
+    if response.has_focus() && !find_input_focused && !egui::Popup::is_any_open(ui.ctx())
+        && (!key_bar::MOBILE || accepts_keys)
+    {
         ui.memory_mut(|memory| {
             memory.set_focus_lock_filter(
                 response.id,
@@ -874,6 +937,7 @@ fn show_session_in_slot(
             dock.screen_erase_epoch,
             &mut dock.interrupt_ime_once,
             can_encode_input,
+            key_service.filter(|_| accepts_keys && !reconnecting).map(|keys| (keys, &mut dock.mobile_keys)),
             &events,
             &mut output,
             |text| write_clipboard_text(&ctx, text),
@@ -888,6 +952,33 @@ fn show_session_in_slot(
         );
     } else {
         dock.held_keys.clear();
+        if key_bar::MOBILE && !accepts_keys {
+            dock.typed_ahead.clear();
+        }
+    }
+
+    if can_encode_input {
+        if let Some((key, modifiers)) = key_bar::key_action(mobile_action) {
+            if key == KeyCode::Escape && dock.ime_preedit.take().is_some() {
+                dock.interrupt_ime_once = true;
+            } else {
+                key_bar::tap(grid, &mut output, KeyInput {
+                    key, mods: key_bar::bits(modifiers), ..Default::default()
+                });
+            }
+        } else if mobile_action == hexu_navigation_api::TerminalAction::Paste
+            && let Some(pasted) = crate::clipboard::read_clipboard_for_terminal(next_paste_id)
+        {
+            match pasted {
+                crate::clipboard::ClipboardTerminalPaste::Text(text) => {
+                    if dock.ime_preedit.take().is_some() {
+                        dock.interrupt_ime_once = true;
+                    }
+                    output.extend(grid.paste(&text));
+                }
+                other => deferred_pastes.push(other),
+            }
+        }
     }
 
     // Drive incremental terminal search while the inline find bar is open.
@@ -979,6 +1070,9 @@ fn show_session_in_slot(
         );
     }
 
+    let show_copy = key_service.is_some_and(|keys| {
+        keys.should_show_floating_copy(frame.cells.iter().any(|cell| cell.flags & 32 != 0), true)
+    });
     let ime_cursor_rect = paint_terminal(
         ui,
         pane,
@@ -994,7 +1088,21 @@ fn show_session_in_slot(
         &look,
         &chrome,
     );
-    if response.has_focus() && !find_input_focused && !egui::Popup::is_any_open(ui.ctx()) {
+    if show_copy && !find_input_focused && !egui::Popup::is_any_open(ui.ctx()) {
+        let copy = key_bar::floating_copy(ui, pane, &chrome);
+        if (copy.clicked() || (copy.is_pointer_button_down_on() && canvas_had_focus)) && auto_focus {
+            response.request_focus();
+        }
+        if copy.clicked() && let Some(text) = grid.copy() {
+            write_clipboard_text(ui.ctx(), &text);
+        }
+    }
+    if response.has_focus()
+        && !find_input_focused
+        && !dock.mobile_keyboard_hidden
+        && (!key_bar::MOBILE || accepts_keys)
+        && !egui::Popup::is_any_open(ui.ctx())
+    {
         let should_interrupt = std::mem::take(&mut dock.interrupt_ime_once);
         ui.ctx().output_mut(|o| {
             o.ime = Some(IMEOutput {
@@ -1277,6 +1385,7 @@ fn encode_events(
         0,
         &mut interrupt,
         ready,
+        None,
         events,
         output,
         on_copy,
@@ -1293,6 +1402,7 @@ fn encode_events_with_ime(
     screen_erase_epoch: u64,
     interrupt_ime: &mut bool,
     ready: bool,
+    mut pending: Option<(&dyn key_bar::TerminalKeys, &mut key_bar::TerminalModifiers)>,
     events: &[egui::Event],
     output: &mut Vec<String>,
     mut on_copy: impl FnMut(&str),
@@ -1300,6 +1410,9 @@ fn encode_events_with_ime(
 ) {
     use egui::Event;
 
+    let mut consume = || {
+        pending.as_mut().map_or(0, |(keys, modifiers)| key_bar::bits(keys.consume(modifiers)))
+    };
     let mut i = 0;
     while i < events.len() {
         match &events[i] {
@@ -1339,8 +1452,10 @@ fn encode_events_with_ime(
                 }
                 output.extend(grid.paste(text));
             }
-            Event::Text(text) if ready && !text.is_empty() && !text.chars().any(char::is_control) => {
-                output.push(text.clone());
+            Event::Text(text) if ready && !text.is_empty() => {
+                if !key_bar::modified_text(grid, output, text, consume()) && !text.chars().any(char::is_control) {
+                    output.push(text.clone());
+                }
             }
             Event::Ime(egui::ImeEvent::Preedit {
                 text,
@@ -1361,7 +1476,7 @@ fn encode_events_with_ime(
             }
             Event::Ime(egui::ImeEvent::Commit(text)) => {
                 *ime_preedit = None;
-                if ready && !text.is_empty() {
+                if ready && !text.is_empty() && !key_bar::modified_text(grid, output, text, consume()) {
                     output.push(text.clone());
                 }
             }
@@ -1423,10 +1538,18 @@ fn encode_events_with_ime(
                             }
                         }
                     } else {
-                        if !held_keys.contains(key) {
+                        let extra_mods = if modifier_bit_for_key(physical) == 0
+                            && (code != KeyCode::Unidentified || unshifted.is_some())
+                        {
+                            consume()
+                        } else {
+                            0
+                        };
+                        if extra_mods == 0 && !held_keys.contains(key) {
                             held_keys.push(*key);
                         }
-                        let mut mods = key_event_mods(*modifiers, held_keys);
+                        let mut mods = key_event_mods(*modifiers, held_keys) | extra_mods;
+                        let shift = mods & key_mods::SHIFT != 0;
                         // Modifier key presses may arrive before egui updates `modifiers`.
                         mods |= modifier_bit_for_key(physical);
                         let action = if *repeat {
@@ -1450,9 +1573,16 @@ fn encode_events_with_ime(
                             if modifiers.alt && !typed.is_ascii() {
                                 consumed_mods |= key_mods::ALT;
                             }
-                            typed
+                            if extra_mods & key_mods::SHIFT != 0
+                                && !modifiers.shift
+                                && let Some(ch) = shifted_or_unshifted_char(*key, unshifted, true)
+                            {
+                                ch.encode_utf8(&mut fallback)
+                            } else {
+                                typed
+                            }
                         } else if mods & (key_mods::CTRL | key_mods::ALT | key_mods::SUPER) != 0 {
-                            if let Some(ch) = shifted_or_unshifted_char(*key, unshifted, modifiers.shift)
+                            if let Some(ch) = shifted_or_unshifted_char(*key, unshifted, shift)
                             {
                                 ch.encode_utf8(&mut fallback)
                             } else {
@@ -1467,14 +1597,12 @@ fn encode_events_with_ime(
                             || (mods & (key_mods::CTRL | key_mods::ALT | key_mods::SUPER) != 0
                                 && (code != KeyCode::Unidentified || unshifted.is_some()))
                         {
-                            output.push(grid.key(KeyInput {
-                                key: code,
-                                action,
-                                mods,
-                                consumed_mods,
-                                unshifted,
-                                text,
-                            }));
+                            let input = KeyInput { key: code, action, mods, consumed_mods, unshifted, text };
+                            if extra_mods != 0 {
+                                key_bar::tap(grid, output, input);
+                            } else {
+                                output.push(grid.key(input));
+                            }
                         }
                     }
                 }
@@ -3038,6 +3166,7 @@ mod tests {
             7,
             &mut interrupt,
             true,
+            None,
             &[Event::Ime(ImeEvent::Preedit {
                 text: "nihon".into(),
                 active_range_chars: Some(0..5),
@@ -3060,6 +3189,7 @@ mod tests {
             7,
             &mut interrupt,
             true,
+            None,
             &[Event::Key {
                 key: Key::Escape,
                 physical_key: Some(Key::Escape),
@@ -3084,6 +3214,7 @@ mod tests {
             8,
             &mut interrupt,
             true,
+            None,
             &[
                 Event::Ime(ImeEvent::Preedit {
                     text: "日本".into(),
@@ -3106,6 +3237,7 @@ mod tests {
             8,
             &mut interrupt,
             true,
+            None,
             &[
                 Event::Ime(ImeEvent::Preedit {
                     text: "a".into(),

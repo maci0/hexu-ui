@@ -2,8 +2,9 @@ use hexu_endpoint_api::{
     ENDPOINT, Endpoint, EndpointDisposition, EndpointResolver, ParseError, Relay,
 };
 use hexu_endpoint_plugin::EndpointPlugin;
+use hexu_navigation_api::terminal::{TERMINAL_KEYS, TerminalKeys};
 use hexu_navigation_api::{NAVIGATION, NavigationCatalog};
-use hexu_navigation_plugin::NavigationPlugin;
+use hexu_navigation_plugin::{NavigationPlugin, TerminalKeysPlugin};
 use hexu_plugin_api::{
     host::{Catalog, Context, Exports, Plugin},
     registry::{Deployment, Registry},
@@ -49,6 +50,7 @@ impl Plugin for Ui {
     fn mount(&self, context: Context<'_>) -> io::Result<Exports> {
         context.require(ENDPOINT)?;
         context.require(NAVIGATION)?;
+        context.require(TERMINAL_KEYS)?;
         Ok(Exports::default())
     }
 }
@@ -59,6 +61,7 @@ fn start(profile: Deployment) -> io::Result<Registry<Exports>> {
     let mut catalog = Catalog::default();
     catalog.register(EndpointPlugin)?;
     catalog.register(NavigationPlugin)?;
+    catalog.register(TerminalKeysPlugin)?;
     catalog.register(Ui)?;
     catalog
         .start(profile)
@@ -76,6 +79,7 @@ static HOST: LazyLock<Option<Registry<Exports>>> = LazyLock::new(|| {
 struct Services {
     endpoint: &'static dyn EndpointResolver,
     navigation: &'static dyn NavigationCatalog,
+    terminal_keys: &'static dyn TerminalKeys,
 }
 
 static SERVICES: LazyLock<Option<Services>> = LazyLock::new(|| {
@@ -83,6 +87,7 @@ static SERVICES: LazyLock<Option<Services>> = LazyLock::new(|| {
     Some(Services {
         endpoint: host.lookup("ui", ENDPOINT)?,
         navigation: host.lookup("ui", NAVIGATION)?,
+        terminal_keys: host.lookup("ui", TERMINAL_KEYS)?,
     })
 });
 
@@ -98,6 +103,13 @@ pub(crate) fn navigation_catalog() -> Result<&'static dyn NavigationCatalog, &'s
         .as_ref()
         .map(|services| services.navigation)
         .ok_or("Workspace navigation is unavailable")
+}
+
+pub(crate) fn terminal_keys() -> Result<&'static dyn TerminalKeys, &'static str> {
+    SERVICES
+        .as_ref()
+        .map(|services| services.terminal_keys)
+        .ok_or("Terminal key controls are unavailable")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -265,6 +277,55 @@ mod tests {
             panic!("UI started without declaring navigation as required");
         };
         assert!(error.to_string().contains("workspace.navigation"));
+    }
+
+    #[test]
+    fn terminal_keys_profile_requires_a_live_compatible_provider() {
+        let mut registry = start(serde_json::from_str(PROFILE).unwrap()).unwrap();
+        assert_eq!(
+            registry.blockers("terminal-keys"),
+            [Blocker::RequiredBy("ui")]
+        );
+        assert!(!registry.unload("terminal-keys"));
+        assert!(registry.lookup("ui", TERMINAL_KEYS).is_some());
+        assert!(registry.lookup("endpoint", TERMINAL_KEYS).is_none());
+        assert!(std::ptr::eq(
+            terminal_keys().unwrap(),
+            terminal_keys().unwrap(),
+        ));
+
+        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
+        profile
+            .instances
+            .retain(|instance| instance.id != "terminal-keys");
+        let Err(error) = start(profile) else {
+            panic!("UI started without a terminal keys provider");
+        };
+        assert!(error.to_string().contains("terminal.keys"));
+
+        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
+        let provider = profile
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == "terminal-keys")
+            .unwrap();
+        *provider.provides.get_mut("terminal.keys").unwrap() = 2.try_into().unwrap();
+        let Err(error) = start(profile) else {
+            panic!("UI started with an incompatible terminal keys provider");
+        };
+        assert!(error.to_string().contains("terminal.keys"));
+
+        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
+        let consumer = profile
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == "ui")
+            .unwrap();
+        consumer.needs.remove("terminal.keys").unwrap();
+        let Err(error) = start(profile) else {
+            panic!("UI started without declaring terminal keys as required");
+        };
+        assert!(error.to_string().contains("terminal.keys"));
     }
 
     #[tokio::test]

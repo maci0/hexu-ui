@@ -36,6 +36,11 @@ fn id() -> Id {
     Id::unique("phone_tools_sheet")
 }
 
+#[cfg(all(target_os = "android", hexu_ui_ghostty))]
+pub(super) fn is_open(ctx: &Context) -> bool {
+    ctx.data(|data| data.get_temp::<ToolView>(id()).is_some())
+}
+
 pub(super) fn open(ctx: &Context) {
     ctx.data_mut(|data| data.insert_temp(id(), ToolView::Directory(DestinationGroup::Workspace)));
     ctx.request_repaint();

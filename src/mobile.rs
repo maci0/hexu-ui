@@ -14,7 +14,7 @@ pub use hexu_endpoint_api::ConnectionStatus;
 use hexu_endpoint_api::{ConnectionSignal, MobileDisposition};
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use tokio::sync::oneshot;
 
@@ -34,6 +34,16 @@ static PENDING: Mutex<Pending> = Mutex::new(Pending {
     request: None,
 });
 static HAS_REQUEST: AtomicBool = AtomicBool::new(false);
+static TERMINAL_LIFECYCLE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn terminal_lifecycle_epoch() -> u64 {
+    TERMINAL_LIFECYCLE_EPOCH.load(Ordering::Acquire)
+}
+
+pub(crate) fn invalidate_terminal_lifecycle() {
+    TERMINAL_LIFECYCLE_EPOCH.fetch_add(1, Ordering::Release);
+    repaint();
+}
 
 struct Pending {
     latest: u64,
