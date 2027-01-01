@@ -4,7 +4,7 @@
 use super::Snapshot;
 use crate::config::{SavedHost, relay_key_fingerprint};
 use crate::crash::{CrashLog, Kind};
-use crate::hexu_cli::{Finding, Severity, Trouble};
+use crate::hexu_cli::{Finding, Report, Severity, Trouble, doctor_fix};
 use crate::ui::settings::SettingsSection;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -72,12 +72,12 @@ pub(super) fn list(snapshot: &Snapshot, hosts: &[SavedHost]) -> Vec<Item> {
     let mut knows_crashes = false;
     match &snapshot.report {
         Ok(report) if report.findings.is_empty() => {
-            items.extend(report.issues.iter().filter(|issue| !is_about_skills(issue)).map(|issue| older(issue)));
+            items.extend(report.issues.iter().filter(|issue| !is_about_skills(issue)).map(|issue| older(report, issue)));
         }
         Ok(report) => {
             for finding in &report.findings {
                 knows_crashes |= finding.id == "crash.recent";
-                items.extend(of_cli(finding));
+                items.extend(of_cli(report, finding));
             }
         }
         Err(Trouble::Missing) => items.push(Item {
@@ -128,7 +128,7 @@ fn is_about_skills(issue: &str) -> bool {
     issue.starts_with("Outdated local skill: ")
 }
 
-fn of_cli(finding: &Finding) -> Option<Item> {
+fn of_cli(report: &Report, finding: &Finding) -> Option<Item> {
     // `path.missing` is about the PATH of the app, which a desktop starts without that of a shell.
     if matches!(finding.id.as_str(), "relay.missing_key" | "skills.outdated" | "path.missing") {
         return None;
@@ -136,18 +136,18 @@ fn of_cli(finding: &Finding) -> Option<Item> {
     Some(Item {
         severity: finding.severity,
         message: finding.message.clone(),
-        fix: finding.fix.clone(),
+        fix: finding.fix.as_deref().map(|command| doctor_fix(report, command)),
         action: finding.action.as_deref().and_then(Action::named),
     })
 }
 
 /// An issue from a `hexu` that gives no severity.
-fn older(issue: &str) -> Item {
+fn older(report: &Report, issue: &str) -> Item {
     let missing = issue == "Paseo is not installed";
     Item {
         severity: if missing { Severity::Error } else { Severity::Warning },
         message: if missing { "hexu-server is not installed.".into() } else { issue.to_owned() },
-        fix: missing.then(|| "hexu install".into()),
+        fix: missing.then(|| doctor_fix(report, "hexu install")),
         action: None,
     }
 }
@@ -199,7 +199,6 @@ pub(super) fn crashes(state: &Path, now: i64) -> Vec<(&'static str, usize)> {
 pub(super) mod tests {
     use super::*;
     use crate::config::AppConfig;
-    use crate::hexu_cli::Report;
     use crate::theme::{Palette, ThemeKind};
     use crate::ui::settings::{SettingsAction, doctor};
     use egui::{Event, Pos2};
@@ -291,6 +290,26 @@ pub(super) mod tests {
                 (Severity::Warning, "Open Bug reports"),
             ]
         );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_doctor_copy_action_uses_the_inspected_prefix() {
+        let mut report = report(serde_json::json!([{
+            "id": "install.missing",
+            "severity": "warning",
+            "message": "Server missing",
+            "fix": "hexu install",
+        }]));
+        report.prefix = "/opt/Hexu trial".into();
+        report.issues = vec!["Paseo is not installed".into()];
+        let expected = doctor_fix(&report, "hexu install");
+        assert!(expected.starts_with("HEXU_PREFIX='/opt/Hexu trial' "));
+        let items = list(&snapshot(Ok(report.clone())), &[]);
+        assert_eq!(items[0].fix.as_deref(), Some(expected.as_str()));
+        report.findings.clear();
+        let items = list(&snapshot(Ok(report)), &[]);
+        assert_eq!(items[0].fix.as_deref(), Some(expected.as_str()));
     }
 
     #[test]
