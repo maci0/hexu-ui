@@ -5284,6 +5284,41 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_project_does_not_claim_a_local_process_with_the_same_agent_id() {
+        let mut st = state();
+        let owner = &st.processes.snapshot.processes[0].owner;
+        st.agents.get_mut("a").unwrap().project = Some(crate::protocol::ProjectPlacement {
+            id: Some("host:other:/w/app".into()),
+            ..Default::default()
+        });
+        assert_eq!(st.agent_of(owner), None);
+        let roots = build_tree(&st);
+        assert!(!roots.iter().any(|root| root.name == "app"));
+    }
+
+    #[test]
+    fn duplicate_processes_contribute_once_to_each_level_and_owner_history() {
+        let mut st = state();
+        let first = process(10, 1, "a", "one", 7.0);
+        let second = process(11, 10, "a", "two", 11.0);
+        st.processes.apply_remote(crate::processes::ProcessSnapshot {
+            processes: vec![first.clone(), first, second.clone(), second],
+            cores: 4,
+            ..Default::default()
+        });
+        let mut page = ProcessPage { agents_open: true, ..Default::default() };
+        page.rebuild(&st);
+        assert_eq!(st.processes.owner_history.len(), 1);
+        assert_eq!(st.processes.owner_history["agent a"].cpu[0], 18.0);
+        assert_eq!(summary(&page), [
+            (0, "app".into(), 18.0),
+            (1, "a".into(), 18.0),
+            (2, "one".into(), 7.0),
+            (3, "two".into(), 11.0),
+        ]);
+    }
+
+    #[test]
     fn project_rows_roll_up_network_and_session_totals() {
         let mut st = state();
         let make_agent = |id: &str| {

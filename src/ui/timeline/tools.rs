@@ -327,6 +327,7 @@ mod tests {
                 let anchor = Anchor::of(ui, egui::Id::unique("test_anchor"));
                 let row_ctx = RowContext {
                     p: &p,
+                    message_slot: &[],
                     agent_id: "parent",
                     agents: &agents,
                     provider_subagents: subagents,
@@ -483,6 +484,7 @@ mod tests {
                     let anchor = Anchor::of(ui, egui::Id::unique(("shell_badge_test", live, now_secs)));
                     let row_ctx = RowContext {
                         p: &p,
+                        message_slot: &[],
                         agent_id: "agent-shell",
                         agents: &agents,
                         provider_subagents: &[],

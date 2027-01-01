@@ -850,7 +850,8 @@ fn standard_paseo_waits_for_plugins_and_skips_remote_snapshots() {
     assert!(state.features().network_tunnel);
     state.open_view(ActiveView::Subscriptions);
     send(&mut state, DaemonEvent::PluginsListed(vec![]));
-    assert_ne!(state.active_view, ActiveView::Subscriptions);
+    assert_eq!(state.active_view, ActiveView::Subscriptions);
+    assert!(state.toast_text().is_none());
     assert!(!state.features().workspace_board);
     assert!(!std::iter::from_fn(|| sent.try_recv().ok()).any(|cmd| matches!(cmd, UiCommand::PluginRpc { .. })));
     let running = |id: &str| PluginListItem {
@@ -865,8 +866,10 @@ fn standard_paseo_waits_for_plugins_and_skips_remote_snapshots() {
     send(&mut state, server(3));
     assert!(state.is_remote_resources());
     send(&mut state, DaemonEvent::PluginsListed(vec![]));
-    assert_ne!(state.active_view, ActiveView::Subscriptions);
+    assert_eq!(state.active_view, ActiveView::Subscriptions);
+    assert!(state.toast_text().is_none());
     assert!(!state.subscriptions.show_composer_pill);
+    assert!(!std::iter::from_fn(|| sent.try_recv().ok()).any(|cmd| matches!(cmd, UiCommand::PluginRpc { .. })));
 }
 
 #[test]

@@ -79,6 +79,8 @@ jobs:
           mkdir -p "$dir"
           printf 'HEXU_UI_TARGET=%s\n' "$dir" >> "$GITHUB_ENV"
       - name: Test hexu-ui Web
+        # Pushes and PRs already run these native tests in the Linux unit suite.
+        if: github.event_name == 'workflow_dispatch'
         run: make web-check
       - name: Build hexu-ui Web
         env:

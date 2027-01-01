@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::keybindings::{KeyChord, KeyStroke, KeybindingsConfig, ShortcutAction, ShortcutRecorder};
-use crate::ui::widgets::search_field;
+use crate::ui::widgets::{confirm_dialog, search_field};
 
 /// What the keys pressed in this frame do to the shortcut being recorded.
 enum Recorded {
@@ -73,6 +73,7 @@ pub(super) fn show(
         group_heading(ui, p, Icon::Keyboard, "Keyboard shortcuts", detail);
     });
 
+    let asking = egui::Id::unique("settings_keybindings_reset_all");
     let filter_id = egui::Id::unique("settings_keybindings_filter");
     let mut filter = ui.data(|d| d.get_temp::<String>(filter_id).unwrap_or_default());
     ui.horizontal(|ui| {
@@ -82,11 +83,26 @@ pub(super) fn show(
         let width = (ui.available_width() - reset.width(ui) - 8.0).max(120.0);
         search_field(ui, p, "settings_keybindings_filter_field", &mut filter, "Filter shortcuts", width);
         if reset.show(ui, p).clicked() {
-            keys.reset_all();
+            ui.data_mut(|d| d.insert_temp(asking, true));
             *recorder = None;
-            changed = true;
         }
     });
+    if !keys.overrides.is_empty() && ui.data(|d| d.get_temp::<bool>(asking)).unwrap_or(false) {
+        let lost = crate::display::plural(keys.overrides.len(), "custom shortcut");
+        let question = format!("Your {lost} will be lost and the defaults restored.");
+        let content = |ui: &mut Ui| {
+            ui.label(muted(p, question));
+        };
+        let confirm = TextButton::new(ButtonKind::Danger, "Reset shortcuts");
+        let title = "Reset all shortcuts?";
+        if let Some(confirmed) = confirm_dialog(ui.ctx(), p, "reset_keybindings", 420.0, title, content, confirm) {
+            ui.data_mut(|d| d.remove::<bool>(asking));
+            if confirmed {
+                keys.reset_all();
+                changed = true;
+            }
+        }
+    }
     let query = filter.trim().to_lowercase();
     ui.data_mut(|d| d.insert_temp(filter_id, filter));
     ui.add_space(18.0);
@@ -264,6 +280,49 @@ mod tests {
         ] {
             assert_eq!(texts.iter().filter(|text| *text == wanted).count(), 1, "{wanted} in {texts:?}");
         }
+    }
+
+    /// Draws the page and clicks the control named `label`. Returns whether the shortcuts changed.
+    fn click(ctx: &egui::Context, config: &mut KeybindingsConfig, label: &str) -> bool {
+        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let mut changed = false;
+        let mut pass = |events: Vec<egui::Event>| -> Vec<(String, Pos2)> {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0)));
+            let input = egui::RawInput { screen_rect, events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| changed |= show(ui, config, &p, &mut None));
+            let tree = output.platform_output.accesskit_update.take().expect("an accessibility tree");
+            let nodes = tree.nodes.iter().filter_map(|(_, node)| {
+                let (label, at) = (node.label().or(node.value())?, node.bounds()?);
+                Some((label.to_owned(), Pos2::new((at.x0 + at.x1) as f32 / 2.0, (at.y0 + at.y1) as f32 / 2.0)))
+            });
+            let nodes = nodes.collect();
+            output.drop_without_applying_deltas();
+            nodes
+        };
+        pass(Vec::new());
+        let shown = pass(Vec::new());
+        let pos = shown.iter().find(|(text, _)| text == label).unwrap_or_else(|| panic!("no {label:?} in {shown:?}")).1;
+        pass(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let (button, modifiers) = (egui::PointerButton::Primary, Modifiers::NONE);
+            pass(vec![egui::Event::PointerButton { pos, button, pressed, modifiers }]);
+        }
+        changed
+    }
+
+    #[test]
+    fn reset_all_asks_before_it_drops_own_shortcuts() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut config = KeybindingsConfig::default();
+        config.set_binding(ShortcutAction::NewAgent, KeyChord::parse("Ctrl+Alt+J").unwrap());
+        assert!(!click(&ctx, &mut config, "Reset all"));
+        assert!(!config.overrides.is_empty(), "the first click only asks");
+        assert!(!click(&ctx, &mut config, "Cancel"));
+        assert!(!config.overrides.is_empty());
+        click(&ctx, &mut config, "Reset all");
+        assert!(click(&ctx, &mut config, "Reset shortcuts"));
+        assert!(config.overrides.is_empty());
     }
 
     #[test]

@@ -1,17 +1,18 @@
 ---
 name: hexu-ui-tabbar
-description: Organize open agent tabs in the hexu desktop tab bar: list tabs, create/rename/recolor/collapse/expand/dissolve groups, and move or remove tabs.
+description: Organize open agent tabs in the hexu desktop tab bar. List tabs, create/rename/recolor/collapse/expand/dissolve groups, and move or remove tabs.
 ---
 
-Run locally while hexu desktop is running:
-1. `hexu-ui tabbar '{"action":"list"}'` → active workspace, open tabs, group/tab IDs (multiple instances: `--instance PID` using the reported PID).
-2. Run a JSON request below with real IDs (JSON-encode variable input; 1 shell arg).
-3. Verify from returned layout (same fields as `list`).
+Run locally while hexu desktop runs:
 
-- Create group: `{"action":"create","name":"Review","color":"purple","tabs":["TAB_ID"]}`
-- Update: `{"action":"update","group":"GROUP_ID","name":"Ready","color":"green","collapsed":true}`
-- Add to group: `{"action":"add","group":"GROUP_ID","tabs":["TAB_ID"]}`
-- Remove from groups: `{"action":"remove","tabs":["TAB_ID"]}`
-- Dissolve group (keeps tabs open): `{"action":"ungroup","group":"GROUP_ID"}`
+1. `hexu-ui tabbar '{"action":"list"}'` -> active workspace, open tabs, group/tab IDs. Multiple instances: `--instance PID` with a reported PID.
+2. Send a request below with real IDs as 1 shell arg; JSON-encode variable input.
+3. Verify in the returned layout (same fields as `list`).
 
-Colors: `blue`/`green`/`amber`/`purple`/`rose`/`cyan`/`orange`/`slate`. `create` needs >=1 unpinned tab (`name`/`color` optional). `update` takes any subset of `name`/`color`/`collapsed`. `add` expands target group; removing/moving last member deletes old group. `list` includes sidebar-filtered open tabs; edits apply wherever members appear.
+- `{"action":"create","name":"Review","color":"purple","tabs":["TAB_ID"]}`: needs >=1 unpinned tab; `name`/`color` optional.
+- `{"action":"update","group":"GROUP_ID","name":"Ready","color":"green","collapsed":true}`: any subset of `name`/`color`/`collapsed`.
+- `{"action":"add","group":"GROUP_ID","tabs":["TAB_ID"]}`: expands the group.
+- `{"action":"remove","tabs":["TAB_ID"]}`: from their groups.
+- `{"action":"ungroup","group":"GROUP_ID"}`: tabs stay open.
+
+Colors: `blue`/`green`/`amber`/`purple`/`rose`/`cyan`/`orange`/`slate`. Moving or removing a group's last member deletes it. `list` includes sidebar-filtered open tabs; edits apply wherever members appear.

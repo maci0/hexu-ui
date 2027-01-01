@@ -324,6 +324,12 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                             pending_ops.clear();
                             let mut burst = cmd_burst.drain(..);
                             while let Some(mut cmd) = burst.next() {
+                            // A WebSocket can be open while the daemon is still admitting the
+                            // hello. Treat startup commands like offline commands until server_info.
+                            if !requests.handshake_accepted && !matches!(cmd, UiCommand::Reconnect { .. }) {
+                                handle_offline_command(cmd, &mut requests, &event_tx, &egui_ctx);
+                                continue;
+                            }
                             let images = match &mut cmd {
                                 UiCommand::SendMessage { images, .. } => Some(images),
                                 UiCommand::SwitchProvider(params) => Some(&mut params.images),
@@ -1140,12 +1146,12 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                             }
                         }
                         Some(reply_json) = browser_reply_rx.recv() => {
-                            if socket.send_json(reply_json).await.is_err() {
+                            if requests.handshake_accepted && socket.send_json(reply_json).await.is_err() {
                                 break;
                             }
                         }
                         Some(wire_frame) = cua_wire_rx.recv() => {
-                            if socket.send(Message::Binary(wire_frame.into())).await.is_err() {
+                            if requests.handshake_accepted && socket.send(Message::Binary(wire_frame.into())).await.is_err() {
                                 break;
                             }
                         }
@@ -1156,6 +1162,13 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                                         upload_id: prepared.upload_id,
                                         target: prepared.target,
                                         result: Err(err),
+                                    });
+                                }
+                                Ok(prep) if !requests.handshake_accepted => {
+                                    emit(&event_tx, &egui_ctx, DaemonEvent::FileUploadFinished {
+                                        upload_id: prep.upload_id,
+                                        target: prep.target,
+                                        result: Err(CONNECTION_DROPPED.into()),
                                     });
                                 }
                                 Ok(prep) => {
@@ -1415,7 +1428,7 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                                 break;
                             }
                         }
-                        _ = ping_interval.tick() => {
+                        _ = ping_interval.tick(), if requests.handshake_accepted => {
                             let now = tokio::time::Instant::now();
                             requests.detaches.retain(|_, (agent_id, deadline)| {
                                 if now < *deadline {

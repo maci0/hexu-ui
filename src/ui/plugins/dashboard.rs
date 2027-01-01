@@ -877,6 +877,20 @@ fn display_menu(ui: &mut Ui, p: &Palette, d: &mut Display, hide: bool) -> bool {
 
 pub fn show_subscriptions_screen(ui: &mut Ui, state: &mut AppState) {
     let p = state.palette;
+    if !state.plugins_listed || !state.has_plugin("subscriptions") {
+        page(ui, "paseo_subscriptions_screen", PAGE_WIDTH, |ui| {
+            page_header(ui, &p, "Subscriptions", "", |_| {});
+            if !show_unconnected(ui, state, &p) {
+                let (title, detail) = if state.plugins_listed {
+                    ("Subscriptions unavailable", "Install and enable the Subscriptions plugin on the connected daemon.")
+                } else {
+                    ("Loading subscriptions", "Waiting for the daemon's plugin list.")
+                };
+                empty_state(ui, &p, Icon::Gauge, title, detail, None);
+            }
+        });
+        return;
+    }
     let connected = matches!(state.connection, crate::state::ConnectionState::Connected(_));
     let subs = &state.subscriptions;
     let refreshing = state.subscriptions_refreshing;

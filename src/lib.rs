@@ -439,6 +439,12 @@ impl PaseoApp {
             keeper
         });
         startup_perf::mark("after_session_restore");
+        if AppConfig::take_unreadable() {
+            state.show_toast(
+                Toast::warning("Settings could not be read")
+                    .detail("Defaults are in use. The old file is kept as config.json.broken"),
+            );
+        }
         match update::takeover() {
             Some(update::Takeover::Update) => state.show_toast(Toast::done("Updated")),
             Some(update::Takeover::Rollback) => {

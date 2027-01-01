@@ -234,3 +234,6 @@ fn receive(requests: &mut Requests, message: &Value) -> (Vec<DaemonEvent>, Vec<S
     let replies = handle_inbound_text(&text, &tx, &egui::Context::default(), requests);
     (rx.try_iter().collect(), replies.unwrap_or_default())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod upstream_interop;

@@ -9,6 +9,8 @@
 
 ## Build and test
 
+See [Testing](testing.md) for the stock upstream Paseo compatibility suite.
+
 Run desktop and mobile unit tests:
 
 ```sh

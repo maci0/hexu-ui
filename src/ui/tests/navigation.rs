@@ -186,7 +186,7 @@ fn tool_categories_fold_independently_without_closing_the_page() {
     assert!(position(&mut state, "Skills").is_none());
     assert!(position(&mut state, "Schedules").is_some());
     assert_eq!(state.active_view, ActiveView::Skills);
-    let work = position(&mut state, "Tasks & runs").unwrap();
+    let work = position(&mut state, "Work & automation").unwrap();
     click_at(&ctx, &mut state, work);
     assert!(position(&mut state, "Schedules").is_none());
     let title = position(&mut state, "Skills & shortcuts").unwrap();

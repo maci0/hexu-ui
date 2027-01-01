@@ -44,6 +44,7 @@ impl Home {
         let mut server = ServerInfo {
             server_id: "local".into(),
             version: "0.23.0".into(),
+            hexu_tag: Some("hexu-server-v0.23.0".into()),
             ..Default::default()
         };
         server.features.plugin_source_installation = true;
@@ -195,6 +196,22 @@ fn manager_removal_persists_across_launches_and_never_reenables_disabled_plugins
         assert!(commands.try_recv().is_err());
     }
     assert!(!home.target().exists());
+}
+
+#[test]
+fn stock_paseo_does_not_install_a_missing_manager_automatically() {
+    let home = Home::new();
+    home.config(json!({"pluginsEnabled":true}));
+    let (mut state, mut sent) = home.connect(Default::default());
+    let ConnectionState::Connected(server) = &mut state.connection else {
+        panic!("expected a connected daemon");
+    };
+    server.hexu_tag = None;
+    list(&mut state, vec![]);
+    assert!(state.manager.bundle.is_none());
+    assert!(sent.try_recv().is_err());
+    assert!(!home.target().exists());
+    assert!(state.manager_install_available());
 }
 
 #[test]

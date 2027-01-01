@@ -273,10 +273,10 @@ fn scratch_cleanup_prompt(listing: &Listing, group: &scratch::Group, label: &str
     let total = format_memory(group.bytes);
     let count = group.entries.len();
     let mut lines = vec![format!(
-        "Please review and clean up old or unneeded scratch files for {label} ({}, {total} total).",
+        "Review and clean up old or unneeded scratch files for {label} ({}, {total} total).",
         plural(count, "item")
     )];
-    lines.push("Largest items found:".into());
+    lines.push("Largest:".into());
     for &idx in group.entries.iter().take(MAX_PROMPT_PATHS) {
         let e = &listing.entries[idx];
         let size = e.bytes.map_or_else(|| "unknown size".into(), format_memory);
@@ -289,7 +289,7 @@ fn scratch_cleanup_prompt(listing: &Listing, group: &scratch::Group, label: &str
         ));
     }
     lines.push(
-        "Remove only files or directories that are no longer needed, and leave anything currently in use intact. Keep git clones and worktrees that have uncommitted changes or commits that are not pushed. Report what you removed and how much space was freed."
+        "Remove only unneeded files and directories; leave anything in use intact. Keep git clones and worktrees with uncommitted changes or unpushed commits. Report what you removed and the space freed."
             .into(),
     );
     lines.join("\n")
@@ -299,11 +299,11 @@ fn folder_cleanup_prompt(folder: &str, bytes: u64, caches: &[String]) -> String 
     let cache_line = if caches.is_empty() {
         String::new()
     } else {
-        format!("\nDetected build/cache directories: {}.", caches.join(", "))
+        format!("\nBuild/cache directories: {}.", caches.join(", "))
     };
     format!(
-        "This workspace folder ({folder}) is currently using {} on disk (including any linked git worktrees).{cache_line}\n\
-Please inspect large build artifacts, caches, old `.scratch` files, and stale linked git worktrees here, and safely clean up anything that is no longer needed without deleting uncommitted source changes. Report what was removed and how much disk space was reclaimed.",
+        "This workspace folder ({folder}) uses {} on disk, including linked git worktrees.{cache_line}\n\
+Inspect large build artifacts, caches, old `.scratch` files, and stale linked git worktrees here. Safely remove what is no longer needed, never uncommitted source changes. Report what you removed and the space freed.",
         format_memory(bytes)
     )
 }
@@ -320,7 +320,7 @@ fn archived_worktrees_cleanup_prompt(paths: &[String]) -> String {
         lines.push(format!("- …and {} more", paths.len() - MAX_PROMPT_PATHS));
     }
     lines.push(
-        "Check each worktree for uncommitted changes or unpushed commits. Remove safe, unneeded ones with `git worktree remove` and report what was cleaned up."
+        "Check each for uncommitted changes or unpushed commits. Remove safe, unneeded ones with `git worktree remove` and report what you removed."
             .into(),
     );
     lines.join("\n")
@@ -331,26 +331,26 @@ fn unit_cleanup_prompt(unit: &Unit) -> String {
     let (file, state) = (unit.file.display(), unit.state.label().to_lowercase());
     if unit.gone {
         format!(
-            "The systemd unit `{name}` ({state}) refers to `{folder}`, which no longer exists. Its file is `{file}`.\n\
+            "The systemd unit `{name}` ({state}, file `{file}`) refers to missing folder `{folder}`.\n\
 Check whether it is an obsolete leftover. If so, stop, disable and remove it."
         )
     } else if unit.state == UnitState::Missing {
         format!(
-            "The systemd unit `{name}` has no unit file. Only `{file}` is left of it.\n\
+            "The systemd unit `{name}` has no unit file; only `{file}` is left.\n\
 Check whether it is still needed. If so, restore the unit file, otherwise remove what is left."
         )
     } else {
         format!(
-            "The state of the systemd unit `{name}` is \"{state}\". Its file is `{file}`.\n\
-Read its status and logs, then fix it, or stop, disable and remove it if it is no longer needed."
+            "The systemd unit `{name}` (file `{file}`) is \"{state}\".\n\
+Read its status and logs, then fix it, or stop, disable and remove it if no longer needed."
         )
     }
 }
 
 fn idle_process_cleanup_prompt(name: &str, pid: u32, figure: &str) -> String {
     format!(
-        "A process started in this session (`{name}`, PID {pid}) is still running and using {figure} while this agent is idle.\n\
-Please check whether this process is still needed, and cleanly stop it if it is a leftover."
+        "A process from this session (`{name}`, PID {pid}) still runs, using {figure}, while this agent is idle.\n\
+Check whether it is still needed. If it is a leftover, stop it cleanly."
     )
 }
 

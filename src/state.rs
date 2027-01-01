@@ -736,6 +736,7 @@ impl AppState {
         client: Option<DaemonClientHandle>,
         mut config: AppConfig,
     ) -> Self {
+        let [inbox_open, working_open, tools_open] = config.sidebar.initial_folds([false; 3]);
         let drawn = config.startup_theme(theme);
         config.theme = theme;
         config.daemon_url = daemon_url.clone();
@@ -833,9 +834,9 @@ impl AppState {
             sweep: crate::ui::sweep::Sweep::default(),
             visual_ask: crate::ui::visual_ask::VisualAskState::default(),
             session_import: Default::default(),
-            inbox_open: false,
-            working_open: false,
-            tools_open: false,
+            inbox_open,
+            working_open,
+            tools_open,
             timelines: HashMap::new(),
             pending_timeline_jump: None,
             timelines_to_load: VecDeque::new(),

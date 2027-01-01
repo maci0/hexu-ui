@@ -4,6 +4,7 @@
 
 pub mod render;
 pub mod interactions;
+mod upstream_interop;
 pub mod voice;
 
 use crate::client::{DaemonClientHandle, Replay};
@@ -535,6 +536,7 @@ fn act(name: &str, step: u32, size: egui::Vec2, input: &mut egui::RawInput, stat
             state.manager.dictation.open = true;
             state.manager.dictation.text = rest.to_owned();
         }
+        "upstream" if acts => upstream_interop::act(rest, state),
         "view" if acts => {
             let view = serde_json::from_value(json!(rest)).unwrap_or_else(|_| panic!("no page {rest}"));
             state.open_view(view);
@@ -572,7 +574,7 @@ fn act(name: &str, step: u32, size: egui::Vec2, input: &mut egui::RawInput, stat
             202 => input.events.push(press(place(0), PointerButton::Primary, false)),
             _ => {}
         },
-        "key" | "text" | "view" | "point" | "notch" | "graph" => {}
+        "key" | "text" | "view" | "point" | "notch" | "graph" | "upstream" => {}
         _ => return false,
     }
     true
@@ -674,7 +676,14 @@ impl Script {
             self.frames.push([f64::from(last.layout_us), f64::from(last.total_us), cpu_us - self.cpu_us, a, b, c, d, f64::from(last.drawing_us)]);
             self.allocs_seen.push((allocs - self.allocs) as f64);
         }
+        let upstream_phase = name.strip_prefix("upstream.");
+        if let (Some(phase), Some(toast)) = (upstream_phase, &state.toast) {
+            panic!("unexpected toast in {phase}: {}", toast.text());
+        }
         if began.elapsed().as_secs_f64() >= seconds {
+            if let Some(phase) = upstream_phase {
+                upstream_interop::check(phase, state, ctx);
+            }
             let elapsed = began.elapsed().as_secs_f64();
             let frame_count = self.frames.len();
             let counts = std::mem::take(&mut self.counts);

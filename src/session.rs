@@ -708,7 +708,7 @@ impl Session {
         state.focus_set = self.sidebar.focus_set;
         state.visits = self.visits;
         state.sweep_later = self.sweep_later;
-        [state.inbox_open, state.working_open, state.tools_open] = self.sidebar_sections;
+        [state.inbox_open, state.working_open, state.tools_open] = state.config.sidebar.initial_folds(self.sidebar_sections);
         state.yolo_mode = self.yolo_mode;
         state.yolo_until = self.yolo_until;
         state.expire_yolo_mode(jiff::Timestamp::now().as_second());

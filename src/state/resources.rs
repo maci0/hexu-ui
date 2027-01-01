@@ -10,7 +10,7 @@ use crate::fs_stats::SampleMode;
 use crate::processes::Owner;
 use crate::toast::Toast;
 use crate::ui::processes::ProcessView;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use crate::time::{Duration, Instant};
 
 /// Percent of one core from which an agent counts as busy.
@@ -21,6 +21,12 @@ pub(super) const STANDARD_RESOURCES: &str = "Remote resource monitoring requires
 #[derive(Clone, Debug, Default)]
 pub struct RemoteResourcesState {
     pub hostname: Option<String>,
+    pub(super) server_id: String,
+    pub(super) backend_id: Option<String>,
+    // Keep each source's latest timestamp even when a different backend fills the graph.
+    pub(super) last_sampled: HashMap<String, i64>,
+    // Only servers without timestamps need the bounded request ID fallback.
+    pub(super) recent_requests: VecDeque<(String, String)>,
     pub in_flight: bool,
     pub last_requested: Option<Instant>,
     pub unsupported: Option<String>,
@@ -62,7 +68,8 @@ pub(super) fn parse_remote_resources_payload(
     let mut has_disk_io = false;
     if let Some(arr) = v.get("processes").and_then(serde_json::Value::as_array) {
         for item in arr {
-            let pid = item.get("pid").and_then(serde_json::Value::as_u64).unwrap_or(0) as u32;
+            let pid = item.get("pid").and_then(serde_json::Value::as_u64)
+                .and_then(|pid| u32::try_from(pid).ok()).unwrap_or(0);
             if pid == 0 {
                 continue;
             }
@@ -446,6 +453,75 @@ pub(super) fn parse_remote_resources_payload(
 }
 
 impl AppState {
+    pub(super) fn clear_resource_samples(&mut self) {
+        self.processes.clear();
+        self.fs_stats.clear();
+        self.busy_agents.clear();
+        self.busy_workspaces.clear();
+        self.busy_total = 0.0;
+    }
+
+    /// A window shows one connected server and one active backend at a time.
+    /// Scope the entire snapshot and its history to that pair, so native owner
+    /// IDs stay usable for sidebar lookups without becoming global identifiers.
+    pub(super) fn apply_remote_resources(&mut self, payload: &serde_json::Value) {
+        if self.sees_processes() {
+            return;
+        }
+        let text = |key: &str| payload.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty());
+        let remote = &mut self.remote_resources;
+        if let (Some(expected), Some(actual)) = (remote.hostname.as_deref(), text("hostname"))
+            && !expected.is_empty() && !expected.eq_ignore_ascii_case(actual)
+        {
+            return;
+        }
+        remote.in_flight = false;
+        // The RPC envelope supplies the backend, never a process environment.
+        // Older servers only speak the Paseo protocol and omit backendId.
+        let backend = text("backendId").unwrap_or("paseo");
+        let sampled_at = payload.get("sampledAtMs").and_then(serde_json::Value::as_i64);
+        if let Some(now) = sampled_at {
+            if remote.last_sampled.get(backend).is_some_and(|&last| now <= last) {
+                return;
+            }
+        } else if let Some(id) = text("requestId")
+            && remote.recent_requests.iter().any(|(source, prev)| source == backend && prev == id)
+        {
+            return;
+        }
+        let Some((proc_snap, mut fs_snap)) = parse_remote_resources_payload(payload) else {
+            return;
+        };
+        if let Some(now) = sampled_at {
+            remote.last_sampled.insert(backend.to_owned(), now);
+        } else if let Some(id) = text("requestId") {
+            if remote.recent_requests.len() == crate::processes::PERF_HISTORY_LEN {
+                remote.recent_requests.pop_front();
+            }
+            remote.recent_requests.push_back((backend.to_owned(), id.to_owned()));
+        }
+        if remote.backend_id.as_deref() != Some(backend) {
+            self.clear_resource_samples();
+            self.remote_resources.backend_id = Some(backend.to_owned());
+            self.remote_resources.received_fs = false;
+        }
+        let remote = &mut self.remote_resources;
+        remote.unsupported = None;
+        remote.received_any = true;
+        if remote.asked_fs {
+            remote.received_fs = true;
+        } else if remote.received_fs {
+            // A process-only request carries no filesystem inventory.
+            let known = &self.fs_stats.snapshot;
+            fs_snap.filesystems.clone_from(&known.filesystems);
+            fs_snap.kernel.nvme.clone_from(&known.kernel.nvme);
+            fs_snap.overall_health = known.overall_health.clone();
+        }
+        self.processes.apply_remote(proc_snap);
+        self.fs_stats.apply_remote(fs_snap);
+        self.refresh_busy_agents();
+    }
+
     pub(crate) fn resource_qos_available(&self) -> bool {
         self.config.experimental_resource_qos && self.sees_processes() && !crate::host::is_flatpak()
             && cfg!(any(target_os = "linux", target_os = "macos", windows))
@@ -520,7 +596,9 @@ impl AppState {
             ConnectionState::Connected(info) => Some(info.hostname.as_str()),
             _ => self.last_connected_hostname.as_deref(),
         };
+        // A known remote endpoint can report the same hostname as this machine.
         host.is_some_and(|h| self.processes.runs_here(h))
+            && (self.daemon_url.is_empty() || self.is_local_host())
     }
 
     /// The CPU limit of the connected daemon, if it runs on this computer.
@@ -557,17 +635,28 @@ impl AppState {
         self.sees_processes() || self.is_remote_resources()
     }
 
+    fn resource_agent(&self, id: &str) -> Option<(&String, &super::AgentEntry)> {
+        let (id, entry) = self.agents.get_key_value(id)?;
+        if let Some((host, _)) = entry.project.as_ref()
+            .and_then(|p| p.id.as_deref())
+            .and_then(crate::sidebar_tree::parse_host_scope)
+            && host != self.remote_resources.server_id
+        {
+            return None;
+        }
+        Some((id, entry))
+    }
+
     /// The listed agent that a process is shown under. Terminals and scripts belong to a workspace,
     /// and go to its first agent.
     pub fn agent_of(&self, owner: &Owner) -> Option<&str> {
         let id = match owner {
-            Owner::Agent { id, .. } => self.agents.get_key_value(id).map(|(id, _)| id),
+            Owner::Agent { id, .. } => self.resource_agent(id).map(|(id, _)| id),
             Owner::Terminal { workspace } | Owner::Script { workspace, .. } => {
                 let workspace = workspace.as_ref()?;
                 self.listed_agent_ids.iter().find(|id| {
-                    self.agents
-                        .get(*id)
-                        .is_some_and(|a| a.snapshot.workspace_id.as_ref() == Some(workspace))
+                    self.resource_agent(id)
+                        .is_some_and(|(_, a)| a.snapshot.workspace_id.as_ref() == Some(workspace))
                 })
             }
             Owner::Paseo => None,
@@ -649,7 +738,10 @@ impl AppState {
                 if paseo_pids.contains(&p.parent) {
                     return false;
                 }
-                let entry = self.agents.get(id);
+                let entry = self.resource_agent(id).map(|(_, entry)| entry);
+                if entry.is_none() && self.agents.contains_key(id) {
+                    return false;
+                }
                 let agent_ws = entry
                     .and_then(|a| a.snapshot.workspace_id.as_deref())
                     .or_else(|| {
@@ -861,10 +953,8 @@ impl AppState {
                     *use_by_agent.entry(id.to_owned()).or_default() += process.cpu;
                 }
                 let ws_id = match &process.owner {
-                    Owner::Agent { id, .. } => self
-                        .agents
-                        .get(id)
-                        .and_then(|a| a.snapshot.workspace_id.as_deref()),
+                    Owner::Agent { id, .. } => self.resource_agent(id)
+                        .and_then(|(_, a)| a.snapshot.workspace_id.as_deref()),
                     Owner::Terminal { workspace } | Owner::Script { workspace, .. } => {
                         workspace.as_deref()
                     }

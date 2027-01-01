@@ -247,7 +247,8 @@ fn sample_order(sort: SidebarSort) -> [usize; 3] {
     }
 }
 
-pub(super) fn sidebar(ui: &mut Ui, p: &Palette, c: &AppConfig) {
+pub(super) fn sidebar(ui: &mut Ui, p: &Palette, c: &AppConfig, tools: &[crate::ui::sidebar::tools::Tool<'_>]) {
+    use crate::config::{SidebarSection, ToolCategory};
     card(ui, p, |ui| {
         let row_h = ui_row(c.density.sidebar_row_height());
         let row = |ui: &mut Ui, icon, name: &str, right: &str, indent: f32, selected: bool, detail: Option<&str>| {
@@ -286,9 +287,49 @@ pub(super) fn sidebar(ui: &mut Ui, p: &Palette, c: &AppConfig) {
                 );
             }
         };
-        if c.manager_pinned {
-            row(ui, Icon::Pin, c.manager_display_name(), "", 0.0, false, None);
+        let sidebar = &c.sidebar;
+        let visible = |tool: &crate::ui::sidebar::tools::Tool<'_>| {
+            tool.enabled && sidebar.tool_visible(tool.category, tool.key.as_ref())
+        };
+        let mut pins_shown = false;
+        for section in sidebar.order {
+            use SidebarSection::*;
+            if !pins_shown && !matches!(section, Manager | Tasks) {
+                pins_shown = true;
+                for tool in tools.iter().filter(|t| visible(t) && sidebar.pinned_tools.contains(t.key.as_ref())) {
+                    row(ui, tool.icon, tool.label, "Pinned", 0.0, false, None);
+                }
+            }
+            let (name, fold, count) = match section {
+                Manager if c.manager_pinned => {
+                    row(ui, Icon::Pin, c.manager_display_name(), "", 0.0, false, None);
+                    continue;
+                }
+                Tasks if c.use_better_paseo_sidebar_tasks_card() => {
+                    row(ui, Icon::SquareKanban, "Tasks", "3", 0.0, false, None);
+                    continue;
+                }
+                Inbox if sidebar.inbox.visible => ("Inbox", sidebar.inbox, "1"),
+                Working if sidebar.working.visible => ("Working", sidebar.working, "2"),
+                Tools if sidebar.tools.visible => ("Tools", sidebar.tools, ""),
+                _ => continue,
+            };
+            let open = fold.start.open(false);
+            let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+            row(ui, icon, name, count, 0.0, false, None);
+            if section == Tools && open {
+                for category in ToolCategory::ALL {
+                    let entries = tools.iter().filter(|t| t.category == category && visible(t)
+                        && !sidebar.pinned_tools.contains(t.key.as_ref())).count();
+                    if entries > 0 {
+                        row(ui, category.icon(), category.title(), "", 14.0, false, None);
+                    }
+                }
+            }
         }
+        ui.add_space(6.0);
+        hairline(ui, p);
+        ui.add_space(6.0);
         row(ui, Icon::FolderOpen, "Website", if c.show_cpu_use { "36% CPU" } else { "" }, 0.0, false, None);
         for i in sample_order(c.sidebar_sort) {
             let title = ["Add search", "Fix build", "Update docs"][i];
@@ -298,7 +339,7 @@ pub(super) fn sidebar(ui: &mut Ui, p: &Palette, c: &AppConfig) {
             let trailing = match c.sidebar_trailing {
                 SidebarTrailing::Timestamp => ["8m", "1h", "2m"][i],
                 SidebarTrailing::Changes => ["+18 −2", "+4 −1", "+6"][i],
-                SidebarTrailing::Provider => ["Codex", "Claude", "Pi"][i],
+                SidebarTrailing::Provider => ["Local", "Cloud", "Team"][i],
                 SidebarTrailing::None => "",
             };
             row(

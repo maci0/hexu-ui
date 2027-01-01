@@ -11,8 +11,8 @@ use crate::ui::settings::{
     field_label, row_rule, section_gap, section_heading, setting_row, setting_row_with,
 };
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, FieldStyle, MenuRow, SelectStyle, TextButton, Tone, badge, card, menu_row, muted,
-    notice, paint_hover, paint_radio, paint_truncated_text, segmented_control, select, text_field,
+    ButtonKind, CONTROL_HEIGHT, FieldStyle, MenuRow, SelectStyle, TextButton, Tone, badge, card, confirm_removal,
+    menu_row, muted, notice, paint_hover, paint_radio, paint_truncated_text, segmented_control, select, text_field,
     toggle_switch, wrapped_galley,
 };
 use egui::{Align, CornerRadius, Pos2, Rect, Sense, Ui, Vec2};
@@ -464,12 +464,20 @@ pub fn show_context_biasing_settings(
                     ),
                 ));
                 ui.add_space(8.0);
-                if TextButton::new(ButtonKind::Ghost, "Clear all")
+                let asking = ui.id().with("clear_custom_terms");
+                if ui.data(|d| d.get_temp::<bool>(asking)).unwrap_or(false) {
+                    if let Some(clear) = confirm_removal(ui, p, "Clear terms") {
+                        ui.data_mut(|d| d.remove::<bool>(asking));
+                        if clear {
+                            config.dictation_custom_terms.clear();
+                            changed = true;
+                        }
+                    }
+                } else if TextButton::new(ButtonKind::Ghost, "Clear all")
                     .show(ui, p)
                     .clicked()
                 {
-                    config.dictation_custom_terms.clear();
-                    changed = true;
+                    ui.data_mut(|d| d.insert_temp(asking, true));
                 }
             });
         }
@@ -2567,5 +2575,28 @@ mod tests {
         );
         assert!(toggled);
         assert!(!config.dictation_context_biasing);
+
+        // Clearing every term asks first, and "Keep" leaves them alone.
+        let mut click = |label: &str, config: &mut AppConfig, drafts: &mut VoiceDrafts| {
+            run(Vec::new(), config, drafts, &mut controls);
+            run(Vec::new(), config, drafts, &mut controls);
+            let pos = controls
+                .iter()
+                .find(|(shown, _)| shown == label)
+                .unwrap_or_else(|| panic!("no {label:?} in {controls:?}"))
+                .1;
+            run(vec![egui::Event::PointerMoved(pos)], config, drafts, &mut controls);
+            for pressed in [true, false] {
+                let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+                run(vec![egui::Event::PointerButton { pos, button, pressed, modifiers }], config, drafts, &mut controls);
+            }
+        };
+        click("Clear all", &mut config, &mut drafts);
+        assert_eq!(config.dictation_custom_terms.len(), 2);
+        click("Keep", &mut config, &mut drafts);
+        assert_eq!(config.dictation_custom_terms.len(), 2);
+        click("Clear all", &mut config, &mut drafts);
+        click("Clear terms", &mut config, &mut drafts);
+        assert!(config.dictation_custom_terms.is_empty());
     }
 }

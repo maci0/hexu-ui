@@ -5,6 +5,7 @@ mod keybindings;
 pub(crate) mod pairing;
 mod preview;
 mod search;
+mod sidebar_options;
 pub mod skills;
 pub(super) use search::wants_escape as search_wants_escape;
 pub mod updates;
@@ -343,6 +344,7 @@ pub struct SettingsAction {
     pub lan_action: Option<LanSettingsAction>,
     pub config_changed: bool,
     pub manager_name_changed: bool,
+    pub sidebar_reset: bool,
     pub restart: bool,
     pub check_updates: bool,
     pub install_hexu_ui_update: bool,
@@ -551,6 +553,7 @@ pub fn open_section_for_target(target: &str, level: &mut SettingsLevel) -> bool 
             _ => return false,
         }
     };
+    crate::session::remember_flag(section.category().0, false);
     let min_level = section.minimum();
     if *level < min_level {
         *level = min_level;
@@ -1017,7 +1020,7 @@ fn show_section_body(
         SettingsSection::Chat => show_chat_section(ui, config, p, action),
         SettingsSection::Notifications => show_notifications_section(ui, config, p, action),
         SettingsSection::BetterPaseo => show_better_paseo_section(ui, config, p, action),
-        SettingsSection::Sidebar => show_sidebar_section(ui, config, p, action),
+        SettingsSection::Sidebar => show_sidebar_section(ui, config, p, plugins_view, action),
         SettingsSection::Keybindings => {
             action.config_changed |= keybindings::show(ui, &mut config.keybindings, p, keybinding_recorder);
         }
@@ -1115,7 +1118,6 @@ fn level_hint(section: SettingsSection, level: SettingsLevel) -> Option<(Setting
         (Typography, Simple) => Some((Standard, "Show fonts and widths in Standard")),
         (Chat, Simple) => Some((Standard, "Show conversation options in Standard")),
         (Notifications, Simple) => Some((Standard, "Show alert events in Standard")),
-        (Sidebar, Standard) => Some((Expert, "Show workspace details in Expert")),
         (Agents, Standard) => Some((Expert, "Show advanced agent settings in Expert")),
         (Plugins, Standard | Expert) => {
             Some((SettingsLevel::Experimental, "Show compiled plugins in Experimental"))
@@ -2915,11 +2917,13 @@ fn show_sidebar_section(
     ui: &mut Ui,
     config: &mut AppConfig,
     p: &Palette,
+    plugins: PluginsView<'_>,
     action: &mut SettingsAction,
 ) {
     let mut changed = false;
-    group_heading(ui, p, Icon::PanelLeft, "Workspaces", "Preview how projects, workspaces and agents appear.");
-    preview::sidebar(ui, p, config);
+    let tools = super::sidebar::tools::catalog(config, plugins.plugins, plugins.aot);
+    group_heading(ui, p, Icon::PanelLeft, "Layout & rows", "Preview the sidebar with sample workspaces.");
+    preview::sidebar(ui, p, config, &tools);
     ui.add_space(12.0);
     card(ui, p, |ui| {
         ping_row(ui, "settings.density", |ui| {
@@ -2932,7 +2936,7 @@ fn show_sidebar_section(
             });
         });
         row_rule(ui, p);
-        setting_row(ui, p, "Sort by", "Pinned workspaces stay on top.", |ui| {
+        setting_row(ui, p, "Sort order", "Pinned workspaces stay on top.", |ui| {
             let choices = SidebarSort::ALL.map(|c| (c, c.label()));
             if let Some(next) = segmented_control(ui, p, &choices, config.sidebar_sort) {
                 config.sidebar_sort = next;
@@ -2943,7 +2947,7 @@ fn show_sidebar_section(
         setting_row(
             ui,
             p,
-            "Names",
+            "Workspace names",
             "A workspace without a branch shows its title.",
             |ui| {
                 let choices = WorkspaceNames::ALL.map(|c| (c, c.label()));
@@ -2969,21 +2973,9 @@ fn show_sidebar_section(
         );
     });
     section_gap(ui);
-    group_heading(ui, p, Icon::Pin, "Manager", "Your pinned assistant in the sidebar and side tabs.");
+    group_heading(ui, p, Icon::Pin, "Sections & Manager", "Reorder sections and choose which ones open on startup.");
     card(ui, p, |ui| {
-        let mgr_hint = format!(
-            "Press {} anywhere to dictate to the Manager.",
-            super::manager_dictation::shortcut_label()
-        );
-        ping_row(ui, "settings.manager_pinned", |ui| {
-            setting_row(
-                ui,
-                p,
-                "Pin Manager chat",
-                &mgr_hint,
-                |ui| changed |= toggle_switch(ui, p, &mut config.manager_pinned, "Pin Manager chat"),
-            );
-        });
+        changed |= sidebar_options::sections(ui, config, p);
         row_rule(ui, p);
         ping_row(ui, "settings.manager_name", |ui| {
             setting_row(
@@ -3016,12 +3008,18 @@ fn show_sidebar_section(
             );
         });
     });
-    if config.settings_level < SettingsLevel::Expert {
-        action.config_changed |= changed;
-        return;
+    section_gap(ui);
+    group_heading(ui, p, Icon::LayoutGrid, "Tools & categories", "Pin favorites above the folds. Hiding tools keeps their plugins enabled.");
+    changed |= sidebar_options::tools(ui, config, p, &tools);
+    ui.add_space(12.0);
+    if TextButton::new(ButtonKind::Secondary, "Reset sidebar defaults").icon(Icon::RotateCcw).show(ui, p).clicked() {
+        action.manager_name_changed |= !config.manager_name.is_empty();
+        config.reset_sidebar();
+        action.sidebar_reset = true;
+        changed = true;
     }
     section_gap(ui);
-    section_heading(ui, p, "Workspace details", "Choose what appears in the workspace list.");
+    group_heading(ui, p, Icon::FolderOpen, "Workspace list details", "Choose what appears in the workspace list.");
     card(ui, p, |ui| {
         setting_row(
             ui,

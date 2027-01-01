@@ -1,4 +1,7 @@
 mod themes;
+pub(super) mod tools;
+
+use crate::config::{SidebarSection, ToolCategory};
 
 use super::command_center::Page;
 
@@ -126,7 +129,13 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
         state.provider_subagents_version.hash(&mut h);
         state.project_icons_version.hash(&mut h);
         state.command_center.open.hash(&mut h);
+        state.inbox_open.hash(&mut h);
+        state.working_open.hash(&mut h);
         state.tools_open.hash(&mut h);
+        state.config.sidebar.hash(&mut h);
+        state.config.manager_pinned.hash(&mut h);
+        state.config.manager_name.hash(&mut h);
+        state.selected_aot_screen.hash(&mut h);
         state.sidebar_navigation_height.map(f32::to_bits).hash(&mut h);
         state.filter_open_tabs.hash(&mut h);
         state.sidebar_filter.hash(&mut h);
@@ -171,35 +180,11 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
             });
         }
         ui.add_space(section_gap);
-        if state.manager_row_visible() {
-            let selected = state.is_manager_chat_selected();
-            let status = state.manager_agent_status();
-            let live = selected
-                || state.manager.ensuring
-                || matches!(status, Some(AgentStatus::Running));
-            let key = manager_row_key(state);
-            let mut mgr_action = None;
-            pane::row(ui, Part { key, live, ..part("pinned_manager") }, |ui| {
-                mgr_action = show_pinned_manager_row(ui, state, &p, Some(&pill), ROW_INSET_X);
-                0.0
-            });
-            match mgr_action {
-                Some(PinnedManagerAction::Unpin) => state.set_manager_pinned(false),
-                Some(PinnedManagerAction::Rename) => state.open_manager_rename(),
-                Some(PinnedManagerAction::OpenBeside) => state.open_manager_beside(),
-                Some(PinnedManagerAction::Open) => state.open_manager_chat(),
-                None => {}
-            }
-            ui.add_space(section_gap);
-        }
-        if state.config.use_better_paseo_sidebar_tasks_card() {
-            pane::row(ui, part("tasks_card"), |ui| {
-                inset(ui, |ui| {
-                    super::better_paseo::show_sidebar_tasks_card(ui, state, &p);
-                });
-                0.0
-            });
-            ui.add_space(section_gap);
+        // Keep leading cards fixed. Cards moved below a fold scroll with that fold.
+        let order = state.config.sidebar.order;
+        let fixed = order.iter().take_while(|s| matches!(s, SidebarSection::Manager | SidebarSection::Tasks)).count();
+        for &section in &order[..fixed] {
+            show_card(ui, state, &p, &pill, section);
         }
         let separate_status = ui.max_rect().width() < 240.0 + ui_row(185.0);
         let footer_height = ui_row(28.0)
@@ -243,7 +228,24 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
             .show(ui, |ui| {
                 // A click opens a page after its row was drawn, which is then revealed in the next frame.
                 let page = open_page(state);
-                show_attention(ui, state, &p, &pill, &mut actions);
+                if !state.config.sidebar.pinned_tools.is_empty() {
+                    show_nav(ui, state, &p, &pill, &mut actions, true);
+                }
+                for &section in &order[fixed..] {
+                    match section {
+                        SidebarSection::Manager | SidebarSection::Tasks => show_card(ui, state, &p, &pill, section),
+                        SidebarSection::Inbox if state.config.sidebar.inbox.visible => {
+                            show_attention(ui, state, &p, &pill, &mut actions, true);
+                        }
+                        SidebarSection::Working if state.config.sidebar.working.visible => {
+                            show_attention(ui, state, &p, &pill, &mut actions, false);
+                        }
+                        SidebarSection::Tools if state.config.sidebar.tools.visible => {
+                            show_tools(ui, state, &p, &pill, &mut actions);
+                        }
+                        _ => {}
+                    }
+                }
                 reveal_page(ui, page, &pill);
             });
         let height = ((ui.cursor().top() - nav_top) * scale).round() / scale;
@@ -367,6 +369,41 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
         if visible.is_positive() {
             state.sidebar_drop_rect = Some(visible);
         }
+    }
+}
+
+fn show_card(ui: &mut Ui, state: &mut AppState, p: &Palette, pill: &Pill, section: SidebarSection) {
+    let section_gap = state.config.density.sidebar_section_gap();
+    let part = |name: &str| Part::new(Pane::Sidebar, egui::Id::unique(("sidebar_part", name)));
+    if section == SidebarSection::Manager && state.manager_row_visible() {
+        let selected = state.is_manager_chat_selected();
+        let status = state.manager_agent_status();
+        let live = selected
+            || state.manager.ensuring
+            || matches!(status, Some(AgentStatus::Running));
+        let key = manager_row_key(state);
+        let mut mgr_action = None;
+        pane::row(ui, Part { key, live, ..part("pinned_manager") }, |ui| {
+            mgr_action = show_pinned_manager_row(ui, state, p, Some(pill), ROW_INSET_X);
+            0.0
+        });
+        match mgr_action {
+            Some(PinnedManagerAction::Unpin) => state.set_manager_pinned(false),
+            Some(PinnedManagerAction::Rename) => state.open_manager_rename(),
+            Some(PinnedManagerAction::OpenBeside) => state.open_manager_beside(),
+            Some(PinnedManagerAction::Open) => state.open_manager_chat(),
+            None => {}
+        }
+        ui.add_space(section_gap);
+    }
+    if section == SidebarSection::Tasks && state.config.use_better_paseo_sidebar_tasks_card() {
+        pane::row(ui, part("tasks_card"), |ui| {
+            inset(ui, |ui| {
+                super::better_paseo::show_sidebar_tasks_card(ui, state, p);
+            });
+            0.0
+        });
+        ui.add_space(section_gap);
     }
 }
 
@@ -1323,7 +1360,7 @@ fn reveal_page(ui: &Ui, page: Option<egui::Id>, pill: &Pill) {
     }
 }
 
-fn show_attention(ui: &mut Ui, state: &mut AppState, p: &Palette, pill: &Pill, actions: &mut ListActions) {
+fn show_attention(ui: &mut Ui, state: &mut AppState, p: &Palette, pill: &Pill, actions: &mut ListActions, inbox: bool) {
     let density = state.config.density;
     let menu_state = tool_menu_state(state);
     let fallback;
@@ -1334,63 +1371,71 @@ fn show_attention(ui: &mut Ui, state: &mut AppState, p: &Palette, pill: &Pill, a
         &fallback
     };
     let split = rows.partition_point(|(_, status)| priority(*status) < 4);
-    let mut inbox = state.inbox_open;
-    let mut working = state.working_open;
-    let mut menu_action = None;
-    let item_step = attention_row_height(density) + ui.spacing().item_spacing.y;
-    for (label, items, expanded) in
-        [("Inbox", &rows[..split], &mut inbox), ("Working", &rows[split..], &mut working)]
-    {
-        if items.is_empty() {
-            continue;
-        }
-        let finished = items.iter().all(|(_, status)| *status == AgentStatus::Unread);
-        let title = if finished { "Finished" } else { label };
-        let interaction = NavRow::fold(title, *expanded, items.len()).show(
-            ui,
-            p,
-            pill,
-            density,
-            NavMenu::TasksCardOnly,
-            menu_state,
-        );
-        if interaction.clicked {
-            *expanded = !*expanded;
-        }
-        menu_action = interaction.action.or(menu_action);
-        if *expanded {
-            ui.push_id(label, |ui| {
-                let origin_y = ui.cursor().top();
-                let clip = ui.clip_rect();
-                let total = items.len();
-                let (first, last) = if total > 24 && item_step > 0.0 {
-                    let f = (((clip.top() - origin_y) / item_step).floor().max(0.0) as usize).min(total);
-                    let l = (((clip.bottom() - origin_y) / item_step).ceil().max(0.0) as usize + 1).min(total);
-                    (f, l)
-                } else {
-                    (0, total)
-                };
-                if first > 0 {
-                    ui.add_space(first as f32 * item_step);
-                }
-                for (id, status) in &items[first..last] {
-                    // The selected row carries the pill.
-                    let slot = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), attention_row_height(density)));
-                    let live = state.selected_agent_id.as_deref() == Some(id) || ui.rect_contains_pointer(slot);
-                    let part = Part { live, ..Part::new(Pane::Sidebar, ui.scope_id().with(id)) };
-                    pane::row(ui, part, |ui| {
-                        attention_row(ui, state, pill, actions, id, *status);
-                        0.0
-                    });
-                }
-                if last < total {
-                    ui.add_space((total - last) as f32 * item_step);
-                }
-            });
-        }
+    let (label, items, mut expanded) = if inbox {
+        ("Inbox", &rows[..split], state.inbox_open)
+    } else {
+        ("Working", &rows[split..], state.working_open)
+    };
+    if items.is_empty() {
+        return;
     }
-    state.inbox_open = inbox;
-    state.working_open = working;
+    let item_step = attention_row_height(density) + ui.spacing().item_spacing.y;
+    let finished = items.iter().all(|(_, status)| *status == AgentStatus::Unread);
+    let title = if finished { "Finished" } else { label };
+    let interaction = NavRow::fold(title, expanded, items.len()).show(
+        ui,
+        p,
+        pill,
+        density,
+        NavMenu::TasksCardOnly,
+        menu_state,
+    );
+    if interaction.clicked {
+        expanded = !expanded;
+    }
+    if expanded {
+        ui.push_id(label, |ui| {
+            let origin_y = ui.cursor().top();
+            let clip = ui.clip_rect();
+            let total = items.len();
+            let (first, last) = if total > 24 && item_step > 0.0 {
+                let f = (((clip.top() - origin_y) / item_step).floor().max(0.0) as usize).min(total);
+                let l = (((clip.bottom() - origin_y) / item_step).ceil().max(0.0) as usize + 1).min(total);
+                (f, l)
+            } else {
+                (0, total)
+            };
+            if first > 0 {
+                ui.add_space(first as f32 * item_step);
+            }
+            for (id, status) in &items[first..last] {
+                // The selected row carries the pill.
+                let slot = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), attention_row_height(density)));
+                let live = state.selected_agent_id.as_deref() == Some(id) || ui.rect_contains_pointer(slot);
+                let part = Part { live, ..Part::new(Pane::Sidebar, ui.scope_id().with(id)) };
+                pane::row(ui, part, |ui| {
+                    attention_row(ui, state, pill, actions, id, *status);
+                    0.0
+                });
+            }
+            if last < total {
+                ui.add_space((total - last) as f32 * item_step);
+            }
+        });
+    }
+    if inbox {
+        state.inbox_open = expanded;
+    } else {
+        state.working_open = expanded;
+    }
+    if let Some(action) = interaction.action {
+        apply_tool_menu_action(ui.ctx(), state, action);
+    }
+}
+
+fn show_tools(ui: &mut Ui, state: &mut AppState, p: &Palette, pill: &Pill, actions: &mut ListActions) {
+    let density = state.config.density;
+    let menu_state = tool_menu_state(state);
     let tools_interaction = NavRow::fold("Tools", state.tools_open, 0).show(
         ui,
         p,
@@ -1402,72 +1447,17 @@ fn show_attention(ui: &mut Ui, state: &mut AppState, p: &Palette, pill: &Pill, a
     if tools_interaction.clicked {
         state.tools_open = !state.tools_open;
     }
-    menu_action = tools_interaction.action.or(menu_action);
-    if state.tools_open {
-        show_nav(ui, state, p, pill, actions);
-    } else if state.config.builtin_plugin_uis.use_bug_reports() && state.bug_reports.waiting() > 0 {
-        let active = state.active_view == ActiveView::BugReports;
-        let row = NavRow {
-            icon: Icon::Bug,
-            label: "Bug reports",
-            figure: NavFigure::Count(state.bug_reports.waiting()),
-            active,
-            hint: "Review bug reports · Pending reports",
-            indent: 0.0,
-        };
-        let interaction = row.show(
-            ui,
-            p,
-            pill,
-            density,
-            NavMenu::Page { page: Page::BugReports, active },
-            menu_state,
-        );
-        if let Some(id) = interaction.hovered {
-            actions.hovered = Some((id, SidebarHoverTarget::Tool(ActiveView::BugReports)));
-        }
-        if interaction.clicked {
-            state.open_view(ActiveView::BugReports);
-        }
-        menu_action = interaction.action.or(menu_action);
+    if state.tools_open || (state.config.sidebar.show_badges && state.bug_reports.waiting() > 0) {
+        show_nav(ui, state, p, pill, actions, false);
     }
-    if let Some(action) = menu_action {
+    if let Some(action) = tools_interaction.action {
         apply_tool_menu_action(ui.ctx(), state, action);
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ToolGroup {
-    Work,
-    Setup,
-    Monitor,
-    Maintenance,
-    Plugins,
-}
-
-impl ToolGroup {
-    const ALL_KEYS: [&'static str; 5] = [
-        "tools/work/closed",
-        "tools/setup/closed",
-        "tools/monitor/closed",
-        "tools/maintenance/closed",
-        "tools/plugins/closed",
-    ];
-
-    const fn key_title(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Work => ("tools/work/closed", "Tasks & runs"),
-            Self::Setup => ("tools/setup/closed", "Skills & shortcuts"),
-            Self::Monitor => ("tools/monitor/closed", "Monitoring"),
-            Self::Maintenance => ("tools/maintenance/closed", "Agent controls"),
-            Self::Plugins => ("tools/plugins/closed", "Plugins"),
-        }
     }
 }
 
 #[derive(Default)]
 struct ToolGroups {
-    last: Option<ToolGroup>,
+    last: Option<ToolCategory>,
     open: bool,
 }
 
@@ -1476,22 +1466,23 @@ impl ToolGroups {
         &mut self,
         ui: &mut Ui,
         p: &Palette,
-        group: ToolGroup,
+        group: ToolCategory,
         menu_action: &mut Option<ToolMenuAction>,
     ) -> bool {
         if self.last == Some(group) {
             return self.open;
         }
         self.last = Some(group);
-        let (key, title) = group.key_title();
-        let icon_left = TOOL_INDENT + ICON_COLUMN_X - 7.0;
+        let key = group.fold_key();
         let (open, resp) = super::widgets::nav_category_with_response(
             ui,
             p,
             key,
-            title,
-            (ROW_INSET_X, icon_left, TRAILING_X),
+            group.title(),
+            (ROW_INSET_X, TEXT_COLUMN_X, TRAILING_X),
         );
+        let center = Pos2::new(resp.rect.left() + ICON_COLUMN_X, resp.rect.center().y);
+        paint_icon(ui, group.icon(), center, 14.0, if resp.hovered() { p.foreground } else { p.foreground_muted });
         self.open = open;
         context_menu(&resp, |ui| {
             let toggle = MenuRow {
@@ -1520,13 +1511,11 @@ impl ToolGroups {
                 *menu_action = Some(ToolMenuAction::SetAllToolGroups { open: false });
             }
             menu_separator(ui, p);
-            let customize = MenuRow {
-                icon: Some(Icon::Settings),
-                label: "Customize tools…",
-                ..Default::default()
-            };
-            if menu_row(ui, p, customize).clicked() {
-                *menu_action = Some(ToolMenuAction::OpenPluginsSettings);
+            if menu_row(ui, p, MenuRow { icon: Some(Icon::X), label: "Hide category", ..Default::default() }).clicked() {
+                *menu_action = Some(ToolMenuAction::HideCategory(group));
+            }
+            if configure_sidebar_row(ui, p) {
+                *menu_action = Some(ToolMenuAction::ConfigureSidebar);
             }
         });
         self.open
@@ -1570,8 +1559,11 @@ enum NavMenu<'a> {
     Page {
         page: Page,
         active: bool,
+        pinned: bool,
     },
     Plugin {
+        key: &'a str,
+        pinned: bool,
         plugin_id: &'a str,
         screen_id: &'a str,
         label: &'a str,
@@ -1608,7 +1600,10 @@ enum ToolMenuAction {
     DisableYolo,
     NewBugReport,
     RecompilePlugin(String),
-    HideTool { plugin_id: String, label: String },
+    ConfigureSidebar,
+    TogglePin(String),
+    HideCategory(ToolCategory),
+    HideTool { key: String, label: String },
 }
 
 const fn page_plugin_id(page: Page) -> &'static str {
@@ -1644,16 +1639,28 @@ fn plugin_recompile_state(state: &AppState, plugin_id: &str) -> Option<bool> {
     installed.then(|| *state.aot_plugins.status(plugin_id) != plugin_aot::AotLoadStatus::Compiling)
 }
 
-fn hide_tool_from_sidebar(state: &mut AppState, plugin_id: &str, label: &str) {
-    state.config.set_plugin_ui_mode(plugin_id, crate::config::PluginUiMode::Off);
-    state.config.save();
-    state.sync_compiled_plugin_uis();
-    state.enforce_active_view_enabled();
-    state.changes.everything();
-    state.show_toast(
-        Toast::note(format!("Hid {label} from sidebar"))
-            .detail("Turn it back on in Settings → Plugins"),
-    );
+fn configure_sidebar_row(ui: &mut Ui, p: &Palette) -> bool {
+    menu_row(ui, p, MenuRow {
+        icon: Some(Icon::PanelLeft),
+        label: "Configure sidebar…",
+        ..Default::default()
+    }).clicked()
+}
+
+fn sidebar_tool_menu(ui: &mut Ui, p: &Palette, key: &str, label: &str, pinned: bool) -> Option<ToolMenuAction> {
+    menu_separator(ui, p);
+    let pin = MenuRow {
+        icon: Some(if pinned { Icon::PinOff } else { Icon::Pin }),
+        label: if pinned { "Unpin from sidebar" } else { "Pin to sidebar" },
+        ..Default::default()
+    };
+    if menu_row(ui, p, pin).clicked() {
+        return Some(ToolMenuAction::TogglePin(key.to_owned()));
+    }
+    if menu_row(ui, p, MenuRow { icon: Some(Icon::X), label: "Hide from sidebar", ..Default::default() }).clicked() {
+        return Some(ToolMenuAction::HideTool { key: key.to_owned(), label: label.to_owned() });
+    }
+    configure_sidebar_row(ui, p).then_some(ToolMenuAction::ConfigureSidebar)
 }
 
 fn show_nav_menu(
@@ -1701,17 +1708,12 @@ fn show_nav_menu(
                     action = Some(ToolMenuAction::SetAllToolGroups { open: false });
                 }
                 menu_separator(ui, p);
-                let customize = MenuRow {
-                    icon: Some(Icon::Settings),
-                    label: "Customize tools…",
-                    ..Default::default()
-                };
-                if menu_row(ui, p, customize).clicked() {
-                    action = Some(ToolMenuAction::OpenPluginsSettings);
+                if configure_sidebar_row(ui, p) {
+                    action = Some(ToolMenuAction::ConfigureSidebar);
                 }
             });
         }
-        NavMenu::Page { page, active } => {
+        NavMenu::Page { page, active, pinned } => {
             let label = page.label();
             let open_label = if active {
                 format!("Focus {label}")
@@ -1976,29 +1978,14 @@ fn show_nav_menu(
                         }
                     }
                 }
-                menu_separator(ui, p);
-                let customize = MenuRow {
-                    icon: Some(Icon::Settings),
-                    label: "Customize tools…",
-                    ..Default::default()
-                };
-                if menu_row(ui, p, customize).clicked() {
-                    action = Some(ToolMenuAction::OpenPluginsSettings);
-                }
-                let hide = MenuRow {
-                    icon: Some(Icon::X),
-                    label: "Hide from sidebar",
-                    ..Default::default()
-                };
-                if menu_row(ui, p, hide).clicked() {
-                    action = Some(ToolMenuAction::HideTool {
-                        plugin_id: page_plugin_id(page).to_owned(),
-                        label: label.to_owned(),
-                    });
+                if let Some(picked) = sidebar_tool_menu(ui, p, page_plugin_id(page), label, pinned) {
+                    action = Some(picked);
                 }
             });
         }
         NavMenu::Plugin {
+            key,
+            pinned,
             plugin_id,
             screen_id,
             label,
@@ -2044,16 +2031,8 @@ fn show_nav_menu(
                 if menu_row(ui, p, settings_row).clicked() {
                     action = Some(ToolMenuAction::OpenPluginsSettings);
                 }
-                let hide = MenuRow {
-                    icon: Some(Icon::X),
-                    label: "Hide from sidebar",
-                    ..Default::default()
-                };
-                if menu_row(ui, p, hide).clicked() {
-                    action = Some(ToolMenuAction::HideTool {
-                        plugin_id: plugin_id.to_owned(),
-                        label: label.to_owned(),
-                    });
+                if let Some(picked) = sidebar_tool_menu(ui, p, key, label, pinned) {
+                    action = Some(picked);
                 }
             });
         }
@@ -2070,8 +2049,8 @@ fn apply_tool_menu_action(ctx: &egui::Context, state: &mut AppState, action: Too
             ctx.request_repaint();
         }
         ToolMenuAction::SetAllToolGroups { open } => {
-            for key in ToolGroup::ALL_KEYS {
-                crate::session::remember_flag(key, !open);
+            for group in ToolCategory::ALL {
+                crate::session::remember_flag(group.fold_key(), !open);
             }
             state.changes.pane(Pane::Sidebar);
             ctx.request_repaint();
@@ -2191,196 +2170,175 @@ fn apply_tool_menu_action(ctx: &egui::Context, state: &mut AppState, action: Too
             state.compile_aot_plugin(&plugin_id, ctx);
             ctx.request_repaint();
         }
-        ToolMenuAction::HideTool { plugin_id, label } => {
-            hide_tool_from_sidebar(state, &plugin_id, &label);
+        ToolMenuAction::ConfigureSidebar => {
+            let level = &mut state.config.settings_level;
+            let old = *level;
+            settings::open_section_for_target("settings.sidebar", level);
+            if *level != old {
+                state.config.save();
+            }
+            state.open_view(ActiveView::Settings);
+            state.changes.everything();
             ctx.request_repaint();
+        }
+        ToolMenuAction::HideTool { key, label } => {
+            state.config.sidebar.set_tool_visible(&key, false);
+            sidebar_changed(ctx, state);
+            state.show_toast(Toast::note(format!("Hid {label} from sidebar")).detail("Restore in Settings → Sidebar"));
+        }
+        ToolMenuAction::TogglePin(key) => {
+            state.config.sidebar.toggle_pin(&key);
+            sidebar_changed(ctx, state);
+        }
+        ToolMenuAction::HideCategory(group) => {
+            state.config.sidebar.hidden_categories.insert(group);
+            sidebar_changed(ctx, state);
+            state.show_toast(Toast::note(format!("Hid {}", group.title())).detail("Restore in Settings → Sidebar"));
         }
     }
 }
 
-fn show_nav(ui: &mut Ui, state: &mut AppState, p: &Palette, pill: &Pill, actions: &mut ListActions) {
+fn sidebar_changed(ctx: &egui::Context, state: &mut AppState) {
+    state.config.save();
+    state.changes.everything();
+    ctx.request_repaint();
+}
+
+fn page_detail(state: &AppState, page: Page, trailing: usize) -> (NavFigure, &'static str) {
+    let count = NavFigure::Count;
+    match page {
+        Page::Tasks => (count(state.non_idle_count()), "View the task board · Non-idle agents"),
+        Page::Schedules => (count(state.active_schedule_count()), "Schedule agent runs · Active schedules"),
+        Page::Spydr => {
+            let badge = state.spydr.badge();
+            let hint = match (badge.active, badge.awaiting) {
+                (_, 0) => "Split work across agents · Active runs",
+                (0, _) => "Split work across agents · Awaiting approval",
+                _ => "Split work across agents · Active runs and runs awaiting approval",
+            };
+            (count(badge.active + badge.awaiting), hint)
+        }
+        Page::Arena => (count(0), "Compare two agents’ answers with a third as judge"),
+        Page::Skills => (count(state.skills.inventory.update_count()), "Manage installed skills · Updates available"),
+        Page::Aliases => (count(state.aliases.aliases.len()), "Manage slash commands · Saved aliases"),
+        Page::Map => (count(0), "Browse all workspaces by project"),
+        Page::Sweep => (count(0), "Review quiet workspaces for archiving"),
+        Page::ImportSessions => (count(0), "Resume sessions from the command line"),
+        Page::BugReports => (count(state.bug_reports.waiting()), "Review bug reports · Pending reports"),
+        Page::VisualAsk => (count(state.visual_ask.pending_queue.len()), "Interactive visual prompts · Pending visual asks"),
+        Page::AgentGraph => (count(0), "Explore agents, projects and messages in 2D or 3D"),
+        Page::Processes => {
+            let usage = if state.sees_processes() {
+                NavFigure::Cpu { cpu: state.busy_total, cores: state.processes.snapshot.cores }
+            } else {
+                count(0)
+            };
+            (usage, "Inspect CPU, memory and disk use")
+        }
+        Page::Statistics => (count(0), "Review usage and activity over time"),
+        Page::Subscriptions => (count(state.subscriptions.accounts.len()), "Check usage limits · Accounts"),
+        Page::Cleanup => {
+            let stuck = state.cleanup.total_stuck_count();
+            let total = stuck.max(trailing);
+            (count(total), "Review stalled work · Stuck agents")
+        }
+        Page::Yolo if state.yolo_mode => (
+            count(state.yolo_total_approved), "Auto-approval is on · Requests approved",
+        ),
+        Page::Yolo => (
+            count(state.pending_approvable_permission_count()), "Auto-approval is off · Pending requests",
+        ),
+    }
+}
+
+fn show_nav(
+    ui: &mut Ui,
+    state: &mut AppState,
+    p: &Palette,
+    pill: &Pill,
+    actions: &mut ListActions,
+    pinned: bool,
+) {
     let density = state.config.density;
     let menu_state = tool_menu_state(state);
     let mut menu_action = None;
-    let mut open = None;
-    let mut open_aot = None;
     let mut groups = ToolGroups::default();
     let loading = !state.plugins_listed && state.plugins.is_empty();
-    let count = NavFigure::Count;
-    for page in Page::ordered() {
-        // Keep plugin rows visible while the daemon reports its inventory.
-        let (builtin, plugin) = match page {
-            Page::Tasks => (state.use_builtin_better_paseo(), Some("better-paseo")),
-            Page::Subscriptions => (
-                state.use_builtin_subscriptions() && (loading || state.has_plugin("subscriptions")),
-                Some("subscriptions"),
-            ),
-            Page::Aliases => (
-                state.use_builtin_aliases() && (loading || state.has_plugin("alias")),
-                Some("alias"),
-            ),
-            Page::Cleanup => (
-                state.use_builtin_cleanup() && (loading || state.has_plugin("cleanup")),
-                Some("cleanup"),
-            ),
-            Page::Processes => (state.config.builtin_plugin_uis.use_resources(), None),
-            _ => (page.is_available(state), None),
-        };
-        let compiled = if builtin {
-            None
-        } else {
-            let Some(id) = plugin.filter(|id| state.lists_compiled(id)) else { continue };
-            let Some(out) = state.aot_plugins.output_for(id) else { continue };
-            let Some(screen) = out.screens.first() else { continue };
-            let recompile = plugin_recompile_state(state, id);
-            Some((id, out, screen, recompile))
-        };
-        use ToolGroup::*;
-        let (group, figure, hint) = match page {
-            Page::Tasks => (Work, count(state.non_idle_count()), "View the task board · Non-idle agents"),
-            Page::Schedules => (Work, count(state.active_schedule_count()), "Schedule agent runs · Active schedules"),
-            Page::Spydr => {
-                let badge = state.spydr.badge();
-                let hint = match (badge.active, badge.awaiting) {
-                    (_, 0) => "Split work across agents · Active runs",
-                    (0, _) => "Split work across agents · Awaiting approval",
-                    _ => "Split work across agents · Active runs and runs awaiting approval",
-                };
-                (Work, count(badge.active + badge.awaiting), hint)
-            }
-            Page::Arena => (Work, count(0), "Compare two agents’ answers with a third as judge"),
-            Page::Skills => (Setup, count(state.skills.inventory.update_count()), "Manage installed skills · Updates available"),
-            Page::Aliases => (Setup, count(state.aliases.aliases.len()), "Manage slash commands · Saved aliases"),
-            Page::Map => (Monitor, count(0), "Browse all workspaces by project"),
-            Page::Sweep => (Maintenance, count(0), "Review quiet workspaces for archiving"),
-            Page::ImportSessions => (Maintenance, count(0), "Resume sessions from the command line"),
-            Page::BugReports => (Maintenance, count(state.bug_reports.waiting()), "Review bug reports · Pending reports"),
-            Page::VisualAsk => (Work, count(state.visual_ask.pending_queue.len()), "Interactive visual prompts · Pending visual asks"),
-            Page::AgentGraph => (Monitor, count(0), "Explore agents, projects and messages in 2D or 3D"),
-            Page::Processes => {
-                let usage = if state.sees_processes() {
-                    NavFigure::Cpu { cpu: state.busy_total, cores: state.processes.snapshot.cores }
-                } else {
-                    count(0)
-                };
-                (Monitor, usage, "Inspect CPU, memory and disk use")
-            }
-            Page::Statistics => (Monitor, count(0), "Review usage and activity over time"),
-            Page::Subscriptions => (Monitor, count(state.subscriptions.accounts.len()), "Check usage limits · Accounts"),
-            Page::Cleanup => {
-                let stuck = state.cleanup.total_stuck_count();
-                let total = compiled.map_or(stuck, |(_, out, _, _)| stuck.max(out.nav_trailing_count()));
-                (Maintenance, count(total), "Review stalled work · Stuck agents")
-            }
-            Page::Yolo if state.yolo_mode => (
-                Maintenance, count(state.yolo_total_approved), "Auto-approval is on · Requests approved",
-            ),
-            Page::Yolo => (
-                Maintenance, count(state.pending_approvable_permission_count()), "Auto-approval is off · Pending requests",
-            ),
-        };
-        if !groups.show(ui, p, group, &mut menu_action) {
+    let sidebar = &state.config.sidebar;
+    let grouped = !pinned && state.tools_open;
+    for tool in tools::catalog(&state.config, &state.plugins, &state.aot_plugins) {
+        let key = tool.key.as_ref();
+        if !tool.enabled || !sidebar.tool_visible(tool.category, key) || sidebar.pinned_tools.contains(key) != pinned {
             continue;
         }
-        let active = if let Some((id, _, _, _)) = compiled {
-            state.active_view == ActiveView::AotPlugin
-                && state.selected_aot_screen.as_ref().is_some_and(|(pid, _)| pid == id)
-        } else {
-            state.active_view == page.view()
-        };
-        let row = NavRow { icon: page.icon(), label: page.label(), figure, active, hint, indent: TOOL_INDENT };
-        let menu = if let Some((id, _, screen, recompile)) = compiled {
-            NavMenu::Plugin {
-                plugin_id: id,
-                screen_id: screen.id.as_str(),
-                label: page.label(),
-                active,
-                recompile,
+        // Keep daemon-backed rows visible until the inventory arrives.
+        if tool.screen.is_none() && !loading
+            && matches!(tool.page, Some(Page::Subscriptions | Page::Aliases | Page::Cleanup))
+            && !state.has_plugin(key)
+        {
+            continue;
+        }
+        if grouped {
+            if !groups.show(ui, p, tool.category, &mut menu_action) {
+                continue;
             }
+        } else if !pinned && tool.page != Some(Page::BugReports) {
+            continue;
+        }
+        let trailing = tool.screen.filter(|s| s.primary).map_or(0, |s| s.output.nav_trailing_count());
+        let (mut figure, hint) = match tool.page {
+            Some(page) => page_detail(state, page, trailing),
+            None => (NavFigure::Count(trailing), ""),
+        };
+        if !sidebar.show_badges && matches!(figure, NavFigure::Count(_)) {
+            figure = NavFigure::Count(0);
+        }
+        let (active, menu) = if let Some(screen) = tool.screen {
+            let active = state.active_view == ActiveView::AotPlugin
+                && state.selected_aot_screen.as_ref().is_some_and(|(id, sid)| id == screen.plugin_id && sid == screen.screen_id);
+            (active, NavMenu::Plugin {
+                key, pinned, active, label: tool.label,
+                plugin_id: screen.plugin_id,
+                screen_id: screen.screen_id,
+                recompile: plugin_recompile_state(state, screen.plugin_id),
+            })
+        } else if let Some(page) = tool.page {
+            let active = state.active_view == page.view();
+            (active, NavMenu::Page { page, active, pinned })
         } else {
-            NavMenu::Page { page, active }
+            continue;
+        };
+        let row = NavRow {
+            icon: tool.icon, label: tool.label, figure, active, hint,
+            indent: if grouped { TOOL_INDENT } else { 0.0 },
         };
         let interaction = row.show(ui, p, pill, density, menu, menu_state);
-        if let Some(id) = interaction.hovered
-            && matches!(page, Page::Tasks | Page::Schedules | Page::Spydr | Page::Skills | Page::BugReports | Page::Processes | Page::AgentGraph)
-        {
-            actions.hovered = Some((id, SidebarHoverTarget::Tool(page.view())));
+        if let Some(id) = interaction.hovered {
+            if let Some(page @ (Page::Tasks | Page::Schedules | Page::Spydr | Page::Skills | Page::BugReports | Page::Processes | Page::AgentGraph)) = tool.page {
+                actions.hovered = Some((id, SidebarHoverTarget::Tool(page.view())));
+            } else if tool.screen.is_some_and(|s| s.plugin_id == "sortie") {
+                actions.hovered = Some((id, SidebarHoverTarget::Sortie));
+            }
         }
         if interaction.clicked {
-            if let Some((id, _, screen, _)) = compiled {
-                open_aot = Some((id.to_owned(), screen.id.clone()));
-            } else {
-                open = Some(page.view());
-            }
+            menu_action = match menu {
+                NavMenu::Plugin { plugin_id, screen_id, .. } => Some(ToolMenuAction::OpenAot {
+                    plugin_id: plugin_id.to_owned(),
+                    screen_id: screen_id.to_owned(),
+                }),
+                NavMenu::Page { page, .. } => Some(ToolMenuAction::OpenPage(page.view())),
+                _ => None,
+            };
         }
         menu_action = interaction.action.or(menu_action);
     }
-    if state.config.experimental_aot_plugins {
-        let aot_rows: Vec<(String, String, String, Icon, usize, Option<bool>)> = state
-            .aot_plugins
-            .loaded_outputs()
-            .filter(|(plugin_id, _)| {
-                state.lists_compiled(plugin_id)
-                    && !matches!(
-                        crate::plugins::canonical_plugin_id(plugin_id),
-                        "better-paseo" | "subscriptions" | "alias" | "cleanup"
-                    )
-            })
-            .filter_map(|(plugin_id, out)| {
-                let screen = out.screens.first()?;
-                let label = if plugin_id == crate::cua::PLUGIN {
-                    // The app draws this page, so the title in the compiled library may be an older one.
-                    "Computer Use".to_owned()
-                } else if screen.title.is_empty() {
-                    state.plugin_name(plugin_id).to_owned()
-                } else {
-                    screen.title.clone()
-                };
-                Some((
-                    plugin_id.to_owned(),
-                    screen.id.clone(),
-                    label,
-                    out.nav_icon(),
-                    out.nav_trailing_count(),
-                    plugin_recompile_state(state, plugin_id),
-                ))
-            })
-            .collect();
-        for (plugin_id, screen_id, label, icon, trailing, recompile) in aot_rows {
-            let active = state.active_view == ActiveView::AotPlugin
-                && state
-                    .selected_aot_screen
-                    .as_ref()
-                    .is_some_and(|(pid, _)| pid == &plugin_id);
-            if !groups.show(ui, p, ToolGroup::Plugins, &mut menu_action) {
-                break;
-            }
-            let row = NavRow { icon, label: &label, figure: count(trailing), active, hint: "", indent: TOOL_INDENT };
-            let menu = NavMenu::Plugin {
-                plugin_id: &plugin_id,
-                screen_id: &screen_id,
-                label: &label,
-                active,
-                recompile,
-            };
-            let interaction = row.show(ui, p, pill, density, menu, menu_state);
-            if let Some(id) = interaction.hovered
-                && plugin_id == "sortie"
-            {
-                actions.hovered = Some((id, SidebarHoverTarget::Sortie));
-            }
-            if interaction.clicked {
-                open_aot = Some((plugin_id, screen_id));
-            }
-            menu_action = interaction.action.or(menu_action);
-        }
+    if grouped && groups.last.is_none()
+        && TextButton::new(ButtonKind::Ghost, "Configure sidebar…").show(ui, p).clicked()
+    {
+        menu_action = Some(ToolMenuAction::ConfigureSidebar);
     }
     if let Some(action) = menu_action {
         apply_tool_menu_action(ui.ctx(), state, action);
-    } else if let Some((plugin_id, screen_id)) = open_aot {
-        state.open_aot_screen(plugin_id, screen_id);
-    } else if let Some(view) = open {
-        state.open_view(view);
     }
 }
 
@@ -2426,7 +2384,10 @@ impl<'a> NavRow<'a> {
         menu_state: ToolMenuState,
     ) -> NavInteraction {
         // The active row carries the pill.
-        let id = ui.scope_id().with(("nav", self.label));
+        let id = match menu {
+            NavMenu::Plugin { key, .. } => ui.scope_id().with(("nav_screen", key)),
+            _ => ui.scope_id().with(("nav", self.label)),
+        };
         let slot = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), ui_row(density.sidebar_nav_row_height())));
         let part = Part { live: self.active || ui.rect_contains_pointer(slot), ..Part::new(Pane::Sidebar, id) };
         let mut hovered = false;
@@ -2462,7 +2423,7 @@ impl<'a> NavRow<'a> {
         let hot = resp.hovered() || resp.has_focus() || menu_open;
         let p = &p.in_row(active);
         paint_row_fill(ui, p, pill, resp.id, slot, active, hot, compact);
-        if indent == 0.0 {
+        if matches!(menu, NavMenu::ToolsFold | NavMenu::TasksCardOnly) {
             let fold_rect = slot.shrink2(Vec2::new(ROW_INSET_X, 0.0));
             let lower = label.to_ascii_lowercase();
             super::ping::mark(ui, &format!("sidebar.fold.{lower}"), fold_rect);
@@ -2478,9 +2439,14 @@ impl<'a> NavRow<'a> {
         let icon_size = if compact { 14.0 } else { 16.0 };
         paint_icon(ui, icon, Pos2::new(slot.left() + indent + ICON_COLUMN_X, cy), icon_size, tint);
         let mut right = slot.right() - TRAILING_X;
+        if matches!(menu, NavMenu::Page { pinned: true, .. } | NavMenu::Plugin { pinned: true, .. }) {
+            paint_icon(ui, Icon::Pin, Pos2::new(right - 6.0, cy), 12.0, p.foreground_muted);
+            right -= 18.0;
+        }
         match figure {
             NavFigure::Count(count) if count > 0 => {
-                right -= paint_trailing_text(ui, p, slot, cy, &count.to_string()) + 8.0;
+                let badge_slot = slot.with_max_x(right + TRAILING_X);
+                right -= paint_trailing_text(ui, p, badge_slot, cy, &count.to_string()) + 8.0;
             }
             NavFigure::Cpu { cpu, cores } if cpu > 0.0 => {
                 right -= paint_cpu_use(ui, p, right, cy, cpu, cores) + 8.0;
@@ -2734,6 +2700,10 @@ fn show_list_header(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, p
                 if menu_row(ui, p, pin_manager_row).clicked() {
                     state.set_manager_pinned(!state.config.manager_pinned);
                 }
+            }
+            menu_separator(ui, p);
+            if configure_sidebar_row(ui, p) {
+                apply_tool_menu_action(ui.ctx(), state, ToolMenuAction::ConfigureSidebar);
             }
         });
 }
@@ -4451,10 +4421,13 @@ fn show_footer(ui: &mut Ui, state: &mut AppState, p: &Palette, separate_status: 
     let gear = IconButton::new(Icon::Settings, "Settings")
         .small()
         .active(state.active_view == ActiveView::Settings);
-    if gear
-        .show_at(ui, p, Pos2::new(x, cy), id.with("settings"))
-        .clicked()
-    {
+    let gear = gear.show_at(ui, p, Pos2::new(x, cy), id.with("settings"));
+    context_menu(&gear, |ui| {
+        if configure_sidebar_row(ui, p) {
+            apply_tool_menu_action(ui.ctx(), state, ToolMenuAction::ConfigureSidebar);
+        }
+    });
+    if gear.clicked() {
         state.active_view = if state.active_view == ActiveView::Settings {
             ActiveView::Conversation
         } else {
@@ -6260,21 +6233,22 @@ mod tests {
         let height = 1600.0;
 
         let cases: &[(&str, &str, &[&str])] = &[
-            ("Tasks", "View the task board", &["Open Tasks", "Hide Tasks card", "Customize tools…", "Hide from sidebar"]),
+            ("Tasks", "View the task board", &["Open Tasks", "Hide Tasks card", "Configure sidebar…", "Hide from sidebar"]),
             ("Schedules", "Schedule agent runs", &["Open Schedules", "New schedule", "Refresh", "Hide from sidebar"]),
             ("Hive", "Split work across agents", &["Open Hive", "New run", "Hive settings", "Hide from sidebar"]),
+            ("Visual Ask", "Interactive visual prompts", &["Open Visual Ask", "Pin to sidebar", "Configure sidebar…"]),
             ("Agent Arena", "Compare two agents", &["Open Agent Arena", "New round", "Hide from sidebar"]),
             ("Skills", "Manage installed skills", &["Open Skills", "Check for updates", "Rescan skill folders", "Hide from sidebar"]),
             ("Aliases", "Manage slash commands", &["Open Aliases", "Refresh", "Hide from sidebar"]),
             ("Agent graph", "Explore agents, projects and messages", &["Open Agent graph", "Reset view", "Switch to 2D", "Hide from sidebar"]),
-            ("Map", "Browse all workspaces by project", &["Open Map", "Customize tools…", "Hide from sidebar"]),
+            ("Map", "Browse all workspaces by project", &["Open Map", "Configure sidebar…", "Hide from sidebar"]),
             ("Resources", "Inspect CPU, memory and disk use", &["Open Resources", "Refresh", "Show CPU use", "Hide from sidebar"]),
             ("Statistics", "Review usage and activity over time", &["Open Statistics", "Refresh", "Hide from sidebar"]),
             ("Subscriptions", "Check usage limits", &["Open Subscriptions", "Refresh usage", "Add account", "Hide from sidebar"]),
             ("Import sessions", "Resume sessions from the command line", &["Open Import sessions", "Refresh", "Hide from sidebar"]),
             ("Sweep", "Review quiet workspaces for archiving", &["Open Sweep", "Refresh queue", "Hide from sidebar"]),
             ("Cleanup", "Review stalled work", &["Open Cleanup", "Rescan", "Hide from sidebar"]),
-            ("YOLO mode", "Auto-approval is off", &["Open YOLO mode", "Customize tools…", "Hide from sidebar"]),
+            ("YOLO mode", "Auto-approval is off", &["Open YOLO mode", "Configure sidebar…", "Hide from sidebar"]),
             ("Bug reports", "Review bug reports", &["Open Bug reports", "Report a bug", "Bug report settings", "Hide from sidebar"]),
             ("Sortie", "", &["Open Sortie", "Recompile plugin UI", "Plugin settings…", "Hide from sidebar"]),
         ];
@@ -6339,7 +6313,7 @@ mod tests {
             }
             time += 1.0;
             let menu_texts = sidebar_menu_frame(&ctx, &mut state, &mut time, height, Vec::new());
-            for expected in expected_items {
+            for expected in expected_items.iter().copied().chain(["Pin to sidebar", "Configure sidebar…"]) {
                 assert!(
                     menu_texts.iter().any(|(text, _)| text == expected),
                     "row {row_label:?} missing menu item {expected:?}; got {:?}",
@@ -6372,47 +6346,23 @@ mod tests {
         let mut time = 0.0;
         let height = 1600.0;
 
+        // Keep the whole inventory in view while removing rows. The scroll test above
+        // covers the default height. Here a moving row can open its neighbor's menu.
+        state.sidebar_navigation_height = Some(880.0);
         let click_menu_item = |state: &mut AppState, time: &mut f64, row_label: &str, item_label: &str| {
-            let mut texts = sidebar_menu_frame(&ctx, state, time, height, Vec::new());
-            let mut row_pos = texts
+            let texts = sidebar_menu_frame(&ctx, state, time, height, Vec::new());
+            let row_pos = texts
                 .iter()
                 .find_map(|(text, rect)| (text == row_label && rect.left() < 220.0).then(|| rect.center()))
                 .unwrap_or_else(|| panic!("row {row_label:?} missing"));
-            // Scroll the agent_navigation ScrollArea (capped at 480px) so the row isn't covered by Filter workspaces.
-            for _ in 0..8 {
-                let delta_y = if row_pos.y > 640.0 {
-                    -120.0
-                } else if row_pos.y < 230.0 {
-                    120.0
-                } else {
-                    break;
-                };
-                sidebar_menu_frame(
-                    &ctx,
-                    state,
-                    time,
-                    height,
-                    vec![
-                        egui::Event::PointerMoved(Pos2::new(120.0, 400.0)),
-                        egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point,
-                            delta: Vec2::new(0.0, delta_y),
-                            phase: egui::TouchPhase::Move,
-                            source: egui::MouseWheelSource::Wheel,
-                            modifiers: Default::default(),
-                        },
-                    ],
-                );
-                texts = sidebar_menu_frame(&ctx, state, time, height, Vec::new());
-                row_pos = texts
-                    .iter()
-                    .find_map(|(text, rect)| (text == row_label && rect.left() < 220.0).then(|| rect.center()))
-                    .unwrap_or_else(|| panic!("row {row_label:?} missing after scroll"));
-            }
             for event in pointer_click(row_pos, egui::PointerButton::Secondary) {
                 sidebar_menu_frame(&ctx, state, time, height, vec![event]);
             }
             let menu_texts = sidebar_menu_frame(&ctx, state, time, height, Vec::new());
+            let open = format!("Open {row_label}");
+            let focus = format!("Focus {row_label}");
+            assert!(menu_texts.iter().any(|(text, _)| text == &open || text == &focus),
+                "wrong menu for {row_label:?} at {row_pos:?}: {menu_texts:?}");
             let item_pos = menu_texts
                 .iter()
                 .find_map(|(text, rect)| (text == item_label).then(|| rect.center()))
@@ -6459,16 +6409,57 @@ mod tests {
         click_menu_item(&mut state, &mut time, "YOLO mode", "Turn off YOLO mode");
         assert!(!state.yolo_mode);
 
-        // 8. Hide from sidebar hides built-in Map (and leaves active view if open).
+        // Hiding a shortcut leaves the open view and the plugin intact.
         state.open_view(ActiveView::Map);
         click_menu_item(&mut state, &mut time, "Map", "Hide from sidebar");
-        assert!(!state.config.builtin_plugin_uis.use_map());
-        assert_eq!(state.active_view, ActiveView::Conversation);
-        assert!(state.config.builtin_plugin_uis.use_schedules());
+        assert!(state.config.builtin_plugin_uis.use_map());
+        assert_eq!(state.active_view, ActiveView::Map);
+        assert!(state.config.sidebar.hidden_tools.contains(page_plugin_id(Page::Map)));
 
-        // 9. Hide from sidebar disables dynamic plugin Sortie.
         click_menu_item(&mut state, &mut time, "Sortie", "Hide from sidebar");
-        assert!(state.config.disabled_plugin_uis.contains("sortie"));
+        assert!(state.config.uses_compiled_plugin_ui("sortie"));
+        assert!(state.config.sidebar.hidden_tools.contains("screen:6:sortie:sessions"), "{:?}", state.config.sidebar.hidden_tools);
+
+        state.config.settings_level = crate::config::SettingsLevel::Simple;
+        click_menu_item(&mut state, &mut time, "Schedules", "Configure sidebar…");
+        assert_eq!(state.active_view, ActiveView::Settings);
+        assert_eq!(state.config.settings_level, crate::config::SettingsLevel::Standard);
+        let texts = sidebar_menu_frame(&ctx, &mut state, &mut time, height, Vec::new());
+        assert!(texts.iter().any(|(text, _)| text == "Layout & rows"));
+    }
+
+    #[test]
+    fn pins_are_unique_above_tools_and_follow_category_and_section_visibility() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        enable_all_sidebar_tools(&mut state);
+        state.config.sidebar.toggle_pin(page_plugin_id(Page::Schedules));
+        state.config.sidebar.toggle_pin("screen:6:sortie:sessions");
+        let mut time = 0.0;
+        let mut frame = |state: &mut AppState| {
+            let texts = sidebar_menu_frame(&ctx, state, &mut time, 1100.0, Vec::new());
+            ["Schedules", "Sortie", "Tools", "Working", "Skills"].map(|label| {
+                let mut rows = texts.iter().filter(|(s, rect)| s == label && rect.left() < 220.0);
+                let first = rows.next().map(|(_, rect)| rect.center().y);
+                assert!(rows.next().is_none(), "duplicate {label}");
+                first
+            })
+        };
+        let [schedule, plugin, tools, working, skills] = frame(&mut state);
+        assert!(schedule.unwrap() < plugin.unwrap() && plugin.unwrap() < tools.unwrap());
+        assert!(working.unwrap() < tools.unwrap() && skills.is_some());
+        state.config.sidebar.order.swap(3, 4);
+        state.tools_open = false;
+        let [schedule, plugin, tools, working, skills] = frame(&mut state);
+        assert!(tools.unwrap() < working.unwrap());
+        assert!(schedule.is_some() && plugin.is_some() && skills.is_none());
+        state.config.sidebar.tools.visible = false;
+        state.config.sidebar.working.visible = false;
+        state.config.sidebar.hidden_categories.insert(ToolCategory::Work);
+        let [schedule, plugin, tools, working, _] = frame(&mut state);
+        assert!(schedule.is_none() && plugin.is_some() && tools.is_none() && working.is_none());
+        state.config.reset_sidebar();
+        let [schedule, plugin, tools, working, _] = frame(&mut state);
+        assert!(schedule.is_none() && plugin.is_none() && tools.is_some() && working.is_some());
     }
 
     #[test]
@@ -6487,11 +6478,11 @@ mod tests {
             sidebar_menu_frame(&ctx, &mut state, &mut time, height, vec![event]);
         }
         let menu_texts = sidebar_menu_frame(&ctx, &mut state, &mut time, height, Vec::new());
-        for expected in ["Expand all groups", "Collapse all groups", "Customize tools…"] {
+        for expected in ["Expand all groups", "Collapse all groups", "Configure sidebar…"] {
             assert!(menu_texts.iter().any(|(text, _)| text == expected), "missing {expected:?} on Tools menu");
         }
 
-        // Right-click a group header ("Tasks & runs").
+        // Right-click a group header ("Work & automation").
         sidebar_menu_frame(&ctx, &mut state, &mut time, height, vec![egui::Event::Key {
             key: egui::Key::Escape,
             physical_key: None,
@@ -6502,13 +6493,13 @@ mod tests {
         let texts = sidebar_menu_frame(&ctx, &mut state, &mut time, height, Vec::new());
         let group_pos = texts
             .iter()
-            .find_map(|(text, rect)| (text == "Tasks & runs" && rect.left() < 220.0).then(|| rect.center()))
-            .expect("Tasks & runs header");
+            .find_map(|(text, rect)| (text == "Work & automation" && rect.left() < 220.0).then(|| rect.center()))
+            .expect("Work & automation header");
         for event in pointer_click(group_pos, egui::PointerButton::Secondary) {
             sidebar_menu_frame(&ctx, &mut state, &mut time, height, vec![event]);
         }
         let menu_texts = sidebar_menu_frame(&ctx, &mut state, &mut time, height, Vec::new());
-        for expected in ["Collapse group", "Expand all groups", "Collapse all groups", "Customize tools…"] {
+        for expected in ["Collapse group", "Expand all groups", "Collapse all groups", "Configure sidebar…"] {
             assert!(menu_texts.iter().any(|(text, _)| text == expected), "missing {expected:?} on group header menu");
         }
     }

@@ -1,5 +1,9 @@
 # Repository rules (`hexu-ui`)
 
+## Shipped LLM Prompts
+
+Every prompt, skill, system instruction, and tool/schema description shipped to an LLM MUST use the absolute fewest words possible without degrading meaning, accuracy, constraints, or edge-case safety.
+
 ## Tooling, performance, and safety
 
 - Build and test `--locked` (`gust cargo test --locked -j 64`). After editing `src/protocol.rs` or `src/turbopaseo.rs`, also run `cargo test --locked` in `mobile/`.

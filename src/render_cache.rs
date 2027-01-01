@@ -1159,6 +1159,16 @@ pub fn compute_frame_key(
         | (u64::from(state.config.builtin_plugin_uis.bug_reports) << 15)
         | (u64::from(state.config.builtin_plugin_uis.visual_ask) << 16);
     h = hash_u64(h, sections);
+    let sidebar = {
+        use std::hash::{Hash, Hasher};
+        let mut key = crate::ui::widgets::FxHasher::default();
+        config.sidebar.hash(&mut key);
+        config.manager_pinned.hash(&mut key);
+        config.manager_name.hash(&mut key);
+        state.selected_aot_screen.hash(&mut key);
+        key.finish()
+    };
+    h = hash_u64(h, sidebar);
     h = hash_u64(h, state.graph.revision());
     let badge = state.spydr.badge();
     h = hash_u64(h, badge.active as u64);
@@ -2589,6 +2599,14 @@ mod tests {
             state.config.builtin_plugin_uis.set_builtin_for(id, true);
             assert_eq!(k0, compute_frame_key(1, screen, 1.0f32.to_bits(), 0, &state), "{id}");
         }
+        // Sidebar edits invalidate replay even when the active page stays the same.
+        state.config.sidebar.toggle_pin("hexu-ui-map");
+        let pinned = compute_frame_key(1, screen, 1.0f32.to_bits(), 0, &state);
+        assert_ne!(k0, pinned);
+        state.config.sidebar.hidden_categories.insert(crate::config::ToolCategory::Views);
+        assert_ne!(pinned, compute_frame_key(1, screen, 1.0f32.to_bits(), 0, &state));
+        state.config.sidebar = Default::default();
+        assert_eq!(k0, compute_frame_key(1, screen, 1.0f32.to_bits(), 0, &state));
         // Width of the user's messages
         state.config.user_bubble_percent += 5;
         let k_bubble = compute_frame_key(1, screen, 1.0f32.to_bits(), 0, &state);

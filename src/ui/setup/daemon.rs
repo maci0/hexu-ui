@@ -15,7 +15,7 @@ use crate::time::{Duration, Instant};
 
 const START_FAILED: &str = "We couldn’t start the connection on this computer. Try again or choose another computer.";
 const OFFLINE: &str = "The download didn’t finish. Check your internet connection and try again.";
-const BUSY: &str = "Another app is using this connection. Close it or choose another computer.";
+const BUSY: &str = "Another app is using this connection, often an older Paseo service. Quit it and retry, or choose another computer.";
 
 #[derive(Default)]
 struct Survey {
@@ -271,11 +271,12 @@ impl Daemon {
         self.error = None;
         self.status = Some(crate::self_install::CLI_DOWNLOAD_PROGRESS);
         self.spawn(ctx, |send| {
-            if crate::self_install::install_local_cli().is_ok() {
-                send(Event::CliInstalled);
-                send(Event::Found(probe()));
-            } else {
-                send(Event::Failed(OFFLINE.to_owned()));
+            match crate::self_install::install_local_cli() {
+                Ok(()) => {
+                    send(Event::CliInstalled);
+                    send(Event::Found(probe()));
+                }
+                Err(detail) => send(Event::Failed(cli_install_error(&detail))),
             }
         });
     }
@@ -468,7 +469,9 @@ impl Daemon {
                     );
                 });
                 row_rule(ui, p);
-                if self.offers_cli_install() {
+                // The card above that installs the app brings the CLI along.
+                let offered = !state.config.dismiss_self_install && state.hexu_updates.installer.plan.is_some();
+                if self.offers_cli_install() && !offered {
                     let detail = "It installs and updates the hexu daemon.";
                     setting_row(ui, p, "The hexu CLI is not installed", detail, |ui| {
                         if choose(ui, "Install hexu CLI") {
@@ -560,6 +563,31 @@ fn install_error(err: &hexu_cli::Trouble) -> String {
     }
 }
 
+/// The first line of `detail`, short enough for a notice.
+fn reason(detail: &str) -> String {
+    let line = detail.trim().lines().next().unwrap_or_default();
+    line.trim_end_matches('.').chars().take(200).collect()
+}
+
+/// A release, network or disk problem. The caller cannot tell them apart, so the reason is shown.
+fn cli_install_error(detail: &str) -> String {
+    format!(
+        "We couldn’t install the hexu CLI: {}. Check your internet connection and free disk space, then retry.",
+        reason(detail)
+    )
+}
+
+fn start_error(detail: &str) -> String {
+    let text = detail.to_lowercase();
+    if ["in use", "eaddrinuse", "already used"].iter().any(|busy| text.contains(busy)) {
+        return BUSY.to_owned();
+    }
+    match reason(detail) {
+        why if why.is_empty() => START_FAILED.to_owned(),
+        why => format!("{START_FAILED} ({why})"),
+    }
+}
+
 fn start(
     choice: Runtime,
     confirmed: bool,
@@ -574,7 +602,7 @@ fn start(
     let starting_local = survey.found.active.is_none() && survey.url.is_none();
     if survey.launcher_missing && (confirmed || starting_local && choice == Runtime::Hexu) {
         send(Event::Status(crate::self_install::CLI_DOWNLOAD_PROGRESS));
-        crate::self_install::install_local_cli().map_err(|_| OFFLINE.to_owned())?;
+        crate::self_install::install_local_cli().map_err(|detail| cli_install_error(&detail))?;
         send(Event::CliInstalled);
     }
     if confirmed {
@@ -595,20 +623,12 @@ fn start(
             hexu_cli::install_for_setup(&cli).map_err(|err| install_error(&err))?;
         }
         send(Event::Status("Starting the local service"));
-        let failed = |detail: &str| {
-            let text = detail.to_lowercase();
-            if text.contains("in use") || text.contains("eaddrinuse") {
-                BUSY.to_owned()
-            } else {
-                START_FAILED.to_owned()
-            }
-        };
         if choice == Runtime::StandardPaseo || survey.launcher_missing && !survey.needs_install() {
             let bin = survey.found.info(choice).binary.as_deref().ok_or_else(|| START_FAILED.to_owned())?;
             cli.run_standard_paseo(bin, &["start"], true)
-                .map_err(|detail| failed(&detail))?;
+                .map_err(|detail| start_error(&detail))?;
         } else {
-            let started = cli.start().map_err(|e| failed(e.display_message()))?;
+            let started = cli.start().map_err(|e| start_error(e.display_message()))?;
             if let Some(url) = local_url(started.listen.as_deref().unwrap_or(&started.endpoint)) {
                 return Ok(url);
             }
@@ -657,6 +677,16 @@ mod tests {
     }
 
     #[test]
+    fn start_errors_name_a_taken_port_and_keep_other_reasons() {
+        let taken = "hexud daemon start failed; 127.0.0.1:6767 is already used by another program";
+        assert_eq!(start_error(taken), BUSY);
+        assert_eq!(start_error("listen EADDRINUSE: address already in use"), BUSY);
+        assert_eq!(start_error(""), START_FAILED);
+        let text = start_error("sandbox none needs Linux.\nmore");
+        assert_eq!(text, format!("{START_FAILED} (sandbox none needs Linux)"));
+    }
+
+    #[test]
     fn installation_shows_progress_and_recovers_without_starting_a_service() {
         let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
         let mut daemon = Daemon::default();
@@ -693,7 +723,8 @@ mod tests {
         daemon.install_cli(&ctx);
         assert_eq!(daemon.status, Some(crate::self_install::CLI_DOWNLOAD_PROGRESS));
         daemon.poll(&ctx, &mut state);
-        assert_eq!(daemon.error.as_deref(), Some(OFFLINE));
+        let error = daemon.error.as_deref().unwrap();
+        assert!(error.contains("disabled in tests"), "{error}");
         assert!(daemon.offers_cli_install());
         daemon.remote = true;
         assert!(!daemon.offers_cli_install());

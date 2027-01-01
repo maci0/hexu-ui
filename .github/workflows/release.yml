@@ -106,10 +106,22 @@ jobs:
       - name: Install Linux packaging and PGO tools
         if: matrix.host == 'linux-x64'
         run: |
-          if ! dpkg -s squashfs-tools mesa-vulkan-drivers xvfb weston libxi6 libxcursor1 libxrandr2 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libegl1 libgl1 libx11-xcb1 libxcb-render0 libxcb-shape0 libxcb-xfixes0 libfontconfig1 libdbus-1-3 >/dev/null 2>&1; then
+          packages=(
+            binutils squashfs-tools zstd mesa-vulkan-drivers xauth xvfb weston
+            libxi6 libxcursor1 libxrandr2 libxkbcommon0 libxkbcommon-x11-0
+            libwayland-client0 libegl1 libgl1 libx11-xcb1 libxcb-render0
+            libxcb-shape0 libxcb-xfixes0 libfontconfig1 libdbus-1-3
+          )
+          if ! dpkg -s "${packages[@]}" >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y squashfs-tools mesa-vulkan-drivers xvfb weston libxi6 libxcursor1 libxrandr2 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libegl1 libgl1 libx11-xcb1 libxcb-render0 libxcb-shape0 libxcb-xfixes0 libfontconfig1 libdbus-1-3
+            sudo apt-get install -y "${packages[@]}"
           fi
+          for tool in nm objcopy objdump strip zstd mksquashfs xauth Xvfb xvfb-run weston; do
+            if ! command -v "$tool" >/dev/null; then
+              echo "::error::Linux release runner is missing $tool"
+              exit 1
+            fi
+          done
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           rustup component add llvm-tools
           tools_dir="$HOME/.cache/hexu-ci-tools"

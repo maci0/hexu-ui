@@ -2108,6 +2108,13 @@ mod tests {
             AppConfig::default(),
         );
         state.connection = ConnectionState::Connected(crate::protocol::ServerInfo::default());
+        state.plugins_listed = true;
+        state.plugins.push(crate::plugins::PluginListItem {
+            id: "subscriptions".into(),
+            enabled: true,
+            status: "running".into(),
+            ..Default::default()
+        });
         crate::motion::tick(0.0, true);
 
         let _ = take_animated();

@@ -1607,7 +1607,7 @@ impl AppState {
     /// Sends a prompt straight to the Manager chat instructing it to compress all saved memories
     /// without losing semantic meaning and persist the compressed entries back.
     pub(crate) fn compress_manager_memories(&mut self, ctx: &egui::Context) {
-        let prompt = "Review all currently saved memory facts using manager_memory_list. Compress every entry by cutting every word that can be cut without losing any semantic meaning, or rephrasing with shorter words, while preserving all technical details, keys, categories, and tags. Save every compressed entry back via manager_memory_remember (and remove any redundant duplicate keys with manager_memory_forget), then reply with a concise before/after word count summary.";
+        let prompt = "List all memories with manager_memory_list. Cut or shorten every word you can in each without losing meaning; keep all technical details, keys, categories, and tags. Save each with manager_memory_remember, remove redundant duplicate keys with manager_memory_forget, then reply with a short before/after word count.";
         self.send_prompt_to_manager(ctx, prompt.to_owned());
     }
 
@@ -3026,42 +3026,27 @@ impl AppState {
                         self.working_open = desired_expanded.unwrap_or(!self.working_open);
                         "sidebar.fold.working".to_owned()
                     }
-                    "work" | "tasks" | "tasks_and_runs" | "tasks & runs" => {
-                        let key = "tools/work/closed";
+                    name => {
+                        use crate::config::ToolCategory;
+                        let category = match name {
+                            "work" | "tasks" | "tasks_and_runs" | "tasks & runs" => ToolCategory::Work,
+                            "setup" | "skills" | "skills_and_shortcuts" => ToolCategory::Skills,
+                            "monitor" | "monitoring" | "views" => ToolCategory::Views,
+                            "system" => ToolCategory::System,
+                            "maintenance" | "agent_controls" | "agent controls" | "safety" => ToolCategory::Safety,
+                            _ => {
+                                let Some(category) = ToolCategory::ALL.into_iter().find(|c| c.title().eq_ignore_ascii_case(name)) else {
+                                    return false;
+                                };
+                                category
+                            }
+                        };
+                        let key = category.fold_key();
                         let was_closed = crate::session::recall::<bool>(key).unwrap_or(false);
                         let closed = desired_expanded.map_or(!was_closed, |exp| !exp);
                         crate::session::remember_flag(key, closed);
                         format!("sidebar.section.{key}")
                     }
-                    "setup" | "skills_and_shortcuts" | "skills & shortcuts" => {
-                        let key = "tools/setup/closed";
-                        let was_closed = crate::session::recall::<bool>(key).unwrap_or(false);
-                        let closed = desired_expanded.map_or(!was_closed, |exp| !exp);
-                        crate::session::remember_flag(key, closed);
-                        format!("sidebar.section.{key}")
-                    }
-                    "monitor" | "monitoring" => {
-                        let key = "tools/monitor/closed";
-                        let was_closed = crate::session::recall::<bool>(key).unwrap_or(false);
-                        let closed = desired_expanded.map_or(!was_closed, |exp| !exp);
-                        crate::session::remember_flag(key, closed);
-                        format!("sidebar.section.{key}")
-                    }
-                    "maintenance" | "agent_controls" | "agent controls" => {
-                        let key = "tools/maintenance/closed";
-                        let was_closed = crate::session::recall::<bool>(key).unwrap_or(false);
-                        let closed = desired_expanded.map_or(!was_closed, |exp| !exp);
-                        crate::session::remember_flag(key, closed);
-                        format!("sidebar.section.{key}")
-                    }
-                    "plugins" => {
-                        let key = "tools/plugins/closed";
-                        let was_closed = crate::session::recall::<bool>(key).unwrap_or(false);
-                        let closed = desired_expanded.map_or(!was_closed, |exp| !exp);
-                        crate::session::remember_flag(key, closed);
-                        format!("sidebar.section.{key}")
-                    }
-                    _ => return false,
                 };
                 self.changes.pane(Pane::Sidebar);
                 crate::ui::ping::trigger_subtle(ctx, target_id, None);
@@ -5432,7 +5417,7 @@ mod tests {
         }
         let prompt = sent_prompt.expect("expected SendMessage to Manager");
         assert!(prompt.contains("manager_memory_list"));
-        assert!(prompt.contains("without losing any semantic meaning"));
+        assert!(prompt.contains("without losing meaning; keep all technical details, keys, categories, and tags"));
         assert!(prompt.contains("manager_memory_remember"));
 
         // Delete failure rolls back the removed entry cleanly.

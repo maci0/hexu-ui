@@ -3,13 +3,13 @@ name: hexu-ui-plugin
 description: Make a Paseo plugin's UI work in hexu-ui, the native hexu desktop client. Use to write, port, compile, preview, or debug a plugin for hexu-ui when it works in Paseo but is missing, empty, or broken in hexu-ui, or when hexu-ui shows "Plugin error" or fails to compile.
 ---
 
-hexu-ui compiles `index.client.tsx` via Porffor into a native lib using hexu-ui widgets; daemon runs `index.server.ts` identically for all clients. Use `paseo-plugin` skill for layout/server/install/publishing. hexu-ui stubs part of Paseo SDK; most gaps fail silently.
+hexu-ui compiles `index.client.tsx` via Porffor into a native lib using hexu-ui widgets; the daemon runs `index.server.ts` the same for all clients. Layout/server/install/publishing: `paseo-plugin` skill. hexu-ui stubs part of the Paseo SDK; most gaps fail silently.
 
 ## Requirements
 
-- **Linux only.** `hexu`-installed Linux x64 releases ship precompiled client libs; hexu-ui verifies files/ABI/platform/checksum on load, falling back to cached/fresh local build if missing/incompatible.
-- Plugin installed on daemon with locally readable plugin dir (usually local).
-- Local builds need hexu checkout (`make porffor-compiler` once, `HEXU_PASEO_DIR` / `../hexu-paseo` `node_modules` for `esbuild`, `node`, C compiler). hexu-ui locates `scripts/build-porffor-plugin-so.mjs` in binary ancestors/build tree/cwd; installed releases omit it (set `HEXU_UI_PLUGIN_COMPILER` to the script path in the checkout).
+- **Linux only.** `hexu`-installed Linux x64 releases ship precompiled client libs; hexu-ui verifies files/ABI/platform/checksum on load; if missing/incompatible, uses a cached/fresh local build.
+- Plugin installed on a (usually local) daemon, plugin dir locally readable.
+- Local builds need hexu checkout (`make porffor-compiler` once, `HEXU_PASEO_DIR` / `../hexu-paseo` `node_modules` for `esbuild`, `node`, C compiler). hexu-ui locates `scripts/build-porffor-plugin-so.mjs` in binary ancestors/build tree/cwd; installed releases omit it (set `HEXU_UI_PLUGIN_COMPILER` to its checkout path).
 
 `build-porffor-plugin-so.mjs` is authoritative: search `export function NAME`/`export const NAME`, `createPluginContext`(`client`), `__createPaseoApi`(`usePaseo()`).
 
@@ -18,19 +18,19 @@ hexu-ui compiles `index.client.tsx` via Porffor into a native lib using hexu-ui 
 - `addScreen`/`addWorkspacePanel`: Page; 1 sidebar row/plugin under **Tools** (1st screen title); in-page buttons switch screens; command palette lists all.
 - `addSettingsScreen`: Page behind plugin page gear.
 - `addSidebarFooterIcon`: Sidebar-footer button+badge (`openPopover` works; clipped if no room).
-- `addSidebarHeaderItem`/`addSidebarFooterItem`: Icon/count on plugin sidebar row only (`onPress` ignored; no row without screen).
+- `addSidebarHeaderItem`/`addSidebarFooterItem`: Only icon/count on plugin sidebar row (`onPress` ignored; no row without screen).
 - `addComposerItem`/`addComposerPillItem`: Lone `Select`/`Combobox` in composer; else above it (text wraps 1 char/line unless in `ComposerPill`/`Pressable`). `openPopover` works.
 - `addChatFooterItem`: Above composer (not chat), same wrap limit.
 - `addCommandCenterItem`/`addAction`: Command palette entry (no hotkeys); actions need `run`, listed alone only if unreferenced by Command Center item.
 - `addSlashCommand`/`addTheme`: Slash command/theme.
 - **No-op** (accepted, nothing shown/run): `addWorkspaceRowBadgeItem`/`addAttachmentSource`/`addFilePanel`/`addHeaderButton`/`addComposerPill`/`addKeybinding`/`addTimelineTransformer`/`addTimelineRenderer`.
-- **Missing** (aborts `contribute` → "Plugin error" page): `addAgentPanel`/`addSidebarView`/`addMarkdownMatcher`/`addCodeBlockRenderer`/`addNewWorkspaceItem`/`onNotificationOpen`/`workspaceLayout`/`sidebarView`/`playAudio`/`i18n`.
+- **Missing** (aborts `contribute` -> "Plugin error" page): `addAgentPanel`/`addSidebarView`/`addMarkdownMatcher`/`addCodeBlockRenderer`/`addNewWorkspaceItem`/`onNotificationOpen`/`workspaceLayout`/`sidebarView`/`playAudio`/`i18n`.
 
-If all requested features are in last 2 bullets, tell user hexu-ui cannot show them before coding.
+If all requested features are in the last 2 bullets, tell the user hexu-ui cannot show them before coding.
 
 ## Write code for both clients
 
-**Imports:** Missing named imports fail (`No matching export`):
+**Imports:** These named imports are missing and fail (`No matching export`):
 - `/client`: `useAgents`/`useWorkspaces`/`useProject`/`useProjects`/`useTerminal`/`useTerminals`/`useComposers`/`useNewWorkspace`/`useTabState`/`useTranslation`/`useFileBytes`
 - `/client/ui`: `AgentChat`/`ExternalLink`/`Loading`/`ProjectIcon`/`SettingsGroup`/`Shortcut`/`SidebarSeparator`/`StreamedText`
 - `react`: `Suspense`/`lazy`/`use`/`createRef`/`StrictMode`
@@ -38,29 +38,29 @@ If all requested features are in last 2 bullets, tell user hexu-ui cannot show t
 
 Namespace-import+feature-check (warns only): `import * as ui from "@getpaseo/plugin/client/ui"; const chat = ui.AgentChat ? <ui.AgentChat agentId={id} /> : <Text>{title}</Text>;`
 
-**Registrations:** Register hexu-ui-supported first, guard optional: `client.addScreen({ id: "main", title: "Reviews", icon: "ListChecks", Component: Main }); if (typeof client.addAgentPanel === "function") client.addAgentPanel(panel);`
+**Registrations:** hexu-ui-supported first, guard the rest: `client.addScreen({ id: "main", title: "Reviews", icon: "ListChecks", Component: Main }); if (typeof client.addAgentPanel === "function") client.addAgentPanel(panel);`
 
 **Navigation:** Commands get `args`/`agent`/`workspace`/`paseo`/`rpc`/`openScreen`/`toast` (no `workspaceLayout`; fallback `openScreen({ screenId })` accepts workspace-panel/settings IDs; `params` dropped). Components lack `navigation`/`tab`.
 
-**Paseo calls:** `usePaseo()` has `agents.list`, `agents.ref(id).{reload,archive,send(text)}`, `workspaces.{list,archive}`, `projects.list`. `providers.snapshot` empty; `setMetadata` rejects; other methods (e.g. `agents.ref(id).cancel`) absent — use server RPC.
+**Paseo calls:** `usePaseo()` has `agents.list`, `agents.ref(id).{reload,archive,send(text)}`, `workspaces.{list,archive}`, `projects.list`. `providers.snapshot` empty; `setMetadata` rejects; other methods (e.g. `agents.ref(id).cancel`) absent: use server RPC.
 
 **Server data:** `useRpc`/`useQuery`/`useMutation`/`useSettings`/`useSubscription`/`client.subscribe` work. Without daemon `pluginSubscriptions`, subscriptions stay `connecting` (poll `refetchInterval`). No binary events; `fetch` rejects.
 
 **IDs:** Without active workspace/agent, components get `ws_1`/`ag_1` (`useWorkspace`/`useAgent`=`undefined`).
 
-**zod:** No-op stub (`safeParse` always passes, `transform` skipped, no `z.coerce`) — validate server-side.
+**zod:** No-op stub (`safeParse` always passes, `transform` skipped, no `z.coerce`): validate server-side.
 
-**Manager:** Every RPC/settings/command is a Manager action (zod input), confirmed unless `managerActions` in `paseo-plugin.json` marks read-only ([Actions](../../../../docs/reference/plugin-interface.md#actions)).
+**Manager:** Every RPC/settings/command is a Manager action (zod input), confirmed unless `managerActions` in `paseo-plugin.json` marks it read-only (`docs/reference/plugin-interface.md#actions`).
 
-**Input:** Only `onPress`(no event arg; `event.stopPropagation()` throws)/`onChangeText`/`onValueChange`/`onSelect`/`onOpenChange`/`onLayout`(width) — no hover/focus/long-press/submit-key/drag. `SettingsInput` resets to `initialValue` per run; pass current draft.
+**Input:** Only `onPress`(no event arg; `event.stopPropagation()` throws)/`onChangeText`/`onValueChange`/`onSelect`/`onOpenChange`/`onLayout`(width); no hover/focus/long-press/submit-key/drag. `SettingsInput` resets to `initialValue` per run; pass the current draft.
 
-**Look:** `theme` exposes only `colors`(`surface0`–`surface2`/`foreground`/`foregroundMuted`/`foregroundExtraMuted`/`accent`/`accentForeground`/`border`/`statusSuccess`/`statusWarning`/`statusDanger`); fallback others (`theme.fontSize?.base ?? 14`). Numeric sizes (`%` only `width`/`left`); supported styles in `mergeStyleInto`(`scripts/plugin-host/elements.js`; `minWidth`/`maxHeight`/`transform`/shadows ignored). Icons: Lucide names in `resolve_icon`(`native/hexu-ui/src/plugin_aot.rs`; unknown=blocks). `Image` blank, `Markdown` plain text, `Animated` static.
+**Look:** `theme` exposes only `colors`(`surface0`-`surface2`/`foreground`/`foregroundMuted`/`foregroundExtraMuted`/`accent`/`accentForeground`/`border`/`statusSuccess`/`statusWarning`/`statusDanger`); give others fallbacks (`theme.fontSize?.base ?? 14`). Numeric sizes (`%` only `width`/`left`); supported styles in `mergeStyleInto`(`scripts/plugin-host/elements.js`; `minWidth`/`maxHeight`/`transform`/shadows ignored). Icons: Lucide names in `resolve_icon`(`native/hexu-ui/src/plugin_aot.rs`; unknown=blocks). `Image` blank, `Markdown` plain text, `Animated` static.
 
-**State:** Closed pages drop state; `localStorage`/module vars last until exit/recompile; persist in `useSettings`/server. Never reuse built-in IDs (`subscriptions`/`alias`/`cleanup`/`yolo`/`better-paseo`/`nested-workspaces`), or hexu-ui shows its own page.
+**State:** Closed pages drop state; `localStorage`/module vars last until exit/recompile; persist in `useSettings`/server. Never reuse built-in IDs (`subscriptions`/`alias`/`cleanup`/`yolo`/`better-paseo`/`nested-workspaces`), else hexu-ui shows its own page.
 
 ## Preview without a window
 
-`scripts/preview.ts` (`bun`+`node`; locates compiler like hexu-ui) bundles, prints text UI, runs steps (~1s, skips Porffor; runs in Bun — trusted code only):
+`scripts/preview.ts` (`bun`+`node`; locates compiler like hexu-ui) bundles, prints text UI, runs steps (~1s, skips Porffor; runs in Bun, so trusted code only):
 ```bash
 bun scripts/preview.ts /path/to/plugin
 bun scripts/preview.ts /path/to/plugin '[{"type":"Grace"},{"press":"Greet"},{"answer":{"message":"Hello"},"to":"greeting.create"}]'
@@ -70,7 +70,7 @@ bun scripts/preview.ts /path/to/plugin '[{"type":"Grace"},{"press":"Greet"},{"an
 ## Show it in hexu-ui
 
 1. Typecheck, `paseo plugin install /path/to/plugin` or `paseo plugin reload ID`; check `running` in `paseo plugin ls`.
-2. Ask the user to enable **Settings → Plugins → Run compiled plugins** in hexu-ui, open the row, and choose **Compile** (and **Recompile** after client edits; `paseo plugin reload` reloads server only).
+2. Ask the user to enable **Settings -> Plugins -> Run compiled plugins** in hexu-ui, open the row, and choose **Compile** (**Recompile** after client edits; `paseo plugin reload` reloads only the server).
 
 hexu-ui-only UI: `index.hexu.tsx`+`hexu/plugin` (`examples/plugins/`). Direct native compile (~10s): `node scripts/build-porffor-plugin-so.mjs /path/to/plugin/index.client.tsx /path/to/output.so`.
 
@@ -78,9 +78,9 @@ hexu-ui-only UI: `index.hexu.tsx`+`hexu/plugin` (`examples/plugins/`). Direct na
 - **"Plugin error" page:** `contribute` threw (usually missing API; prior registrations work; preview shows full error beyond `TypeError`).
 - **"Plugin error: ..." message:** Uncaught render/handler/promise error (plugin continues; repeats only after another click/input/command).
 - **"could not draw this screen":** Component threw (check preview).
-- **Works in preview, fails in hexu-ui:** Porffor diff — bisect with small variants, rewrite.
+- **Works in preview, fails in hexu-ui:** Porffor difference: bisect with small variants, rewrite.
 - **Old UI after change:** Not recompiled.
 - **`build-porffor-plugin-so.mjs was not found`:** Installed release without `HEXU_UI_PLUGIN_COMPILER`.
 - **`Could not locate Porffor`:** `make porffor-compiler` not run.
 
-Test in Paseo too; report tested client(s) and hexu-ui-omitted features.
+Test in Paseo too; report clients tested and features hexu-ui omits.

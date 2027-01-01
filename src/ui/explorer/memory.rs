@@ -1068,7 +1068,7 @@ mod tests {
             sent.iter().any(|c| matches!(
                 c,
                 UiCommand::SendMessage { agent_id, text, .. }
-                    if agent_id == "mgr-1" && text.contains("without losing any semantic meaning")
+                    if agent_id == "mgr-1" && text.contains("without losing meaning; keep all technical details, keys, categories, and tags")
             )),
             "expected Compress click to send prompt to Manager, got {sent:?}"
         );

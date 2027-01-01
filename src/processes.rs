@@ -570,21 +570,31 @@ impl Ids {
 
     fn from_entries<'a>(entries: impl IntoIterator<Item = &'a [u8]>) -> Self {
         let mut ids = Self::default();
+        let mut hexu_agent = None;
         for entry in entries {
             let Some(at) = entry.iter().position(|b| *b == b'=') else {
                 continue;
             };
             let slot = match &entry[..at] {
                 b"PASEO_AGENT_ID" => &mut ids.agent,
+                b"HEXU_AGENT_ID" => &mut hexu_agent,
                 b"PASEO_AGENT_CWD" => &mut ids.agent_cwd,
                 b"PASEO_WORKSPACE_ID" => &mut ids.workspace,
                 b"PASEO_TERMINAL_ID" => &mut ids.terminal,
-                b"PASEO_SCRIPTNAME" => &mut ids.script,
+                b"PASEO_SCRIPTNAME" | b"PASEO_SCRIPT_NAME" => &mut ids.script,
                 _ => continue,
             };
             let value = String::from_utf8_lossy(&entry[at + 1..]);
-            *slot = (!value.is_empty()).then(|| value.into_owned());
+            *slot = if matches!(&entry[..at], b"PASEO_AGENT_ID" | b"HEXU_AGENT_ID") {
+                let id = value.trim();
+                (!id.is_empty()).then(|| id.to_owned())
+            } else {
+                (!value.is_empty()).then(|| value.into_owned())
+            };
         }
+        // Resolve before comparing with the parent. Legacy children may replace only
+        // the native ID while still carrying a parent's Hexu alias.
+        ids.agent = ids.agent.or(hexu_agent);
         ids
     }
 
@@ -669,7 +679,7 @@ fn parse_command(cmdline: &[u8], comm: &str) -> (String, String) {
 }
 
 fn is_daemon_command(name: &str, args: &str) -> bool {
-    name == "paseo-daemon"
+    matches!(name, "paseo-daemon" | "hexu-paseo-daemon")
         || ((name.contains("paseo") || args.contains("paseo")) && DAEMON_MARKS.iter().any(|mark| args.contains(mark)))
 }
 
@@ -1450,9 +1460,8 @@ impl ProcessMonitor {
 
     /// Whether the daemon on `hostname` starts its processes on this computer.
     pub fn runs_here(&self, hostname: &str) -> bool {
-        let short = |name: &str| name.split('.').next().unwrap_or("").to_ascii_lowercase();
         !self.hostname.is_empty()
-            && short(&self.hostname) == short(hostname)
+            && self.hostname.eq_ignore_ascii_case(hostname)
             && !self.signal.hidden.load(Ordering::Relaxed)
     }
 
@@ -1607,7 +1616,11 @@ impl ProcessMonitor {
     }
 
     /// Applies remote daemon RPC snapshot.
-    pub fn apply_remote(&mut self, latest: ProcessSnapshot) {
+    pub fn apply_remote(&mut self, mut latest: ProcessSnapshot) {
+        // The local collector already has one process per PID. Match its semantics
+        // before updating any remote totals, histories, busy flags or tree rows.
+        let mut seen = HashSet::with_capacity(latest.processes.len());
+        latest.processes.retain(|p| seen.insert((p.pid, p.started)));
         self.record_snapshot(latest);
     }
 
@@ -2232,6 +2245,41 @@ mod tests {
         assert_eq!(split(b"-zsh\0"), ("zsh".into(), String::new()));
         assert_eq!(split(b"nginx: worker"), ("comm".into(), "nginx: worker".into()));
         assert_eq!(split(b""), ("comm".into(), String::new()));
+    }
+
+    #[test]
+    fn aliases_name_one_native_owner_before_parent_comparison() {
+        for env in [
+            "PASEO_AGENT_ID=a",
+            "HEXU_AGENT_ID=a",
+            "HEXU_AGENT_ID=a PASEO_AGENT_ID=a",
+            "HEXU_AGENT_ID=old PASEO_AGENT_ID=a",
+            "PASEO_AGENT_ID=a HEXU_AGENT_ID=old",
+            "PASEO_AGENT_ID= HEXU_AGENT_ID=a",
+        ] {
+            let ids = Ids::parse(env.replace(' ', "\0").as_bytes());
+            assert_eq!(ids.owner(&Ids::default()), agent("a"), "{env}");
+            assert_eq!(ids.owner(&Ids::parse(b"HEXU_AGENT_ID=a")), None);
+        }
+        assert_eq!(Ids::parse(b"HEXU_AGENT_ID= \0PASEO_AGENT_ID=").owner(&Ids::default()), None);
+    }
+
+    #[test]
+    fn aliases_do_not_leak_across_daemon_terminal_and_subagent_boundaries() {
+        let known = HashMap::from([
+            (10, process(1, 0, 0, "PASEO_AGENT_ID=old HEXU_AGENT_ID=old", "hexu-paseo-daemon")),
+            (11, process(10, 0, 0, "HEXU_AGENT_ID=old", "helper")),
+            (12, process(10, 0, 0, "HEXU_AGENT_ID=old PASEO_TERMINAL_ID=t", "sh")),
+            (13, process(10, 0, 0, "HEXU_AGENT_ID=first", "worker")),
+            (14, process(13, 0, 0, "HEXU_AGENT_ID=first PASEO_AGENT_ID=second", "worker")),
+            (15, process(14, 0, 0, "", "helper")),
+        ]);
+        let owners = find_owners(&known);
+        assert_eq!(owners[&11], Some(Owner::Paseo));
+        assert_eq!(owners[&12], Some(Owner::Terminal { workspace: None }));
+        assert_eq!(owners[&13], agent("first"));
+        assert_eq!(owners[&14], agent("second"));
+        assert_eq!(owners[&15], agent("second"));
     }
 
     #[test]

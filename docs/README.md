@@ -5,6 +5,7 @@
 | [Architecture](architecture.md) | Client adapters, Tokio gateway and backend boundary, rendering, and target ownership |
 | [Development](development.md) | Building with `gust`, PGO, Ghostty, WebAssembly, cross-compilation, and releases |
 | [Native plugin UI slots](plugin-slots.md) | Versioned contribution IDs, placements, and schema export |
+| [Testing](testing.md) | Repeatable desktop and client compatibility checks against stock upstream Paseo |
 | [Web](../web/README.md) | WebAssembly build, demo, and gateway connection |
 | [Mobile](../mobile/README.md) | iOS and Android builds and pairing |
 | [Linux packaging](../linux/README.md) | AppImage and Flatpak notes |

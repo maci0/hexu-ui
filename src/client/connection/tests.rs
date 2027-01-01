@@ -42,10 +42,8 @@ fn switch_without_a_prompt() -> UiCommand {
     })
 }
 
-/// The daemon goes away after it got the switch. It does not remember the ID of a switch without
-/// a prompt, so the switch fails and is not sent to the next connection.
 #[tokio::test]
-async fn standard_websocket_uses_json_for_bootstrap_and_commands() {
+async fn standard_websocket_holds_session_traffic_until_hello_is_accepted() {
     use futures_util::{SinkExt, StreamExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -63,12 +61,20 @@ async fn standard_websocket_uses_json_for_bootstrap_and_commands() {
         let mut daemon = accept().await;
         let hello = daemon.next().await.unwrap().unwrap();
         assert_eq!(serde_json::from_str::<Value>(hello.to_text().unwrap()).unwrap()["type"], "hello");
+        // The window applies its preferences before an async admission finishes.
+        cmd_tx.send(UiCommand::SetAlerts(false)).unwrap();
+        cmd_tx.send(UiCommand::SetClipboardSync(true)).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), daemon.next()).await.is_err(),
+            "a session frame reached the daemon before server_info"
+        );
         let info = json!({
             "type": "session", "message": { "type": "status", "payload": {
-                "status": "server_info", "serverId": "standard", "features": {}
+                "status": "server_info", "serverId": "standard", "features": { "clipboardSync": true }
             }}
         });
         daemon.send(Message::Text(info.to_string().into())).await.unwrap();
+        let mut subscribed = false;
         loop {
             let message = daemon.next().await.unwrap().unwrap();
             if message.is_ping() {
@@ -76,11 +82,17 @@ async fn standard_websocket_uses_json_for_bootstrap_and_commands() {
             }
             let Message::Text(text) = message else { panic!("expected a JSON frame") };
             let frame: Value = serde_json::from_str(&text).unwrap();
+            if frame["message"]["type"] == "session.events.set_subscription.request" {
+                assert_eq!(frame["message"]["notifications"], false);
+                assert!(frame["message"]["events"].as_array().unwrap().iter().any(|event| event == "clipboard.sync.update"));
+                subscribed = true;
+            }
             if frame["message"]["type"] == "plugin.list.request" {
                 cmd_tx.send(UiCommand::CancelAgent { agent_id: "test-agent".into() }).unwrap();
             }
             if frame["message"]["agentId"] == "test-agent" {
                 assert_eq!(frame["message"]["type"], "cancel_agent_request");
+                assert!(subscribed);
                 break;
             }
         }
@@ -137,9 +149,10 @@ fn standard_session_keeps_supported_features_without_extension_requests() {
     assert!(standard.iter().all(|m| !m.contains("clipboard.sync")));
 }
 
+/// A daemon that disconnects after a prompt-less provider switch cannot replay that switch.
 #[tokio::test]
 async fn a_switch_without_a_prompt_fails_when_the_connection_drops() {
-    use futures_util::StreamExt;
+    use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
     use tokio_tungstenite::tungstenite::http::HeaderValue;
 
@@ -158,7 +171,17 @@ async fn a_switch_without_a_prompt_fails_when_the_connection_drops() {
     };
     let accept = async || {
         let (stream, _) = listener.accept().await.unwrap();
-        tokio_tungstenite::accept_hdr_async(stream, answer).await.unwrap()
+        let mut daemon = tokio_tungstenite::accept_hdr_async(stream, answer).await.unwrap();
+        assert!(daemon.next().await.unwrap().unwrap().is_text());
+        let info = json!({
+            "type": "session", "message": { "type": "status", "payload": {
+                "status": "server_info", "serverId": "test-daemon", "features": {}
+            }}
+        });
+        daemon.send(Message::Text(info.to_string().into())).await.unwrap();
+        // The directory bootstrap proves the client has processed server_info.
+        while !daemon.next().await.unwrap().unwrap().to_string().contains("plugin.list.request") {}
+        daemon
     };
     let test = async {
         let mut daemon = accept().await;
@@ -195,7 +218,9 @@ async fn a_switch_without_a_prompt_fails_when_the_connection_drops() {
 async fn commands_without_a_connection_are_answered() {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = unbounded();
-    let url = "ws://127.0.0.1:1/ws".to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+    drop(listener);
     let client = tokio::spawn(run_client_loop(url, None, cmd_rx, event_tx, egui::Context::default(), None));
     let send = |cmd| cmd_tx.send(cmd).unwrap();
     send(UiCommand::SendMessage {

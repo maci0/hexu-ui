@@ -7,6 +7,122 @@ use crate::state::AppState;
 use crate::theme::ThemeKind;
 
 #[test]
+fn one_remote_sample_per_source_and_one_row_per_process() {
+    let ctx = egui::Context::default();
+    let (cmd_tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+    let (events, event_rx) = crossbeam_channel::unbounded();
+    let mut state = AppState::new(
+        "wss://example.test/ws".into(),
+        None,
+        ThemeKind::PaseoDark,
+        fastframe_text::detect(),
+        Some(DaemonClientHandle { cmd_tx, event_rx }),
+        AppConfig::default(),
+    );
+    let connect = |state: &mut AppState, server: &str, host: &str| {
+        events.send(DaemonEvent::Connected(ServerInfo {
+            server_id: server.into(),
+            hostname: host.into(),
+            hexu_tag: Some("test".into()),
+            ..Default::default()
+        })).unwrap();
+        state.drain_daemon_events(&ctx);
+    };
+    let deliver = |state: &mut AppState, payload: &serde_json::Value| {
+        events.send(DaemonEvent::HostResourcesSnapshot(payload.clone())).unwrap();
+        state.drain_daemon_events(&ctx);
+    };
+    let row = serde_json::json!({
+        "pid": 42, "started": 7, "ownerKind": "agent", "ownerId": "same",
+        "cpu": 25.0, "diskRead": 1024, "netTx": 8, "memory": 4096
+    });
+    let mut sample = serde_json::json!({
+        "hostname": "build.one", "sampledAtMs": 1000, "cores": 4,
+        "processes": [row, row]
+    });
+    connect(&mut state, "a", "build.one");
+    // The older response omits backendId. A retry can have a new request ID.
+    deliver(&mut state, &sample);
+    let revision = state.processes.revision;
+    let fs_revision = state.fs_stats.revision;
+    let disk = state.processes.owner_history["agent same"].total_disk;
+    assert_eq!(state.processes.snapshot.processes.len(), 1);
+    assert_eq!(state.processes.history[0].cpu, 25.0);
+    assert_eq!(state.processes.history[0].memory, 4096);
+    assert_eq!(state.processes.history[0].net_tx, 8);
+    assert!(disk > 0);
+    sample["backendId"] = "paseo".into();
+    sample["requestId"] = "retry".into();
+    deliver(&mut state, &sample);
+    assert_eq!(state.processes.revision, revision);
+    assert_eq!(state.fs_stats.revision, fs_revision);
+    assert_eq!(state.processes.owner_history["agent same"].total_disk, disk);
+
+    sample["sampledAtMs"] = 1001.into();
+    sample["processes"][0]["started"] = 8.into();
+    sample["processes"][1]["started"] = 8.into();
+    deliver(&mut state, &sample);
+    sample["sampledAtMs"] = 1000.into();
+    deliver(&mut state, &sample);
+    assert_eq!(state.processes.history.len(), 2);
+    assert_eq!(state.processes.owner_history["agent same"].cpu.len(), 2);
+    assert_eq!(state.processes.snapshot.processes[0].started, 8);
+
+    // A different backend owns a distinct native ID, even on the same server.
+    sample["backendId"] = "second".into();
+    deliver(&mut state, &sample);
+    assert_eq!(state.processes.history.len(), 1);
+    assert_eq!(state.processes.owner_history["agent same"].total_disk, disk);
+
+    // Old responses can arrive even after all points in the graph have changed.
+    for n in 1..=crate::processes::PERF_HISTORY_LEN {
+        sample["sampledAtMs"] = (1000 + n).into();
+        deliver(&mut state, &sample);
+    }
+    let revision = state.processes.revision;
+    sample["backendId"] = "paseo".into();
+    sample["sampledAtMs"] = 1000.into();
+    deliver(&mut state, &sample);
+    assert_eq!(state.processes.revision, revision, "old backend replay");
+
+    // Equal hostnames on two server connections must not preserve the first history.
+    connect(&mut state, "b", "build.one");
+    assert!(state.processes.owner_history.is_empty());
+    deliver(&mut state, &sample);
+    assert_eq!(state.processes.history.len(), 1);
+    connect(&mut state, "c", "build.two");
+    deliver(&mut state, &sample);
+    assert!(state.processes.history.is_empty(), "late response from the previous host");
+    sample["hostname"] = "build.two".into();
+    deliver(&mut state, &sample);
+    assert_eq!(state.processes.owner_history["agent same"].total_disk, disk);
+}
+
+#[test]
+fn local_and_remote_collectors_do_not_feed_the_same_history() {
+    let mut state = AppState::new(
+        "ws://127.0.0.1:1/ws".into(), None, ThemeKind::PaseoDark,
+        fastframe_text::detect(), None, AppConfig::default(),
+    );
+    let hostname = state.processes.hostname().to_owned();
+    if hostname.is_empty() {
+        return;
+    }
+    state.connection = super::ConnectionState::Connected(ServerInfo {
+        hostname: hostname.clone(), ..Default::default()
+    });
+    let payload = serde_json::json!({ "cores": 2, "hostname": hostname, "requestId": "res-1" });
+    assert!(state.sees_processes());
+    state.apply_remote_resources(&payload);
+    assert!(state.processes.history.is_empty());
+    state.daemon_url = "wss://elsewhere.test/ws".into();
+    assert!(!state.sees_processes());
+    state.apply_remote_resources(&payload);
+    state.apply_remote_resources(&payload);
+    assert_eq!(state.processes.history.len(), 1);
+}
+
+#[test]
 fn parses_remote_resources_snapshot_and_handles_unsupported() {
     let payload: serde_json::Value = serde_json::from_str(
         r#"{

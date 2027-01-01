@@ -1,5 +1,8 @@
 //! Sessions that agent CLIs kept on the daemon's host and Paseo does not list, and bringing them in.
 
+mod review;
+pub use review::{Filters, Status, Totals};
+use review::{Parsed, REVIEW_LIMIT, folder_key, reason, session_key};
 use crate::ask::Ask;
 use crate::display::{home_relative, parse_iso_secs, plural, single_line_summary};
 use crate::protocol::{AgentSnapshot, ProviderSnapshotEntry};
@@ -12,8 +15,7 @@ use std::path::Path;
 use std::sync::{Arc, mpsc};
 use crate::time::{Duration, Instant};
 
-/// How many sessions of each provider are asked for. The daemon ranks all of them for every request,
-/// so a longer list replaces the shorter one. It refuses more than the last.
+/// Ordinary requests stay within the legacy limit. A host advertises larger reviews separately.
 const LIMITS: [u32; 3] = [25, 75, 200];
 /// How long typing has to pause before the daemon searches.
 const TYPING: Duration = Duration::from_millis(200);
@@ -22,7 +24,7 @@ const PATIENCE: Duration = Duration::from_secs(120);
 /// The longest title and message shown, in bytes.
 const SHOWN: usize = 240;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Session {
     /// The provider and the id it gave the session.
     pub key: String,
@@ -35,6 +37,13 @@ pub struct Session {
     /// The last message, unless it is the title.
     pub preview: String,
     pub at: Option<i64>,
+    pub partial: Option<String>,
+    pub skipped: Option<String>,
+    pub model: Option<String>,
+    pub missing_folder: bool,
+    pub already_imported: bool,
+    tiny: bool,
+    folder_key: String,
     /// It ran in a folder for temporary files, as the runs of scripts and tests do.
     is_temporary: bool,
     /// It was started from within Paseo (Paseo-managed folder or Paseo prompt marker).
@@ -54,20 +63,34 @@ struct Entry {
     last_prompt_preview: Option<String>,
     #[serde(default)]
     last_activity_at: String,
+    partial: Option<String>,
+    skipped: Option<String>,
+    model: Option<String>,
+    #[serde(default)]
+    tiny: bool,
+    #[serde(default)]
+    missing_folder: bool,
+    #[serde(default)]
+    already_imported: bool,
 }
 
 impl From<Entry> for Session {
     fn from(entry: Entry) -> Self {
         let shown = |text: &Option<String>| single_line_summary(text.as_deref().unwrap_or_default(), SHOWN);
         let [title, first, last] = [&entry.title, &entry.first_prompt_preview, &entry.last_prompt_preview].map(shown);
-        let raw = [&entry.title, &entry.first_prompt_preview, &entry.last_prompt_preview];
+        let raw = [&entry.title, &entry.first_prompt_preview, &entry.last_prompt_preview, &entry.model, &entry.skipped];
         let mut text = raw.into_iter().flatten().map(|text| text.to_lowercase()).collect::<Vec<_>>().join("\n");
         text.push('\n');
         text.push_str(&entry.cwd.to_lowercase());
+        text.push('\n');
+        text.push_str(&entry.provider_handle_id.to_lowercase());
+        let folder_key = folder_key(&entry.cwd);
+        text.push('\n');
+        text.push_str(&folder_key.to_lowercase());
         let title = [title, first.clone()].into_iter().find(|text| !text.is_empty());
         let title = title.unwrap_or_else(|| "Untitled session".to_owned());
         let preview = [last, first].into_iter().find(|text| !text.is_empty() && *text != title).unwrap_or_default();
-        let is_paseo = is_paseo_folder(&entry.cwd)
+        let is_paseo = is_paseo_folder(&entry.cwd) || is_paseo_folder(&folder_key)
             || is_antigravity_swarm_worktree(&entry.cwd)
             || has_paseo_marker(
                 entry.title.as_deref(),
@@ -80,10 +103,17 @@ impl From<Entry> for Session {
                 entry.last_prompt_preview.as_deref(),
             );
         Self {
-            key: format!("{}\0{}", entry.provider_id, entry.provider_handle_id),
+            key: session_key(&entry.provider_id, &entry.provider_handle_id),
             folder: home_relative(Path::new(&entry.cwd)),
             at: parse_iso_secs(&entry.last_activity_at),
-            is_temporary: is_temporary(&entry.cwd),
+            is_temporary: is_temporary(&entry.cwd) || is_temporary(&folder_key),
+            folder_key,
+            partial: entry.partial.as_deref().map(reason),
+            skipped: entry.skipped.as_deref().map(reason),
+            model: entry.model.map(|name| single_line_summary(&name, 120)),
+            missing_folder: entry.missing_folder,
+            already_imported: entry.already_imported,
+            tiny: entry.tiny,
             is_paseo,
             provider: entry.provider_id,
             handle: entry.provider_handle_id,
@@ -238,7 +268,7 @@ fn has_paseo_marker(title: Option<&str>, first: Option<&str>, last: Option<&str>
 fn collect_snapshot_handles(snapshot: &AgentSnapshot, out: &mut HashSet<String>) {
     let mut add = |provider: &str, handle: &str| {
         if !provider.is_empty() && !handle.is_empty() {
-            out.insert(format!("{provider}\0{handle}"));
+            out.insert(session_key(provider, handle));
         }
     };
     if let Some(session_id) = snapshot.runtime_info.as_ref().and_then(|info| info.session_id.as_deref()) {
@@ -257,44 +287,6 @@ fn collect_snapshot_handles(snapshot: &AgentSnapshot, out: &mut HashSet<String>)
             }
         }
     }
-}
-
-/// Computes an order-independent, zero-allocation fingerprint of every handle held by `agents`.
-fn active_handles_fingerprint(agents: &HashMap<String, crate::state::AgentEntry>) -> (usize, u64) {
-    use std::hash::{Hash, Hasher};
-    let mut sum = 0u64;
-    let mut count = 0usize;
-    let mut mix = |provider: &str, handle: &str| {
-        if provider.is_empty() || handle.is_empty() {
-            return;
-        }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        provider.hash(&mut h);
-        0u8.hash(&mut h);
-        handle.hash(&mut h);
-        sum = sum.wrapping_add(h.finish());
-        count += 1;
-    };
-    for entry in agents.values() {
-        let snap = &entry.snapshot;
-        if let Some(sid) = snap.runtime_info.as_ref().and_then(|i| i.session_id.as_deref()) {
-            mix(&snap.provider, sid);
-        }
-        if let Some(p) = snap.persistence.as_ref() {
-            let p_provider = p.get("provider").and_then(Value::as_str);
-            for field in ["sessionId", "nativeHandle"] {
-                if let Some(h) = p.get(field).and_then(Value::as_str) {
-                    mix(&snap.provider, h);
-                    if let Some(other) = p_provider
-                        && other != snap.provider
-                    {
-                        mix(other, h);
-                    }
-                }
-            }
-        }
-    }
-    (count, sum)
 }
 
 /// Reads all provider session handles recorded in a local Paseo daemon's `paseo.db` (read-only).
@@ -335,13 +327,13 @@ pub(crate) fn read_paseo_db_handles(db_path: &Path) -> HashSet<String> {
             continue;
         }
         if !provider.is_empty() {
-            handles.insert(format!("{provider}\0{handle}"));
+            handles.insert(session_key(&provider, &handle));
         }
         if let Some(other) = agent_provider
             && !other.is_empty()
             && other != provider
         {
-            handles.insert(format!("{other}\0{handle}"));
+            handles.insert(session_key(&other, &handle));
         }
     }
     handles
@@ -374,6 +366,7 @@ struct Listing {
     /// How many the daemon left out because Paseo has them.
     in_paseo: usize,
     progress: Progress,
+    pending: Option<mpsc::Receiver<Parsed>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -392,12 +385,16 @@ pub struct Batch {
     pub total: usize,
     pub done: usize,
     pub failed: usize,
+    pub skipped: usize,
     /// Its only session is opened once it is in.
     opens: bool,
 }
 
 impl Batch {
     pub fn summary(self) -> String {
+        if self.skipped > 0 {
+            return format!("Imported {} · Skipped {} · Failed {}", self.done, self.skipped, self.failed);
+        }
         match (self.done, self.failed) {
             (done, 0) => format!("{} imported", plural(done, "session")),
             (0, failed) => format!("{} not imported", plural(failed, "session")),
@@ -409,6 +406,16 @@ impl Batch {
 #[derive(Default)]
 pub struct SessionImport {
     pub query: String,
+    pub filters: Filters,
+    pub totals: Totals,
+    pub can_review: bool,
+    pub review: bool,
+    pub details: bool,
+    pub outcomes: Vec<String>,
+    #[cfg(test)]
+    arrangements: usize,
+    now: i64,
+    selected: HashSet<String>,
     /// Only sessions of the open workspace's folder.
     pub only_here: bool,
     /// Also sessions that ran in folders for temporary files.
@@ -433,7 +440,7 @@ pub struct SessionImport {
     running: Option<(Arc<Session>, Instant)>,
     /// What `rows` and the counts were made for: the provider, the text, and whether temporary folders
     /// are left out. `None` if a list or known Paseo handles changed.
-    arranged: Option<(Option<String>, String, bool)>,
+    arranged: Option<(Option<String>, String, bool, Filters, i64, bool)>,
     rows: Vec<Arc<Session>>,
     counts: Vec<(String, usize)>,
     temporary: usize,
@@ -441,7 +448,7 @@ pub struct SessionImport {
     paseo_hidden: usize,
     /// Provider session keys (`provider\0handle`) from active Paseo agents.
     active_handles: HashSet<String>,
-    active_fingerprint: Option<(usize, u64)>,
+    active_revision: Option<u64>,
     /// Provider session keys (`provider\0handle`) from archived Paseo agents.
     archived_handles: HashSet<String>,
     archived_revision: Option<u64>,
@@ -451,6 +458,59 @@ pub struct SessionImport {
 }
 
 impl SessionImport {
+    fn poll_lists(&mut self, ctx: &egui::Context) {
+        for index in 0..self.listings.len() {
+            let listing = &mut self.listings[index];
+            let Some(rx) = &listing.pending else { continue };
+            match rx.try_recv() {
+                Ok(parsed) => {
+                    let provider = listing.provider.clone();
+                    self.apply_list(&provider, parsed);
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(16)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    listing.pending = None;
+                    listing.progress = Progress::Failed("History reader stopped. Refresh to retry.".into());
+                }
+            }
+        }
+    }
+
+    fn apply_list(&mut self, provider: &str, parsed: Parsed) {
+        let Some(listing) = self.listings.iter_mut().find(|list| list.provider == provider) else { return };
+        listing.pending = None;
+        self.can_review |= parsed.can_review;
+        self.arranged = None;
+        listing.progress = parsed.warning.map_or(Progress::Loaded, Progress::Failed);
+        if parsed.sessions.is_empty() && matches!(listing.progress, Progress::Failed(_)) {
+            return;
+        }
+        listing.sessions = parsed.sessions;
+        listing.in_paseo = parsed.hidden;
+        for session in &listing.sessions {
+            if matches!(self.jobs.get(&session.key), Some(Job::Done { asked, .. }) if *asked < self.generation)
+                && !session.already_imported
+            {
+                self.jobs.remove(&session.key);
+            }
+        }
+        // Revalidate selections after refresh, including lost folders and newly held handles.
+        if !self.ticked.is_empty() {
+            let replacements: HashMap<_, _> = listing.sessions.iter().map(|s| (&s.key, s)).collect();
+            self.ticked.retain_mut(|s| {
+                if s.provider != provider { return true; }
+                if let Some(next) = replacements.get(&s.key) {
+                    if next.already_imported || next.missing_folder || next.skipped.is_some() || next.folder_key != s.folder_key {
+                        self.selected.remove(&s.key);
+                        return false;
+                    }
+                    *s = Arc::clone(next);
+                }
+                true
+            });
+        }
+    }
+
     /// The sessions to show, latest first.
     pub fn rows(&self) -> &[Arc<Session>] {
         &self.rows
@@ -485,10 +545,16 @@ impl SessionImport {
 
     /// Asks for more if so many sessions are left out that little is listed.
     fn fill_up(&mut self) {
+        if !self.has_more() || self.is_loading() {
+            return;
+        }
         let hides_temp = self.hides_temporary();
         let mut listed = 0usize;
         let mut skipped = false;
         for session in self.listings.iter().flat_map(|listing| &listing.sessions) {
+            if listed >= LIMITS[0] as usize {
+                return;
+            }
             if self.is_from_paseo(session) || (hides_temp && session.is_temporary) {
                 skipped = true;
             } else {
@@ -505,15 +571,55 @@ impl SessionImport {
     }
 
     pub fn is_ticked(&self, session: &Session) -> bool {
-        self.ticked.iter().any(|ticked| ticked.key == session.key)
+        self.selected.contains(&session.key)
     }
 
     /// Ticks a session or takes the tick away. One that is in already, or on its way, has none.
     pub fn toggle(&mut self, session: &Arc<Session>) {
         if self.is_ticked(session) {
+            self.selected.remove(&session.key);
             self.ticked.retain(|ticked| ticked.key != session.key);
-        } else if matches!(self.job(session), None | Some(Job::Failed(_))) {
+        } else if self.selectable(session) {
+            self.selected.insert(session.key.clone());
             self.ticked.push(session.clone());
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.ticked.clear();
+    }
+
+    pub fn status(&self, session: &Session) -> Status {
+        if session.skipped.is_some() {
+            Status::Skipped
+        } else if session.already_imported || matches!(self.job(session), Some(Job::Done { .. }))
+            || self.is_from_paseo(session)
+        {
+            Status::Imported
+        } else if session.missing_folder {
+            Status::Missing
+        } else if session.partial.is_some() {
+            Status::Partial
+        } else {
+            Status::Ready
+        }
+    }
+
+    pub fn selectable(&self, session: &Session) -> bool {
+        matches!(self.status(session), Status::Ready | Status::Partial)
+            && matches!(self.job(session), None | Some(Job::Failed(_)))
+    }
+
+    /// Provider pills, search and status all narrow the set before a bulk action.
+    pub fn select_matching(&mut self, project_only: bool) {
+        let folder = self.cursor.and_then(|i| self.rows.get(i)).map(|s| &s.folder_key);
+        for session in &self.rows {
+            if (!project_only || folder == Some(&session.folder_key)) && self.selectable(session)
+                && self.selected.insert(session.key.clone())
+            {
+                self.ticked.push(session.clone());
+            }
         }
     }
 
@@ -544,7 +650,7 @@ impl SessionImport {
     /// Whether a provider filled its page, so that it may have more.
     pub fn has_more(&self) -> bool {
         let limit = LIMITS[self.pages] as usize;
-        self.pages + 1 < LIMITS.len() && self.listings.iter().any(|listing| listing.sessions.len() >= limit)
+        !self.review && self.pages + 1 < LIMITS.len() && self.listings.iter().any(|listing| listing.sessions.len() >= limit)
     }
 
     pub fn show_more(&mut self) {
@@ -573,7 +679,9 @@ impl SessionImport {
     pub fn stop(&mut self) {
         for session in std::mem::take(&mut self.waiting) {
             self.jobs.remove(&session.key);
-            self.batch.total -= 1;
+            self.batch.skipped += 1;
+            self.outcomes.push(format!("Cancelled · {}", session.title));
+            self.selected.insert(session.key.clone());
             self.ticked.push(session);
         }
     }
@@ -585,10 +693,17 @@ impl SessionImport {
             self.fail(&session.key, "The connection dropped before the daemon answered".to_owned());
         }
         self.generation += 1;
+        for listing in &mut self.listings {
+            listing.pending = None;
+        }
+        self.can_review = false;
+        self.review = false;
+        self.filters = Filters::default();
         self.refresh();
     }
 
     fn fail(&mut self, key: &str, reason: String) {
+        self.outcomes.push(format!("Failed · {} · {reason}", key.rsplit('\0').next().unwrap_or(key)));
         self.jobs.insert(key.to_owned(), Job::Failed(reason));
         self.batch.failed += 1;
     }
@@ -597,15 +712,20 @@ impl SessionImport {
     pub fn arrange(&mut self) {
         let query = self.query.trim();
         let hides = self.hides_temporary();
-        let is_same = |(provider, text, hid): &(Option<String>, String, bool)| {
-            *provider == self.provider && text == query && *hid == hides
-        };
-        if self.arranged.as_ref().is_some_and(is_same) {
+        let cutoff = if self.filters.days == 0 { 0 } else { self.now / 60 * 60 - self.filters.days * 86400 };
+        if let Some((provider, text, hid, filters, since, review)) = &self.arranged
+            && *provider == self.provider && text == query && *hid == hides
+            && *filters == self.filters && *since == cutoff && *review == self.review
+        {
             return;
         }
-        // The daemon searches the same texts, so this never hides what it found.
-        let text = query.to_lowercase();
+        let text = query.to_lowercase().replace('\\', "/");
         let finds = |session: &&Arc<Session>| text.is_empty() || session.text.contains(&text);
+        #[cfg(test)]
+        {
+            self.arrangements += 1;
+        }
+        self.totals = Totals::default();
         self.counts.clear();
         self.rows.clear();
         self.temporary = 0;
@@ -613,12 +733,22 @@ impl SessionImport {
         for listing in &self.listings {
             let before = self.rows.len();
             for session in listing.sessions.iter().filter(finds) {
-                if self.is_from_paseo(session) {
+                if session.is_paseo || (!self.review && self.is_from_paseo(session)) {
                     self.paseo_hidden += 1;
                     continue;
                 }
                 self.temporary += usize::from(session.is_temporary);
-                if !(hides && session.is_temporary) {
+                if (hides && session.is_temporary)
+                    || (self.filters.hide_tiny && (session.tiny || session.skipped.as_deref() == Some("Empty file.")))
+                    || (cutoff != 0 && session.at.is_none_or(|at| at < cutoff))
+                {
+                    continue;
+                }
+                let status = self.status(session);
+                if self.provider.as_ref().is_none_or(|only| *only == listing.provider) {
+                    self.totals.add(status);
+                }
+                if self.filters.status == Status::All || status == self.filters.status {
                     self.rows.push(session.clone());
                 }
             }
@@ -631,9 +761,12 @@ impl SessionImport {
             }
         }
         self.counts.sort_by(|(a, more), (b, less)| less.cmp(more).then_with(|| a.cmp(b)));
-        self.rows.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.key.cmp(&b.key)));
+        self.rows.sort_by(|a, b| {
+            let group = if self.filters.by_folder { a.folder_key.cmp(&b.folder_key) } else { std::cmp::Ordering::Equal };
+            group.then_with(|| b.at.cmp(&a.at)).then_with(|| a.key.cmp(&b.key))
+        });
         self.cursor = self.cursor.filter(|at| *at < self.rows.len());
-        self.arranged = Some((self.provider.clone(), query.to_owned(), hides));
+        self.arranged = Some((self.provider.clone(), query.to_owned(), hides, self.filters, cutoff, self.review));
     }
 }
 
@@ -730,9 +863,9 @@ impl AppState {
             import.archived_revision = Some(graph_rev);
         }
 
-        // 4. Sync active agent handles (zero-allocation fast path when unchanged).
-        let fp = active_handles_fingerprint(&self.agents);
-        if import.active_fingerprint != Some(fp) {
+        // A paint with no agent changes must not walk the entire agent map.
+        let revision = self.agents.revision();
+        if import.active_revision != Some(revision) {
             let mut next = HashSet::new();
             for entry in self.agents.values() {
                 collect_snapshot_handles(&entry.snapshot, &mut next);
@@ -741,7 +874,7 @@ impl AppState {
                 import.active_handles = next;
                 import.arranged = None;
             }
-            import.active_fingerprint = Some(fp);
+            import.active_revision = Some(revision);
         }
     }
 
@@ -754,11 +887,14 @@ impl AppState {
         let searches = self.features().import_session_search;
         let here = self.selected_directory().filter(|_| self.session_import.only_here).map(str::to_owned);
         let import = &mut self.session_import;
+        import.now = self.frame_now_secs;
+        import.poll_lists(ctx);
         import.fill_up();
+        let review = import.can_review && import.review && here.is_none();
         let wanted = Search {
             cwd: here,
-            query: if searches { import.query.trim().to_owned() } else { String::new() },
-            limit: LIMITS[import.pages],
+            query: if searches && !review { import.query.trim().to_owned() } else { String::new() },
+            limit: if review { REVIEW_LIMIT } else { LIMITS[import.pages] },
         };
         let providers = self.providers.iter().filter(is_enabled);
         let same_providers = providers.clone().map(|entry| &entry.provider).eq(import.listings.iter().map(|l| &l.provider));
@@ -779,7 +915,7 @@ impl AppState {
                 let old = before.iter().position(|listing| listing.provider == entry.provider).filter(|_| !moved);
                 let old = old.map(|at| before.swap_remove(at));
                 let (sessions, in_paseo) = old.map_or_else(Default::default, |old| (old.sessions, old.in_paseo));
-                Listing { provider: entry.provider.clone(), sessions, in_paseo, progress: Progress::Loading }
+                Listing { provider: entry.provider.clone(), sessions, in_paseo, progress: Progress::Loading, pending: None }
             })
             .collect();
         import.arranged = None;
@@ -809,25 +945,26 @@ impl AppState {
         let answer = match output {
             Ok(answer) => answer,
             Err(reason) => {
-                listing.progress = Progress::Failed(reason);
+                listing.progress = Progress::Failed(review::reason(&reason));
                 return;
             }
         };
-        let errors = answer.get("providerErrors").and_then(Value::as_array);
-        if let Some(error) = errors.and_then(|errors| errors.first()) {
-            let reason = error.get("message").and_then(Value::as_str).unwrap_or("no reason given");
-            listing.progress = Progress::Failed(reason.to_owned());
-            return;
-        }
-        let entries: Vec<Entry> = crate::answers::list(&answer, "entries");
-        listing.sessions = entries.into_iter().map(|entry| Arc::new(Session::from(entry))).collect();
-        listing.in_paseo = answer.get("filteredAlreadyImportedCount").and_then(Value::as_u64).unwrap_or(0) as usize;
-        listing.progress = Progress::Loaded;
-        for session in &listing.sessions {
-            if matches!(import.jobs.get(&session.key), Some(Job::Done { asked, .. }) if *asked < generation) {
-                import.jobs.remove(&session.key);
+        // Decode and index on a worker. Replacing the listing drops its receiver,
+        // so a slow reply can never overwrite a newer search or another host.
+        #[cfg(not(any(test, feature = "bench", target_arch = "wasm32")))]
+        {
+            let (tx, rx) = mpsc::channel();
+            let name = provider.to_owned();
+            if std::thread::Builder::new().name("session-review".into()).spawn(move || {
+                let _ = tx.send(review::parse(&name, answer));
+            }).is_ok() {
+                listing.pending = Some(rx);
+            } else {
+                listing.progress = Progress::Failed("Could not start the history reader".into());
             }
         }
+        #[cfg(any(test, feature = "bench", target_arch = "wasm32"))]
+        import.apply_list(provider, review::parse(provider, answer));
     }
 
     /// Imports sessions one after the other, since the daemon starts the agent of each.
@@ -838,16 +975,24 @@ impl AppState {
         let import = &mut self.session_import;
         if !import.is_importing() {
             import.batch = Batch::default();
+            import.outcomes.clear();
+            import.details = false;
         }
         for session in sessions {
-            import.ticked.retain(|ticked| ticked.key != session.key);
-            if matches!(import.jobs.get(&session.key), None | Some(Job::Failed(_))) {
+            import.selected.remove(&session.key);
+            if import.selectable(&session) {
                 import.jobs.insert(session.key.clone(), Job::Waiting);
                 import.batch.total += 1;
                 import.batch.opens = import.batch.total == 1;
                 import.waiting.push_back(session);
+            } else if !matches!(import.job(&session), Some(Job::Running | Job::Waiting)) {
+                import.batch.total += 1;
+                import.batch.skipped += 1;
+                import.batch.opens = false;
+                import.outcomes.push(format!("Skipped · {}", session.title));
             }
         }
+        import.ticked.retain(|s| import.selected.contains(&s.key));
         self.import_next();
     }
 
@@ -866,7 +1011,7 @@ impl AppState {
                 provider: session.provider.clone(),
                 handle: session.handle.clone(),
                 cwd: session.cwd.clone(),
-                workspace_id: open.filter(|(_, folder)| *folder == session.cwd).map(|(id, _)| id),
+                workspace_id: open.filter(|(_, folder)| folder_key(folder) == session.folder_key).map(|(id, _)| id),
             });
         }
     }
@@ -874,6 +1019,9 @@ impl AppState {
     pub(crate) fn take_import(&mut self, key: &str, output: Result<Value, String>) {
         let import = &mut self.session_import;
         let was_running = import.running.take_if(|(session, _)| session.key == key).is_some();
+        if !was_running && !matches!(import.jobs.get(key), Some(Job::Failed(_))) {
+            return;
+        }
         let imported = output.and_then(|answer| {
             let agent = answer.get("agent").and_then(|agent| AgentSnapshot::deserialize(agent).ok());
             let id = answer.get("agentId").and_then(Value::as_str).map(str::to_owned);
@@ -885,8 +1033,12 @@ impl AppState {
                 // It was given up on, and came in after all.
                 if !was_running && matches!(import.jobs.get(key), Some(Job::Failed(_))) {
                     import.batch.failed = import.batch.failed.saturating_sub(1);
+                    let prefix = format!("Failed · {} · ", key.rsplit('\0').next().unwrap_or(key));
+                    import.outcomes.retain(|line| !line.starts_with(&prefix));
                 }
                 import.batch.done += 1;
+                import.arranged = None;
+                import.selected.remove(key);
                 import.jobs.insert(key.to_owned(), Job::Done { agent_id: id.clone(), asked: import.generation });
                 import.ticked.retain(|ticked| ticked.key != key);
                 if let Some(agent) = agent.filter(|_| !self.agents.contains_key(&id)) {
@@ -899,7 +1051,15 @@ impl AppState {
             }
             Err(reason) => {
                 if was_running {
-                    import.fail(key, reason);
+                    if reason.to_lowercase().contains("already imported") {
+                        import.batch.skipped += 1;
+                        import.outcomes.push(format!("Already imported · {}", key.rsplit('\0').next().unwrap_or(key)));
+                        import.active_handles.insert(key.to_owned());
+                        import.jobs.remove(key);
+                        import.arranged = None;
+                    } else {
+                        import.fail(key, review::reason(&reason));
+                    }
                 }
                 None
             }
@@ -1083,7 +1243,7 @@ pub mod tests {
     fn folders_for_temporary_files_are_known_on_every_system() {
         for folder in [
             "/tmp", "/tmp/run-1", "/var/tmp/x", "/var/cache/x", "/dev/shm/x", "/private/tmp/x", "/var/folders/ab/cd/T/x",
-            "/home/maci/.cache", "/home/maci/.cache/paseo-cloud/agyw", "/home/maci/.cache/agy-listen/c0ae19ebdb",
+            "/home/dev/.cache", "/home/dev/.cache/paseo-cloud/agyw", "/home/dev/.cache/agy-listen/c0ae19ebdb",
             "~/.cache/agy-listen/c0ae19ebdb", "/Users/dev/Library/Caches/tool", "/Library/Caches/tool",
             "C:\\Users\\dev\\AppData\\Local\\Temp\\x", "c:/users/dev/appdata/local/temp", "C:\\Users\\dev\\.cache\\tool",
             "D:\\Temp\\x", "C:\\Windows\\Temp",
@@ -1107,11 +1267,11 @@ pub mod tests {
         let (mut state, _sent) = connected(&["claude"]);
         follow(&mut state);
         let mut agy = entry("claude", "agy", 5);
-        agy["cwd"] = "/home/maci/.cache/agy-listen/c0ae19ebdb".into();
+        agy["cwd"] = "/home/dev/.cache/agy-listen/c0ae19ebdb".into();
         let mut cloud = entry("claude", "cloud", 4);
-        cloud["cwd"] = "/home/maci/.cache/paseo-cloud/agyw".into();
+        cloud["cwd"] = "/home/dev/.cache/paseo-cloud/agyw".into();
         let mut project = entry("claude", "work", 3);
-        project["cwd"] = "/home/maci/Projects/hexu".into();
+        project["cwd"] = "/home/dev/Projects/hexu".into();
         answer(&mut state, "claude", &[agy, cloud, project]);
         assert_eq!(titles(&mut state), ["Session work"]);
         assert_eq!(state.session_import.temporary(), 2);
@@ -1122,9 +1282,9 @@ pub mod tests {
     #[test]
     fn paseo_folders_and_markers_are_detected_precisely() {
         for folder in [
-            "/home/maci/.paseo",
-            "/home/maci/.paseo/workspaces/wks_ed9117dc36201fce",
-            "/home/maci/.paseo/worktrees/07p7us7j/catalog-dispatch",
+            "/home/dev/.paseo",
+            "/home/dev/.paseo/workspaces/wks_ed9117dc36201fce",
+            "/home/dev/.paseo/worktrees/07p7us7j/catalog-dispatch",
             "~/.paseo/workspaces/wks_1",
             "C:\\Users\\dev\\.paseo\\workspaces\\wks_1",
         ] {
@@ -1133,9 +1293,9 @@ pub mod tests {
         assert!(is_paseo_folder_in("/srv/paseo-data/workspaces/w1", Some("/srv/paseo-data")));
         assert!(!is_paseo_folder_in("/srv/paseo-data-2/app", Some("/srv/paseo-data")));
         for folder in [
-            "/home/maci/Projects/hexu",
-            "/home/maci/Projects/paseo",
-            "/home/maci/.paseo-dev/app",
+            "/home/dev/Projects/hexu",
+            "/home/dev/Projects/paseo",
+            "/home/dev/.paseo-dev/app",
             "/work/app",
         ] {
             assert!(!is_paseo_folder(folder), "{folder}");
@@ -1153,7 +1313,7 @@ pub mod tests {
         let active: AgentSnapshot = serde_json::from_value(json!({
             "id": "agent-active",
             "provider": "claude",
-            "cwd": "/home/maci/Projects/hexu",
+            "cwd": "/home/dev/Projects/hexu",
             "runtimeInfo": { "sessionId": "active-handle" },
         })).unwrap();
         let listed = state.agent_entry(active, None);
@@ -1162,7 +1322,7 @@ pub mod tests {
         let archived: AgentSnapshot = serde_json::from_value(json!({
             "id": "agent-judge",
             "provider": "opencode",
-            "cwd": "/home/maci/Projects/hexu",
+            "cwd": "/home/dev/Projects/hexu",
             "title": "Judge: hi",
             "archivedAt": "2026-12-29T09:28:51.962Z",
             "persistence": { "provider": "opencode", "sessionId": "ses_judge_hi" },
@@ -1180,32 +1340,32 @@ pub mod tests {
         follow(&mut state);
 
         let mut in_paseo_ws = entry("opencode", "ws-sess", 10);
-        in_paseo_ws["cwd"] = "/home/maci/.paseo/workspaces/wks_ed9117dc36201fce".into();
+        in_paseo_ws["cwd"] = "/home/dev/.paseo/workspaces/wks_ed9117dc36201fce".into();
         in_paseo_ws["title"] = "Standalone design review · Astra retry".into();
 
         let mut in_paseo_wt = entry("claude", "wt-sess", 9);
-        in_paseo_wt["cwd"] = "/home/maci/.paseo/worktrees/07p7us7j/branch".into();
+        in_paseo_wt["cwd"] = "/home/dev/.paseo/worktrees/07p7us7j/branch".into();
 
         let mut archived_judge = entry("opencode", "ses_judge_hi", 8);
-        archived_judge["cwd"] = "/home/maci/Projects/hexu".into();
+        archived_judge["cwd"] = "/home/dev/Projects/hexu".into();
         archived_judge["title"] = "Judge: hi".into();
 
         let mut active_sess = entry("claude", "active-handle", 7);
-        active_sess["cwd"] = "/home/maci/Projects/hexu".into();
+        active_sess["cwd"] = "/home/dev/Projects/hexu".into();
 
         let mut marked_sess = entry("claude", "marked-sess", 6);
-        marked_sess["cwd"] = "/home/maci/Projects/hexu".into();
+        marked_sess["cwd"] = "/home/dev/Projects/hexu".into();
         marked_sess["firstPromptPreview"] = "Task\n\n<paseo-message kind=\"agent-message\" message-id=\"m1\"/>".into();
 
         let mut from_db = entry(db_provider, db_handle, 5);
-        from_db["cwd"] = "/home/maci/Projects/hexu".into();
+        from_db["cwd"] = "/home/dev/Projects/hexu".into();
 
         let mut external_a = entry("claude", "ext-1", 4);
-        external_a["cwd"] = "/home/maci/Projects/hexu".into();
+        external_a["cwd"] = "/home/dev/Projects/hexu".into();
         external_a["title"] = "External terminal session".into();
 
         let mut external_b = entry("opencode", "ext-2", 3);
-        external_b["cwd"] = "/home/maci/Projects/paseo".into();
+        external_b["cwd"] = "/home/dev/Projects/paseo".into();
         external_b["title"] = "External paseo repo work".into();
 
         let mut claude_entries = vec![in_paseo_wt, active_sess, marked_sess, external_a];
@@ -1245,7 +1405,7 @@ pub mod tests {
         let page: Vec<Value> = (0..25)
             .map(|n| {
                 let mut e = entry("claude", &format!("p{n}"), 59 - n % 60);
-                e["cwd"] = "/home/maci/.paseo/workspaces/wks_1".into();
+                e["cwd"] = "/home/dev/.paseo/workspaces/wks_1".into();
                 e
             })
             .collect();

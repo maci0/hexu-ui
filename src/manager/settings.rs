@@ -19,7 +19,7 @@ const SECTIONS: &[(&str, &str)] = &[
     ("Terminal", "terminalTheme"),
     (
         "Sidebar",
-        "density sidebarSort sidebarTrailing workspaceNames sidebarShowAgents listSubagents bundleWorkspaces nestedWorkspaces tabsOnLeft showCpuUse focusSets",
+        "density sidebarSort sidebarTrailing workspaceNames sidebarShowAgents listSubagents bundleWorkspaces nestedWorkspaces tabsOnLeft showCpuUse focusSets sidebar.order sidebar.inbox.* sidebar.working.* sidebar.tools.* sidebar.showBadges sidebar.hiddenCategories sidebar.hiddenTools sidebar.pinnedTools",
     ),
     (
         "Chat",
@@ -135,6 +135,7 @@ fn choices(key: &str, plugin_themes: &[AotPluginTheme]) -> Value {
         "settingsLevel" => encode(SettingsLevel::ALL),
         "onboardingPreset" => encode(config::OnboardingPreset::ALL),
         "density" => encode(DensityPreset::ALL),
+        "sidebar.inbox.start" | "sidebar.working.start" | "sidebar.tools.start" => encode(config::SidebarStart::ALL),
         "sidebarSort" => encode(SidebarSort::ALL),
         "sidebarTrailing" => encode(SidebarTrailing::ALL),
         "workspaceNames" => encode(WorkspaceNames::ALL),

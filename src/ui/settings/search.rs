@@ -63,14 +63,20 @@ const GROUPS: &[Destination] = &[
     ),
     group(
         Sidebar,
-        "Workspaces",
-        "density spacing compact comfortable default sort by status recent created alphabetical order workspace names title branch trailing indicator row detail timestamp changes provider",
+        "Layout & rows",
+        "preview density spacing compact comfortable default sort by status recent created alphabetical order workspace names title branch trailing indicator row detail timestamp changes provider",
     ),
-    advanced(
-        group(Sidebar, "Workspace details", "agents subagents cpu use nest projects grouping nested workspaces"),
-        Expert,
+    group(
+        Sidebar,
+        "Tools & categories",
+        "customize customise configure category groups show hide visibility pin unpin favorites favourites badges counts reset defaults automation skills shortcuts views insights system accounts safety cleanup plugins",
     ),
-    group(Sidebar, "Manager", "pin chat assistant name dictation shortcut tabs rail"),
+    group(
+        Sidebar,
+        "Sections & Manager",
+        "order move top level visibility show hide inbox working tasks card tools expand collapse remember default startup pin chat assistant name dictation shortcut tabs rail",
+    ),
+    group(Sidebar, "Workspace list details", "agents subagents cpu use nest projects grouping nested workspaces"),
     group(
         Keybindings,
         "Keyboard shortcuts",
@@ -259,8 +265,13 @@ fn search_settings(query: &str) -> impl Iterator<Item = Destination> + '_ {
             .split(|c: char| c.is_whitespace() || matches!(c, '+' | '-' | '_' | '/'))
             .filter(|word| !word.is_empty())
             .all(|word| {
-                let contains =
-                    |s: &str| s.as_bytes().windows(word.len()).any(|w| w.eq_ignore_ascii_case(word.as_bytes()));
+                let contains = |s: &str| {
+                    // Match the command without picking up "spinner" and "grouping".
+                    if word.eq_ignore_ascii_case("pin") {
+                        return s.split_whitespace().any(|part| part.eq_ignore_ascii_case(word));
+                    }
+                    s.as_bytes().windows(word.len()).any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
+                };
                 contains(item.section.label()) || contains(item.heading) || contains(item.keywords)
             })
     })
@@ -460,15 +471,35 @@ mod tests {
         assert_eq!(frame(Some(Key::Escape), ""), (Appearance, SettingsLevel::Simple, false));
         frame(None, "sidebar");
         assert_eq!(frame(Some(Key::ArrowDown), ""), (Appearance, SettingsLevel::Simple, false));
-        assert_eq!(frame(Some(Key::Enter), ""), (Sidebar, Expert, true));
+        assert_eq!(frame(Some(Key::Enter), ""), (Sidebar, Standard, true));
 
-        // Searching an Experimental feature from Expert raises the level to Experimental on Enter.
+        // Searching an Experimental feature from Standard raises the level to Experimental on Enter.
         frame(Some(Key::F), "");
         frame(None, "porffor aot");
         assert_eq!(
             frame(Some(Key::Enter), ""),
             (SettingsSection::Experimental, SettingsLevel::Experimental, true)
         );
+    }
+
+    #[test]
+    fn sidebar_search_opens_the_right_group_at_standard() {
+        for (query, heading) in [
+            ("sidebar", "Layout & rows"),
+            ("sidebar sort", "Layout & rows"),
+            ("tools", "Tools & categories"),
+            ("categories", "Tools & categories"),
+            ("pin", "Tools & categories"),
+            ("customize", "Tools & categories"),
+            ("sidebar badges", "Tools & categories"),
+            ("reset sidebar", "Tools & categories"),
+            ("pin manager", "Sections & Manager"),
+            ("inbox startup", "Sections & Manager"),
+            ("sidebar cpu", "Workspace list details"),
+        ] {
+            let result = search_settings(query).next().unwrap();
+            assert_eq!((result.section, result.heading, result.level), (Sidebar, heading, Standard), "{query}");
+        }
     }
 
     #[test]
@@ -494,7 +525,7 @@ mod tests {
             ("Your messages", "Reading width", Standard),
             ("Ctrl+Enter", "Composer", SettingsLevel::Simple),
             ("mic delay", super::super::VOICE_INPUT, Standard),
-            ("manager name", "Manager", Standard),
+            ("manager name", "Sections & Manager", Standard),
             ("enable dictation", "Dictation", Standard),
             ("context biasing", "Context biasing", Standard),
             ("custom vocabulary", "Context biasing", Standard),

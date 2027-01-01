@@ -230,6 +230,11 @@ impl AppState {
         if self.has_plugin(id) {
             return true;
         }
+        // Keep a restored Subscriptions page stable while the host has no plugin.
+        // The dashboard renders an empty state and this guard suppresses its RPCs.
+        if self.active_view == ActiveView::Subscriptions {
+            return false;
+        }
         self.active_view = ActiveView::Conversation;
         self.show_toast(Toast::warning(format!("This page needs the plugin {id}")).detail("Enable it in Settings → Plugins"));
         false

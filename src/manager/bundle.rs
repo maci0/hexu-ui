@@ -67,8 +67,10 @@ impl AppState {
     }
 
     fn manager_missing(&self) -> bool {
+        // Stock Paseo supports directory installation too. A missing Manager
+        // there is normal and requires an explicit install.
         matches!(&self.connection, ConnectionState::Connected(info)
-            if !self.config.manager_seen_on.contains(&info.server_id))
+            if info.is_hexu_daemon() && !self.config.manager_seen_on.contains(&info.server_id))
             && self.listed_manager().is_none()
     }
 

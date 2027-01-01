@@ -4,6 +4,16 @@ use crate::ui::sidebar::BAR_HEIGHT;
 use crate::ui::{arena, plugins, processes, render_app, schedules, skills, statistics, titlebar};
 use egui::Ui;
 
+fn list_subscriptions_plugin(state: &mut AppState) {
+    state.plugins_listed = true;
+    state.plugins.push(crate::plugins::PluginListItem {
+        id: "subscriptions".into(),
+        enabled: true,
+        status: "running".into(),
+        ..Default::default()
+    });
+}
+
 #[test]
 fn pages_start_at_the_same_left_edge() {
     type Show = fn(&mut Ui, &mut AppState);
@@ -121,6 +131,7 @@ fn the_rule_under_the_side_tabs_continues_the_edge_of_the_page() {
 #[test]
 fn a_page_without_a_connection_does_not_claim_to_be_empty() {
     let (ctx, mut state) = test_ctx_and_state();
+    list_subscriptions_plugin(&mut state);
     state.agents.clear();
     state.rebuild_sorted_agents();
     let pages = [
@@ -152,6 +163,7 @@ fn a_page_without_a_connection_does_not_claim_to_be_empty() {
 #[test]
 fn the_empty_states_of_pages_are_at_the_same_height() {
     let (ctx, mut state) = test_ctx_and_state();
+    list_subscriptions_plugin(&mut state);
     state.connection = ConnectionState::Connected(Default::default());
     state.agents.clear();
     state.rebuild_sorted_agents();
@@ -170,4 +182,27 @@ fn the_empty_states_of_pages_are_at_the_same_height() {
         top.unwrap_or_else(|| panic!("{title}"))
     });
     assert_eq!(tops[0], tops[1]);
+}
+
+
+#[test]
+fn subscriptions_explains_missing_plugins_and_offline_hosts() {
+    let (ctx, mut state) = test_ctx_and_state();
+    state.active_view = ActiveView::Subscriptions;
+    for (connection, listed, expected) in [
+        (ConnectionState::Connecting("ws://example.invalid/ws".into()), false, "Connecting"),
+        (ConnectionState::Disconnected("Connection refused".into()), false, "Connection settings"),
+        (ConnectionState::Connected(Default::default()), false, "Loading subscriptions"),
+        (ConnectionState::Connected(Default::default()), true, "Subscriptions unavailable"),
+    ] {
+        state.connection = connection;
+        state.plugins_listed = listed;
+        run_pass(&ctx, &mut state, Vec::new());
+        let (shapes, _) = shapes_and_page(&mut state, &ctx);
+        let shows = |label| {
+            shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label))
+        };
+        assert!(shows(expected), "missing {expected}");
+        assert!(!shows("No accounts"));
+    }
 }

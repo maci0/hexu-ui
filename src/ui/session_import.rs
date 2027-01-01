@@ -2,7 +2,7 @@
 
 use crate::display::{plural, provider_name, provider_name_cow, relative_time};
 use crate::icons::Icon;
-use crate::session_import::{Job, Session, SessionImport};
+use crate::session_import::{Job, Session, SessionImport, Status};
 use crate::state::{ActiveView, AppState, ConnectionState};
 use crate::theme::{Palette, ui_font, ui_row};
 use crate::toast::Toast;
@@ -12,7 +12,7 @@ use crate::ui::timeline::show_unconnected;
 use crate::ui::widgets::{
     ButtonKind, CONTROL_HEIGHT, IconButton, ScrollKey, TextButton, Tone, cached_no_wrap_galley, checkbox, empty_state,
     icon_line, key_hints, lines_tooltip, muted, notice, page, page_header,
-    paint_cached_text, paint_checkbox, paint_hairline, paint_hover, paint_icon, paint_provider, paint_spinner,
+    paint_cached_text, paint_checkbox, paint_hairline, paint_hover, paint_icon, paint_meter, paint_provider, paint_spinner,
     paint_path, paint_truncated_text, row_galley_top, scroll_into_view, search_field, segmented_control, selected_fill,
     truncated_galley,
 };
@@ -55,7 +55,11 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
         action = Some(picked);
     }
     page(ui, "session_import", PAGE_WIDTH, |ui| {
-        let subtitle = "Go on with conversations that you started in a terminal or another app.";
+        let subtitle = if import.review {
+            "Review up to 5,000 records per provider. Only ready and partial sessions can be imported."
+        } else {
+            "Resume a recent conversation or scan older CLI history."
+        };
         page_header(ui, &p, "Import sessions", subtitle, |ui| {
             ui.add_enabled_ui(is_connected, |ui| {
                 let refresh = TextButton::new(ButtonKind::Secondary, "Refresh").icon(Icon::RefreshCw);
@@ -71,6 +75,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
         }
         show_filters(ui, state, &p, &mut import);
         show_failures(ui, state, &p, &import);
+        show_review(ui, &p, &mut import);
+        show_outcomes(ui, &p, &mut import);
         // The filters may have changed.
         import.arrange();
         if import.rows().is_empty() {
@@ -95,7 +101,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             }
             key_hints(ui, &p, &[("↑↓", "select"), ("Space", "tick"), ("Enter", "import")]);
         });
-        if let Some(text) = in_paseo(&import) {
+        if !import.review && let Some(text) = in_paseo(&import) {
             ui.add_space(8.0);
             ui.label(muted(&p, text));
         }
@@ -181,7 +187,7 @@ fn take_keys(ui: &Ui, state: &AppState, import: &mut SessionImport, is_connected
 /// What the button of a row does.
 fn start(import: &SessionImport, session: &Arc<Session>) -> Option<Action> {
     match import.job(session) {
-        None | Some(Job::Failed(_)) => Some(Action::Import(vec![session.clone()])),
+        None | Some(Job::Failed(_)) => import.selectable(session).then(|| Action::Import(vec![session.clone()])),
         Some(Job::Done { agent_id, .. }) => Some(Action::Open(agent_id.clone())),
         Some(Job::Waiting | Job::Running) => None,
     }
@@ -190,7 +196,7 @@ fn start(import: &SessionImport, session: &Arc<Session>) -> Option<Action> {
 /// What is ticked, or how far an import is. Stays at the lower edge while the list scrolls.
 fn show_bar(ui: &mut Ui, p: &Palette, import: &mut SessionImport, is_connected: bool) -> Option<Action> {
     let batch = import.batch;
-    let is_over = batch.done + batch.failed > 0 && batch.total > 1;
+    let is_over = batch.done + batch.failed + batch.skipped > 0 && batch.total > 1;
     if import.ticked.is_empty() && !import.is_importing() && !is_over {
         return None;
     }
@@ -202,7 +208,7 @@ fn show_bar(ui: &mut Ui, p: &Palette, import: &mut SessionImport, is_connected: 
             ui.spacing_mut().item_spacing.x = 8.0;
             let ticked = import.ticked.len();
             let text = if import.is_importing() {
-                if import.has_waiting() && TextButton::new(ButtonKind::Secondary, "Stop").show(ui, p).clicked() {
+                if import.has_waiting() && TextButton::new(ButtonKind::Secondary, "Cancel remaining").show(ui, p).clicked() {
                     import.stop();
                 }
                 let at = (batch.done + batch.failed + 1).min(batch.total);
@@ -214,19 +220,25 @@ fn show_bar(ui: &mut Ui, p: &Palette, import: &mut SessionImport, is_connected: 
                     action = Some(Action::Import(import.ticked.clone()));
                 }
                 if TextButton::new(ButtonKind::Ghost, "Clear").show(ui, p).clicked() {
-                    import.ticked.clear();
+                    import.clear_selection();
                 }
                 format!("{ticked} ticked")
             } else {
                 if IconButton::new(Icon::X, "Dismiss").small().show(ui, p).clicked() {
                     import.batch = Default::default();
+                    import.outcomes.clear();
+                    import.details = false;
                 }
-                batch.summary()
+                format!("Imported {} · Skipped {} · Failed {}", batch.done, batch.skipped, batch.failed)
             };
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 if import.is_importing() {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                    paint_spinner(ui.painter(), rect.center(), 6.0, p.foreground_muted, ui.input(|i| i.time));
+                    let completed = batch.done + batch.failed + batch.skipped;
+                    let fraction = completed as f32 / batch.total.max(1) as f32;
+                    let width = (ui.available_width() * 0.35).clamp(32.0, 180.0);
+                    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ui_row(7.0)), Sense::hover());
+                    paint_meter(ui, p, rect, fraction, p.accent);
+                    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{completed} of {} complete", batch.total)));
                 }
                 ui.add(egui::Label::new(muted(p, text).color(p.foreground)).truncate());
             });
@@ -250,6 +262,10 @@ fn show_filters(ui: &mut Ui, state: &AppState, p: &Palette, import: &mut Session
         let choices = [(false, "All folders"), (true, "This workspace")];
         if let Some(only_here) = segmented_control(ui, p, &choices, import.only_here) {
             import.only_here = only_here;
+            if only_here {
+                import.review = false;
+                import.filters = Default::default();
+            }
             import.cursor = None;
         }
     };
@@ -313,6 +329,100 @@ fn show_filters(ui: &mut Ui, state: &AppState, p: &Palette, import: &mut Session
         import.cursor = None;
     }
     ui.add_space(10.0);
+}
+
+fn show_review(ui: &mut Ui, p: &Palette, import: &mut SessionImport) {
+    let before = import.filters;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+        if import.can_review && !import.only_here {
+            let label = if import.review { "Recent sessions" } else { "Scan history" };
+            if TextButton::new(ButtonKind::Secondary, label).show(ui, p).clicked() {
+                import.review = !import.review;
+                import.filters = Default::default();
+                import.cursor = None;
+                import.clear_selection();
+                import.refresh();
+                ui.ctx().request_repaint();
+            }
+        }
+        if let Some(days) = segmented_control(ui, p, &[(0, "All time"), (7, "7d"), (30, "30d")], import.filters.days) {
+            import.filters.days = days;
+        }
+        checkbox(ui, p, &mut import.filters.by_folder, "Group by folder");
+        if import.review {
+            checkbox(ui, p, &mut import.filters.hide_tiny, "Hide empty / tiny");
+        }
+    });
+    ui.add_space(6.0);
+    import.arrange();
+    let counts = import.totals;
+    if import.review || counts.skipped + counts.partial + counts.missing > 0 {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+            let total = counts.ready + counts.imported + counts.missing + counts.partial + counts.skipped;
+            for (status, count) in [
+                (Status::All, total),
+                (Status::Ready, counts.ready),
+                (Status::Partial, counts.partial),
+                (Status::Imported, counts.imported),
+                (Status::Missing, counts.missing),
+                (Status::Skipped, counts.skipped),
+            ] {
+                let chosen = import.filters.status == status;
+                if (count > 0 || chosen || status == Status::All)
+                    && chip(ui, p, None, status.label(), count, chosen)
+                {
+                    import.filters.status = if chosen { Status::All } else { status };
+                }
+            }
+        });
+        ui.add_space(6.0);
+    }
+    if before != import.filters {
+        import.cursor = None;
+        import.arrange();
+    }
+    if !import.rows().is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            if TextButton::new(ButtonKind::Ghost, "Select all matching").show(ui, p).clicked() {
+                import.select_matching(false);
+            }
+            if import.cursor.is_some() && TextButton::new(ButtonKind::Ghost, "Select folder").show(ui, p).clicked() {
+                import.select_matching(true);
+            }
+            if import.is_loading() {
+                ui.label(muted(p, "Scanning…"));
+            } else {
+                ui.label(muted(p, &plural(import.rows().len(), "session")));
+            }
+        });
+        ui.add_space(4.0);
+    }
+}
+
+fn show_outcomes(ui: &mut Ui, p: &Palette, import: &mut SessionImport) {
+    let batch = import.batch;
+    if import.is_importing() || import.outcomes.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        let summary = format!("Imported {} · Skipped {} · Failed {}", batch.done, batch.skipped, batch.failed);
+        ui.label(muted(p, &summary));
+        let label = if import.details { "Hide details" } else { "View details" };
+        if TextButton::new(ButtonKind::Ghost, label).show(ui, p).clicked() {
+            import.details = !import.details;
+        }
+    });
+    if import.details {
+        egui::ScrollArea::vertical().max_height(ui_row(114.0)).show_rows(
+            ui, ui_row(22.0), import.outcomes.len(), |ui, visible| {
+                for outcome in &import.outcomes[visible] {
+                    ui.add(egui::Label::new(muted(p, outcome)).truncate()).on_hover_text(outcome);
+                }
+            },
+        );
+    }
 }
 
 fn chip(ui: &mut Ui, p: &Palette, provider: Option<&str>, name: &str, count: usize, is_chosen: bool) -> bool {
@@ -397,8 +507,8 @@ fn show_nothing(ui: &mut Ui, state: &AppState, p: &Palette, import: &SessionImpo
     let already = in_paseo(import);
     let (title, detail) = if import.hides_temporary() && import.temporary() > 0 && import.provider.is_none() {
         ("Only sessions in temporary folders", "Tick the box above to list them.")
-    } else if !import.query.trim().is_empty() || import.provider.is_some() {
-        ("No matching sessions", "Try other words, or look at all agents and folders.")
+    } else if !import.query.trim().is_empty() || import.provider.is_some() || import.filters != Default::default() {
+        ("No matching sessions", "Try all statuses, all providers or a wider date range.")
     } else if import.only_here {
         ("No sessions of this workspace", already.as_deref().unwrap_or("Sessions of other folders are under All folders."))
     } else if import.failures().next().is_some() {
@@ -473,7 +583,8 @@ fn show_row(
     crate::render_cache::record_widget(&response);
     let job = import.job(session);
     let is_ticked = import.is_ticked(session);
-    let can_tick = matches!(job, None | Some(Job::Failed(_)));
+    let can_tick = import.selectable(session);
+    let status = import.status(session);
     let inner = rect.shrink2(Vec2::new(1.0, 1.0));
     let radius = CornerRadius::same(7);
     if is_ticked {
@@ -490,6 +601,14 @@ fn show_row(
         Some(Job::Done { .. }) => paint_icon(ui, Icon::Check, mark, 14.0, p.status_success),
         Some(Job::Running) => paint_spinner(ui.painter(), mark, 5.5, p.foreground_muted, state.anim_time()),
         Some(Job::Waiting) => paint_icon(ui, Icon::Clock, mark, 14.0, p.foreground_extra_muted),
+        None | Some(Job::Failed(_)) if !can_tick => {
+            let (icon, color) = if status == Status::Imported {
+                (Icon::Check, p.status_success)
+            } else {
+                (Icon::TriangleAlert, p.status_warning)
+            };
+            paint_icon(ui, icon, mark, 14.0, color)
+        }
         None | Some(Job::Failed(_)) => paint_checkbox(ui, p, mark, is_ticked),
     }
     paint_provider(ui, p, &session.provider, Pos2::new(rect.left() + 48.0, middle), 18.0);
@@ -506,6 +625,10 @@ fn show_row(
             false
         }
         Some(Job::Done { .. }) => TextButton::new(ButtonKind::Secondary, "Open").show(&mut slot, p).clicked(),
+        None | Some(Job::Failed(_)) if !can_tick => {
+            slot.label(muted(p, status.label()));
+            false
+        }
         None | Some(Job::Failed(_)) => {
             let label = if job.is_some() { "Try again" } else { "Import" };
             let button = TextButton::new(ButtonKind::Secondary, label);
@@ -515,7 +638,13 @@ fn show_row(
     // The times stay in line when "Import" becomes "Open".
     let mut right = slot.min_rect().left().min(rect.right() - PAD - ui_row(BUTTON_WIDTH)) - 12.0;
     let small = ui_font(Weight::Regular, 12.0);
-    if let Some(at) = session.at {
+    if status == Status::Partial && job.is_none() {
+        let color = p.status_text(p.status_warning, p.surface1);
+        let tag = paint_cached_text(ui.painter(), Pos2::new(right, middle), Align2::RIGHT_CENTER,
+            "Partial", small.clone(), color);
+        right = tag.left() - 10.0;
+    }
+    if let Some(at) = session.at.filter(|_| rect.width() > ui_row(470.0)) {
         let text = relative_time(at, state.frame_now_secs);
         let at = Pos2::new(right, middle);
         let time = paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, &text, small.clone(), p.foreground_muted);
@@ -534,6 +663,8 @@ fn show_row(
         let text = format!("Not imported: {reason}");
         let color = p.status_text(p.status_danger, p.surface1);
         write(Pos2::new(left, lower), right - left, &text, small, color);
+    } else if let Some(reason) = session.skipped.as_deref() {
+        write(Pos2::new(left, lower), right - left, reason, small, p.foreground_muted);
     } else {
         // The message is cut first. A path too long for both leaves it a least width.
         let room = if session.preview.is_empty() {
@@ -551,16 +682,29 @@ fn show_row(
     }
     response.widget_info(|| {
         let provider = provider_name_cow(&state.providers, &session.provider);
-        let name = format!("{}, {provider}, {}", session.title, session.folder);
+        let name = format!("{}, {provider}, {}, {}, {}", session.title, session.folder, status.label(),
+            session.skipped.as_deref().or(session.partial.as_deref()).unwrap_or_default());
         WidgetInfo::selected(Role::CheckBox, ui.is_enabled() && can_tick, is_ticked, name)
     });
     let clicked = response.clicked();
-    if is_cut {
+    if is_cut || session.partial.is_some() || session.skipped.is_some() || import.review {
         let mut lines = vec![(session.title.clone(), false)];
         if !session.preview.is_empty() {
             lines.push((session.preview.clone(), false));
         }
         lines.push((session.folder.clone(), false));
+        if let Some(model) = &session.model {
+            lines.push((model.clone(), false));
+        }
+        if import.review && !session.handle.is_empty() {
+            lines.push((session.handle.clone(), false));
+        }
+        if let Some(reason) = session.skipped.as_ref().or(session.partial.as_ref()) {
+            lines.push((reason.clone(), false));
+        }
+        if session.missing_folder {
+            lines.push(("Restore the original folder or drive, then refresh.".into(), false));
+        }
         if let Some(Job::Failed(reason)) = job {
             lines.push((reason.clone(), false));
         }
@@ -647,9 +791,22 @@ mod tests {
 
     #[test]
     fn only_rows_in_view_are_laid_out() {
-        let mut page = Page::new(200);
+        let mut page = Page::new(1500);
         let rows = page.frame(Vec::new()).iter().filter(|(text, _)| text.starts_with("Session ")).count();
         assert!((3..20).contains(&rows), "{rows} rows");
+    }
+
+    #[test]
+    fn bulk_selection_and_cancel_leave_only_one_request_in_flight() {
+        let mut page = Page::new(1500);
+        page.click("Select all matching");
+        assert_eq!(page.state.session_import.ticked.len(), 1500);
+        page.click("Import 1500 sessions");
+        assert_eq!(page.imports().len(), 1);
+        page.click("Cancel remaining");
+        assert_eq!(page.state.session_import.batch.skipped, 1499);
+        assert_eq!(page.state.session_import.ticked.len(), 1499);
+        assert!(page.imports().is_empty());
     }
 
     #[test]

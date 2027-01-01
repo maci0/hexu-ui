@@ -635,6 +635,7 @@ mod tests {
                 let anchor = Anchor::of(ui, egui::Id::unique("work_card_test_anchor"));
                 let row_ctx = RowContext {
                     p: &p,
+                    message_slot: &[],
                     agent_id: "agent-1",
                     agents: &agents,
                     provider_subagents: &[],
@@ -818,6 +819,7 @@ mod tests {
                 let anchor = Anchor::of(ui, egui::Id::unique(("stale_card_test", live)));
                 let row_ctx = RowContext {
                     p: &p,
+                    message_slot: &[],
                     agent_id: "agent-stale",
                     agents: &agents,
                     provider_subagents: &[],

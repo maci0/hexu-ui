@@ -7,7 +7,6 @@ use super::agents::{
 };
 use super::index::waiting_background_work;
 use super::plugins::SUBSCRIPTIONS_INTERVAL;
-use super::resources::parse_remote_resources_payload;
 use super::tabs::MAX_CLOSED_TABS;
 use super::{
     ActiveView, AgentEntry, AgentTimeline, AppState, ConnectionState, ExplorerTab, OnAgents,
@@ -284,14 +283,14 @@ impl AppState {
                         self.cua.tab_dismissed = false;
                         self.cua.tailremote_hint_dismissed = false;
                         self.close_cua_tailremote_tab();
+                    }
+                    if host_changed || self.remote_resources.server_id != info.server_id {
                         self.remote_resources = RemoteResourcesState {
                             hostname: Some(info.hostname.clone()),
+                            server_id: info.server_id.clone(),
                             ..Default::default()
                         };
-                        if !self.processes.runs_here(&info.hostname) {
-                            self.processes.clear();
-                            self.fs_stats.clear();
-                        }
+                        self.clear_resource_samples();
                     } else {
                         self.remote_resources.in_flight = false;
                     }
@@ -707,25 +706,7 @@ impl AppState {
                     self.remote_resources.in_flight = false;
                     self.remote_resources.unsupported = Some(reason);
                 }
-                DaemonEvent::HostResourcesSnapshot(payload) => {
-                    self.remote_resources.in_flight = false;
-                    self.remote_resources.unsupported = None;
-                    self.remote_resources.received_any = true;
-                    if let Some((proc_snap, mut fs_snap)) = parse_remote_resources_payload(&payload) {
-                        if self.remote_resources.asked_fs {
-                            self.remote_resources.received_fs = true;
-                        } else if self.remote_resources.received_fs {
-                            // Without them the answer has none, which does not mean that they are gone.
-                            let known = &self.fs_stats.snapshot;
-                            fs_snap.filesystems.clone_from(&known.filesystems);
-                            fs_snap.kernel.nvme.clone_from(&known.kernel.nvme);
-                            fs_snap.overall_health = known.overall_health.clone();
-                        }
-                        self.processes.apply_remote(proc_snap);
-                        self.fs_stats.apply_remote(fs_snap);
-                        self.refresh_busy_agents();
-                    }
-                }
+                DaemonEvent::HostResourcesSnapshot(payload) => self.apply_remote_resources(&payload),
                 DaemonEvent::AgentSkillsReconciled { installed: 0 } => {
                     self.show_toast(Toast::warning("No built-in skills are selected on this daemon"));
                 }

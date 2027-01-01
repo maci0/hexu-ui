@@ -46,6 +46,7 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         ConnectionState::Connecting(url) => (ConnectionTone::Connecting, url.clone()),
         ConnectionState::Disconnected(reason) => (ConnectionTone::Offline, reason.clone()),
     };
+    let previous_starts = [state.config.sidebar.inbox.start, state.config.sidebar.working.start, state.config.sidebar.tools.start];
     let previous_budgets = state.config.budgets;
     let previous_alert_mode = state.config.alert_mode();
     let previous_terminal_theme = state.config.terminal_theme;
@@ -292,6 +293,25 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         state.set_manager_name(&next_name, true);
     }
     if action.config_changed {
+        if action.sidebar_reset {
+            for category in crate::config::ToolCategory::ALL {
+                crate::session::remember_flag(category.fold_key(), false);
+            }
+            [state.inbox_open, state.working_open, state.tools_open] = [false; 3];
+            state.sidebar_navigation_height = None;
+        } else {
+            let sidebar = &state.config.sidebar;
+            for ((start, open), previous) in [
+                (sidebar.inbox.start, &mut state.inbox_open),
+                (sidebar.working.start, &mut state.working_open),
+                (sidebar.tools.start, &mut state.tools_open),
+            ].into_iter().zip(previous_starts) {
+                if start != previous {
+                    *open = start.open(*open);
+                }
+            }
+        }
+        state.changes.pane(crate::pane::Pane::Sidebar);
         if previous_budgets != state.config.budgets {
             state.refresh_agent_budgets();
         }

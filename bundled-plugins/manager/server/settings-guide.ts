@@ -12,7 +12,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: "Ctrl+K",
     summary:
-      "Use horizontal or vertical tabs, tab groups and split panes. Arena compares answers with a judge. Settings levels are Simple, Standard, Expert and Experimental. Open named views with manager_ui_action open_view. Plugin views depend on installed plugins.",
+      "Horizontal or vertical tabs, tab groups and split panes. Arena compares answers with a judge. Settings levels: Simple, Standard, Expert, Experimental. Open named views with manager_ui_action open_view. Plugin views depend on installed plugins.",
     tags: ["conversation", "new_workspace", "tasks", "schedules", "processes", "skills", "subscriptions", "aliases", "cleanup", "yolo", "settings", "agent_graph", "arena", "hive", "terminal", "browser", "statistics", "map", "sweep", "import_sessions", "bug_reports"],
   },
   {
@@ -26,7 +26,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: null,
     summary:
-      "Enable Resource QoS on a supported host. Auto-optimize lets background agents yield CPU and disk time under pressure. Open its decision log in Resources with manager_views_action auto_optimize.",
+      "Enable Resource QoS on a supported host. Auto-optimize makes background agents yield CPU and disk time under pressure; open its decision log in Resources with manager_views_action auto_optimize.",
     tags: ["processes", "qos", "priority", "auto-optimize", "log"],
   },
   {
@@ -40,7 +40,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: "hexu config list --json",
     shortcut: null,
     summary:
-      "Check the active host, daemon version and hexu management with manager_context_snapshot. On a verified local daemon, manager_list_settings with daemon scope returns hexu config values, defaults and restart requirements. For ugit distinguish configured auto from the effective boolean.",
+      "Check active host, daemon version and hexu management with manager_context_snapshot. On a verified local daemon, manager_list_settings with daemon scope returns hexu config values, defaults and restart requirements. For ugit, distinguish configured auto from the effective boolean.",
     tags: ["hexu", "config", "limits", "daemon", "mounts", "git"],
   },
   {
@@ -54,7 +54,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: "Ctrl+K -> Theme",
     summary:
-      "Switch built-in themes (Auto, Light, Dark, Zinc, Midnight, Claude, Ghostty, Nikus, Pure Black, Antigravity, Afterburner, Vista Aero, Liquid Glass, Windows 2000, Windows XP, Mac OS 9, High Contrast Dark, High Contrast Light, Catppuccin Mocha, Catppuccin Latte, Tokyo Night, Gruvbox Dark, Gruvbox Light, Rosé Pine, Rosé Pine Dawn, NeXTSTEP, E-ink), plugin themes, the light and dark theme that Auto uses, Zen Mode, and Motion.",
+      "Built-in themes (Auto, Light, Dark, Zinc, Midnight, Claude, Ghostty, Nikus, Pure Black, Antigravity, Afterburner, Vista Aero, Liquid Glass, Windows 2000, Windows XP, Mac OS 9, High Contrast Dark, High Contrast Light, Catppuccin Mocha, Catppuccin Latte, Tokyo Night, Gruvbox Dark, Gruvbox Light, Rosé Pine, Rosé Pine Dawn, NeXTSTEP, E-ink), plugin themes, the light and dark themes Auto uses, Zen Mode, and Motion.",
     tags: ["theme", "dark", "light", "appearance", "zen", "glass", "aero", "win2k"],
   },
   {
@@ -68,7 +68,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: null,
     summary:
-      "Choose how the desktop window titlebar and frame are drawn under Settings -> Appearance -> Window titlebar.",
+      "How the window titlebar and frame are drawn: Settings -> Appearance -> Window titlebar.",
     tags: ["window", "titlebar", "chrome", "frame", "decorations", "appearance"],
   },
   {
@@ -82,7 +82,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: null,
     summary:
-      "Turn interface transitions and decorative animations on or off under Settings -> Appearance -> Motion.",
+      "Toggle interface transitions and decorative animations: Settings -> Appearance -> Motion.",
     tags: ["motion", "animations", "animate", "reduced-motion", "zen", "transitions"],
   },
   {
@@ -96,7 +96,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: null,
     summary:
-      "Adjust terminal text size (including the quick terminal) and choose the monospace font family under Settings -> Text and layout -> Terminal.",
+      "Terminal text size (including the quick terminal) and monospace font family: Settings -> Text and layout -> Terminal.",
     tags: ["terminal", "font", "size", "terminal-font-size", "mono", "monospace", "text", "typography"],
   },
   {
@@ -110,7 +110,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: null,
     summary:
-      "Configure UI, conversation, code, and terminal font sizes, monospace font family, and conversation content width.",
+      "UI, conversation, code and terminal font sizes, monospace font family, conversation content width.",
     tags: ["font", "typography", "text", "width", "ui", "content", "code", "reading"],
   },
   {
@@ -124,7 +124,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: "Ctrl+B (toggle sidebar) | Hold Ctrl+Space anywhere for Manager dictation",
     summary:
-      "Configure density preset (Compact, Default, Comfortable), workspace grouping and sorting, trailing detail, nested projects, subagent listing, pinning the Manager chat at the top of the left sidebar and side-tab rail, and customizing the Manager's display name (default: Manager).",
+      "Density preset (Compact, Default, Comfortable), workspace grouping and sorting, trailing detail, nested projects, subagent listing, pinning the Manager chat atop the left sidebar and side-tab rail, and the Manager's display name (default: Manager).",
     tags: ["sidebar", "workspaces", "sort", "group", "pin", "manager", "name", "rename", "subagents", "nested", "density", "compact"],
   },
   {
@@ -138,7 +138,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: "Right-click pinned Manager row -> Rename...",
     summary:
-      "Give the persistent Manager assistant a custom name (such as Jarvis or Alfred), synced across the pinned sidebar row, side-tab rail, Manager agent title, and Cmd+Space / Alt+Space dictation prompt. Leave empty to use the default 'Manager'.",
+      "Custom name for the persistent Manager assistant (such as Jarvis or Alfred), synced across pinned sidebar row, side-tab rail, Manager agent title, and Cmd+Space / Alt+Space dictation prompt. Empty uses the default 'Manager'.",
     tags: ["manager", "name", "rename", "jarvis", "alfred", "assistant", "persona", "sidebar"],
   },
   {
@@ -152,7 +152,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: "Enter / Ctrl+Enter",
     summary:
-      "Set Enter vs Ctrl+Enter send shortcut, active-turn send behavior (Steer, Queue, Interrupt), tool call collapse mode, auto-expand reasoning, and built-in vs external browser link opening.",
+      "Enter vs Ctrl+Enter to send, active-turn send behavior (Steer, Queue, Interrupt), tool call collapse mode, auto-expand reasoning, built-in vs external browser for links.",
     tags: ["chat", "composer", "send", "steer", "queue", "interrupt", "reasoning", "links", "browser"],
   },
   {
@@ -166,7 +166,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: null,
     summary:
-      "Configure the Better Paseo sidebar Tasks card, inline step display level, and block details zoom.",
+      "Better Paseo sidebar Tasks card, inline step display level, block details zoom.",
     tags: ["better-paseo", "tasks", "kanban", "steps", "card"],
   },
   {
@@ -180,7 +180,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: "Hold Space in empty composer",
     summary:
-      "Configure local speech-to-text models, microphone dictation, hold-Space delay, and Vibe Mode voice settings. manager_views_action minimize_vibe also starts Vibe Mode, without fullscreen. hexu carries out simple spoken interface commands itself. Users find slow or failed Manager requests with hexu-ui --manager-log.",
+      "Local speech-to-text models, microphone dictation, hold-Space delay, Vibe Mode voice settings. manager_views_action minimize_vibe also starts Vibe Mode, without fullscreen. hexu runs simple spoken interface commands itself. Users find slow or failed Manager requests with hexu-ui --manager-log.",
     tags: ["voice", "dictation", "speech", "stt", "whisper", "vibe", "microphone"],
   },
   {
@@ -194,7 +194,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: null,
     summary:
-      "Control desktop notifications and audio alerts for permission requests, errors, finished turns, and plugin notifications (Standard, Needs input, Quiet).",
+      "Desktop notifications and audio alerts for permission requests, errors, finished turns, and plugin notifications (Standard, Needs input, Quiet).",
     tags: ["notifications", "alerts", "sound", "quiet", "permissions"],
   },
   {
@@ -208,7 +208,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: "paseo config",
     shortcut: "Ctrl+N (new workspace/agent)",
     summary:
-      "Configure AI providers (Claude, Codex, Antigravity, OpenCode, etc.), default shell, custom agent profiles, terminal profiles, resume-on-startup, and global system prompt.",
+      "AI providers (Claude, Codex, Antigravity, OpenCode, etc.), default shell, custom agent profiles, terminal profiles, resume-on-startup, global system prompt.",
     tags: ["agents", "providers", "claude", "codex", "antigravity", "opencode", "profiles", "shell", "prompt"],
   },
   {
@@ -222,7 +222,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: null,
     summary:
-      "Set spending or token budget notices and inspect provider subscription usage limits. Use manager_statistics to query recorded local usage read-only by project, model, effort, agent, provider, or day.",
+      "Spending or token budget notices and provider subscription usage limits. manager_statistics queries recorded local usage read-only by project, model, effort, agent, provider, or day.",
     tags: ["budgets", "cost", "usage", "limits", "tokens", "subscriptions", "statistics"],
   },
   {
@@ -236,7 +236,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: null,
     summary:
-      "Install, update, and toggle Paseo and hexu agent skills available to your agents.",
+      "Install, update, and toggle Paseo and hexu agent skills.",
     tags: ["skills", "instructions", "reconcile", "hexu-ui"],
   },
   {
@@ -250,7 +250,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: null,
     summary:
-      "Open the Hive workspace tab to split work into parallel subtasks. Select a run and click Timeline for the Execution Timeline. Click a bar for task details. Configure depth, concurrency, merging, root approval and role presets in Hive settings.",
+      "Open the Hive workspace tab to split work into parallel subtasks. Select a run, then Timeline for the Execution Timeline; click a bar for task details. Hive settings: depth, concurrency, merging, root approval, role presets.",
     tags: ["hive", "queen", "bees", "honeycomb", "decompose", "subtasks", "multi-agent", "tree", "presets", "workers", "concurrency", "orchestrator"],
   },
   {
@@ -264,7 +264,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: null,
     summary:
-      "Configure worktree root folder, git concurrency limits, experimental ugit, auto-archive after merge, and default workspace isolation (Project folder vs New worktree).",
+      "Worktree root folder, git concurrency limits, experimental ugit, auto-archive after merge, default workspace isolation (Project folder vs New worktree).",
     tags: ["git", "worktrees", "branch", "diff", "merge", "isolation"],
   },
   {
@@ -278,7 +278,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: "hexu plugins sync | paseo plugin list",
     shortcut: null,
     summary:
-      "Enable, disable, reload, remove, inspect logs, or browse Paseo plugins. Target a specific plugin with settings.plugin.<id> (for example settings.plugin.sortie).",
+      "Enable, disable, reload, remove, browse, or inspect logs of Paseo plugins. Target one with settings.plugin.<id> (for example settings.plugin.sortie).",
     tags: ["plugins", "enable", "disable", "reload", "aot", "sortie", "cua", "yolo", "alias", "manager"],
   },
   {
@@ -292,7 +292,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: "paseo host list",
     shortcut: null,
     summary:
-      "Switch between local and remote Paseo daemons, pair LAN peers with PIN, or configure encrypted relay connections.",
+      "Switch between local and remote Paseo daemons, pair LAN peers with PIN, configure encrypted relay connections.",
     tags: ["connection", "daemon", "host", "remote", "lan", "relay", "pairing", "websocket"],
   },
   {
@@ -306,7 +306,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: "hexu status | hexu doctor | paseo daemon status",
     shortcut: null,
     summary:
-      "Inspect local daemon status, port, logs, and SQLite database compaction. Never restart port 6767 while active agents rely on it without user confirmation.",
+      "Local daemon status, port, logs, and SQLite database compaction. Never restart port 6767 while active agents rely on it without user confirmation.",
     tags: ["daemon", "local", "port", "sqlite", "compact", "restart", "status"],
   },
   {
@@ -320,7 +320,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: "hexu doctor",
     shortcut: null,
     summary:
-      "Check environment health, graphics/frame timing HUD, VSync, FPS cap, and system diagnostics.",
+      "Environment health, graphics/frame timing HUD, VSync, FPS cap, system diagnostics.",
     tags: ["doctor", "diagnostics", "fps", "hud", "vsync", "performance", "health"],
   },
   {
@@ -334,7 +334,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: "hexu update | hexu install",
     shortcut: null,
     summary:
-      "Check for hexu updates, toggle automatic downloads, and sync bundled plugins via hexu.",
+      "Check for hexu updates, toggle automatic downloads, sync bundled plugins via hexu.",
     tags: ["updates", "release", "upgrade", "hexu", "install"],
   },
   {
@@ -348,7 +348,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: "sortie ls | sortie profiles | sortie run -d --keep --no-hold shell | sortie sync | sortie exec | sortie cp | sortie rm",
     shortcut: "Explorer -> Sortie tab (or Composer Sortie pill)",
     summary:
-      "Launch and manage Sortie remote/ephemeral VMs for heavy builds, cargo test, and benchmarks. Sync code into a fresh dir with sortie sync, run commands with sortie exec, copy artifacts with sortie cp, and always clean up with sortie rm.",
+      "Launch and manage Sortie remote/ephemeral VMs for heavy builds, cargo test, and benchmarks: sync code into a fresh dir with sortie sync, run with sortie exec, copy artifacts with sortie cp, always clean up with sortie rm.",
     tags: ["sortie", "vm", "sessions", "launch", "profiles", "sync", "exec", "rm", "benchmark", "cargo"],
   },
   {
@@ -362,7 +362,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: "Toggle right Explorer panel in top bar",
     summary:
-      "Use manager_views_action explorer for Files, Changes, Disk, Processes (Resources), Subagents, Tasks, Board, Memory, Sortie sessions and Computer Use (CUA).",
+      "manager_views_action explorer opens Files, Changes, Disk, Processes (Resources), Subagents, Tasks, Board, Memory, Sortie sessions and Computer Use (CUA).",
     tags: ["explorer", "files", "changes", "diff", "disk", "processes", "subagents", "board", "memory", "tasks", "sortie", "cua"],
   },
   {
@@ -376,7 +376,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: null,
     shortcut: "Ctrl+K (palette) | Ctrl+B (sidebar) | Ctrl+N (new workspace) | Shift+click (open beside)",
     summary:
-      "Use Ctrl+K to jump to any workspace, conversation, setting, theme, or action. Use Focus Mode to hide chrome, and Shift+click a sidebar item or pinned Manager chat to open it in a split pane.",
+      "Ctrl+K jumps to any workspace, conversation, setting, theme, or action. Focus Mode hides chrome. Shift+click a sidebar item or pinned Manager chat to open it in a split pane.",
     tags: ["shortcuts", "keys", "palette", "focus", "split", "panes", "navigation", "tour"],
   },
   {
@@ -390,7 +390,7 @@ export const SETTINGS_GUIDE_CATALOG: readonly SettingsGuideEntry[] = [
     cli: "/yolo | /yolo off",
     shortcut: "Tools -> YOLO",
     summary:
-      "Temporarily auto-approve non-question permission requests for agents. Can be timed or turned off via Tools -> YOLO or /yolo off.",
+      "Temporarily auto-approve agents' non-question permission requests. Can be timed; turn off via Tools -> YOLO or /yolo off.",
     tags: ["yolo", "permissions", "auto-approve", "safety", "tools"],
   },
 ];
