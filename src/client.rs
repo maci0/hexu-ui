@@ -8,6 +8,8 @@ mod ask;
 mod backend;
 #[cfg(not(target_arch = "wasm32"))]
 mod bootstrap;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) mod candidate;
 mod commands;
 pub(crate) mod steer_queue;
 #[cfg(not(target_arch = "wasm32"))]
@@ -170,6 +172,27 @@ pub fn spawn_daemon_client(
     egui_ctx: egui::Context,
     browser_host: Option<crate::browser::BrowserHandle>,
 ) -> DaemonClientHandle {
+    spawn_client(initial_url, initial_password, egui_ctx, browser_host, #[cfg(target_os = "ios")] None)
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn spawn_ios_daemon_client(
+    url: String,
+    password: Option<String>,
+    ctx: egui::Context,
+    stop: tokio::sync::oneshot::Receiver<()>,
+) -> DaemonClientHandle {
+    spawn_client(url, password, ctx, None, Some(stop))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_client(
+    initial_url: String,
+    initial_password: Option<String>,
+    egui_ctx: egui::Context,
+    browser_host: Option<crate::browser::BrowserHandle>,
+    #[cfg(target_os = "ios")] stop: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> DaemonClientHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = unbounded();
 
@@ -183,14 +206,26 @@ pub fn spawn_daemon_client(
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
-            rt.block_on(run_client_loop(
+            let client = run_client_loop(
                 initial_url,
                 initial_password,
                 cmd_rx,
                 event_tx,
                 egui_ctx,
                 browser_host,
-            ));
+            );
+            #[cfg(target_os = "ios")]
+            if let Some(stop) = stop {
+                rt.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = stop => {}
+                        () = client => {}
+                    }
+                });
+                return;
+            }
+            rt.block_on(client);
         })
         .expect("spawn hexu-ws-client");
 

@@ -119,10 +119,14 @@ impl AppState {
         had_local |= self.poll_port_forward_events(ctx);
         had_local |= self.poll_timeline_cache(ctx, max_budget);
         self.compacting.learn();
+        #[cfg(target_os = "ios")]
+        let first = crate::ios::accept_candidate(self, ctx);
+        #[cfg(not(target_os = "ios"))]
+        let first: Option<DaemonEvent> = None;
         let Some(rx) = self.client.as_ref().map(|c| c.event_rx.clone()) else {
             return had_local;
         };
-        let Ok(first) = rx.try_recv() else {
+        let Some(first) = first.or_else(|| rx.try_recv().ok()) else {
             return self.poll_manager_bundle() || had_local;
         };
         let pending_manager = self.manager.bundle.is_some();
@@ -255,6 +259,8 @@ impl AppState {
                     if !self.reconnecting {
                         self.connection = ConnectionState::Connecting(url);
                     }
+                    #[cfg(target_os = "ios")]
+                    crate::ios::connection_signal(self, hexu_endpoint_api::ConnectionSignal::Connecting);
                 }
                 DaemonEvent::HostPresenceUpdated(hosts) => {
                     let before = std::mem::take(&mut self.host_presence);
@@ -372,6 +378,8 @@ impl AppState {
                     if self.show_right_explorer {
                         self.refresh_explorer_for_selected();
                     }
+                    #[cfg(target_os = "ios")]
+                    crate::ios::connection_signal(self, hexu_endpoint_api::ConnectionSignal::Authenticated);
                 }
                 DaemonEvent::Answered { ask, output } => self.take_answer(ask, output),
                 DaemonEvent::QueueUpdate(update) => self.update_queue(&update),
@@ -494,6 +502,8 @@ impl AppState {
                         let error = "The connection dropped before the daemon answered";
                         self.answer_plugin(plugin_id, call, Err(error.to_owned()));
                     }
+                    #[cfg(target_os = "ios")]
+                    crate::ios::connection_signal(self, hexu_endpoint_api::ConnectionSignal::Disconnected);
                 }
                 DaemonEvent::BoardPrefetched { workspace, feed } => {
                     if self.board.receive_prefetch(workspace, feed) {

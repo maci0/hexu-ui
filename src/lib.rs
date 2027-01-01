@@ -407,12 +407,14 @@ impl HexuApp {
             Option<crossbeam_channel::Receiver<browser::BrowserEvent>>,
         ) = (None, None);
 
-        let client = spawn_daemon_client(
-            daemon_url.clone(),
-            password.clone(),
-            cc.egui_ctx.clone(),
-            browser_handle.clone(),
-        );
+        let client = (!cfg!(target_os = "ios") || !daemon_url.is_empty()).then(|| {
+            spawn_daemon_client(
+                daemon_url.clone(),
+                password.clone(),
+                cc.egui_ctx.clone(),
+                browser_handle.clone(),
+            )
+        });
         startup_perf::mark("after_daemon_spawn");
 
         let mut state = AppState::new(
@@ -420,7 +422,7 @@ impl HexuApp {
             password,
             theme_kind,
             text_rendering,
-            Some(client),
+            client,
             config,
         );
         state.attach_browser(browser_handle, browser_event_rx);
@@ -766,6 +768,8 @@ impl eframe::App for HexuApp {
 
     /// The only callback `eframe` runs while minimized or occluded, when notifications matter most.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "ios")]
+        ios::apply_request(&mut self.state, ctx);
         if background_updates_enabled(self.bench_startup, self.is_scripted()) {
             self.health.poll(ctx, self.first_ui_finished);
         }
@@ -811,8 +815,6 @@ impl eframe::App for HexuApp {
         }
         self.shown_at = Some(ui.input(|i| i.time));
         crash::set_page(self.state.active_view);
-        #[cfg(target_os = "ios")]
-        ios::poll(&mut self.state);
         #[cfg(not(target_os = "ios"))]
         self.poll_deferred_startup();
         if self.ctx.current_pass_index() == 0 {

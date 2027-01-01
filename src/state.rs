@@ -289,6 +289,8 @@ pub struct AppState {
     pub spydr: crate::spydr::Spydr,
     pub bug_reports: crate::bug_reports::BugReports,
     pub client: Option<DaemonClientHandle>,
+    #[cfg(target_os = "ios")]
+    pub(crate) ios_connection: crate::ios::ConnectionLifecycle,
     pub daemon_url: String,
     pub daemon_password: Option<String>,
     pub connection: ConnectionState,
@@ -763,6 +765,8 @@ impl AppState {
         let default_cwd = started_in.map_or_else(String::new, |dir| dir.to_string_lossy().into_owned());
         Self {
             client,
+            #[cfg(target_os = "ios")]
+            ios_connection: Default::default(),
             setup: config.setup_pending.then(|| Box::new(crate::ui::setup::Wizard::new(&config))),
             settings_url_draft: String::new(),
             settings_password_draft: String::new(),
@@ -1104,6 +1108,11 @@ impl AppState {
             self.send_cmd(UiCommand::RefreshAll);
             self.show_toast(Toast::working("Refreshing"));
         } else {
+            #[cfg(target_os = "ios")]
+            if self.daemon_url.is_empty() {
+                crate::ios::show_connection();
+                return;
+            }
             let (url, password) = (self.daemon_url.clone(), self.daemon_password.clone());
             self.reconnecting = false;
             self.connection = ConnectionState::Connecting(url.clone());
@@ -1116,6 +1125,8 @@ impl AppState {
     pub fn connect_to(&mut self, url: String, password: Option<String>) {
         self.pending_relay_fallback = None;
         self.connect_to_inner(url, password);
+        #[cfg(target_os = "ios")]
+        crate::ios::connect_from_shared_ui(self);
     }
 
     /// Connects to a saved host, falling back to its configured relay URL if direct LAN is unreachable.
@@ -1126,6 +1137,37 @@ impl AppState {
             .filter(|relay| !relay.is_empty() && relay != &host.ws_url)
             .map(|relay| (relay, host.password.clone()));
         self.connect_to_inner(host.ws_url.clone(), host.password.clone());
+        #[cfg(target_os = "ios")]
+        crate::ios::connect_from_shared_ui(self);
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn accept_ios_transport(
+        &mut self,
+        url: String,
+        password: Option<String>,
+        client: DaemonClientHandle,
+        server_id: &str,
+    ) {
+        let same_server = !server_id.is_empty()
+            && matches!(&self.connection, ConnectionState::Connected(info) if info.server_id == server_id);
+        let staged = same_server.then(|| std::mem::take(&mut self.staged_switches));
+        let unanswered = std::mem::take(&mut self.unanswered);
+        let unconfirmed = !unanswered.is_empty();
+        self.restore_unanswered_drafts(unanswered);
+        self.in_flight_switches.clear();
+        self.client = None;
+        self.pending_relay_fallback = None;
+        self.connect_to_inner(url, password);
+        self.client = Some(client);
+        self.presence = Default::default();
+        if let Some(staged) = staged {
+            self.staged_switches = staged;
+        }
+        if unconfirmed {
+            self.show_toast(Toast::warning("Some requests were unconfirmed")
+                .detail("Check the previous connection before sending them again."));
+        }
     }
 
     fn find_saved_host(&self, query: &str) -> Option<crate::config::SavedHost> {
@@ -1340,18 +1382,18 @@ impl AppState {
             self.unanswered = unanswered;
             self.in_flight_switches = switching;
         } else {
-            let mut messages: Vec<_> = unanswered.into_iter().collect();
-            messages.sort_unstable_by_key(|(id, _)| {
-                std::cmp::Reverse(
-                    id.rsplit('-')
-                        .next()
-                        .and_then(|seq| seq.parse::<u64>().ok()),
-                )
-            });
-            for (_, entry) in messages {
-                self.restore_draft(&entry.agent_id, entry.draft);
-            }
+            self.restore_unanswered_drafts(unanswered);
             self.reconnect_with_layout(url, password);
+        }
+    }
+
+    fn restore_unanswered_drafts(&mut self, unanswered: HashMap<String, UnansweredEntry>) {
+        let mut messages: Vec<_> = unanswered.into_iter().collect();
+        messages.sort_unstable_by_key(|(id, _)| {
+            std::cmp::Reverse(id.rsplit('-').next().and_then(|seq| seq.parse::<u64>().ok()))
+        });
+        for (_, entry) in messages {
+            self.restore_draft(&entry.agent_id, entry.draft);
         }
     }
 
@@ -1377,6 +1419,15 @@ impl AppState {
         self.settings_url_draft.clear();
         self.settings_password_draft.clear();
         self.lan.repair_host = None;
+        #[cfg(target_os = "ios")]
+        {
+            self.ios_connection.cache_address =
+                crate::client::check_address(&url) == Ok(crate::client::Address::Plain);
+            if !self.ios_connection.cache_address {
+                self.timeline_cache = None;
+            }
+        }
+        #[cfg(not(target_os = "ios"))]
         if crate::client::check_address(&url) == Ok(crate::client::Address::Plain) {
             self.config.daemon_url.clone_from(&url);
             self.config.save();

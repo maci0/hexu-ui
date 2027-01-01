@@ -194,7 +194,7 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
         ..Requests::default()
     };
     // As with a switch between two Paseo hosts, only the first host starts from its snapshot.
-    if !link.is_handover
+    if !cfg!(target_os = "ios") && !link.is_handover
         && let Some((epoch, seq, agents, workspaces)) = load_sqlite_snapshot(&url)
     {
         requests.resume_epoch = Some(epoch);
@@ -1340,6 +1340,9 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                                     }
                                 }
                                 Some(Ok(InboundMsg::ScratchBinary)) => {
+                                    if cfg!(target_os = "ios") && !requests.handshake_accepted {
+                                        continue;
+                                    }
                                     let mut follow_ups = Vec::new();
                                     let mut batch: Vec<DaemonEvent> = Vec::new();
                                     let mut proto_err: Option<&'static str> = None;
@@ -1389,6 +1392,9 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                                     }
                                 }
                                 Some(Ok(InboundMsg::Ws(Message::Binary(frame)))) => {
+                                    if cfg!(target_os = "ios") && !requests.handshake_accepted {
+                                        continue;
+                                    }
                                     if socket.is_turbopaseo() && TurbopaseoClientSession::is_tp_frame(&frame) {
                                         let mut follow_ups = Vec::new();
                                         let mut batch: Vec<DaemonEvent> = Vec::new();
@@ -1428,12 +1434,14 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                                     let _ = socket.send(Message::Pong(data)).await;
                                 }
                                 Some(Ok(InboundMsg::Ws(Message::Close(frame)))) => {
-                                    save_sqlite_snapshot_async(
-                                        url.clone(),
-                                        requests.resume_epoch.clone(),
-                                        requests.resume_seq,
-                                        requests.cached_directory.clone(),
-                                    );
+                                    if !cfg!(target_os = "ios") {
+                                        save_sqlite_snapshot_async(
+                                            url.clone(),
+                                            requests.resume_epoch.clone(),
+                                            requests.resume_seq,
+                                            requests.cached_directory.clone(),
+                                        );
+                                    }
                                     let reason = frame.as_ref()
                                         .and_then(|f| hello_close_message(f.code.into(), &f.reason))
                                         .or_else(|| crate::relay::close_reason(frame.as_ref()))

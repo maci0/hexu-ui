@@ -125,6 +125,10 @@ impl AppState {
     }
 
     fn ensure_timeline_cache(&mut self) -> Option<&crate::timeline_cache::TimelineCacheWorker> {
+        #[cfg(target_os = "ios")]
+        if !self.ios_connection.cache_address {
+            return None;
+        }
         #[cfg(not(test))]
         if self.timeline_cache.is_none() && !self.daemon_url.is_empty() {
             self.timeline_cache = Some(crate::timeline_cache::TimelineCacheWorker::spawn(

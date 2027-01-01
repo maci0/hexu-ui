@@ -68,6 +68,11 @@ pub(super) fn handle_inbound_value(
     let message = val.get("message")?;
     let msg_type = message.get("type")?.as_str()?;
     let payload = message.get("payload").unwrap_or(&Value::Null);
+    if cfg!(target_os = "ios") && !requests.handshake_accepted
+        && (msg_type != "status" || payload["status"].as_str() != Some("server_info"))
+    {
+        return None;
+    }
     if msg_type == "browser.automation.execute.request" {
         if let (Some(host), Some(reply_tx)) =
             (requests.browser_host.clone(), requests.browser_reply_tx.clone())
