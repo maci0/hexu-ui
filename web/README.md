@@ -79,14 +79,14 @@ cargo test --locked web::
 ```
 
 Build the bundle with `make web` before running the smoke test. The test uses
-Chromium on Linux with a virtual display and Mesa Vulkan. It checks startup
+headless Chromium on Linux with SwiftShader. It checks startup
 recovery, both renderers, fallback, and WebSocket connections.
 
 ```sh
 npm install --no-save --no-package-lock playwright@1.60.0 @getpaseo/relay@0.23.3
 npx playwright install --with-deps --no-shell chromium
 PLAYWRIGHT_MODULE="$PWD/node_modules/playwright/index.mjs" \
-HEXU_RELAY_MODULE="$PWD/node_modules/@getpaseo/relay/dist/e2ee.js" xvfb-run -a bun web/smoke.ts
+HEXU_RELAY_MODULE="$PWD/node_modules/@getpaseo/relay/dist/e2ee.js" bun web/smoke.ts
 ```
 
 ## Current limitations

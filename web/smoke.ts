@@ -147,13 +147,12 @@ export async function smoke(buildScript = path.join(import.meta.dir, "build.ts")
     assert.ok(address, "The bundle server did not report a ready URL");
     browser = await chromium.launch({
       channel: "chromium",
-      // SwiftShader's Vulkan compositor needs a display to present WebGPU
-      // frames in Linux Chromium. CI supplies an off-screen X server.
-      headless: false,
+      // Keep Vulkan surfaces enabled so headless Chromium presents WebGPU frames.
+      headless: true,
       args: [
         "--enable-unsafe-webgpu", "--enable-unsafe-swiftshader",
         "--use-gl=angle", "--use-angle=swiftshader", "--use-webgpu-adapter=swiftshader",
-        "--enable-features=Vulkan", "--use-vulkan=swiftshader", "--disable-vulkan-surface",
+        "--enable-features=Vulkan", "--use-vulkan=swiftshader",
       ],
     });
     await checkStartupRecovery(browser, address);
