@@ -281,7 +281,8 @@ mod tests {
         });
         state.steer_queue = queue;
         let paints = |state: &mut AppState, label: &str| {
-            let out = ctx.run_ui(Default::default(), |ui| show(ui, state));
+            let mut out = ctx.run_ui(Default::default(), |ui| show(ui, state));
+            out.textures_delta.clear();
             out.shapes.iter().any(|shape| {
                 matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
             })
