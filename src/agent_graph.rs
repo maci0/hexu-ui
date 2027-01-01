@@ -1096,9 +1096,7 @@ impl Galaxy {
             }
             let created = snap.created_at.as_deref().and_then(seconds);
             let created = created.or(entry.updated_secs).unwrap_or(0);
-            let usage = snap.last_usage.as_ref();
-            let window = usage.and_then(|u| u.context_window_max_tokens).filter(|most| *most > 0);
-            let used = usage.and_then(|u| u.context_window_used_tokens);
+            let context = snap.last_usage.as_ref().and_then(crate::connection::bounded_context_usage);
             let read = histories.get(&snap.id).map(|history| &history.read);
             let at = *self.index.entry(snap.id.clone()).or_insert(self.bodies.len());
             let is_new = at == self.bodies.len();
@@ -1168,7 +1166,7 @@ impl Galaxy {
             // A copied history starts before its agent.
             let since = |&(at, entries): &(i64, u64)| (at.max(body.created), entries);
             body.growth = read.map(|read| read.growth.iter().map(since).collect()).unwrap_or_default();
-            body.context = window.zip(used).map(|(most, used)| (used as f32 / most as f32).min(1.0));
+            body.context = context.map(|reading| reading.fraction());
             body.compacts = compaction::mark(snap);
             body.tasks = snap.background_tasks();
         }

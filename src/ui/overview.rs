@@ -4,10 +4,11 @@
 
 use crate::compaction;
 use crate::config::ContentWidthPreset;
-use crate::display::{as_sentence, format_compact_count, format_duration_secs, relative_time};
+use crate::connection::bounded_context_usage;
+use crate::display::{as_sentence, format_duration_secs, relative_time};
 use crate::icons::Icon;
 use crate::pane::{self, Pane};
-use crate::protocol::{AgentProgress, AgentSnapshot, AgentUsage};
+use crate::protocol::{AgentProgress, AgentSnapshot};
 use crate::session::kept_scroll;
 use crate::state::{ActiveView, AgentGoal, AppState, ExplorerTab, GoalCommand, GoalPhase};
 use crate::theme::{Palette, ui_font, ui_row};
@@ -17,6 +18,7 @@ use crate::ui::subagents::{
     ARCHIVE_FINISHED, Link, child_row, provider_child_row_indented,
 };
 use crate::ui::timeline::{paint_diff_stats, show_todo_items};
+use crate::ui::timeline_tasks::format_tokens;
 use crate::ui::widgets::{
     FxHasher, IconButton, Tone, menu_row_height, menu_separator, paint_cached_text, paint_hover,
     paint_icon, paint_meter, paint_meter_mark, paint_truncated_text, pointer_in, row_galley_top, tooltip,
@@ -289,12 +291,14 @@ fn show_sections(
 
     let agent = state.agents.get(agent_id).map(|a| &a.snapshot);
     if let Some(agent) = agent
-        && let Some((used, most)) = agent.last_usage.as_ref().and_then(context_use)
+        && let Some(usage) = agent.last_usage.as_ref()
+        && let Some(context) = bounded_context_usage(usage)
+        && let Some(used) = usage.context_window_used_tokens
     {
         menu_separator(ui, p);
-        let share = used as f32 / most as f32;
+        let share = context.fraction();
         let soon = state.compacting.time_left(agent).filter(|left| *left < SOON);
-        let mut figure = format!("{:.0}%", share * 100.0);
+        let mut figure = format!("{:.0}%", context.percent());
         if let Some(left) = soon {
             let minutes = (left.as_secs() / 60).max(1).cast_signed();
             figure = format!("compacts in ~{} \u{b7} {figure}", format_duration_secs(minutes * 60));
@@ -303,14 +307,13 @@ fn show_sections(
         let tone = usage_tone(f64::from(compaction::fullness(agent).unwrap_or(share)) * 100.0);
         let color = tone.map_or(p.meter(), |tone| tone.fill(p));
         let bar = meter(ui, p, share, color);
-        let tokens = |count: u64| format_compact_count(usize::try_from(count).unwrap_or(usize::MAX));
-        let mut tip = format!("{} of {} tokens in the context window", tokens(used), tokens(most));
+        let mut tip = format!("{} of {} tokens in the context window", format_tokens(used), format_tokens(context.capacity));
         if let Some(at) = compaction::mark(agent) {
             paint_meter_mark(ui.painter(), p, bar, at);
         }
         if let Some(point) = compaction::point(agent) {
             tip += ". ";
-            tip += &point.describe(used, tokens);
+            tip += &point.describe(context.used, format_tokens);
         }
         let resp = ui.interact(rect.union(bar), ui.scope_id().with("context"), Sense::hover());
         tooltip(resp, p, &tip, None);
@@ -446,12 +449,6 @@ fn show_sections(
             *action = Some(Action::Link(Link::ArchiveFinished(agent_id.to_owned())));
         }
     }
-}
-
-/// Context `(used, window)` once agent reports both.
-fn context_use(usage: &AgentUsage) -> Option<(u64, u64)> {
-    let most = usage.context_window_max_tokens.filter(|most| *most > 0)?;
-    Some((usage.context_window_used_tokens?.min(most), most))
 }
 
 fn goal_section_visuals(phase: &GoalPhase) -> (Icon, Tone) {
@@ -909,19 +906,6 @@ mod tests {
         }
         assert!(held.y < -10.0, "{held:?}");
         assert!(run(Vec::new()).1 < start - 10.0);
-    }
-
-    #[test]
-    fn context_needs_both_figures_and_never_exceeds_the_window() {
-        let usage = |used, most| AgentUsage {
-            context_window_used_tokens: used,
-            context_window_max_tokens: most,
-            ..Default::default()
-        };
-        assert_eq!(context_use(&usage(Some(50), Some(200))), Some((50, 200)));
-        assert_eq!(context_use(&usage(Some(300), Some(200))), Some((200, 200)));
-        assert_eq!(context_use(&usage(None, Some(200))), None);
-        assert_eq!(context_use(&usage(Some(5), Some(0))), None);
     }
 
     #[test]

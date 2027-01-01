@@ -18,7 +18,7 @@ curl -fsSL https://hexu.ai/install.sh | sh
 
 ### Run from source
 
-This integration branch loads the `connectivity.endpoint` v1 plugin from a sibling `../hexu-core` checkout that contains the plugin and its API.
+This integration branch uses a sibling `../hexu-core` checkout. The shared UI profile requires v1 of `connectivity.endpoint`, `workspace.navigation`, `terminal.keys` and `provider.context`. The context service supplies bounded session meters for the shared UI.
 
 Build and test from a checkout using `gust` (or plain `cargo`):
 

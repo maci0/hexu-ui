@@ -232,6 +232,7 @@ mod boot {
     #[wasm_bindgen]
     pub async fn start_hexu_ui_web(canvas_id: &str) -> Result<String, JsValue> {
         eframe::WebLogger::init(log::LevelFilter::Warn).ok();
+        crate::connection::require_ui_services().map_err(JsValue::from_str)?;
 
         let window = web_sys::window().ok_or_else(|| JsValue::from_str("No browser Window"))?;
         let document = window

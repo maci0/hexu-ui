@@ -2,6 +2,7 @@
 //! form for a new run, and the settings.
 
 use crate::benchmarks;
+use crate::connection::bounded_context_usage;
 mod bee;
 mod comb;
 mod flight;
@@ -976,8 +977,7 @@ impl Page<'_> {
             Some(Role::Worker) => {
                 let used = |call: &Call| {
                     let usage = self.state.agents.get(call.agent_id())?.snapshot.last_usage.as_ref()?;
-                    let most = usage.context_window_max_tokens.filter(|most| *most > 0)?;
-                    Some((usage.context_window_used_tokens? as f32 / most as f32).min(1.0))
+                    Some(bounded_context_usage(usage)?.fraction())
                 };
                 let used = if is_replay { None } else { self.spydr().calls(id).filter_map(used).reduce(f32::max) };
                 0.25 + 0.45 * used.unwrap_or(0.35)

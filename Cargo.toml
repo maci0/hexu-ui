@@ -50,6 +50,8 @@ hexu-endpoint-plugin = { path = "../hexu-core/plugins/endpoint" }
 hexu-navigation-api = { path = "../hexu-core/crates/hexu-navigation-api" }
 hexu-navigation-plugin = { path = "../hexu-core/plugins/navigation" }
 hexu-plugin-api = { path = "../hexu-core/crates/hexu-plugin-api" }
+hexu-provider-api = { path = "../hexu-core/crates/hexu-provider-api" }
+hexu-provider-plugin = { path = "../hexu-core/plugins/provider" }
 
 crossbeam-channel = "0.5.17"
 serde = { version = "1.0.230", features = ["derive"] }

@@ -93,7 +93,7 @@ impl Default for ConnectionLifecycle {
 pub(crate) fn preload(
     pixels_per_point: f32,
 ) -> Result<(AppConfig, ThemeKind, StartupPreload), String> {
-    endpoint_resolver()?;
+    crate::connection::require_ui_services()?;
     let mut config = AppConfig::load_fast();
     // Start a fresh install without telemetry HUDs and keep saved choices.
     if config.setup_pending {

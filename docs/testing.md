@@ -1,5 +1,18 @@
 # Testing
 
+## Context meters
+
+Run `cargo test --locked --lib connection::tests::` from this checkout. The tests
+check the required `provider.context` v1 binding and verify that the UI
+adapter projects bounded fractions and percentages while retaining reported
+counts for diagnostics.
+
+The Overview, agent tabs, timeline task card and detail meter, split view,
+Spydr and Agent Graph share this adapter.
+For view checks, include 1 of 8 tokens displayed as 12%, a known zero, an
+over-capacity reading capped at 100%, and missing counts or zero capacity
+with no percentage.
+
 ## Manager coverage
 
 `src/manager/coverage.rs` fails when a control of the app is out of reach of the

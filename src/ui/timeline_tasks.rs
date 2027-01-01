@@ -3,6 +3,7 @@
 
 use crate::client::UiCommand;
 use crate::compaction;
+use crate::connection::bounded_context_usage;
 use crate::display::{
     error_text, head, home_relative, model_name, plural, provider_name, relative_time,
     single_line_summary,
@@ -37,6 +38,7 @@ use crate::ui::widgets::{
     name_button, tooltip, truncated_galley, ui_text, wrapped_galley, menu_caption,
 };
 use crate::win2k;
+use hexu_provider_api::account::ContextReading;
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Margin, Modifiers, Pos2, Rangef, Rect,
     Sense, Stroke, StrokeKind, Ui, Vec2,
@@ -2160,7 +2162,7 @@ fn task_card(
         lines_galley(ui, &text, ui_mono(11.5), p.foreground, text_w - 2.0 * COMMAND_PAD, 3)
     });
 
-    let context_fill = snap.last_usage.as_ref().and_then(context_window_ratio);
+    let context = snap.last_usage.as_ref().and_then(bounded_context_usage);
 
     let line = ui_row(18.0);
     let foot = ui_row(24.0);
@@ -2182,7 +2184,7 @@ fn task_card(
     if request.is_some() {
         height += 6.0 + button_rows * (ui_row(CONTROL_HEIGHT) + BUTTON_GAP) - BUTTON_GAP + 4.0;
     }
-    if context_fill.is_some() {
+    if context.is_some() {
         height += 6.0;
     }
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height.ceil()), Sense::hover());
@@ -2313,8 +2315,8 @@ fn task_card(
     let from = left + 20.0;
     let room = right - from;
     // What the bar at the bottom of the card shows.
-    let filled = context_fill.map(|ratio| {
-        let text = format!("{:.0}% context", ratio * 100.0);
+    let filled = context.map(|reading| {
+        let text = format!("{:.0}% context", reading.percent());
         cached_no_wrap_galley(ui.painter(), &text, small.clone(), color)
     });
     let drawn = paint_truncated_text(ui.painter(), from, cy, room, model, small, color);
@@ -2323,7 +2325,8 @@ fn task_card(
         let at = Pos2::new(from + drawn + 10.0, row_galley_top(ui.painter(), cy, filled));
         ui.painter().galley(at, filled.clone(), color);
     }
-    if let Some(ratio) = context_fill {
+    if let Some(reading) = context {
+        let ratio = reading.fraction();
         let track = Rect::from_min_max(
             Pos2::new(rect.left() + PAD, rect.bottom() - 6.0),
             Pos2::new(rect.right() - PAD, rect.bottom() - 4.0),
@@ -2472,13 +2475,21 @@ fn show_task_details(ui: &mut Ui, state: &AppState, p: &Palette, id: &str) -> Op
                 show_facts(ui, p, facts);
 
                 if let Some(usage) = &snap.last_usage {
-                    let used = usage.context_window_used_tokens;
-                    let context = used.zip(usage.context_window_max_tokens).map(|(used, max)| {
-                        let percent = 100.0 * used as f64 / max.max(1) as f64;
-                        format!("{} of {} ({percent:.0}%)", format_tokens(used), format_tokens(max))
+                    let context = bounded_context_usage(usage);
+                    let context_fact = usage.context_window_used_tokens.map(|used| {
+                        let used = format_tokens(used);
+                        match (context, usage.context_window_max_tokens) {
+                            (Some(reading), _) => format!(
+                                "{used} of {} ({:.0}%)",
+                                format_tokens(reading.capacity),
+                                reading.percent(),
+                            ),
+                            (None, Some(capacity)) => format!("{used} of {}", format_tokens(capacity)),
+                            (None, None) => format!("{used} tokens"),
+                        }
                     });
                     let facts = [
-                        ("Context", context),
+                        ("Context", context_fact),
                         ("Input", usage.input_tokens.map(format_tokens)),
                         ("Cached", usage.cache_read_input_tokens.map(format_tokens)),
                         ("Output", usage.output_tokens.map(format_tokens)),
@@ -2486,7 +2497,7 @@ fn show_task_details(ui: &mut Ui, state: &AppState, p: &Palette, id: &str) -> Op
                     ];
                     if facts.iter().any(|(_, value)| value.is_some()) {
                         details_heading(ui, p, "Tokens", |_| {});
-                        show_token_meters(ui, p, snap, usage);
+                        show_token_meters(ui, p, snap, usage, context);
                         show_facts(ui, p, facts);
                     }
                 }
@@ -2564,13 +2575,6 @@ fn show_facts<const N: usize>(ui: &mut Ui, p: &Palette, facts: [(&str, Option<St
             tooltip(resp, p, &value, None);
         }
     }
-}
-
-/// Context window utilization ratio clamped to `0.0..=1.0`.
-fn context_window_ratio(usage: &crate::protocol::AgentUsage) -> Option<f32> {
-    let used = usage.context_window_used_tokens?;
-    let max = usage.context_window_max_tokens.filter(|&m| m > 0)?;
-    Some((used as f64 / max as f64).clamp(0.0, 1.0) as f32)
 }
 
 /// Escalating color as context nears compaction.
@@ -2761,15 +2765,17 @@ fn show_token_meters(
     p: &Palette,
     agent: &crate::protocol::AgentSnapshot,
     usage: &crate::protocol::AgentUsage,
+    context: Option<ContextReading>,
 ) {
     let width = ui.available_width();
     if width < 80.0 {
         return;
     }
     let small = ui_font(Weight::Regular, 11.5);
-    if let (Some(used), Some(max)) = (usage.context_window_used_tokens, usage.context_window_max_tokens.filter(|&m| m > 0)) {
-        let ratio = (used as f64 / max as f64).clamp(0.0, 1.0) as f32;
-        let pct = format!("{:.0}% context", ratio * 100.0);
+    if let (Some(reading), Some(used)) = (context, usage.context_window_used_tokens) {
+        let max = reading.capacity;
+        let ratio = reading.fraction();
+        let pct = format!("{:.0}% context", reading.percent());
         let (slot, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
         let label_y = slot.top() + 7.0;
         paint_cached_text(ui.painter(), Pos2::new(slot.left(), label_y), Align2::LEFT_CENTER, pct, small.clone(), p.foreground_muted);
@@ -3510,6 +3516,39 @@ mod tests {
             &s.shape,
             egui::Shape::Text(t) if t.galley.text() == "75% prompt cache hit"
         )));
+    }
+
+    #[test]
+    fn task_details_show_canonical_context_percent_and_raw_counts() {
+        for (used, capacity, fact, meter) in [
+            (1, Some(8), "1 of 8 (12%)", Some("12% context")),
+            (18, Some(8), "18 of 8 (100%)", Some("100% context")),
+            (18, Some(0), "18 of 0", None),
+            (18, None, "18 tokens", None),
+        ] {
+            let (ctx, mut state) = test_ctx_and_state();
+            state.agents.get_mut("agent-0").unwrap().snapshot.last_usage = Some(
+                crate::protocol::AgentUsage {
+                    context_window_used_tokens: Some(used),
+                    context_window_max_tokens: capacity,
+                    ..Default::default()
+                },
+            );
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                ui.set_max_width(320.0);
+                show_task_details(ui, &state, &state.palette, "agent-0");
+            });
+            out.textures_delta.clear();
+            let text: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            }).collect();
+            assert!(text.contains(&fact), "{text:?}");
+            assert_eq!(
+                text.iter().copied().find(|label| label.ends_with("% context")),
+                meter,
+            );
+        }
     }
 
     #[test]

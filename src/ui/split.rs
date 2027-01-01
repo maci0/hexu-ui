@@ -1,6 +1,7 @@
 //! Recursive horizontal and vertical split panes for viewing agents, terminals, browser tabs, and CUA at once.
 
 use crate::compaction;
+use crate::connection::bounded_context_usage;
 use crate::icons::Icon;
 use crate::keybindings::ShortcutAction;
 use crate::protocol::AgentStatus;
@@ -872,14 +873,10 @@ fn render_pane_header(
 
         // Compact live context usage micro-meter on wider panes
         if rect.width() >= 460.0
-            && let Some(usage) = entry.snapshot.last_usage.as_ref()
-            && let (Some(used), Some(most)) = (
-                usage.context_window_used_tokens,
-                usage.context_window_max_tokens.filter(|m| *m > 0),
-            )
+            && let Some(context) = entry.snapshot.last_usage.as_ref().and_then(bounded_context_usage)
         {
-            let share = (used.min(most) as f32 / most as f32).clamp(0.0, 1.0);
-            let pct_text = format!("{:.0}%", share * 100.0);
+            let share = context.fraction();
+            let pct_text = format!("{:.0}%", context.percent());
             let pct_font = ui_font(Weight::Medium, 10.5);
             let pct_g = cached_no_wrap_galley(ui.painter(), &pct_text, pct_font, p.foreground_extra_muted);
             let meter_w = 24.0;

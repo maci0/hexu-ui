@@ -5,13 +5,14 @@
 
 use crate::ask::{Ask, RenameTarget};
 use crate::compaction;
-use crate::display::{format_compact_count, model_name, plural, provider_name, relative_time};
+use crate::connection::bounded_context_usage;
+use crate::display::{model_name, plural, provider_name, relative_time};
 use crate::flow;
 use crate::icons::Icon;
 use crate::keybindings::ShortcutAction;
 use crate::markdown::{CachedMarkdown, InlineSpan, preview_job};
 use crate::motion::{self, Pill};
-use crate::protocol::{AgentStatus, AgentUsage, WorkspaceDescriptor};
+use crate::protocol::{AgentStatus, WorkspaceDescriptor};
 use crate::session::{kept_scroll, recall, remember};
 use crate::state::{AgentEntry, AppState, TimelineRowKind};
 use crate::tabs_layout::{PaneContent, SplitAxis, SplitPreset, StripEntry, TabGroup, TabGroupColor};
@@ -23,6 +24,7 @@ use crate::ui::paint_fade;
 use crate::ui::sidebar::bar_bottom;
 use crate::ui::split;
 use crate::ui::tab_drag::{self, DragSource, TabBarDrag, VerticalTabDrag};
+use crate::ui::timeline_tasks::format_tokens;
 use crate::ui::widgets::{
     FieldStyle, IconButton, MENU_ROW_HEIGHT, MenuRow, ProjectMark, cached_no_wrap_galley, context_menu,
     has_open_menu, hover_fill, menu_row, menu_caption, menu_separator, paint_hover, paint_icon, paint_icon_at,
@@ -1849,11 +1851,6 @@ fn latest_tab_snippet(state: &AppState, id: &str) -> Option<TabSnippet> {
     fallback_user
 }
 
-fn tab_context_use(usage: &AgentUsage) -> Option<(u64, u64)> {
-    let most = usage.context_window_max_tokens.filter(|m| *m > 0)?;
-    Some((usage.context_window_used_tokens?.min(most), most))
-}
-
 fn status_badge_text(status: AgentStatus) -> Option<&'static str> {
     match status {
         AgentStatus::Running => Some("Running"),
@@ -2029,7 +2026,7 @@ fn paint_tab_preview_card(
         .snapshot
         .last_usage
         .as_ref()
-        .and_then(tab_context_use);
+        .and_then(|usage| bounded_context_usage(usage).zip(usage.context_window_used_tokens));
 
     // Live snippet
     let snippet = latest_tab_snippet(state, tab_id);
@@ -2196,14 +2193,18 @@ fn paint_tab_preview_card(
     }
 
     // 3. Context window meter
-    if let Some((used, most)) = context {
+    if let Some((context, used)) = context {
         y += 6.0;
-        let share = (used as f32 / most as f32).clamp(0.0, 1.0);
+        let share = context.fraction();
         let full = compaction::fullness(&entry.snapshot).unwrap_or(share);
         let fill_color = usage_tone(f64::from(full) * 100.0)
             .map_or(p.meter(), |tone| tone.fill(p));
-        let tokens = |n: u64| format_compact_count(usize::try_from(n).unwrap_or(usize::MAX));
-        let label = format!("{}% · {} / {}", (share * 100.0).round() as u32, tokens(used), tokens(most));
+        let label = format!(
+            "{:.0}% · {} / {}",
+            context.percent(),
+            format_tokens(used),
+            format_tokens(context.capacity),
+        );
         painter.text(
             Pos2::new(x0, y + 5.0),
             Align2::LEFT_CENTER,

@@ -9,6 +9,8 @@ use hexu_plugin_api::{
     host::{Catalog, Context, Exports, Plugin},
     registry::{Deployment, Registry},
 };
+use hexu_provider_api::account::{CONTEXT, ContextMeter, ContextReading, ContextUsage};
+use hexu_provider_plugin::ContextPlugin;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 use std::{io, sync::LazyLock};
@@ -51,6 +53,7 @@ impl Plugin for Ui {
         context.require(ENDPOINT)?;
         context.require(NAVIGATION)?;
         context.require(TERMINAL_KEYS)?;
+        context.require(CONTEXT)?;
         Ok(Exports::default())
     }
 }
@@ -62,6 +65,7 @@ fn start(profile: Deployment) -> io::Result<Registry<Exports>> {
     catalog.register(EndpointPlugin)?;
     catalog.register(NavigationPlugin)?;
     catalog.register(TerminalKeysPlugin)?;
+    catalog.register(ContextPlugin)?;
     catalog.register(Ui)?;
     catalog
         .start(profile)
@@ -80,6 +84,7 @@ struct Services {
     endpoint: &'static dyn EndpointResolver,
     navigation: &'static dyn NavigationCatalog,
     terminal_keys: &'static dyn TerminalKeys,
+    context_meter: &'static dyn ContextMeter,
 }
 
 static SERVICES: LazyLock<Option<Services>> = LazyLock::new(|| {
@@ -88,8 +93,16 @@ static SERVICES: LazyLock<Option<Services>> = LazyLock::new(|| {
         endpoint: host.lookup("ui", ENDPOINT)?,
         navigation: host.lookup("ui", NAVIGATION)?,
         terminal_keys: host.lookup("ui", TERMINAL_KEYS)?,
+        context_meter: host.lookup("ui", CONTEXT)?,
     })
 });
+
+pub(crate) fn require_ui_services() -> Result<(), &'static str> {
+    SERVICES
+        .as_ref()
+        .map(|_| ())
+        .ok_or("Required UI services are unavailable")
+}
 
 pub(crate) fn endpoint_resolver() -> Result<&'static dyn EndpointResolver, &'static str> {
     SERVICES
@@ -110,6 +123,22 @@ pub(crate) fn terminal_keys() -> Result<&'static dyn TerminalKeys, &'static str>
         .as_ref()
         .map(|services| services.terminal_keys)
         .ok_or("Terminal key controls are unavailable")
+}
+
+pub(crate) fn context_meter() -> Result<&'static dyn ContextMeter, &'static str> {
+    SERVICES
+        .as_ref()
+        .map(|services| services.context_meter)
+        .ok_or("Context meter is unavailable")
+}
+
+pub(crate) fn bounded_context_usage(usage: &crate::protocol::AgentUsage) -> Option<ContextReading> {
+    context_meter()
+        .expect("context meter mounted before rendering")
+        .reading(ContextUsage {
+            used_tokens: usage.context_window_used_tokens,
+            capacity_tokens: usage.context_window_max_tokens,
+        })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -205,127 +234,104 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn endpoint_profile_requires_a_live_compatible_provider() {
-        let mut registry = start(serde_json::from_str(PROFILE).unwrap()).unwrap();
-        assert_eq!(registry.blockers("endpoint"), [Blocker::RequiredBy("ui")]);
+    fn ui_profile_requires_live_compatible_providers() {
+        assert_required_provider("endpoint", "connectivity.endpoint", || ENDPOINT, endpoint_resolver);
+        assert_required_provider("navigation", "workspace.navigation", || NAVIGATION, navigation_catalog);
+        assert_required_provider("terminal-keys", "terminal.keys", || TERMINAL_KEYS, terminal_keys);
+        assert_required_provider("provider-context", "provider.context", || CONTEXT, context_meter);
+    }
+
+    fn assert_required_provider<T: ?Sized + 'static>(
+        provider: &str,
+        service: &str,
+        contract: impl Fn() -> hexu_plugin_api::host::Contract<T>,
+        resolve: impl Fn() -> Result<&'static T, &'static str>,
+    ) {
+        use hexu_plugin_api::registry::Instance;
+
+        fn instance<'a>(profile: &'a mut Deployment, id: &str) -> &'a mut Instance {
+            profile.instances.iter_mut().find(|entry| entry.id == id).unwrap()
+        }
+
+        let profile = || serde_json::from_str::<Deployment>(PROFILE).unwrap();
+        let mut registry = start(profile()).unwrap();
+        assert_eq!(registry.blockers(provider), [Blocker::RequiredBy("ui")]);
         assert!(!registry.unload("ui"));
-        assert!(!registry.unload("endpoint"));
-        assert!(registry.lookup("ui", ENDPOINT).is_some());
-        assert!(registry.lookup("endpoint", ENDPOINT).is_none());
+        assert!(!registry.unload(provider));
+        assert!(registry.lookup("ui", contract()).is_some());
+        assert!(registry.lookup("endpoint", contract()).is_none());
+        assert!(std::ptr::eq(resolve().unwrap(), resolve().unwrap()));
 
-        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
-        profile
-            .instances
-            .retain(|instance| instance.id != "endpoint");
-        assert!(start(profile).is_err());
+        let mut missing = profile();
+        missing.instances.retain(|entry| entry.id != provider);
 
-        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
-        let consumer = profile
-            .instances
-            .iter_mut()
-            .find(|instance| instance.id == "ui")
-            .unwrap();
-        consumer
-            .needs
-            .get_mut("connectivity.endpoint")
-            .unwrap()
-            .version = 2.try_into().unwrap();
-        assert!(start(profile).is_err());
+        let mut wrong_provider = profile();
+        let other = if provider == "endpoint" { "navigation" } else { "endpoint" };
+        instance(&mut wrong_provider, "ui").needs.get_mut(service).unwrap().provider =
+            Some(other.to_owned());
+
+        let mut wrong_provider_version = profile();
+        *instance(&mut wrong_provider_version, provider).provides.get_mut(service).unwrap() =
+            2.try_into().unwrap();
+
+        let mut wrong_consumer_version = profile();
+        instance(&mut wrong_consumer_version, "ui").needs.get_mut(service).unwrap().version =
+            2.try_into().unwrap();
+
+        let mut missing_requirement = profile();
+        instance(&mut missing_requirement, "ui").needs.remove(service).unwrap();
+
+        for malformed in [missing, wrong_provider, wrong_provider_version, wrong_consumer_version, missing_requirement] {
+            let Err(error) = start(malformed) else {
+                panic!("UI started without a compatible required {service} provider");
+            };
+            assert!(error.to_string().contains(service), "{error}");
+        }
     }
 
     #[test]
-    fn navigation_profile_requires_a_live_compatible_provider() {
-        let mut registry = start(serde_json::from_str(PROFILE).unwrap()).unwrap();
-        assert_eq!(registry.blockers("navigation"), [Blocker::RequiredBy("ui")]);
-        assert!(!registry.unload("navigation"));
-        assert!(registry.lookup("ui", NAVIGATION).is_some());
-        assert!(registry.lookup("endpoint", NAVIGATION).is_none());
-        assert!(std::ptr::eq(
-            navigation_catalog().unwrap(),
-            navigation_catalog().unwrap(),
-        ));
-
-        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
-        profile
-            .instances
-            .retain(|instance| instance.id != "navigation");
-        let Err(error) = start(profile) else {
-            panic!("UI started without a navigation provider");
-        };
-        assert!(error.to_string().contains("workspace.navigation"));
-
-        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
-        let provider = profile
-            .instances
-            .iter_mut()
-            .find(|instance| instance.id == "navigation")
-            .unwrap();
-        *provider.provides.get_mut("workspace.navigation").unwrap() = 2.try_into().unwrap();
-        let Err(error) = start(profile) else {
-            panic!("UI started with an incompatible navigation provider");
-        };
-        assert!(error.to_string().contains("workspace.navigation"));
-
-        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
-        let consumer = profile
-            .instances
-            .iter_mut()
-            .find(|instance| instance.id == "ui")
-            .unwrap();
-        consumer.needs.remove("workspace.navigation").unwrap();
-        let Err(error) = start(profile) else {
-            panic!("UI started without declaring navigation as required");
-        };
-        assert!(error.to_string().contains("workspace.navigation"));
+    fn context_meter_adapter_preserves_display_bounds_and_raw_usage() {
+        for (used, capacity, expected) in [
+            (Some(50), Some(200), Some((50, 200))),
+            (Some(0), Some(200), Some((0, 200))),
+            (Some(300), Some(200), Some((200, 200))),
+            (None, Some(200), None),
+            (Some(5), None, None),
+            (Some(5), Some(0), None),
+            (Some(u64::MAX), Some(u64::MAX - 1), Some((u64::MAX - 1, u64::MAX - 1))),
+        ] {
+            let usage = crate::protocol::AgentUsage {
+                context_window_used_tokens: used,
+                context_window_max_tokens: capacity,
+                total_cost_usd: Some(1.5),
+                ..Default::default()
+            };
+            assert_eq!(
+                bounded_context_usage(&usage).map(|reading| (reading.used, reading.capacity)),
+                expected
+            );
+            assert_eq!(usage.context_window_used_tokens, used);
+            assert_eq!(usage.context_window_max_tokens, capacity);
+            assert_eq!(usage.total_cost_usd, Some(1.5));
+        }
     }
 
     #[test]
-    fn terminal_keys_profile_requires_a_live_compatible_provider() {
-        let mut registry = start(serde_json::from_str(PROFILE).unwrap()).unwrap();
-        assert_eq!(
-            registry.blockers("terminal-keys"),
-            [Blocker::RequiredBy("ui")]
-        );
-        assert!(!registry.unload("terminal-keys"));
-        assert!(registry.lookup("ui", TERMINAL_KEYS).is_some());
-        assert!(registry.lookup("endpoint", TERMINAL_KEYS).is_none());
-        assert!(std::ptr::eq(
-            terminal_keys().unwrap(),
-            terminal_keys().unwrap(),
-        ));
-
-        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
-        profile
-            .instances
-            .retain(|instance| instance.id != "terminal-keys");
-        let Err(error) = start(profile) else {
-            panic!("UI started without a terminal keys provider");
+    fn context_meter_adapter_uses_canonical_fraction_and_half_percent_rounding() {
+        let read = |used, capacity| {
+            bounded_context_usage(&crate::protocol::AgentUsage {
+                context_window_used_tokens: Some(used),
+                context_window_max_tokens: Some(capacity),
+                ..Default::default()
+            }).unwrap()
         };
-        assert!(error.to_string().contains("terminal.keys"));
-
-        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
-        let provider = profile
-            .instances
-            .iter_mut()
-            .find(|instance| instance.id == "terminal-keys")
-            .unwrap();
-        *provider.provides.get_mut("terminal.keys").unwrap() = 2.try_into().unwrap();
-        let Err(error) = start(profile) else {
-            panic!("UI started with an incompatible terminal keys provider");
-        };
-        assert!(error.to_string().contains("terminal.keys"));
-
-        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
-        let consumer = profile
-            .instances
-            .iter_mut()
-            .find(|instance| instance.id == "ui")
-            .unwrap();
-        consumer.needs.remove("terminal.keys").unwrap();
-        let Err(error) = start(profile) else {
-            panic!("UI started without declaring terminal keys as required");
-        };
-        assert!(error.to_string().contains("terminal.keys"));
+        let precise = read(16_777_217, 16_777_219);
+        assert_eq!(precise.fraction().to_bits(), 0x3f7f_fffe);
+        assert_ne!(precise.fraction(), 16_777_217_u64 as f32 / 16_777_219_u64 as f32);
+        let half = read(1, 8);
+        assert_eq!(half.percent(), 12.5);
+        assert_eq!(format!("{:.0}%", half.percent()), "12%");
+        assert_eq!(read(9, 8).percent(), 100.0);
     }
 
     #[tokio::test]

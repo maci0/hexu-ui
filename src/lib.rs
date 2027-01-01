@@ -1717,6 +1717,9 @@ pub fn run_native() -> eframe::Result {
         None
     };
 
+    connection::require_ui_services()
+        .map_err(|reason| eframe::Error::AppCreation(std::io::Error::other(reason).into()))?;
+
     // Before the drivers run, as a crash in them is one of the update.
     if background_updates_enabled(args.bench_startup, is_scripted_env()) {
         known_good::begin();
