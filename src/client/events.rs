@@ -139,6 +139,7 @@ pub enum DaemonEvent {
         url: String,
     },
     Connected(ServerInfo),
+    SteerQueue(super::steer_queue::QueueReply),
     HostPresenceUpdated(Vec<HostPresence>),
     Disconnected {
         reason: String,

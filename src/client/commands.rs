@@ -64,6 +64,7 @@ pub enum UiCommand {
         expected_server_id: Option<String>,
     },
     RefreshAll,
+    SteerQueue(super::steer_queue::QueueRequest),
     Ask(Ask),
     /// Whether to show desktop notifications.
     SetAlerts(bool),
@@ -430,6 +431,12 @@ pub(super) fn refuse(cmd: UiCommand) -> Option<DaemonEvent> {
 pub(super) fn command_error(cmd: UiCommand, reason: &str) -> Option<DaemonEvent> {
     let error = || reason.to_owned();
     Some(match cmd {
+        UiCommand::SteerQueue(request) => DaemonEvent::SteerQueue(super::steer_queue::QueueReply {
+            request_id: request.request_id,
+            agent_id: Some(request.agent_id),
+            error: Some(error()),
+            items: None,
+        }),
         UiCommand::WatchBoard(Some((watch, _))) => DaemonEvent::BoardFeed { watch, result: Err(error()) },
         UiCommand::WatchBoard(None) => return None,
         UiCommand::PrefetchBoard(workspace) => DaemonEvent::BoardPrefetched { workspace, feed: None },
@@ -644,6 +651,7 @@ pub(super) fn encode_explorer_prefetch(id: u64, cwd: &str, path: &str, directory
 
 pub(super) fn encode_command(cmd: UiCommand, send_id: &str) -> Option<String> {
     match cmd {
+        UiCommand::SteerQueue(request) => Some(request.encode()),
         UiCommand::SubscribeTimelines { agent_ids } => {
             Some(build_subscribe_timeline(&next_req_id("subtl"), &agent_ids))
         }

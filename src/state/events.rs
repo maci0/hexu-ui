@@ -270,7 +270,9 @@ impl AppState {
                         }
                     }
                 }
+                DaemonEvent::SteerQueue(reply) => self.steer_queue.accept(reply),
                 DaemonEvent::Connected(info) => {
+                    self.steer_queue = Default::default();
                     self.reconnecting = false;
                     self.host_presence.clear();
                     self.pairing.hide();
@@ -384,6 +386,7 @@ impl AppState {
                 }
                 DaemonEvent::AlertOpened { target, token } => self.open_alert(target, token, ctx),
                 DaemonEvent::Disconnected { reason } => {
+                    self.steer_queue = Default::default();
                     self.pairing.hide();
                     self.daemon_status = None;
                     let was_connecting = matches!(self.connection, ConnectionState::Connecting(_));

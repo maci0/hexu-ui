@@ -41,6 +41,8 @@ pub struct ServerFeatures {
     #[serde(default)]
     pub agent_message_queue: bool,
     #[serde(default)]
+    pub steer_queue_crud: bool,
+    #[serde(default)]
     pub agent_history_search: bool,
     #[serde(default)]
     pub agent_detach: bool,

@@ -294,6 +294,7 @@ pub struct AppState {
     pub daemon_url: String,
     pub daemon_password: Option<String>,
     pub connection: ConnectionState,
+    pub(crate) steer_queue: crate::ui::steer_queue::SteerQueue,
     /// Last hostname reported by the active daemon URL, kept across transient reconnects
     /// so the sidebar layout does not jump when the connection flickers.
     last_connected_hostname: Option<String>,
@@ -753,6 +754,7 @@ impl AppState {
             settings_url_draft: daemon_url.clone(),
             settings_password_draft: daemon_password.clone().unwrap_or_default(),
             connection: ConnectionState::Connecting(daemon_url.clone()),
+            steer_queue: Default::default(),
             last_connected_hostname: None,
             reconnecting: false,
             host_presence: HashMap::new(),

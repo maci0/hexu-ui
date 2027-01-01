@@ -9,6 +9,7 @@ mod backend;
 #[cfg(not(target_arch = "wasm32"))]
 mod bootstrap;
 mod commands;
+pub(crate) mod steer_queue;
 #[cfg(not(target_arch = "wasm32"))]
 mod connection;
 mod events;
