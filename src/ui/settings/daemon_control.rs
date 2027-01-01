@@ -212,26 +212,20 @@ impl DaemonControlState {
         self.pending_confirm.is_some() || self.shadows.confirm_remove
     }
 
-    /// Cached local hexu daemon detection from `hexu status --json`, if already loaded.
-    pub(crate) fn running_hexu_daemon(&self) -> Option<Option<&str>> {
+    /// Report the installed release only when this status identifies the connected daemon
+    /// and its executable belongs to that release.
+    pub(crate) fn running_hexu_daemon(&self, server_id: &str) -> Option<&str> {
         let status = self.status.as_ref()?.as_ref().ok()?;
-        if !status.is_running() {
+        let daemon = status.daemon.as_ref()?;
+        if server_id.is_empty() || daemon.server_id.as_deref() != Some(server_id) || !status.is_running() {
             return None;
         }
-        let runs_hexu = status
-            .daemon
-            .as_ref()
-            .and_then(|daemon| daemon.executable.as_deref())
-            .is_some_and(|exe| crate::releases::is_in_hexu_prefix(std::path::Path::new(exe)));
-        if !runs_hexu {
+        let release = std::path::Path::new(status.path.as_deref()?);
+        let executable = std::path::Path::new(daemon.executable.as_deref()?);
+        if crate::releases::hexu_folder(release).is_none() || !executable.starts_with(release) {
             return None;
         }
-        let tag = status
-            .tag
-            .as_deref()
-            .map(str::trim)
-            .filter(|tag| !tag.is_empty());
-        Some(tag)
+        status.tag.as_deref().map(str::trim).filter(|tag| !tag.is_empty())
     }
 
     pub(crate) fn set_shadow_workspace(&mut self, current: Option<(&str, &str)>) {
@@ -2169,6 +2163,30 @@ pub(super) mod tests {
     use egui::{Event, PointerButton, RawInput, Rect};
 
     const AT_WORK: LocalAgents = LocalAgents { working: 1, survive_restart: true };
+
+    #[test]
+    fn running_release_requires_the_connected_id_and_release_path() {
+        let mut state = DaemonControlState::default();
+        let status: StatusReport = serde_json::from_value(serde_json::json!({
+            "tag": "hexu-server-v1.0.4",
+            "path": "/home/me/.local/opt/hexu/release-new",
+            "daemon": {
+                "running": true,
+                "server_id": "local",
+                "executable": "/home/me/.local/opt/hexu/release-new/hexu-server"
+            }
+        })).unwrap();
+        state.status = Some(Ok(status.clone()));
+        assert_eq!(state.running_hexu_daemon("local"), Some("hexu-server-v1.0.4"));
+        assert_eq!(state.running_hexu_daemon("over-ssh"), None);
+        assert_eq!(state.running_hexu_daemon(""), None);
+
+        let mut old = status;
+        old.daemon.as_mut().unwrap().executable =
+            Some("/home/me/.local/opt/hexu/release-old/hexu-server".into());
+        state.status = Some(Ok(old));
+        assert_eq!(state.running_hexu_daemon("local"), None);
+    }
 
     pub(in crate::ui::settings) fn seeded_state(running: bool) -> DaemonControlState {
         let mut state = DaemonControlState::default();
