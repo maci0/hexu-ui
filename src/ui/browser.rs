@@ -1620,7 +1620,8 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| show_mobile_browser(ui, state));
+            let mut output = ctx.run_ui(input, |ui| show_mobile_browser(ui, state));
+            output.textures_delta.clear();
         };
 
         state.browser.url_draft = "file:///tmp/index.html".into();
