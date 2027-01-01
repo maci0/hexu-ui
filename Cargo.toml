@@ -47,6 +47,8 @@ fastframe-ui = { git = "https://github.com/crmne/fastframe", branch = "main" }
 
 hexu-endpoint-api = { path = "../hexu-core/crates/hexu-endpoint-api" }
 hexu-endpoint-plugin = { path = "../hexu-core/plugins/endpoint" }
+hexu-navigation-api = { path = "../hexu-core/crates/hexu-navigation-api" }
+hexu-navigation-plugin = { path = "../hexu-core/plugins/navigation" }
 hexu-plugin-api = { path = "../hexu-core/crates/hexu-plugin-api" }
 
 crossbeam-channel = "0.5.17"

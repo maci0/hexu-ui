@@ -2221,6 +2221,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "hexu-navigation-api"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+]
+
+[[package]]
+name = "hexu-navigation-plugin"
+version = "0.1.0"
+dependencies = [
+ "hexu-navigation-api",
+ "hexu-plugin-api",
+]
+
+[[package]]
 name = "hexu-plugin-api"
 version = "0.1.0"
 dependencies = [
@@ -2254,6 +2269,8 @@ dependencies = [
  "getrandom 0.4.4",
  "hexu-endpoint-api",
  "hexu-endpoint-plugin",
+ "hexu-navigation-api",
+ "hexu-navigation-plugin",
  "hexu-plugin-api",
  "image",
  "jiff",

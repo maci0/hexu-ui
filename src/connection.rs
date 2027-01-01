@@ -2,6 +2,8 @@ use hexu_endpoint_api::{
     ENDPOINT, Endpoint, EndpointDisposition, EndpointResolver, ParseError, Relay,
 };
 use hexu_endpoint_plugin::EndpointPlugin;
+use hexu_navigation_api::{NAVIGATION, NavigationCatalog};
+use hexu_navigation_plugin::NavigationPlugin;
 use hexu_plugin_api::{
     host::{Catalog, Context, Exports, Plugin},
     registry::{Deployment, Registry},
@@ -46,6 +48,7 @@ impl Plugin for Ui {
 
     fn mount(&self, context: Context<'_>) -> io::Result<Exports> {
         context.require(ENDPOINT)?;
+        context.require(NAVIGATION)?;
         Ok(Exports::default())
     }
 }
@@ -55,6 +58,7 @@ const PROFILE: &str = include_str!("endpoint-plugins.json");
 fn start(profile: Deployment) -> io::Result<Registry<Exports>> {
     let mut catalog = Catalog::default();
     catalog.register(EndpointPlugin)?;
+    catalog.register(NavigationPlugin)?;
     catalog.register(Ui)?;
     catalog
         .start(profile)
@@ -65,15 +69,35 @@ static HOST: LazyLock<Option<Registry<Exports>>> = LazyLock::new(|| {
     serde_json::from_str(PROFILE)
         .map_err(io::Error::from)
         .and_then(start)
-        .map_err(|error| log::error!("Endpoint parser initialization failed: {error}"))
+        .map_err(|error| log::error!("UI plugin initialization failed: {error}"))
         .ok()
 });
 
-static RESOLVER: LazyLock<Option<&dyn EndpointResolver>> =
-    LazyLock::new(|| HOST.as_ref()?.lookup("ui", ENDPOINT));
+struct Services {
+    endpoint: &'static dyn EndpointResolver,
+    navigation: &'static dyn NavigationCatalog,
+}
+
+static SERVICES: LazyLock<Option<Services>> = LazyLock::new(|| {
+    let host = HOST.as_ref()?;
+    Some(Services {
+        endpoint: host.lookup("ui", ENDPOINT)?,
+        navigation: host.lookup("ui", NAVIGATION)?,
+    })
+});
 
 pub(crate) fn endpoint_resolver() -> Result<&'static dyn EndpointResolver, &'static str> {
-    RESOLVER.ok_or("Endpoint parser is unavailable")
+    SERVICES
+        .as_ref()
+        .map(|services| services.endpoint)
+        .ok_or("Endpoint parser is unavailable")
+}
+
+pub(crate) fn navigation_catalog() -> Result<&'static dyn NavigationCatalog, &'static str> {
+    SERVICES
+        .as_ref()
+        .map(|services| services.navigation)
+        .ok_or("Workspace navigation is unavailable")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -195,6 +219,52 @@ mod tests {
             .unwrap()
             .version = 2.try_into().unwrap();
         assert!(start(profile).is_err());
+    }
+
+    #[test]
+    fn navigation_profile_requires_a_live_compatible_provider() {
+        let mut registry = start(serde_json::from_str(PROFILE).unwrap()).unwrap();
+        assert_eq!(registry.blockers("navigation"), [Blocker::RequiredBy("ui")]);
+        assert!(!registry.unload("navigation"));
+        assert!(registry.lookup("ui", NAVIGATION).is_some());
+        assert!(registry.lookup("endpoint", NAVIGATION).is_none());
+        assert!(std::ptr::eq(
+            navigation_catalog().unwrap(),
+            navigation_catalog().unwrap(),
+        ));
+
+        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
+        profile
+            .instances
+            .retain(|instance| instance.id != "navigation");
+        let Err(error) = start(profile) else {
+            panic!("UI started without a navigation provider");
+        };
+        assert!(error.to_string().contains("workspace.navigation"));
+
+        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
+        let provider = profile
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == "navigation")
+            .unwrap();
+        *provider.provides.get_mut("workspace.navigation").unwrap() = 2.try_into().unwrap();
+        let Err(error) = start(profile) else {
+            panic!("UI started with an incompatible navigation provider");
+        };
+        assert!(error.to_string().contains("workspace.navigation"));
+
+        let mut profile: Deployment = serde_json::from_str(PROFILE).unwrap();
+        let consumer = profile
+            .instances
+            .iter_mut()
+            .find(|instance| instance.id == "ui")
+            .unwrap();
+        consumer.needs.remove("workspace.navigation").unwrap();
+        let Err(error) = start(profile) else {
+            panic!("UI started without declaring navigation as required");
+        };
+        assert!(error.to_string().contains("workspace.navigation"));
     }
 
     #[tokio::test]
