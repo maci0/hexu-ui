@@ -267,6 +267,10 @@
       "manager_layout_action.unsplit": "UnsplitTo",
       "manager_terminal_action.create": "NewTerminal"
     },
+    "ui/browser::MobileBrowserAction": {
+      "EditAddress": "Edits the URL draft on the user's phone.",
+      "OpenAddress": "Opens the platform browser on the user's phone. That browsing session stays with the user."
+    },
     "ui/sidebar::ListActions": {
       "manager_agent_manage.archive": "archive_agent",
       "manager_agent_manage.focus": "open_agent beside",

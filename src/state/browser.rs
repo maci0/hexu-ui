@@ -203,6 +203,9 @@ impl AppState {
         label: &str,
         account_id: Option<String>,
     ) -> Result<(), String> {
+        if cfg!(any(target_os = "ios", target_os = "android")) {
+            return Err("Isolated browser profiles are unavailable on mobile.".into());
+        }
         let url = crate::browser::safe_isolated_profile_url(raw_url)?;
         let canonical = crate::browser::validate_isolated_profile_dir(profile_dir)?;
         let display_label = if label.trim().is_empty() {

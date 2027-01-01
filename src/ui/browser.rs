@@ -3,7 +3,7 @@
 use super::workspace_tab::{Action, Rail, Tab};
 use crate::browser::{
     BrowserCommand, BrowserKeyKind, BrowserMouseButton, BrowserMouseKind, BrowserTabSummary,
-    PageDialog, normalize_browser_url, open_external_url, safe_web_url,
+    PageDialog, normalize_browser_url, open_external_url, open_mobile_web_url, safe_web_url,
 };
 use crate::icons::Icon;
 use crate::protocol::browser_tools_patch;
@@ -101,6 +101,10 @@ pub(crate) fn browser_title(state: &AppState, browser_id: Option<&str>) -> (Stri
 }
 
 pub fn show_browser_tab(ui: &mut Ui, state: &mut AppState) {
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        show_mobile_browser(ui, state);
+        return;
+    }
     if let Some(profile_dir) = state.browser.active_isolated_profile.clone() {
         if state.browser.isolated_profiles.contains_key(&profile_dir) {
             show_isolated_browser_tab(ui, state, profile_dir);
@@ -150,6 +154,55 @@ pub fn show_browser_tab(ui: &mut Ui, state: &mut AppState) {
     }
 }
 
+enum MobileBrowserAction {
+    EditAddress,
+    OpenAddress,
+}
+
+fn show_mobile_browser(ui: &mut Ui, state: &mut AppState) {
+    let palette = state.palette;
+    egui::Frame::new()
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            let draft = &mut state.browser.url_draft;
+            let width = ui.available_width();
+            let field = text_field(
+                ui,
+                &palette,
+                "mobile-browser-address",
+                draft,
+                "https://example.com",
+                width,
+                FieldStyle::default(),
+            );
+            if std::mem::take(&mut state.browser.focus_url_bar) {
+                field.request_focus();
+            }
+            let submitted = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+            let clicked = TextButton::new(ButtonKind::Primary, "Open")
+                .enabled(!draft.trim().is_empty())
+                .show(ui, &palette)
+                .clicked();
+            let action = if submitted || clicked {
+                Some(MobileBrowserAction::OpenAddress)
+            } else if field.changed() {
+                Some(MobileBrowserAction::EditAddress)
+            } else {
+                None
+            };
+            match action {
+                Some(MobileBrowserAction::OpenAddress) => {
+                    state.browser.error = open_mobile_web_url(draft).err();
+                }
+                Some(MobileBrowserAction::EditAddress) => state.browser.error = None,
+                None => {}
+            }
+            if let Some(error) = state.browser.error.as_deref() {
+                notice(ui, &palette, Icon::CircleAlert, Tone::Danger, error);
+            }
+        });
+}
+
 /// Renders an embedded browser tab inside a split pane, returning the tab ID if screencasting is needed.
 pub fn show_browser_in_pane(
     ui: &mut Ui,
@@ -158,6 +211,10 @@ pub fn show_browser_in_pane(
     browser_id: Option<&str>,
     is_active: bool,
 ) -> Option<String> {
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        show_mobile_browser(ui, state);
+        return None;
+    }
     let p = state.palette;
     ui.spacing_mut().item_spacing.y = 0.0;
     let tab = browser_id
@@ -1553,6 +1610,40 @@ mod tests {
     use crate::client::DaemonClientHandle;
     use crate::ui::tests::{key_press, run_pass, test_ctx_and_state};
     use serde_json::json;
+
+    #[test]
+    fn mobile_browser_address_field_submits_without_chromium() {
+        let (ctx, mut state) = test_ctx_and_state();
+        let frame = |state: &mut AppState, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(390.0, 844.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| show_mobile_browser(ui, state));
+        };
+
+        state.browser.url_draft = "file:///tmp/index.html".into();
+        state.browser.focus_url_bar = true;
+        frame(&mut state, Vec::new());
+        frame(&mut state, key_press(Key::Enter));
+        assert_eq!(
+            state.browser.error.as_deref(),
+            Some("Enter a valid HTTP or HTTPS address.")
+        );
+        assert!(crate::browser::take_test_opened_external().is_empty());
+
+        state.browser.url_draft = "localhost:3000/preview".into();
+        state.browser.focus_url_bar = true;
+        frame(&mut state, Vec::new());
+        frame(&mut state, key_press(Key::Enter));
+        assert!(state.browser.error.is_none());
+        assert_eq!(
+            crate::browser::take_test_opened_external(),
+            ["http://localhost:3000/preview"]
+        );
+        assert!(state.browser.handle.is_none());
+    }
 
     /// Draws the pane for some input and returns the texts in it, with their places.
     fn show(ctx: &egui::Context, state: &mut AppState, events: Vec<Event>) -> Vec<(String, Rect)> {

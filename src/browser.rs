@@ -609,8 +609,14 @@ pub fn take_pending_isolated_profile_open(
     })
 }
 
-/// Queues a URL or `file://` URI to be opened inside hexu-ui's embedded Browser tab on the next pass.
+/// Queues a desktop Browser tab or opens a web address in the native mobile browser.
 pub fn request_open_in_paseo_browser(ctx: &egui::Context, url: String) {
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        if let Err(error) = open_mobile_web_url(&url) {
+            request_toast(ctx, Toast::failed("Could not open the page").detail(error));
+        }
+        return;
+    }
     ctx.data_mut(|d| {
         d.insert_temp(egui::Id::unique(PENDING_OPEN_IN_BROWSER_KEY), url);
     });
@@ -888,8 +894,36 @@ pub fn safe_web_url(raw: &str) -> Option<String> {
     (lower.starts_with("http://") || lower.starts_with("https://")).then_some(normalized)
 }
 
-/// Opens a scheme-checked `http://` or `https://` URL in hexu-ui's embedded Built-in Browser.
+fn mobile_web_target(raw: &str) -> Option<url::Url> {
+    if raw.trim_start().starts_with(['/', '\\']) {
+        return None;
+    }
+    let normalized = safe_web_url(raw)?;
+    let target = url::Url::parse(&normalized).ok()?;
+    (matches!(target.scheme(), "http" | "https") && target.has_host()).then_some(target)
+}
+
+pub(crate) fn open_mobile_web_url(raw: &str) -> Result<(), String> {
+    let target = mobile_web_target(raw).ok_or("Enter a valid HTTP or HTTPS address.")?;
+    #[cfg(all(not(test), target_os = "ios"))]
+    let opened = crate::ios::open_web_url(target.as_str());
+    #[cfg(all(not(test), target_os = "android"))]
+    let opened = crate::android::open_web_url(target.as_str());
+    #[cfg(all(not(test), any(target_os = "ios", target_os = "android")))]
+    {
+        opened
+            .then_some(())
+            .ok_or_else(|| "The device could not open a web browser.".to_owned())
+    }
+    #[cfg(any(test, not(any(target_os = "ios", target_os = "android"))))]
+    spawn_system_opener(target.as_str())
+}
+
+/// Opens an `http://` or `https://` URL in the embedded desktop browser or native mobile browser.
 pub fn open_link_in_built_in_browser(ctx: &egui::Context, raw: &str) -> Result<(), String> {
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        return open_mobile_web_url(raw);
+    }
     let trimmed = raw.trim();
     let Some(url) = safe_web_url(trimmed) else {
         return Err(format!("Unsupported URL scheme: {trimmed}"));
@@ -1049,6 +1083,9 @@ fn encode_file_url_byte(b: u8, out: &mut String) {
 /// Opens an HTTP/HTTPS/mailto/file URL in the user's system browser with detached stdio and
 /// cross-platform fallbacks.
 pub fn open_external_url(raw: &str) -> Result<(), String> {
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        return open_mobile_web_url(raw);
+    }
     let trimmed = raw.trim();
     let target = if is_safe_external_url(trimmed) {
         trimmed.to_owned()
@@ -1131,6 +1168,9 @@ pub fn open_link(
         None => {
             if is_file_url(trimmed) {
                 return Err(format!("Unsupported file URL: {trimmed}"));
+            }
+            if cfg!(any(target_os = "ios", target_os = "android")) {
+                return open_mobile_web_url(trimmed);
             }
             if !external
                 && link_open_target(ctx) == crate::config::LinkOpenTarget::BuiltInBrowser
@@ -4752,6 +4792,30 @@ use native_cdp::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobile_browser_opens_only_valid_web_addresses() {
+        for (input, expected) in [
+            ("example.com/docs", "https://example.com/docs"),
+            ("http://localhost:3000/page", "http://localhost:3000/page"),
+            (" HTTPS://EXAMPLE.COM ", "https://example.com/"),
+        ] {
+            open_mobile_web_url(input).unwrap();
+            assert_eq!(take_test_opened_external(), [expected]);
+        }
+
+        for input in [
+            "https://",
+            "https://example .com",
+            "file:///tmp/example.html",
+            "/tmp/example.html",
+            "intent://example.com",
+            "javascript:alert(1)",
+        ] {
+            assert!(open_mobile_web_url(input).is_err(), "{input}");
+        }
+        assert!(take_test_opened_external().is_empty());
+    }
 
     #[test]
     fn normalizes_urls_and_rejects_unsafe_schemes() {
