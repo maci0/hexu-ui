@@ -374,6 +374,7 @@ pub fn show_composer(ui: &mut Ui, state: &mut AppState) {
                     let daybreak = (!is_staged && provider == "codex")
                         .then(|| state.chat_daybreak(&agent_id))
                         .flatten();
+                    let model_slot = crate::plugin_slots::items(&state.config, &state.aot_plugins, crate::plugin_slots::Slot::ModelSelector);
                     show_agent_settings(
                         &mut toolbar,
                         &p,
@@ -404,6 +405,7 @@ pub fn show_composer(ui: &mut Ui, state: &mut AppState) {
                                 agent_route.as_ref().is_none_or(|r| !r.pinned)
                             },
                             daybreak,
+                            model_slot: &model_slot,
                             aot_selects: &aot_selects,
                         },
                         state.supports_profiles().then_some((&*state, &mut picked_profile)),

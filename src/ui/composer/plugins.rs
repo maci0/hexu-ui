@@ -12,7 +12,8 @@ pub(super) fn partition_aot_composer_items<'a>(
     let mut selects = Vec::new();
     for (pid, out) in &loaded {
         for item in &out.composer_items {
-            if item.tree.render_error().is_none()
+            if !crate::plugin_slots::is_reserved(&item.id)
+                && item.tree.render_error().is_none()
                 && !item.tree.is_effectively_empty()
                 && item.tree.as_select().is_some()
                 && seen_keys.insert(((*pid).to_owned(), item.id.clone()))
@@ -24,7 +25,8 @@ pub(super) fn partition_aot_composer_items<'a>(
     let mut pills = Vec::new();
     for (pid, out) in loaded {
         for item in &out.composer_items {
-            if item.tree.render_error().is_none()
+            if !crate::plugin_slots::is_reserved(&item.id)
+                && item.tree.render_error().is_none()
                 && !item.tree.is_effectively_empty()
                 && item.tree.as_select().is_none()
                 && seen_keys.insert((pid.to_owned(), item.id.clone()))

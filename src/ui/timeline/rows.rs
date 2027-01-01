@@ -833,6 +833,14 @@ fn show_row(
         }
         TimelineRowKind::Marker { icon, text } => show_marker(ui, p, *icon, text),
     }
+    if !ctx.message_slot.is_empty()
+        && matches!(row.kind, TimelineRowKind::User { .. } | TimelineRowKind::Assistant { .. })
+        && let Some(event) = ui.push_id(("message_slot", row.id), |ui| {
+            crate::plugin_slots::show(ui, p, ctx.message_slot)
+        }).inner
+    {
+        ctx.action.replace(Some(super::TimelineAction::PluginSlot(event)));
+    }
     if ctx.opts.rich_turn_footer && !row.turn_metrics.is_empty()
         && !matches!(row.kind, TimelineRowKind::Assistant { .. })
     {

@@ -207,6 +207,10 @@ fn show_message_box(ui: &mut Ui, state: &mut AppState, p: &Palette) -> bool {
             ui.add_space(6.0);
         }
         show_workspace_destination(ui, p, state);
+        let slots = crate::plugin_slots::items(&state.config, &state.aot_plugins, crate::plugin_slots::Slot::NewSession);
+        if let Some((plugin, event)) = crate::plugin_slots::show(ui, p, &slots) {
+            state.dispatch_aot_event(&plugin, &event, ui.ctx());
+        }
         if let Some(preview) = alias_preview {
             let row = Vec2::new(ui.available_width(), ui_row(CONTROL_HEIGHT));
             ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
@@ -922,6 +926,8 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
         _ => (Vec::new(), state.new_workspace.provider_options.clone()),
     };
     let profile_pill = profiles::draft_pill(state, p);
+    let model_slot = crate::plugin_slots::items(&state.config, &state.aot_plugins, crate::plugin_slots::Slot::ModelSelector);
+    let mut model_slot_event = None;
     let AppState { providers, new_workspace: draft, subscriptions, .. } = state;
     let entry = providers.iter().find(|e| e.provider == draft.provider);
     let models = entry.and_then(|e| e.models.as_deref()).unwrap_or(&[]);
@@ -1070,6 +1076,7 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
         picked_provider = provider_menu(ui, p, providers, &draft.provider);
     });
     select(ui, p, "new_ws_model", text(1), model_style, |ui| {
+        model_slot_event = crate::plugin_slots::show(ui, p, &model_slot);
         let below = if active_sub.is_some() { model_usage_row_height() } else { 0.0 };
         picked_model = model_menu(ui, p, &draft.provider, models, draft.model.as_deref(), true, below);
         if let Some(active) = active_sub {
@@ -1237,6 +1244,9 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
         let next_key = state.new_workspace_controls_key();
         let next_opts = state.new_workspace.provider_options.clone();
         state.ensure_provider_controls_loaded(next_key, &next_opts);
+    }
+    if let Some((plugin, event)) = model_slot_event {
+        state.dispatch_aot_event(&plugin, &event, ui.ctx());
     }
     if refresh_usage {
         state.refresh_subscriptions_usage();

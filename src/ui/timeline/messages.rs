@@ -1616,6 +1616,7 @@ mod tests {
             quote_actions: false,
         };
         RowContext {
+            message_slot: &[],
             p,
             agent_id: "mgr-1",
             agents,

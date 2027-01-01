@@ -79,6 +79,7 @@ pub struct TimelineOpts {
 }
 
 enum TimelineAction {
+    PluginSlot(crate::plugin_slots::SlotEvent),
     OpenDetails(BlockDetailsTarget),
     OpenProviderSubagent(String),
     OpenAttachedFile(PathBuf),
@@ -92,6 +93,7 @@ enum TimelineAction {
 #[derive(Clone)]
 pub(super) struct RowContext<'a> {
     pub(super) p: &'a Palette,
+    message_slot: &'a crate::plugin_slots::SlotItems<'a>,
     agent_id: &'a str,
     agents: &'a HashMap<String, AgentEntry>,
     provider_subagents: &'a [ProviderSubagentDescriptor],

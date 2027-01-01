@@ -83,6 +83,7 @@ mod perf;
 mod paseo_home;
 mod places;
 mod plugin_aot;
+mod plugin_slots;
 mod plugin_facts;
 mod plugins;
 mod port_forward;
@@ -1562,6 +1563,10 @@ fn start_gpu(
 }
 
 pub fn run_native() -> eframe::Result {
+    if std::env::args().nth(1).as_deref() == Some("--plugin-slot-schema") {
+        println!("{:#}", plugin_slots::schema());
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
     macos_appkit::install();
     #[cfg(target_os = "macos")]
