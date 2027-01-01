@@ -289,8 +289,8 @@ pub struct AppState {
     pub spydr: crate::spydr::Spydr,
     pub bug_reports: crate::bug_reports::BugReports,
     pub client: Option<DaemonClientHandle>,
-    #[cfg(target_os = "ios")]
-    pub(crate) ios_connection: crate::ios::ConnectionLifecycle,
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) mobile_connection: crate::mobile::ConnectionLifecycle,
     pub daemon_url: String,
     pub daemon_password: Option<String>,
     pub connection: ConnectionState,
@@ -765,8 +765,8 @@ impl AppState {
         let default_cwd = started_in.map_or_else(String::new, |dir| dir.to_string_lossy().into_owned());
         Self {
             client,
-            #[cfg(target_os = "ios")]
-            ios_connection: Default::default(),
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            mobile_connection: Default::default(),
             setup: config.setup_pending.then(|| Box::new(crate::ui::setup::Wizard::new(&config))),
             settings_url_draft: String::new(),
             settings_password_draft: String::new(),
@@ -1108,9 +1108,9 @@ impl AppState {
             self.send_cmd(UiCommand::RefreshAll);
             self.show_toast(Toast::working("Refreshing"));
         } else {
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             if self.daemon_url.is_empty() {
-                crate::ios::show_connection();
+                crate::mobile::show_connection();
                 return;
             }
             let (url, password) = (self.daemon_url.clone(), self.daemon_password.clone());
@@ -1125,8 +1125,8 @@ impl AppState {
     pub fn connect_to(&mut self, url: String, password: Option<String>) {
         self.pending_relay_fallback = None;
         self.connect_to_inner(url, password);
-        #[cfg(target_os = "ios")]
-        crate::ios::connect_from_shared_ui(self);
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        crate::mobile::connect_from_shared_ui(self);
     }
 
     /// Connects to a saved host, falling back to its configured relay URL if direct LAN is unreachable.
@@ -1137,12 +1137,12 @@ impl AppState {
             .filter(|relay| !relay.is_empty() && relay != &host.ws_url)
             .map(|relay| (relay, host.password.clone()));
         self.connect_to_inner(host.ws_url.clone(), host.password.clone());
-        #[cfg(target_os = "ios")]
-        crate::ios::connect_from_shared_ui(self);
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        crate::mobile::connect_from_shared_ui(self);
     }
 
-    #[cfg(target_os = "ios")]
-    pub(crate) fn accept_ios_transport(
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    pub(crate) fn accept_mobile_transport(
         &mut self,
         url: String,
         password: Option<String>,
@@ -1419,15 +1419,15 @@ impl AppState {
         self.settings_url_draft.clear();
         self.settings_password_draft.clear();
         self.lan.repair_host = None;
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
-            self.ios_connection.cache_address =
+            self.mobile_connection.cache_address =
                 crate::client::check_address(&url) == Ok(crate::client::Address::Plain);
-            if !self.ios_connection.cache_address {
+            if !self.mobile_connection.cache_address {
                 self.timeline_cache = None;
             }
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         if crate::client::check_address(&url) == Ok(crate::client::Address::Plain) {
             self.config.daemon_url.clone_from(&url);
             self.config.save();

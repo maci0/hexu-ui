@@ -1,6 +1,8 @@
 mod accounts;
 mod agent_data;
 mod agent_graph;
+#[cfg(target_os = "android")]
+pub mod android;
 mod alerts;
 #[cfg(target_os = "macos")]
 mod alerts_macos;
@@ -72,6 +74,8 @@ mod markdown;
 mod media;
 mod mermaid;
 mod microvm;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod mobile;
 mod mono_font;
 mod motion;
 mod navigate;
@@ -407,7 +411,7 @@ impl HexuApp {
             Option<crossbeam_channel::Receiver<browser::BrowserEvent>>,
         ) = (None, None);
 
-        let client = (!cfg!(target_os = "ios") || !daemon_url.is_empty()).then(|| {
+        let client = (!cfg!(any(target_os = "ios", target_os = "android")) || !daemon_url.is_empty()).then(|| {
             spawn_daemon_client(
                 daemon_url.clone(),
                 password.clone(),
@@ -470,7 +474,7 @@ impl HexuApp {
             let card = render.adapter.get_info();
             format!("{}, {:?}", card.name, card.backend)
         });
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         if state.frame_stats.gpu.is_none() {
             state.frame_stats.gpu = cc.gl.as_ref().map(|gl| {
                 use eframe::glow::HasContext as _;
@@ -581,7 +585,7 @@ impl HexuApp {
 
     /// Takes the news of the threads that look for updates. Returns whether a new build is on disk
     /// and the user has paused.
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn take_updates(&mut self) -> bool {
         let (update_changed, update_installed_cli) = self.state.hexu_updates.poll(&self.ctx);
         let state = &mut self.state;
@@ -634,7 +638,7 @@ impl HexuApp {
     }
 
     /// Restarts into a new build when the user asked for it or has paused.
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn poll_update(&mut self) {
         let paused = self.take_updates();
         ui::update_toast::poll(&self.ctx, &mut self.state);
@@ -661,7 +665,7 @@ impl HexuApp {
 
 /// Syncs background updater state into `AppState`, returning whether any visible update state
 /// changed so retained panes dirty and repaint immediately without waiting for pointer input.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn sync_updater_state(
     state: &mut AppState,
     available: bool,
@@ -760,6 +764,11 @@ impl eframe::App for HexuApp {
         mac_menu::drain(ctx, input);
         #[cfg(target_os = "ios")]
         ios::update_insets(input);
+        #[cfg(target_os = "android")]
+        {
+            android::update_insets(input);
+            android::update_ime(input);
+        }
         #[cfg(all(feature = "bench", not(any(target_os = "macos", target_os = "ios"))))]
         if let Some(script) = &mut self.script {
             script.drive(ctx, input, &mut self.state);
@@ -768,8 +777,10 @@ impl eframe::App for HexuApp {
 
     /// The only callback `eframe` runs while minimized or occluded, when notifications matter most.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        #[cfg(target_os = "ios")]
-        ios::apply_request(&mut self.state, ctx);
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        mobile::apply_request(&mut self.state, ctx);
+        #[cfg(target_os = "android")]
+        android::clipboard_image::apply(&mut self.state);
         if background_updates_enabled(self.bench_startup, self.is_scripted()) {
             self.health.poll(ctx, self.first_ui_finished);
         }
@@ -789,7 +800,7 @@ impl eframe::App for HexuApp {
         let hidden = self.shown_at == Some(ctx.input(|i| i.time)) && ctx.current_pass_index() == 0;
         if hidden {
             self.state.work_while_hidden(ctx);
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             if background_updates_enabled(self.bench_startup, self.is_scripted()) && self.updater.is_some() {
                 let (update_changed, _) = self.state.hexu_updates.poll(ctx);
                 if update_changed {
@@ -815,7 +826,7 @@ impl eframe::App for HexuApp {
         }
         self.shown_at = Some(ui.input(|i| i.time));
         crash::set_page(self.state.active_view);
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         self.poll_deferred_startup();
         if self.ctx.current_pass_index() == 0 {
             let now = self.redraw_started;
@@ -828,15 +839,17 @@ impl eframe::App for HexuApp {
             let stats = &mut self.state.frame_stats;
             stats.begin_frame(now, perf::cpu_time, previous, eframe::egui_wgpu::winit::thread_time());
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             let area = ui.max_rect().intersect(self.ctx.content_rect());
             let mut content = ui.new_child(egui::UiBuilder::new().max_rect(area));
             content.set_clip_rect(area.intersect(ui.clip_rect()));
             ui::render_app(&mut content, &mut self.state);
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         ui::render_app(ui, &mut self.state);
+        #[cfg(target_os = "android")]
+        android::sync_keyboard(&self.ctx);
         // Sync after UI runs so VSync, Max FPS, and CUA low-latency swapchain depth apply on this frame.
         self.state.sync_max_fps(&self.ctx);
         let cua_low_latency = self
@@ -848,7 +861,7 @@ impl eframe::App for HexuApp {
         if sync_surface_config(frame, self.state.config.vsync, cua_low_latency) {
             self.state.on_vsync_changed(&self.ctx);
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         self.poll_update();
         if let Some(session) = &mut self.session
             && !self.state.scrolling.is_active()
@@ -861,7 +874,7 @@ impl eframe::App for HexuApp {
             if startup_perf::is_enabled() {
                 let bench_startup = self.bench_startup;
                 let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1.0, 1.0));
-                #[cfg(not(target_os = "ios"))]
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
                 let cb = if self.uses_wgpu {
                     eframe::egui_wgpu::Callback::new_paint_callback(
                         rect,
@@ -880,7 +893,7 @@ impl eframe::App for HexuApp {
                         )),
                     }
                 };
-                #[cfg(target_os = "ios")]
+                #[cfg(any(target_os = "ios", target_os = "android"))]
                 let cb = eframe::egui_wgpu::Callback::new_paint_callback(
                     rect,
                     WgpuDrawProbe { bench_startup },
@@ -896,7 +909,7 @@ impl eframe::App for HexuApp {
         }
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.state.processes.shutdown();
         let _ = self.state.dictation.stop_all();
@@ -1034,7 +1047,7 @@ fn parse_args_from(iter: impl IntoIterator<Item = String>) -> CliArgs {
             "--renderer" => {
                 if let Some(v) = args.next() {
                     renderer = match v.to_ascii_lowercase().as_str() {
-                        #[cfg(not(target_os = "ios"))]
+                        #[cfg(not(any(target_os = "ios", target_os = "android")))]
                         "glow" | "gl" | "opengl" => Some(eframe::Renderer::Glow),
                         "wgpu" | "vulkan" => Some(eframe::Renderer::Wgpu),
                         _ => None,
@@ -1786,7 +1799,7 @@ pub fn run_native() -> eframe::Result {
     let options = eframe::NativeOptions {
         renderer: args.renderer.unwrap_or_default(),
         wgpu_options,
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         glow_options: eframe::egui_glow::GlowConfiguration {
             vsync: config.vsync,
             ..Default::default()

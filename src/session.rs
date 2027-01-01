@@ -802,10 +802,16 @@ fn restored_images(state: &mut AppState, names: &[String], dir: &Path) -> Vec<Pa
 // Saving
 // ---------------------------------------------------------------------------
 
-/// `~/.hexu/ui`, for settings and state. Also inside a home that paseo-subscriptions manages.
+/// The private settings and state directory, normally `~/.hexu/ui`.
+#[cfg(not(target_os = "android"))]
 pub fn state_dir() -> Option<PathBuf> {
     let user = crate::plugins::real_user_home();
     Some(crate::paseo_home::hexu_home(&user).join("ui")).filter(|dir| dir.is_absolute())
+}
+
+#[cfg(target_os = "android")]
+pub fn state_dir() -> Option<PathBuf> {
+    crate::android::state_dir()
 }
 
 fn image_dir(dir: &Path) -> PathBuf {

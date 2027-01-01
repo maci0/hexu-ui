@@ -194,7 +194,7 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
         ..Requests::default()
     };
     // As with a switch between two Paseo hosts, only the first host starts from its snapshot.
-    if !cfg!(target_os = "ios") && !link.is_handover
+    if !cfg!(any(target_os = "ios", target_os = "android")) && !link.is_handover
         && let Some((epoch, seq, agents, workspaces)) = load_sqlite_snapshot(&url)
     {
         requests.resume_epoch = Some(epoch);
@@ -1340,7 +1340,7 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                                     }
                                 }
                                 Some(Ok(InboundMsg::ScratchBinary)) => {
-                                    if cfg!(target_os = "ios") && !requests.handshake_accepted {
+                                    if cfg!(any(target_os = "ios", target_os = "android")) && !requests.handshake_accepted {
                                         continue;
                                     }
                                     let mut follow_ups = Vec::new();
@@ -1392,7 +1392,7 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                                     }
                                 }
                                 Some(Ok(InboundMsg::Ws(Message::Binary(frame)))) => {
-                                    if cfg!(target_os = "ios") && !requests.handshake_accepted {
+                                    if cfg!(any(target_os = "ios", target_os = "android")) && !requests.handshake_accepted {
                                         continue;
                                     }
                                     if socket.is_turbopaseo() && TurbopaseoClientSession::is_tp_frame(&frame) {
@@ -1434,7 +1434,7 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                                     let _ = socket.send(Message::Pong(data)).await;
                                 }
                                 Some(Ok(InboundMsg::Ws(Message::Close(frame)))) => {
-                                    if !cfg!(target_os = "ios") {
+                                    if !cfg!(any(target_os = "ios", target_os = "android")) {
                                         save_sqlite_snapshot_async(
                                             url.clone(),
                                             requests.resume_epoch.clone(),

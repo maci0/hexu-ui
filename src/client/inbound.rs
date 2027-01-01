@@ -68,7 +68,7 @@ pub(super) fn handle_inbound_value(
     let message = val.get("message")?;
     let msg_type = message.get("type")?.as_str()?;
     let payload = message.get("payload").unwrap_or(&Value::Null);
-    if cfg!(target_os = "ios") && !requests.handshake_accepted
+    if cfg!(any(target_os = "ios", target_os = "android")) && !requests.handshake_accepted
         && (msg_type != "status" || payload["status"].as_str() != Some("server_info"))
     {
         return None;

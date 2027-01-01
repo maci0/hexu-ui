@@ -8,7 +8,7 @@ mod ask;
 mod backend;
 #[cfg(not(target_arch = "wasm32"))]
 mod bootstrap;
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 pub(crate) mod candidate;
 mod commands;
 pub(crate) mod steer_queue;
@@ -172,11 +172,11 @@ pub fn spawn_daemon_client(
     egui_ctx: egui::Context,
     browser_host: Option<crate::browser::BrowserHandle>,
 ) -> DaemonClientHandle {
-    spawn_client(initial_url, initial_password, egui_ctx, browser_host, #[cfg(target_os = "ios")] None)
+    spawn_client(initial_url, initial_password, egui_ctx, browser_host, #[cfg(any(target_os = "ios", target_os = "android"))] None)
 }
 
-#[cfg(target_os = "ios")]
-pub(crate) fn spawn_ios_daemon_client(
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub(crate) fn spawn_mobile_daemon_client(
     url: String,
     password: Option<String>,
     ctx: egui::Context,
@@ -191,7 +191,7 @@ fn spawn_client(
     initial_password: Option<String>,
     egui_ctx: egui::Context,
     browser_host: Option<crate::browser::BrowserHandle>,
-    #[cfg(target_os = "ios")] stop: Option<tokio::sync::oneshot::Receiver<()>>,
+    #[cfg(any(target_os = "ios", target_os = "android"))] stop: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> DaemonClientHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = unbounded();
@@ -214,7 +214,7 @@ fn spawn_client(
                 egui_ctx,
                 browser_host,
             );
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             if let Some(stop) = stop {
                 rt.block_on(async {
                     tokio::select! {

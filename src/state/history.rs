@@ -125,8 +125,8 @@ impl AppState {
     }
 
     fn ensure_timeline_cache(&mut self) -> Option<&crate::timeline_cache::TimelineCacheWorker> {
-        #[cfg(target_os = "ios")]
-        if !self.ios_connection.cache_address {
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        if !self.mobile_connection.cache_address {
             return None;
         }
         #[cfg(not(test))]

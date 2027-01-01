@@ -32,6 +32,9 @@ pub fn attach_button(ui: &Ui, state: &mut AppState, p: &Palette, bar: Rect, fiel
         paste = menu_row(ui, p, image).clicked();
     });
     if paste {
+        #[cfg(target_os = "android")]
+        crate::android::clipboard_image::request(state);
+        #[cfg(not(target_os = "android"))]
         if let Some(img) = crate::clipboard::read_clipboard_image(state.next_pasted_image_id) {
             state.paste_images([img]);
         } else {

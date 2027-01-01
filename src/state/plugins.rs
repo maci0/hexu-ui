@@ -464,8 +464,16 @@ impl AppState {
         let saved_host = self.config.hosts.iter().position(|h| h.is_at(&self.daemon_url));
         let host = saved_host.map_or_else(
             || {
-                let label = self.last_connected_hostname.as_ref().unwrap_or(&self.daemon_url);
-                json!({ "id": self.daemon_url, "label": label, "status": connection })
+                let id: &str = if cfg!(any(target_os = "ios", target_os = "android")) {
+                    match &self.connection {
+                        ConnectionState::Connected(info) if !info.server_id.is_empty() => &info.server_id,
+                        _ => "Current host",
+                    }
+                } else {
+                    &self.daemon_url
+                };
+                let label = self.last_connected_hostname.as_deref().unwrap_or(id);
+                json!({ "id": id, "label": label, "status": connection })
             },
             |at| hosts_list[at].clone(),
         );
