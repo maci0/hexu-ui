@@ -22,18 +22,11 @@ impl BudgetSettings {
         self.limits().enabled()
     }
 
-    fn usd_limit(self) -> Option<f64> {
-        (self.usd.is_finite() && self.usd > 0.0).then_some(self.usd)
-    }
-
     pub fn reached(self, agent: &AgentSnapshot) -> Reached {
-        let usage = session_usage(agent);
+        let reached = self.limits().compare(session_usage(agent));
         Reached {
-            tokens: self.tokens > 0 && usage.tokens.is_some_and(|n| n >= self.tokens),
-            usd: self
-                .usd_limit()
-                .zip(usage.usd)
-                .is_some_and(|(limit, usd)| usd >= limit),
+            tokens: reached.tokens,
+            usd: reached.usd,
         }
     }
 }
