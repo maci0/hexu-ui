@@ -1,6 +1,11 @@
 use crate::protocol::AgentSnapshot;
-use hexu_usage_api::budget::{BudgetLimits, ReportedUsage, SessionUsage};
+use hexu_usage_api::budget::{
+    BudgetAgentState, BudgetLimits, ReportedUsage, SessionUsage, observe_budget,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub use hexu_usage_api::budget::{BudgetAction, BudgetReached as Reached};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -27,50 +32,33 @@ impl BudgetSettings {
     }
 }
 
-pub use hexu_usage_api::budget::BudgetReached as Reached;
-
 #[derive(Default)]
 pub struct BudgetNotices {
-    reached: std::collections::HashMap<String, Reached>,
-    cancel_requested: std::collections::HashSet<String>,
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct BudgetAction {
-    pub notify: Option<&'static str>,
-    pub cancel: bool,
+    agents: HashMap<String, BudgetAgentState>,
 }
 
 impl BudgetNotices {
     pub fn observe(&mut self, settings: BudgetSettings, agent: &AgentSnapshot) -> BudgetAction {
         let reached = settings.reached(agent);
-        let Some(label) = reached.label() else {
+        let previous = self.agents.get(&agent.id).copied().unwrap_or_default();
+        let transition = observe_budget(
+            previous,
+            reached,
+            settings.stop_running,
+            agent.status == "running",
+        );
+        if transition.clear {
             self.remove(&agent.id);
-            return BudgetAction::default();
-        };
-        let previous = self.reached.get(&agent.id).copied().unwrap_or_default();
-        let notify = ((reached.tokens && !previous.tokens) || (reached.usd && !previous.usd))
-            .then_some(label);
-        if previous != reached {
-            self.reached.insert(agent.id.clone(), reached);
-        }
-
-        let cancel = if settings.stop_running && agent.status == "running" {
-            if self.cancel_requested.contains(&agent.id) {
-                false
-            } else {
-                self.cancel_requested.insert(agent.id.clone())
-            }
+        } else if let Some(entry) = self.agents.get_mut(&agent.id) {
+            *entry = transition.state;
         } else {
-            self.cancel_requested.remove(&agent.id);
-            false
-        };
-        BudgetAction { notify, cancel }
+            self.agents.insert(agent.id.clone(), transition.state);
+        }
+        transition.action
     }
 
     pub fn remove(&mut self, id: &str) {
-        self.reached.remove(id);
-        self.cancel_requested.remove(id);
+        self.agents.remove(id);
     }
 }
 
