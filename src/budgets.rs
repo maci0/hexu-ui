@@ -1,4 +1,5 @@
 use crate::protocol::AgentSnapshot;
+use hexu_usage_api::budget::BudgetLimits;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -10,8 +11,15 @@ pub struct BudgetSettings {
 }
 
 impl BudgetSettings {
+    pub fn limits(self) -> BudgetLimits {
+        BudgetLimits {
+            tokens: self.tokens,
+            usd: self.usd,
+        }
+    }
+
     pub fn enabled(self) -> bool {
-        self.tokens > 0 || self.usd_limit().is_some()
+        self.limits().enabled()
     }
 
     fn usd_limit(self) -> Option<f64> {

@@ -2200,6 +2200,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hexu-plugin-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hexu-ui"
 version = "1.1.24"
 dependencies = [
@@ -2223,6 +2231,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
+ "hexu-usage-api",
  "image",
  "jiff",
  "js-sys",
@@ -2268,6 +2277,14 @@ dependencies = [
  "winit",
  "x11rb",
  "zbus",
+]
+
+[[package]]
+name = "hexu-usage-api"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+ "serde",
 ]
 
 [[package]]

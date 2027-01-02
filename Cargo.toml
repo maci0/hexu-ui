@@ -28,6 +28,7 @@ crate-type = ["cdylib"]
 libc = "0.2.192"
 
 [dependencies]
+hexu-usage-api = { path = "../hexu-core/crates/hexu-usage-api" }
 snow = { version = "0.10", default-features = false, features = ["std", "use-chacha20poly1305", "use-curve25519", "use-getrandom", "use-sha2"] }
 wasmi = { version = "2.0.6", optional = true, default-features = false, features = ["stable", "std", "validate", "portable-dispatch"] }
 bytemuck = "1"
