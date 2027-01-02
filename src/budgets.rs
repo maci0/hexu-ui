@@ -23,30 +23,11 @@ impl BudgetSettings {
     }
 
     pub fn reached(self, agent: &AgentSnapshot) -> Reached {
-        let reached = self.limits().compare(session_usage(agent));
-        Reached {
-            tokens: reached.tokens,
-            usd: reached.usd,
-        }
+        self.limits().compare(session_usage(agent))
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Reached {
-    tokens: bool,
-    usd: bool,
-}
-
-impl Reached {
-    pub fn label(self) -> Option<&'static str> {
-        match (self.tokens, self.usd) {
-            (false, false) => None,
-            (true, false) => Some("Token budget reached"),
-            (false, true) => Some("Cost budget reached"),
-            (true, true) => Some("Token and cost budgets reached"),
-        }
-    }
-}
+pub use hexu_usage_api::budget::BudgetReached as Reached;
 
 #[derive(Default)]
 pub struct BudgetNotices {
