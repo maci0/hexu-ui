@@ -177,6 +177,23 @@ fn handle_history_keys(
     true
 }
 
+pub fn message_hint<'a>(
+    state: &AppState,
+    mut hint: std::borrow::Cow<'a, str>,
+    has_images: bool,
+) -> std::borrow::Cow<'a, str> {
+    if crate::dictation::CAPTURE_AVAILABLE
+        && matches!(state.connection, ConnectionState::Connected(_))
+        && !has_images
+        && !state.dictation.is_active()
+        && !state.vibe.active
+        && state.setup.is_none()
+    {
+        hint.to_mut().push_str(" (hold Space to dictate)");
+    }
+    hint
+}
+
 /// The message editor. Returns how to send the message if a send shortcut was pressed.
 pub(super) fn show_text(
     ui: &mut Ui,
@@ -210,7 +227,7 @@ pub(super) fn show_text(
         .show(ui, |ui| {
             restore_focus(ui.ctx(), id);
             let area = egui::ScrollArea::vertical().max_height(max_height);
-            let mut hint: std::borrow::Cow<'_, str> = if broadcast_count > 1 {
+            let hint: std::borrow::Cow<'_, str> = if broadcast_count > 1 {
                 format!("Send to {broadcast_count} tabs at once").into()
             } else if state.viewing_provider_subagent.is_some() {
                 "Message the main agent".into()
@@ -221,15 +238,7 @@ pub(super) fn show_text(
             } else {
                 "Message the agent".into()
             };
-            if crate::dictation::CAPTURE_AVAILABLE
-                && matches!(state.connection, ConnectionState::Connected(_))
-                && state.pasted_images.is_empty()
-                && !state.dictation.is_active()
-                && !state.vibe.active
-                && state.setup.is_none()
-            {
-                hint.to_mut().push_str(" (hold Space to dictate)");
-            }
+            let hint = message_hint(state, hint, !state.pasted_images.is_empty());
             kept_scroll(ui, "composer", area, |ui, area| {
                 area.show(ui, |ui| {
                     let to_end = std::mem::take(&mut state.cursor_to_end);

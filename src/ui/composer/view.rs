@@ -18,13 +18,11 @@ use crate::plugins::{SubscriptionAccount, expand_draft_alias};
 use crate::protocol::{AgentOptionControl, DiffScope};
 use crate::state::{AppState, ExplorerTab, LastPick, starting_thinking};
 use crate::tabs_layout::PaneContent;
-use crate::theme::ui_row;
 use crate::toast::Toast;
 use crate::ui::completions::{Completions, session_reference};
 use crate::ui::subagents::{Link, show_agent_links};
-use crate::ui::widgets::CONTROL_HEIGHT;
 use crate::ui::{composer_light, overview, queue, schedules};
-use egui::{Align, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
 use serde_json::json;
 
 fn handle_session_drop(response: &egui::Response, ui: &Ui, state: &mut AppState, agent_id: &str) {
@@ -285,9 +283,7 @@ pub fn show_composer(ui: &mut Ui, state: &mut AppState) {
                     }
                     ui.add_space(8.0);
 
-                    let bar_size =
-                        Vec2::new(ui.available_width(), DISC.max(ui_row(CONTROL_HEIGHT)));
-                    let (bar, _) = ui.allocate_exact_size(bar_size, Sense::hover());
+                    let bar = super::toolbar_row(ui);
                     let cy = bar.center().y;
                     attach_button(ui, state, &p, bar, composer_id);
 
@@ -348,16 +344,9 @@ pub fn show_composer(ui: &mut Ui, state: &mut AppState) {
                     let freeze_width = super::freeze::show(
                         ui, state, &agent_id, composer_id, Pos2::new(controls_start - bc_width - 14.0, cy),
                     );
-                    let settings = Rect::from_min_max(
-                        Pos2::new(bar.left() + DISC + 2.0, bar.top()),
-                        Pos2::new((controls_start - bc_width - freeze_width - 14.0).max(bar.left() + DISC + 2.0), bar.bottom()),
+                    let mut toolbar = super::settings_toolbar(
+                        ui, bar, controls_start - bc_width - freeze_width,
                     );
-                    let mut toolbar = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(settings)
-                            .layout(egui::Layout::left_to_right(Align::Center)),
-                    );
-                    toolbar.spacing_mut().item_spacing.x = 2.0;
                     let entry = state.providers.iter().find(|e| e.provider == provider);
                     let staged_cloud_account = staged_switch
                         .as_ref()

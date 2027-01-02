@@ -5,6 +5,37 @@ use crate::ui::{frame_stats, overview};
 use crate::win2k;
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, Ui, Vec2};
 
+pub fn panel_fill(p: &Palette) -> Color32 {
+    if p.macos9 || p.nextstep {
+        p.surface_sidebar
+    } else if p.win2k {
+        win2k::FACE
+    } else if p.winxp {
+        crate::winxp::FACE
+    } else if p.glass.is_some() {
+        Color32::TRANSPARENT
+    } else {
+        p.surface0
+    }
+}
+
+pub fn toolbar_row(ui: &mut Ui) -> Rect {
+    let height = DISC.max(crate::theme::ui_row(crate::ui::widgets::CONTROL_HEIGHT));
+    ui.allocate_exact_size(Vec2::new(ui.available_width(), height), egui::Sense::hover()).0
+}
+
+pub fn settings_toolbar(ui: &mut Ui, bar: Rect, controls_start: f32) -> Ui {
+    let left = bar.left() + DISC + 2.0;
+    let settings = bar.with_min_x(left).with_max_x((controls_start - 14.0).max(left));
+    let mut toolbar = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(settings)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    toolbar.spacing_mut().item_spacing.x = 2.0;
+    toolbar
+}
+
 /// Send-disc diameter and minimum toolbar height.
 pub const DISC: f32 = 28.0;
 /// Side margin between the composer and its panel.

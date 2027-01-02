@@ -14,7 +14,7 @@ use crate::ui::completions::Completions;
 use crate::ui::composer::profiles::{self, Pick};
 use crate::ui::composer::{
     DISC, Pill, USAGE_PANEL_WIDTH, account_detail, account_tooltip, attach_button,
-    composer_column, composer_frame, composer_text_well, daybreak_pill, dictation_disc, fit_pills, model_usage_row_height, quota_gauge, send_disc,
+    composer_column, composer_frame, composer_text_well, daybreak_pill, dictation_disc, fit_pills, model_usage_row_height, account_gauge, send_disc,
     set_cursor_to_end, show_alias_preview, show_attachments, show_dictation_strip,
     show_model_usage_submenu, show_subscription_usage_card, space_below_composer, take_send_key,
     usage_tone,
@@ -48,7 +48,7 @@ pub fn show_new_workspace(ui: &mut Ui, state: &mut AppState) -> f32 {
     let p = state.palette;
     let mut create = false;
     let composer = egui::Panel::bottom("hexu_new_composer_panel")
-        .frame(egui::Frame::new().fill(p.surface0))
+        .frame(egui::Frame::new().fill(super::composer::panel_fill(&p)))
         .show_separator_line(false)
         .show(ui, |ui| {
             super::turn_navigation::show_fork_context(ui, state, &p);
@@ -244,8 +244,7 @@ fn show_message_box(ui: &mut Ui, state: &mut AppState, p: &Palette) -> bool {
             });
             ui.add_space(8.0);
 
-            let size = Vec2::new(ui.available_width(), DISC.max(ui_row(CONTROL_HEIGHT)));
-            let (bar, _) = ui.allocate_exact_size(size, Sense::hover());
+            let bar = super::composer::toolbar_row(ui);
             let new_agent = state.new_workspace.workspace_id.is_some();
             if !creating {
                 attach_button(ui, state, p, bar, id);
@@ -284,10 +283,7 @@ fn show_message_box(ui: &mut Ui, state: &mut AppState, p: &Palette) -> bool {
             }
 
             let controls_start = bar.right() - if crate::dictation::CAPTURE_AVAILABLE { 2.0 * DISC } else { DISC };
-            let pills = bar.with_min_x(bar.left() + DISC + 2.0).with_max_x(controls_start - 12.0);
-            let layout = Layout::left_to_right(Align::Center);
-            let mut toolbar = ui.new_child(egui::UiBuilder::new().max_rect(pills).layout(layout));
-            toolbar.spacing_mut().item_spacing.x = 2.0;
+            let mut toolbar = super::composer::settings_toolbar(ui, bar, controls_start);
             toolbar.add_enabled_ui(!creating, |ui| show_pills(ui, p, state));
         });
         let at = frame.response.rect;
@@ -792,6 +788,9 @@ fn show_message(ui: &mut Ui, state: &mut AppState, p: &Palette, id: egui::Id) {
         kept_scroll(ui, "new_agent_composer", area, |ui, area| {
             area.show(ui, |ui| {
                 let next_image_id = state.next_pasted_image_id;
+                let hint = super::composer::message_hint(
+                    state, "Message the agent".into(), !state.new_workspace_images.is_empty(),
+                );
                 let text = &mut state.new_workspace.prompt;
                 let to_end = std::mem::take(&mut state.cursor_to_end);
                 if to_end {
@@ -803,7 +802,7 @@ fn show_message(ui: &mut Ui, state: &mut AppState, p: &Palette, id: egui::Id) {
                     text,
                     id,
                     font,
-                    "Message the agent",
+                    &hint,
                     2,
                     next_image_id,
                 );
@@ -1048,7 +1047,7 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
             text: text.into(),
             tooltip,
             tint: used.and_then(usage_tone).map(|tone| tone.color(p)),
-            gauge: used.map(|pct| quota_gauge(p, pct)),
+            gauge: active_sub.and_then(|account| account_gauge(p, account)),
         });
         pills.len() - 1
     });
@@ -1197,7 +1196,7 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
             }
             menu_separator(ui, p);
             for (account, detail) in rows {
-                let gauge = super::composer::current_usage(account).map(|pct| quota_gauge(p, pct));
+                let gauge = (!account.is_api()).then(|| account_gauge(p, account)).flatten();
                 let summary = super::composer::picker_summary(account);
                 let row = MenuRow {
                     icon: gauge.is_none().then_some(if account.is_api() { Icon::KeyRound } else { Icon::CircleUserRound }),

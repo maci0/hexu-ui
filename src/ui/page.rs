@@ -402,15 +402,7 @@ pub(super) fn show_active_view(ui: &mut Ui, state: &mut AppState, p: &Palette, b
             let page_fill = if p.glass.is_some() { Color32::TRANSPARENT } else { p.surface0 };
             let show_composer = !state.is_split() || state.split_has_agent_pane();
             if show_composer {
-                let composer_fill = if p.macos9 || p.nextstep {
-                    p.surface_sidebar
-                } else if p.win2k {
-                    win2k::FACE
-                } else if p.winxp {
-                    winxp::FACE
-                } else {
-                    page_fill
-                };
+                let composer_fill = composer::panel_fill(p);
                 let composer_key = {
                     use std::hash::{Hash as _, Hasher as _};
                     let mut h = widgets::FxHasher::default();

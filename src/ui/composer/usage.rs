@@ -659,7 +659,7 @@ pub(crate) fn quota_gauge(p: &Palette, used_percent: f64) -> (f32, Color32) {
 }
 
 /// The ring of an account. A signed-out one has a bare track.
-pub(super) fn account_gauge(p: &Palette, account: &SubscriptionAccount) -> Option<(f32, Color32)> {
+pub(in crate::ui) fn account_gauge(p: &Palette, account: &SubscriptionAccount) -> Option<(f32, Color32)> {
     if account.status == "signed_out" {
         return Some((0.0, p.meter()));
     }

@@ -29,6 +29,14 @@ fn composer_hold_to_dictate_hint_requires_an_empty_draft_and_connection() {
     state.composer_text = "A draft".into();
     assert!(paints(&mut state, "A draft"));
     assert!(!paints(&mut state, hint));
+
+    state.active_view = ActiveView::NewWorkspace;
+    assert!(paints(&mut state, hint));
+    state.new_workspace.prompt = "First message".into();
+    assert!(!paints(&mut state, hint));
+    state.new_workspace.prompt.clear();
+    state.connection = ConnectionState::Disconnected(String::new());
+    assert!(paints(&mut state, "Message the agent"));
 }
 
 #[test]
