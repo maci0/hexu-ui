@@ -29,11 +29,40 @@ make web-check
 make web
 ```
 
+## Fast desktop previews
+
+`make quick` builds the desktop app with the pinned Ghostty library. Run
+`builds/hexu-ui-target/debug/hexu-ui` to preview a change. To reuse dependencies
+from a plain Cargo build, run `make quick HEXU_UI_TARGET="$PWD/target"`.
+
+This uses incremental development builds, omits debug information for the UI
+crate and strips dependency debug information from the executable. On Linux
+the preview also drops the symbol table to reduce output size. Use a plain
+`cargo build --locked` for debugging with symbols. Debug assertions remain
+enabled in previews. Use `make release` for distribution and performance
+measurements. The release build still optimizes across crates with ThinLTO.
+
+On Linux with LLD, measure both paths in the same checkout with Bun:
+
+```sh
+make link-times LINK_PROFILE=release
+make link-times
+```
+
+Each run forces a fresh binary link. If dependencies or the UI library rebuild,
+the script excludes that run and measures again. `warmBinaryBuildMs` covers
+Cargo startup, the small binary crate, optimization and linking. The
+`nativeLinkMs` portion comes from LLD's own trace. Editing the UI library
+requires extra compilation. Keep the machine load and job count comparable
+when testing. These commands use the native host toolchain and skip packaging.
+
 ## Make targets
 
 | Target | Outcome |
 | --- | --- |
 | `make ghostty` | Fetch pinned Ghostty revision and build static `libghostty-vt` |
+| `make quick` | Build an incremental desktop preview |
+| `make link-times` | Report warm binary and native link timings on Linux with LLD |
 | `make release` | Build portable release binary (`HEXU_UI_PGO=1` enables 2-stage LLVM PGO + section ordering) |
 | `make check` | Run the locked tests |
 | `make dist` | Stage `dist/hexu-ui-<host>` + `.sha256` |

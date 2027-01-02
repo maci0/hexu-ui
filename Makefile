@@ -60,10 +60,12 @@ endif
 HEXU_UI_CODEGEN_UNITS ?= $(or $(CARGO_PROFILE_RELEASE_CODEGEN_UNITS),$(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo "$${NUMBER_OF_PROCESSORS:-16}"))
 HEXU_UI_CARGO_ENV += CARGO_PROFILE_RELEASE_CODEGEN_UNITS="$(HEXU_UI_CODEGEN_UNITS)"
 
-.PHONY: help ghostty release check web web-check wire-check dist exe cross-windows clean
+.PHONY: help ghostty quick link-times release check web web-check wire-check dist exe cross-windows clean
 
 help:
 	@echo "make ghostty        build pinned libghostty-vt static library"
+	@echo "make quick          build an incremental desktop preview with Ghostty"
+	@echo "make link-times     measure native LLD and binary build times (Linux)"
 	@echo "make release        build portable hexu-ui binary (HEXU_UI_PGO=1 for PGO)"
 	@echo "make check          run the Rust test suite"
 	@echo "make web            build WebAssembly browser bundle"
@@ -117,6 +119,21 @@ release: ghostty $(addsuffix /.ready,$(HEXU_UI_PARTS))
 	  HEXU_UI_LICENSES="$(BUILD_DIR)/hexu-ui/hexu-ui-licenses.txt" $(HEXU_UI_BUILD)
 	cp "$(HEXU_UI_TARGET)/$(HEXU_UI_RUST_TARGET)/release/hexu-ui$(EXE)" "$(ROOT)/assets/hexu.desktop" "$(BUILD_DIR)/hexu-ui/"
 	cp "$(ROOT)/assets/icons/512x512/hexu.png" "$(BUILD_DIR)/hexu-ui/"
+
+# Keep dev dependencies reusable by tests. Disable DWARF generation for the
+# large UI crate only, then discard dependency debuginfo at the final link.
+LOCAL_UI_ENV = HEXU_UI_GHOSTTY_PREFIX="$(HEXU_UI_GHOSTTY_PREFIX)" CARGO_TARGET_DIR="$(HEXU_UI_TARGET)"
+QUICK_STRIP := $(if $(filter Linux,$(UNAME_S)),symbols,debuginfo)
+QUICK_UI = $(CARGO) rustc --locked --config profile.dev.package.hexu-ui.debug=0 --bin hexu-ui -- -C strip=$(QUICK_STRIP)
+LINK_PROFILE ?= quick
+LINK_COMMAND_quick = $(QUICK_UI)
+LINK_COMMAND_release = $(CARGO) rustc --locked --release --bin hexu-ui --
+
+quick: ghostty
+	$(LOCAL_UI_ENV) $(QUICK_UI)
+
+link-times: ghostty
+	$(LOCAL_UI_ENV) bun scripts/hexu-ui-link-times.ts $(or $(LINK_COMMAND_$(LINK_PROFILE)),$(error LINK_PROFILE must be quick or release))
 
 check: ghostty
 	HEXU_UI_GHOSTTY_PREFIX="$(HEXU_UI_GHOSTTY_PREFIX)" CARGO_TARGET_DIR="$(HEXU_UI_TARGET)" $(CARGO) test --locked
