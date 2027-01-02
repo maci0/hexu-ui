@@ -2,7 +2,7 @@
 
 use super::workspace_tab::{Action, Rail, Tab};
 use crate::browser::{
-    BrowserCommand, BrowserKeyKind, BrowserMouseButton, BrowserMouseKind, BrowserTabSummary,
+    BrowserCommand, BrowserHandle, BrowserKeyKind, BrowserMouseButton, BrowserMouseKind, BrowserTabSummary,
     PageDialog, normalize_browser_url, open_external_url, safe_web_url,
 };
 use crate::icons::Icon;
@@ -144,10 +144,7 @@ pub fn show_browser_tab(ui: &mut Ui, state: &mut AppState) {
         return;
     }
     state.sync_browser_screencast(true);
-    show_viewport_for(ui, state, &p, &tab, None, true);
-    if let Some(dialog) = &tab.dialog {
-        show_page_dialog(ui, state, &p, &tab, dialog);
-    }
+    show_viewport(ui, state, &p, &tab, Viewport::Main);
 }
 
 /// Renders an embedded browser tab inside a split pane, returning the tab ID if screencasting is needed.
@@ -185,10 +182,7 @@ pub fn show_browser_in_pane(
         show_blank_tab(ui, state, &p, &tab);
         return None;
     }
-    show_viewport_for(ui, state, &p, &tab, Some(pane_id), is_active);
-    if let Some(dialog) = &tab.dialog {
-        show_page_dialog(ui, state, &p, &tab, dialog);
-    }
+    show_viewport(ui, state, &p, &tab, Viewport::Pane { pane_id, is_active });
     Some(tab.browser_id)
 }
 
@@ -207,11 +201,7 @@ pub(crate) fn show_embedded_viewport(
         .find(|t| t.browser_id == browser_id)
         .cloned()?;
     state.sync_browser_screencasts(vec![tab.browser_id.clone()]);
-    let vp_id = show_viewport_for(ui, state, p, &tab, None, true);
-    if let Some(dialog) = &tab.dialog {
-        show_page_dialog(ui, state, p, &tab, dialog);
-    }
-    Some(vp_id)
+    Some(show_viewport(ui, state, p, &tab, Viewport::Main))
 }
 
 /// Whether the page in view waits for an answer of the user.
@@ -242,7 +232,19 @@ pub fn is_dialog_open(state: &AppState) -> bool {
 }
 
 /// Asks the user what the page asks. The page stands still until the answer.
-fn show_page_dialog(ui: &mut Ui, state: &mut AppState, p: &Palette, tab: &BrowserTabSummary, dialog: &PageDialog) {
+fn show_page_dialog(
+    ui: &mut Ui,
+    p: &Palette,
+    tab: &BrowserTabSummary,
+    dialog: &PageDialog,
+    prompt: &mut Option<(String, String)>,
+    isolated: bool,
+) -> Option<BrowserCommand> {
+    let (field_id, dialog_id) = if isolated {
+        ("iso_page_prompt", "iso_page_dialog")
+    } else {
+        ("page_prompt", "page_dialog")
+    };
     const WIDTH: f32 = 420.0;
     let is_leaving = dialog.kind == "beforeunload";
     let (title, message, confirm) = if is_leaving {
@@ -258,14 +260,14 @@ fn show_page_dialog(ui: &mut Ui, state: &mut AppState, p: &Palette, tab: &Browse
         if dialog.kind != "prompt" {
             return;
         }
-        let is_new = state.browser.prompt_draft.as_ref().is_none_or(|(id, _)| *id != tab.browser_id);
+        let is_new = prompt.as_ref().is_none_or(|(id, _)| *id != tab.browser_id);
         if is_new {
-            state.browser.prompt_draft = Some((tab.browser_id.clone(), dialog.default_text.clone()));
+            *prompt = Some((tab.browser_id.clone(), dialog.default_text.clone()));
         }
-        if let Some((_, draft)) = &mut state.browser.prompt_draft {
+        if let Some((_, draft)) = prompt.as_mut() {
             ui.add_space(8.0);
             let width = ui.available_width();
-            let field = text_field(ui, p, "page_prompt", draft, "Your answer", width, FieldStyle::default());
+            let field = text_field(ui, p, field_id, draft, "Your answer", width, FieldStyle::default());
             if is_new {
                 field.request_focus();
             }
@@ -273,16 +275,12 @@ fn show_page_dialog(ui: &mut Ui, state: &mut AppState, p: &Palette, tab: &Browse
         }
     };
     let confirm = TextButton::new(ButtonKind::Primary, confirm);
-    let answer = confirm_dialog(ui.ctx(), p, "page_dialog", WIDTH, &title, content, confirm);
-    let Some(accept) = answer.or(entered.then_some(true)) else { return };
-    let text = state.browser.prompt_draft.take().map_or(String::new(), |(_, text)| text);
-    if let Some(shown) = state.browser.tabs.iter_mut().find(|shown| shown.browser_id == tab.browser_id) {
-        shown.dialog = None;
-    }
-    if let Some(handle) = &state.browser.handle {
-        handle.send(BrowserCommand::AnswerDialog { browser_id: tab.browser_id.clone(), accept, text });
-    }
-    ui.ctx().request_repaint();
+    let answer = confirm_dialog(ui.ctx(), p, dialog_id, WIDTH, &title, content, confirm);
+    let accept = answer.or(entered.then_some(true))?;
+    let text = prompt
+        .take_if(|(id, _)| dialog.kind == "prompt" && *id == tab.browser_id)
+        .map_or_else(String::new, |(_, text)| text);
+    Some(BrowserCommand::AnswerDialog { browser_id: tab.browser_id.clone(), accept, text })
 }
 
 /// The host and port of an address.
@@ -664,20 +662,55 @@ fn show_empty_browser(ui: &mut Ui, state: &mut AppState, p: &Palette, pane_id: O
     }
 }
 
-fn show_viewport_for(
+#[derive(Clone, Copy)]
+enum Viewport<'a> {
+    Main,
+    Pane { pane_id: u64, is_active: bool },
+    Isolated(&'a std::path::Path),
+}
+
+fn show_viewport(
     ui: &mut Ui,
     state: &mut AppState,
     p: &Palette,
     tab: &BrowserTabSummary,
-    pane_id: Option<u64>,
-    is_active: bool,
+    view: Viewport<'_>,
 ) -> Id {
-    let avail = ui.available_size();
-    let vp_w = avail.x.max(1.0);
-    let vp_h = avail.y.max(1.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(vp_w, vp_h), Sense::click_and_drag());
-    let vp_id = Id::unique(("hexu_browser_viewport", pane_id, &tab.browser_id));
+    let (pane_id, is_active) = match view {
+        Viewport::Pane { pane_id, is_active } => (Some(pane_id), is_active),
+        _ => (None, true),
+    };
+    let size = ui.available_size().max(Vec2::splat(1.0));
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let vp_id = match view {
+        Viewport::Isolated(dir) => Id::unique(("hexu_isolated_browser_viewport", dir, &tab.browser_id)),
+        _ => Id::unique(("hexu_browser_viewport", pane_id, &tab.browser_id)),
+    };
     let interact = ui.interact(rect, vp_id, Sense::click_and_drag());
+    // Select one engine for the entire frame. Tab IDs are only unique within a profile.
+    let browser = &mut state.browser;
+    let (handle, sizes, textures, focus_url, prompt, tabs) = match view {
+        Viewport::Isolated(dir) => {
+            let Some(profile) = browser.isolated_profiles.get_mut(dir) else { return vp_id };
+            (
+                Some(&profile.handle),
+                &mut profile.last_viewport_sizes,
+                &profile.textures,
+                &mut profile.focus_url_bar,
+                &mut profile.prompt_draft,
+                &mut profile.tabs,
+            )
+        }
+        _ => (
+            browser.handle.as_ref(),
+            &mut browser.last_viewport_sizes,
+            &browser.textures,
+            &mut browser.focus_url_bar,
+            &mut browser.prompt_draft,
+            &mut browser.tabs,
+        ),
+    };
+    let embedded = state.active_view == ActiveView::Cua && !matches!(view, Viewport::Isolated(_));
     let dragging_tab = crate::ui::tab_drag::is_active(ui.ctx());
     if pane_id.is_some() && !dragging_tab {
         crate::pane::scrub(rect);
@@ -688,9 +721,9 @@ fn show_viewport_for(
     let dpr = ui.ctx().pixels_per_point().clamp(1.0, 2.0);
     let size_key = (pane_id, tab.browser_id.clone());
     let size_val = (req_w, req_h, dpr);
-    if state.browser.last_viewport_sizes.get(&size_key) != Some(&size_val) {
-        state.browser.last_viewport_sizes.insert(size_key, size_val);
-        if let Some(ref h) = state.browser.handle {
+    if sizes.get(&size_key) != Some(&size_val) {
+        sizes.insert(size_key, size_val);
+        if let Some(h) = handle {
             h.send(BrowserCommand::Resize {
                 browser_id: tab.browser_id.clone(),
                 width: req_w,
@@ -703,7 +736,7 @@ fn show_viewport_for(
     // Paint background + latest screencast texture
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, p.surface0);
-    if let Some(tex) = state.browser.textures.get(&tab.browser_id) {
+    if let Some(tex) = textures.get(&tab.browser_id) {
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
     } else {
@@ -724,7 +757,7 @@ fn show_viewport_for(
     {
         interact.request_focus();
     }
-    if focused && state.active_view == ActiveView::Cua {
+    if focused && embedded {
         ui.memory_mut(|memory| {
             let all = egui::EventFilter {
                 tab: true,
@@ -736,13 +769,42 @@ fn show_viewport_for(
         });
     }
 
-    // Forward mouse & wheel events when pointer is over the viewport.
-    let Some(ref handle) = state.browser.handle else {
-        return vp_id;
-    };
-    if dragging_tab {
-        return vp_id;
+    if let Some(dialog) = &tab.dialog {
+        if let Some(answer) = show_page_dialog(ui, p, tab, dialog, prompt, matches!(view, Viewport::Isolated(_))) {
+            if let Some(shown) = tabs.iter_mut().find(|shown| shown.browser_id == tab.browser_id) {
+                shown.dialog = None;
+            }
+            if let Some(handle) = handle {
+                handle.send(answer);
+            }
+            ui.ctx().request_repaint();
+        }
+    } else if !dragging_tab && let Some(handle) = handle {
+        let focus = ui.input(|input| {
+            forward_input(handle, tab, rect, focused, !embedded, &input.events, input.pointer.hover_pos())
+        });
+        if focus {
+            if let Some(pid) = pane_id {
+                browser.focus_url_bar_pane = Some(pid);
+            } else {
+                *focus_url = true;
+            }
+        }
     }
+    vp_id
+}
+
+/// Forward events to this viewport's engine and return whether its address bar was requested.
+fn forward_input(
+    handle: &BrowserHandle,
+    tab: &BrowserTabSummary,
+    rect: Rect,
+    focused: bool,
+    has_address_bar: bool,
+    events: &[Event],
+    pointer_pos: Option<Pos2>,
+) -> bool {
+    let mut focus_url = false;
     let bid = &tab.browser_id;
     let scale_x = f64::from(tab.width.max(1)) / f64::from(rect.width().max(1.0));
     let scale_y = f64::from(tab.height.max(1)) / f64::from(rect.height().max(1.0));
@@ -753,15 +815,9 @@ fn show_viewport_for(
         )
     };
 
-    // The dialog lies above the page, and what is typed belongs to it.
-    if tab.dialog.is_some() {
-        return vp_id;
-    }
-    let events = ui.input(|i| i.events.clone());
-    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     let pointer_in = pointer_pos.is_some_and(|pos| rect.contains(pos));
 
-    for ev in &events {
+    for ev in events {
         match ev {
             Event::PointerMoved(pos) if rect.contains(*pos) => {
                 let (x, y) = to_page(*pos);
@@ -822,13 +878,7 @@ fn show_viewport_for(
                     delta_y: f64::from(-delta.y * 40.0),
                 });
             }
-            Event::Text(text) if focused && !text.is_empty() => {
-                handle.send(BrowserCommand::InsertText {
-                    browser_id: bid.clone(),
-                    text: text.clone(),
-                });
-            }
-            Event::Paste(text) if focused && !text.is_empty() => {
+            Event::Text(text) | Event::Paste(text) if focused && !text.is_empty() => {
                 handle.send(BrowserCommand::InsertText {
                     browser_id: bid.clone(),
                     text: text.clone(),
@@ -840,16 +890,8 @@ fn show_viewport_for(
                 modifiers,
                 ..
             } if focused => {
-                if state.active_view != ActiveView::Cua
-                    && *pressed
-                    && modifiers.command
-                    && *key == Key::L
-                {
-                    if let Some(pid) = pane_id {
-                        state.browser.focus_url_bar_pane = Some(pid);
-                    } else {
-                        state.browser.focus_url_bar = true;
-                    }
+                if has_address_bar && *pressed && modifiers.command && *key == Key::L {
+                    focus_url = true;
                     continue;
                 }
                 if let Some((cdp_key, cdp_code, key_code, text)) = map_egui_key(*key, *modifiers) {
@@ -871,7 +913,7 @@ fn show_viewport_for(
             _ => {}
         }
     }
-    vp_id
+    focus_url
 }
 
 fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: PathBuf) {
@@ -1227,263 +1269,7 @@ fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: Pat
     };
 
     state.sync_browser_screencast(true);
-    show_isolated_viewport(ui, state, &p, &profile_dir, &tab);
-    if let Some(dialog) = &tab.dialog {
-        show_isolated_page_dialog(ui, state, &p, &profile_dir, &tab, dialog);
-    }
-}
-
-fn show_isolated_viewport(
-    ui: &mut Ui,
-    state: &mut AppState,
-    p: &Palette,
-    profile_dir: &PathBuf,
-    tab: &BrowserTabSummary,
-) {
-    let avail = ui.available_size();
-    let vp_w = avail.x.max(1.0);
-    let vp_h = avail.y.max(1.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(vp_w, vp_h), Sense::click_and_drag());
-    let vp_id = Id::unique(("hexu_isolated_browser_viewport", profile_dir, &tab.browser_id));
-    let interact = ui.interact(rect, vp_id, Sense::click_and_drag());
-    let dragging_tab = crate::ui::tab_drag::is_active(ui.ctx());
-
-    let req_w = rect.width().round().max(240.0) as u32;
-    let req_h = rect.height().round().max(180.0) as u32;
-    let dpr = ui.ctx().pixels_per_point().clamp(1.0, 2.0);
-    let size_key = (None, tab.browser_id.clone());
-    let size_val = (req_w, req_h, dpr);
-
-    let Some(profile) = state.browser.isolated_profiles.get_mut(profile_dir) else {
-        return;
-    };
-    if profile.last_viewport_sizes.get(&size_key) != Some(&size_val) {
-        profile.last_viewport_sizes.insert(size_key, size_val);
-        profile.handle.send(BrowserCommand::Resize {
-            browser_id: tab.browser_id.clone(),
-            width: req_w,
-            height: req_h,
-            dpr,
-        });
-    }
-
-    ui.painter()
-        .rect_filled(rect, CornerRadius::ZERO, p.surface0);
-    if let Some(tex) = profile.textures.get(&tab.browser_id) {
-        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
-    } else {
-        let center = rect.center();
-        let t = ui.input(|i| i.time);
-        paint_spinner(ui.painter(), center, 10.0, p.foreground_muted, t);
-    }
-
-    let focused = interact.has_focus();
-    if !dragging_tab
-        && (resp.clicked()
-            || interact.clicked()
-            || interact.drag_started()
-            || (interact.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed())))
-    {
-        interact.request_focus();
-    }
-
-    if dragging_tab || tab.dialog.is_some() {
-        return;
-    }
-
-    let bid = &tab.browser_id;
-    let scale_x = f64::from(tab.width.max(1)) / f64::from(rect.width().max(1.0));
-    let scale_y = f64::from(tab.height.max(1)) / f64::from(rect.height().max(1.0));
-    let to_page = |pos: Pos2| -> (f64, f64) {
-        (
-            f64::from((pos.x - rect.left()).clamp(0.0, rect.width())) * scale_x,
-            f64::from((pos.y - rect.top()).clamp(0.0, rect.height())) * scale_y,
-        )
-    };
-    let events = ui.input(|i| i.events.clone());
-    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-    let pointer_in = pointer_pos.is_some_and(|pos| rect.contains(pos));
-
-    for ev in &events {
-        match ev {
-            Event::PointerMoved(pos) if rect.contains(*pos) => {
-                let (x, y) = to_page(*pos);
-                profile.handle.send(BrowserCommand::Mouse {
-                    browser_id: bid.clone(),
-                    kind: BrowserMouseKind::Moved,
-                    x,
-                    y,
-                    button: BrowserMouseButton::None,
-                    clicks: 0,
-                    modifiers: 0,
-                    delta_x: 0.0,
-                    delta_y: 0.0,
-                });
-            }
-            Event::PointerButton {
-                pos,
-                button,
-                pressed,
-                modifiers,
-            } if rect.contains(*pos) => {
-                let (x, y) = to_page(*pos);
-                let btn = match button {
-                    PointerButton::Primary => BrowserMouseButton::Left,
-                    PointerButton::Secondary => BrowserMouseButton::Right,
-                    PointerButton::Middle => BrowserMouseButton::Middle,
-                    _ => BrowserMouseButton::Left,
-                };
-                profile.handle.send(BrowserCommand::Mouse {
-                    browser_id: bid.clone(),
-                    kind: if *pressed {
-                        BrowserMouseKind::Pressed
-                    } else {
-                        BrowserMouseKind::Released
-                    },
-                    x,
-                    y,
-                    button: btn,
-                    clicks: 1,
-                    modifiers: egui_modifiers(*modifiers),
-                    delta_x: 0.0,
-                    delta_y: 0.0,
-                });
-            }
-            Event::MouseWheel {
-                delta, modifiers, ..
-            } if pointer_in => {
-                let (x, y) = to_page(pointer_pos.unwrap_or(rect.center()));
-                profile.handle.send(BrowserCommand::Mouse {
-                    browser_id: bid.clone(),
-                    kind: BrowserMouseKind::Wheel,
-                    x,
-                    y,
-                    button: BrowserMouseButton::None,
-                    clicks: 0,
-                    modifiers: egui_modifiers(*modifiers),
-                    delta_x: f64::from(-delta.x * 40.0),
-                    delta_y: f64::from(-delta.y * 40.0),
-                });
-            }
-            Event::Text(text) if focused && !text.is_empty() => {
-                profile.handle.send(BrowserCommand::InsertText {
-                    browser_id: bid.clone(),
-                    text: text.clone(),
-                });
-            }
-            Event::Paste(text) if focused && !text.is_empty() => {
-                profile.handle.send(BrowserCommand::InsertText {
-                    browser_id: bid.clone(),
-                    text: text.clone(),
-                });
-            }
-            Event::Key {
-                key,
-                pressed,
-                modifiers,
-                ..
-            } if focused => {
-                if *pressed && modifiers.command && *key == Key::L {
-                    profile.focus_url_bar = true;
-                    continue;
-                }
-                if let Some((cdp_key, cdp_code, key_code, text)) = map_egui_key(*key, *modifiers) {
-                    profile.handle.send(BrowserCommand::Key {
-                        browser_id: bid.clone(),
-                        kind: if *pressed {
-                            BrowserKeyKind::Down
-                        } else {
-                            BrowserKeyKind::Up
-                        },
-                        key: cdp_key.to_owned(),
-                        code: cdp_code.to_owned(),
-                        key_code,
-                        text: text.map(ToOwned::to_owned),
-                        modifiers: egui_modifiers(*modifiers),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn show_isolated_page_dialog(
-    ui: &mut Ui,
-    state: &mut AppState,
-    p: &Palette,
-    profile_dir: &PathBuf,
-    tab: &BrowserTabSummary,
-    dialog: &PageDialog,
-) {
-    const WIDTH: f32 = 420.0;
-    let is_leaving = dialog.kind == "beforeunload";
-    let (title, message, confirm) = if is_leaving {
-        ("Leave this page?".to_owned(), "Your changes may not be saved.", "Leave")
-    } else {
-        (format!("{} asks", site(&tab.url)), dialog.message.as_str(), "OK")
-    };
-    let mut entered = false;
-    let content = |ui: &mut Ui| {
-        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-            ui.add(egui::Label::new(muted(p, message)).wrap());
-        });
-        if dialog.kind != "prompt" {
-            return;
-        }
-        let Some(profile) = state.browser.isolated_profiles.get_mut(profile_dir) else {
-            return;
-        };
-        let is_new = profile
-            .prompt_draft
-            .as_ref()
-            .is_none_or(|(id, _)| *id != tab.browser_id);
-        if is_new {
-            profile.prompt_draft = Some((tab.browser_id.clone(), dialog.default_text.clone()));
-        }
-        if let Some((_, draft)) = &mut profile.prompt_draft {
-            ui.add_space(8.0);
-            let width = ui.available_width();
-            let field = text_field(
-                ui,
-                p,
-                "iso_page_prompt",
-                draft,
-                "Your answer",
-                width,
-                FieldStyle::default(),
-            );
-            if is_new {
-                field.request_focus();
-            }
-            entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        }
-    };
-    let confirm = TextButton::new(ButtonKind::Primary, confirm);
-    let answer = confirm_dialog(ui.ctx(), p, "iso_page_dialog", WIDTH, &title, content, confirm);
-    let Some(accept) = answer.or(entered.then_some(true)) else {
-        return;
-    };
-    if let Some(profile) = state.browser.isolated_profiles.get_mut(profile_dir) {
-        let text = profile
-            .prompt_draft
-            .take()
-            .map_or(String::new(), |(_, text)| text);
-        if let Some(shown) = profile
-            .tabs
-            .iter_mut()
-            .find(|shown| shown.browser_id == tab.browser_id)
-        {
-            shown.dialog = None;
-        }
-        profile.handle.send(BrowserCommand::AnswerDialog {
-            browser_id: tab.browser_id.clone(),
-            accept,
-            text,
-        });
-    }
-    ui.ctx().request_repaint();
+    show_viewport(ui, state, &p, &tab, Viewport::Isolated(&profile_dir));
 }
 
 fn tab_label(tab: &BrowserTabSummary) -> String {
@@ -1580,6 +1366,34 @@ mod tests {
             };
             show(ctx, state, vec![Event::PointerMoved(at), button]);
         }
+    }
+
+    #[test]
+    fn viewport_scales_pointer_and_only_forwards_focused_text() {
+        let (handle, mut commands) = BrowserHandle::for_tests();
+        let tab = BrowserTabSummary {
+            browser_id: "tab".into(),
+            width: 400,
+            height: 200,
+            ..Default::default()
+        };
+        let rect = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(200.0, 100.0));
+        let events = [
+            Event::PointerMoved(Pos2::ZERO),
+            Event::PointerMoved(rect.center()),
+            Event::Paste("hello".into()),
+            Event::Key { key: Key::L, pressed: true, modifiers: Modifiers::COMMAND,
+                physical_key: None, repeat: false },
+        ];
+        for focused in [false, true] {
+            assert_eq!(forward_input(&handle, &tab, rect, focused, true, &events, None), focused);
+            assert!(matches!(commands.try_recv(), Ok(BrowserCommand::Mouse { x: 200.0, y: 100.0, .. })));
+            if focused {
+                assert!(matches!(commands.try_recv(), Ok(BrowserCommand::InsertText { text, .. }) if text == "hello"));
+            }
+            assert!(commands.try_recv().is_err());
+        }
+        assert!(!forward_input(&handle, &tab, rect, true, false, &events[3..], None));
     }
 
     #[test]
@@ -1779,6 +1593,27 @@ mod tests {
             texts.iter().any(|(text, _)| text == "Default profile"),
             "missing return to default button: {texts:?}"
         );
+
+        // Engines may reuse the same tab ID. Only the isolated page should get the answer.
+        let dialog = PageDialog { kind: "prompt".into(), message: "Name?".into(), default_text: "Work".into() };
+        let profile = state.browser.isolated_profiles.get_mut(&canon_claude).unwrap();
+        profile.tabs[0].dialog = Some(dialog);
+        state.browser.tabs = profile.tabs.clone();
+        state.browser.prompt_draft = Some(("iso-tab-1".into(), "Personal".into()));
+        click(&ctx, &mut state, "OK");
+        let profile = state.browser.isolated_profiles.get_mut(&canon_claude).unwrap();
+        assert!(profile.tabs[0].dialog.is_none());
+        let mut answers = Vec::new();
+        while let Ok(command) = profile.test_commands.as_mut().unwrap().try_recv() {
+            if let BrowserCommand::AnswerDialog { accept, text, .. } = command {
+                answers.push((accept, text));
+            }
+        }
+        assert_eq!(answers, [(true, "Work".to_owned())]);
+        assert!(default_cmds.try_recv().is_err());
+        assert!(state.browser.tabs[0].dialog.is_some());
+        assert_eq!(state.browser.prompt_draft.take().unwrap().1, "Personal");
+        state.browser.tabs.clear();
 
         // Clicking "Default profile" returns to default browser profile cleanly.
         click(&ctx, &mut state, "Default profile");

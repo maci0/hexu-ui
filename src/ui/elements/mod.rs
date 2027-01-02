@@ -33,9 +33,31 @@ pub mod vault;
 #[cfg(test)]
 mod tests;
 
-use crate::theme::Palette;
+use crate::theme::{Palette, ui_font};
+use fastframe_fonts::Weight;
 use egui::Ui;
 use model::{ElementEvent, ElementSpec, TabMeta, limits};
+
+fn heading(ui: &mut Ui, p: &Palette, title: &str, subtitle: &str, gap: f32) {
+    if title.is_empty() && subtitle.is_empty() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::new(8.0, 4.0);
+        heading_labels(ui, p, title, subtitle);
+    });
+    ui.add_space(gap);
+}
+
+/// Interactive headers also place controls in the same row.
+fn heading_labels(ui: &mut Ui, p: &Palette, title: &str, subtitle: &str) {
+    if !title.is_empty() {
+        ui.label(egui::RichText::new(title).font(ui_font(Weight::SemiBold, 13.0)).color(p.foreground));
+    }
+    if !subtitle.is_empty() {
+        ui.label(egui::RichText::new(subtitle).font(ui_font(Weight::Regular, 11.5)).color(p.foreground_muted));
+    }
+}
 
 /// Allocates a monotonically increasing client mutation identifier scoped to an element.
 pub(crate) fn next_mutation_id(ui: &Ui, scope: &str) -> String {

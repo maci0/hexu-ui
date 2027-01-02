@@ -80,26 +80,7 @@ pub fn show(ui: &mut Ui, p: &Palette, raw_spec: &StatusGridSpec) -> ElementEvent
             .unwrap_or_else(|| spec.active_filter.clone())
     });
 
-    if !spec.title.is_empty() || !spec.subtitle.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-            if !spec.title.is_empty() {
-                ui.label(
-                    egui::RichText::new(&spec.title)
-                        .font(ui_font(Weight::SemiBold, 13.0))
-                        .color(p.foreground),
-                );
-            }
-            if !spec.subtitle.is_empty() {
-                ui.label(
-                    egui::RichText::new(&spec.subtitle)
-                        .font(ui_font(Weight::Regular, 11.5))
-                        .color(p.foreground_muted),
-                );
-            }
-        });
-        ui.add_space(6.0);
-    }
+    super::heading(ui, p, &spec.title, &spec.subtitle, 6.0);
 
     if !spec.filters.is_empty() {
         if active_filter.is_empty() {

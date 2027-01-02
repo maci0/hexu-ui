@@ -99,6 +99,28 @@ pub fn rail(ui: &Ui, state: &AppState, available: f32, others: impl FnOnce() -> 
     Rail::new(ui, std::iter::once(title), false, available, others)
 }
 
+fn desktop_tab<'a>(state: &AppState, title: &'a str, tooltip: &'a str) -> RailTab<'a> {
+    let layout = state.split_layout.as_ref().filter(|_| state.is_split_visible());
+    let split_pane_id = layout.and_then(|layout| layout.pane_for_cua());
+    let active_in_split = layout.is_some_and(|layout| Some(layout.active_pane) == split_pane_id);
+    RailTab {
+        id: TAB_ID,
+        title,
+        tooltip,
+        icon: Icon::Monitor,
+        selected: state.active_view == ActiveView::Cua || active_in_split,
+        loading: state.cua.pending_call.is_some(),
+        command_status: Default::default(),
+        pinned: false,
+        close_label: "Close desktop tab",
+        name: None,
+        split_content: state
+            .cua_available()
+            .then(|| PaneContent::cua(state.selected_workspace_id.clone())),
+        split_pane_id,
+    }
+}
+
 pub fn show_rail(
     ui: &mut Ui,
     state: &mut AppState,
@@ -112,35 +134,7 @@ pub fn show_rail(
     }
     let title = state.cua_tab_title();
     let tip = cua_rail_tooltip(state);
-    let split_pane_id = if state.is_split_visible() {
-        state
-            .split_layout
-            .as_ref()
-            .and_then(|layout| layout.pane_for_cua())
-    } else {
-        None
-    };
-    let active_in_split = split_pane_id.is_some()
-        && state
-            .split_layout
-            .as_ref()
-            .is_some_and(|layout| Some(layout.active_pane) == split_pane_id);
-    let tab = RailTab {
-        id: TAB_ID,
-        title: &title,
-        tooltip: &tip,
-        icon: Icon::Monitor,
-        selected: state.active_view == ActiveView::Cua || active_in_split,
-        loading: state.cua.pending_call.is_some(),
-        command_status: Default::default(),
-        pinned: false,
-        close_label: "Close desktop tab",
-        name: None,
-        split_content: state
-            .cua_available()
-            .then(|| PaneContent::cua(state.selected_workspace_id.clone())),
-        split_pane_id,
-    };
+    let tab = desktop_tab(state, &title, &tip);
     let clicked = rail.show(ui, state, p, TAB_ID, (left, cy), std::iter::once(tab));
     apply_rail_action(state, clicked.map(|(_, action)| action));
     left + rail.width
@@ -152,35 +146,7 @@ pub(super) fn show_left_tab(ui: &mut Ui, state: &mut AppState, p: &Palette, widt
     }
     let title = state.cua_tab_title();
     let tip = cua_rail_tooltip(state);
-    let split_pane_id = if state.is_split_visible() {
-        state
-            .split_layout
-            .as_ref()
-            .and_then(|layout| layout.pane_for_cua())
-    } else {
-        None
-    };
-    let active_in_split = split_pane_id.is_some()
-        && state
-            .split_layout
-            .as_ref()
-            .is_some_and(|layout| Some(layout.active_pane) == split_pane_id);
-    let tab = RailTab {
-        id: TAB_ID,
-        title: &title,
-        tooltip: &tip,
-        icon: Icon::Monitor,
-        selected: state.active_view == ActiveView::Cua || active_in_split,
-        loading: state.cua.pending_call.is_some(),
-        command_status: Default::default(),
-        pinned: false,
-        close_label: "Close desktop tab",
-        name: None,
-        split_content: state
-            .cua_available()
-            .then(|| PaneContent::cua(state.selected_workspace_id.clone())),
-        split_pane_id,
-    };
+    let tab = desktop_tab(state, &title, &tip);
     let action = tab.show(ui, state, p, width, (0, 1));
     apply_rail_action(state, action);
 }

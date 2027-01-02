@@ -1161,6 +1161,37 @@ fn command_preview_blocked_reason_disables_primary_action() {
 }
 
 #[test]
+fn continuous_and_block_progress_dispatch_the_same_segment_action() {
+    let p = Palette::for_theme(ThemeKind::HexuDark);
+    for blocks in [None, Some(6)] {
+        let ctx = egui::Context::default();
+        let spec = SegmentedProgressSpec {
+            id: "progress".into(),
+            revision: Some(7),
+            blocks,
+            show_legend: false,
+            bar_height: 16.0,
+            segments: vec![
+                ProgressSegment { value: 1.0, action_id: "first".into(), ..Default::default() },
+                ProgressSegment { value: 0.0, action_id: "empty".into(), ..Default::default() },
+                ProgressSegment { value: 1.0, action_id: "last".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let draw = |ui: &mut Ui| ui.vertical(|ui| segmented_progress::show(ui, &p, &spec));
+        let (_, bar) = run_frame(&ctx, base_input(), draw);
+        for (fraction, expected) in [(0.25, "first"), (0.75, "last")] {
+            let pos = bar.response.rect.lerp_inside(egui::vec2(fraction, 0.5));
+            let (_, result) = click_at(&ctx, pos, draw);
+            assert_eq!(result.inner.action_id(), Some(expected), "{blocks:?}");
+            assert!(matches!(result.inner, ElementEvent::Action {
+                base_revision: Some(7), client_mutation_id: Some(_), ..
+            }));
+        }
+    }
+}
+
+#[test]
 fn status_grid_filter_and_click_emit_actions() {
     let ctx = egui::Context::default();
     let p = Palette::for_theme(ThemeKind::HexuDark);

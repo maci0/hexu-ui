@@ -27,6 +27,11 @@ fn format_compact_value(v: f64) -> String {
 pub fn show(ui: &mut Ui, p: &Palette, raw_spec: &SegmentedProgressSpec) -> ElementEvent {
     let (spec, _) = raw_spec.sanitized();
     let mut event = ElementEvent::None;
+    let segment_color = |seg: &super::model::ProgressSegment| {
+        seg.color.as_deref().and_then(parse_css_color)
+            .filter(|c| c.a() > 0)
+            .unwrap_or_else(|| tone_color(p, seg.tone))
+    };
 
     let has_header =
         !spec.title.is_empty() || !spec.subtitle.is_empty() || !spec.caption.is_empty();
@@ -73,6 +78,8 @@ pub fn show(ui: &mut Ui, p: &Palette, raw_spec: &SegmentedProgressSpec) -> Eleme
     let (bar_rect, bar_resp) =
         ui.allocate_exact_size(Vec2::new(avail_w, bar_h), Sense::click_and_drag());
 
+    let hovered_pos = bar_resp.hover_pos();
+    let mut hovered_seg: Option<usize> = None;
     if let Some(block_count) = spec.blocks {
         let gap = 2.0_f32;
         let cell_w = ((avail_w - gap * (block_count.saturating_sub(1) as f32))
@@ -112,19 +119,12 @@ pub fn show(ui: &mut Ui, p: &Palette, raw_spec: &SegmentedProgressSpec) -> Eleme
             block_owners.push(None);
         }
 
-        let hovered_pos = bar_resp.hover_pos();
-        let mut hovered_seg: Option<usize> = None;
         for (i, owner) in block_owners.iter().enumerate() {
             let x = bar_rect.left() + i as f32 * (cell_w + gap);
             let cell = Rect::from_min_size(Pos2::new(x, bar_rect.top()), Vec2::new(cell_w, bar_h));
             if let Some(idx) = owner {
                 let seg = &spec.segments[*idx];
-                let color = seg
-                    .color
-                    .as_deref()
-                    .and_then(parse_css_color)
-                    .filter(|c| c.a() > 0)
-                    .unwrap_or_else(|| tone_color(p, seg.tone));
+                let color = segment_color(seg);
                 ui.painter().rect_filled(cell, cell_radius, color);
                 if hovered_pos.is_some_and(|pos| cell.contains(pos)) {
                     hovered_seg = Some(*idx);
@@ -139,57 +139,15 @@ pub fn show(ui: &mut Ui, p: &Palette, raw_spec: &SegmentedProgressSpec) -> Eleme
                 );
             }
         }
-        if let Some(idx) = hovered_seg {
-            let seg = &spec.segments[idx];
-            if !seg.action_id.is_empty() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                if bar_resp.clicked() {
-                    let mid = super::next_mutation_id(ui, &spec.id);
-                    event = ElementEvent::action_meta(
-                        seg.action_id.clone(),
-                        spec.revision,
-                        Some(mid),
-                        None,
-                    );
-                }
-            }
-            let pct = if denom > 0.0 {
-                (seg.value / denom) * 100.0
-            } else {
-                0.0
-            };
-            let tip = if seg.detail.is_empty() {
-                format!("{}: {} ({:.1}%)", seg.label, format_compact_value(seg.value), pct)
-            } else {
-                format!(
-                    "{}: {} ({:.1}%)\n{}",
-                    seg.label,
-                    format_compact_value(seg.value),
-                    pct,
-                    seg.detail
-                )
-            };
-            bar_resp.on_hover_text(tip);
-        }
     } else {
         // Continuous multi-segment bar
         ui.painter().rect_filled(bar_rect, radius, p.surface2);
         let mut cursor_x = bar_rect.left();
-        let hovered_pos = bar_resp.hover_pos();
-        let mut hovered_seg: Option<usize> = None;
 
         if denom > 0.0 {
-            let non_zero_indices: Vec<usize> = spec
-                .segments
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.value > 0.0)
-                .map(|(i, _)| i)
-                .collect();
-            let last_pos = non_zero_indices.len().saturating_sub(1);
-
-            for (draw_idx, seg_idx) in non_zero_indices.into_iter().enumerate() {
-                let seg = &spec.segments[seg_idx];
+            let mut visible = spec.segments.iter().enumerate().filter(|(_, seg)| seg.value > 0.0).peekable();
+            let mut first = true;
+            while let Some((seg_idx, seg)) = visible.next() {
                 let frac = (seg.value / denom).clamp(0.0, 1.0) as f32;
                 let w = (frac * avail_w).max(2.0).min(bar_rect.right() - cursor_x);
                 if w <= 0.0 {
@@ -199,32 +157,20 @@ pub fn show(ui: &mut Ui, p: &Palette, raw_spec: &SegmentedProgressSpec) -> Eleme
                     Pos2::new(cursor_x, bar_rect.top()),
                     Vec2::new(w, bar_h),
                 );
+                let round_end = visible.peek().is_none() && seg_rect.right() >= bar_rect.right() - 1.0;
                 let seg_radius = CornerRadius {
-                    nw: if draw_idx == 0 { radius.nw } else { 0 },
-                    sw: if draw_idx == 0 { radius.sw } else { 0 },
-                    ne: if draw_idx == last_pos && (cursor_x + w) >= bar_rect.right() - 1.0 {
-                        radius.ne
-                    } else {
-                        0
-                    },
-                    se: if draw_idx == last_pos && (cursor_x + w) >= bar_rect.right() - 1.0 {
-                        radius.se
-                    } else {
-                        0
-                    },
+                    nw: if first { radius.nw } else { 0 },
+                    sw: if first { radius.sw } else { 0 },
+                    ne: if round_end { radius.ne } else { 0 },
+                    se: if round_end { radius.se } else { 0 },
                 };
-                let color = seg
-                    .color
-                    .as_deref()
-                    .and_then(parse_css_color)
-                    .filter(|c| c.a() > 0)
-                    .unwrap_or_else(|| tone_color(p, seg.tone));
+                let color = segment_color(seg);
                 let is_hot = hovered_pos.is_some_and(|pos| seg_rect.contains(pos));
                 if is_hot {
                     hovered_seg = Some(seg_idx);
                 }
                 ui.painter().rect_filled(seg_rect, seg_radius, color);
-                if draw_idx > 0 {
+                if !first {
                     ui.painter().line_segment(
                         [
                             Pos2::new(seg_rect.left(), seg_rect.top()),
@@ -233,6 +179,7 @@ pub fn show(ui: &mut Ui, p: &Palette, raw_spec: &SegmentedProgressSpec) -> Eleme
                         Stroke::new(1.0, p.surface0.gamma_multiply(0.85)),
                     );
                 }
+                first = false;
                 cursor_x += w;
             }
         }
@@ -243,39 +190,39 @@ pub fn show(ui: &mut Ui, p: &Palette, raw_spec: &SegmentedProgressSpec) -> Eleme
             Stroke::new(1.0, p.border.gamma_multiply(0.75)),
             StrokeKind::Inside,
         );
+    }
 
-        if let Some(idx) = hovered_seg {
-            let seg = &spec.segments[idx];
-            if !seg.action_id.is_empty() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                if bar_resp.clicked() {
-                    let mid = super::next_mutation_id(ui, &spec.id);
-                    event = ElementEvent::action_meta(
-                        seg.action_id.clone(),
-                        spec.revision,
-                        Some(mid),
-                        None,
-                    );
-                }
+    if let Some(idx) = hovered_seg {
+        let seg = &spec.segments[idx];
+        if !seg.action_id.is_empty() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            if bar_resp.clicked() {
+                let mid = super::next_mutation_id(ui, &spec.id);
+                event = ElementEvent::action_meta(
+                    seg.action_id.clone(),
+                    spec.revision,
+                    Some(mid),
+                    None,
+                );
             }
-            let pct = if denom > 0.0 {
-                (seg.value / denom) * 100.0
-            } else {
-                0.0
-            };
-            let tip = if seg.detail.is_empty() {
-                format!("{}: {} ({:.1}%)", seg.label, format_compact_value(seg.value), pct)
-            } else {
-                format!(
-                    "{}: {} ({:.1}%)\n{}",
-                    seg.label,
-                    format_compact_value(seg.value),
-                    pct,
-                    seg.detail
-                )
-            };
-            bar_resp.on_hover_text(tip);
         }
+        let pct = if denom > 0.0 {
+            (seg.value / denom) * 100.0
+        } else {
+            0.0
+        };
+        let tip = if seg.detail.is_empty() {
+            format!("{}: {} ({:.1}%)", seg.label, format_compact_value(seg.value), pct)
+        } else {
+            format!(
+                "{}: {} ({:.1}%)\n{}",
+                seg.label,
+                format_compact_value(seg.value),
+                pct,
+                seg.detail
+            )
+        };
+        bar_resp.on_hover_text(tip);
     }
 
     if spec.show_legend && !spec.segments.is_empty() {
@@ -283,12 +230,7 @@ pub fn show(ui: &mut Ui, p: &Palette, raw_spec: &SegmentedProgressSpec) -> Eleme
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(12.0, 4.0);
             for seg in &spec.segments {
-                let color = seg
-                    .color
-                    .as_deref()
-                    .and_then(parse_css_color)
-                    .filter(|c| c.a() > 0)
-                    .unwrap_or_else(|| tone_color(p, seg.tone));
+                let color = segment_color(seg);
                 let resp = ui
                     .horizontal(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 0.0);

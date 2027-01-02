@@ -13,26 +13,7 @@ use fastframe_fonts::Weight;
 pub fn show(ui: &mut Ui, p: &Palette, raw_spec: &HeatmapSpec) -> ElementEvent {
     let (spec, _report) = raw_spec.sanitized();
 
-    if !spec.title.is_empty() || !spec.subtitle.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
-            if !spec.title.is_empty() {
-                ui.label(
-                    egui::RichText::new(&spec.title)
-                        .font(ui_font(Weight::SemiBold, 13.0))
-                        .color(p.foreground),
-                );
-            }
-            if !spec.subtitle.is_empty() {
-                ui.label(
-                    egui::RichText::new(&spec.subtitle)
-                        .font(ui_font(Weight::Regular, 11.5))
-                        .color(p.foreground_muted),
-                );
-            }
-        });
-        ui.add_space(4.0);
-    }
+    super::heading(ui, p, &spec.title, &spec.subtitle, 4.0);
 
     let avail_w = ui.available_width().max(200.0).floor();
     let (outer, resp) = ui.allocate_exact_size(Vec2::new(avail_w, spec.height), Sense::click());

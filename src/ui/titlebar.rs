@@ -545,50 +545,16 @@ pub fn titlebar_layout(
                 buttons,
             }
         }
-        TitlebarVisual::VistaAero(_) => {
-            // Vista Aero joined caption button cluster on the right: Min (28), Max (28), Close (42).
-            let btn_h = (bar_h - 10.0).clamp(20.0, 24.0).round();
+        TitlebarVisual::VistaAero(_) | TitlebarVisual::Standard => {
+            let (btn_h, btn_w, close_w, gap) = if matches!(visual, TitlebarVisual::VistaAero(_)) {
+                // Aero joins the buttons and gives Close more room.
+                ((bar_h - 10.0).clamp(20.0, 24.0).round(), 28.0, 42.0, 0.0)
+            } else {
+                ((bar_h - 8.0).clamp(20.0, 26.0).round(), 34.0, 34.0, 2.0)
+            };
             let btn_top = (bar.top() + ((bar_h - btn_h) * 0.5).floor()).max(drag_top);
-            let close_w = 42.0;
-            let std_w = 28.0;
             let right = (bar.right() - 6.0).round();
             let close = Rect::from_min_size(Pos2::new(right - close_w, btn_top), Vec2::new(close_w, btn_h));
-            let max = Rect::from_min_size(Pos2::new(close.left() - std_w, btn_top), Vec2::new(std_w, btn_h));
-            let min = Rect::from_min_size(Pos2::new(max.left() - std_w, btn_top), Vec2::new(std_w, btn_h));
-            let buttons = [
-                CaptionButtonSlot { kind: WindowButton::Minimize, rect: min },
-                CaptionButtonSlot { kind: WindowButton::MaximizeRestore, rect: max },
-                CaptionButtonSlot { kind: WindowButton::Close, rect: close },
-            ];
-            let drag_left = (bar.left() + inset).round();
-            let drag_right = (min.left() - 6.0).round().max(drag_left);
-            let drag_rect = Rect::from_min_max(
-                Pos2::new(drag_left, drag_top),
-                Pos2::new(drag_right, bar.bottom()),
-            );
-            let mark_x = (bar.left() + 18.0).round();
-            let title_left = (mark_x + 14.0).round();
-            let title_rect = Rect::from_min_max(
-                Pos2::new(title_left, bar.top()),
-                Pos2::new(drag_right.max(title_left), bar.bottom()),
-            );
-            TitlebarLayout {
-                bar,
-                client,
-                drag_rect,
-                title_rect,
-                mark_center: Some(Pos2::new(mark_x, cy)),
-                buttons,
-            }
-        }
-        TitlebarVisual::Standard => {
-            // Modern sleek right-aligned buttons: Min, Max, Close.
-            let btn_h = (bar_h - 8.0).clamp(20.0, 26.0).round();
-            let btn_w = 34.0;
-            let gap = 2.0;
-            let btn_top = (bar.top() + ((bar_h - btn_h) * 0.5).floor()).max(drag_top);
-            let right = (bar.right() - 6.0).round();
-            let close = Rect::from_min_size(Pos2::new(right - btn_w, btn_top), Vec2::new(btn_w, btn_h));
             let max = Rect::from_min_size(Pos2::new(close.left() - gap - btn_w, btn_top), Vec2::new(btn_w, btn_h));
             let min = Rect::from_min_size(Pos2::new(max.left() - gap - btn_w, btn_top), Vec2::new(btn_w, btn_h));
             let buttons = [
@@ -696,9 +662,9 @@ pub fn show(ui: &mut Ui, state: &AppState) -> Ui {
 
     let paint_bar = |ui: &mut Ui| {
         paint_window_frame(ui.painter(), window, layout.bar, &p, visual, look);
-        show_drag_and_menu(ui, &p, layout.drag_rect, look);
+        show_drag_and_menu(ui, &p, ui.scope_id().with("hexu_ui_titlebar_drag"), layout.drag_rect, look);
         if can_resize {
-            show_resize_edges(ui, window);
+            show_resize_edges(ui, window, "hexu_ui_window_resize", None);
         }
         show_caption_buttons(ui, &p, &layout, visual, look);
         paint_title_and_mark(ui.painter(), state, &p, &layout, visual, look);
@@ -847,22 +813,20 @@ fn paint_window_frame(
     }
 }
 
-fn show_drag_and_menu(ui: &Ui, p: &Palette, drag_rect: Rect, look: WindowLook) {
+pub(super) fn show_drag_and_menu(ui: &Ui, p: &Palette, id: egui::Id, drag_rect: Rect, look: WindowLook) {
     let ctx = ui.ctx();
-    let id = ui.scope_id().with("hexu_ui_titlebar_drag");
     // Not `Sense::click_and_drag`: it does nothing for the keyboard, so Tab goes past it.
     let grip = ui.interact(drag_rect, id, Sense::CLICK | Sense::DRAG);
     crate::render_cache::record_widget(&grip);
 
     handle_titlebar_grip(ctx, &grip, look);
 
-    let toggle_max = ViewportCommand::Maximized(!look.maximized);
     let close_shortcut = if cfg!(target_os = "macos") { "Cmd+Q" } else { "Alt+F4" };
     context_menu(&grip, |ui| {
         for (label, shortcut, usable, command) in [
-            ("Restore", "", look.maximized, toggle_max.clone()),
+            ("Restore", "", look.maximized, ViewportCommand::Maximized(false)),
             ("Minimize", "", true, ViewportCommand::Minimized(true)),
-            ("Maximize", "", !look.maximized, toggle_max.clone()),
+            ("Maximize", "", !look.maximized, ViewportCommand::Maximized(true)),
             ("Close", close_shortcut, true, ViewportCommand::Close),
         ] {
             if label == "Close" {
@@ -880,8 +844,8 @@ fn show_drag_and_menu(ui: &Ui, p: &Palette, drag_rect: Rect, look: WindowLook) {
     });
 }
 
-fn show_resize_edges(ui: &Ui, window: Rect) {
-    let id = ui.scope_id().with("hexu_ui_window_resize");
+pub(super) fn show_resize_edges(ui: &Ui, window: Rect, salt: &str, grip: Option<Rect>) {
+    let id = ui.scope_id().with(salt);
     let inside = window.shrink(RESIZE_BORDER);
     for (i, side) in [
         window.with_max_y(inside.top()),
@@ -890,18 +854,26 @@ fn show_resize_edges(ui: &Ui, window: Rect) {
         window.with_min_x(inside.right()),
     ]
     .into_iter()
+    .chain(grip)
     .enumerate()
     {
         let resp = ui.interact(side, id.with(i), Sense::DRAG);
         crate::render_cache::record_widget(&resp);
-        let Some(pos) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) else {
+        let Some(mut pos) = resp.interact_pointer_pos().or_else(|| resp.hover_pos()) else {
             continue;
         };
-        let Some(direction) = resize_direction_at(window, pos) else {
+        let start = resp.drag_started_by(egui::PointerButton::Primary);
+        if start {
+            pos = ui.input(|input| input.pointer.press_origin()).unwrap_or(pos);
+        }
+        // egui can pick a nearby widget even outside the painted grip.
+        let Some(direction) = resize_direction_at(window, pos)
+            .or_else(|| grip.filter(|rect| rect.contains(pos)).map(|_| ResizeDirection::SouthEast))
+        else {
             continue;
         };
         ui.ctx().set_cursor_icon(cursor_for_resize(direction));
-        if resp.drag_started_by(egui::PointerButton::Primary) {
+        if start {
             begin_window_resize(ui.ctx(), direction);
         }
     }

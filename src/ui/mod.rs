@@ -101,6 +101,7 @@ pub mod voice_settings;
 mod spelling;
 pub mod widgets;
 pub mod yolo;
+mod classic_window;
 pub mod win2k_window;
 pub mod winxp_window;
 

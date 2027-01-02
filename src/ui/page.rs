@@ -137,32 +137,36 @@ pub(super) fn paint_card_fill(painter: &egui::Painter, card: Rect, fill: Color32
     pane::paint_cached_mesh(painter, hasher.finish(), painter.clip_rect(), mesh);
 }
 
+fn card_corners(card: Rect, outside: Color32) -> egui::Mesh {
+    const STEPS: u32 = 8;
+    let mut mesh = egui::Mesh::default();
+    for (i, corner) in [card.right_bottom(), card.left_bottom(), card.left_top(), card.right_top()]
+        .into_iter()
+        .enumerate()
+    {
+        let center = corner
+            + Vec2::new(
+                (card.center().x - corner.x).signum(),
+                (card.center().y - corner.y).signum(),
+            ) * CARD_RADIUS;
+        let first = mesh.vertices.len() as u32;
+        mesh.colored_vertex(corner, outside);
+        for step in 0..=STEPS {
+            let quarter = i as f32 + step as f32 / STEPS as f32;
+            let on_arc = Vec2::angled(quarter * std::f32::consts::FRAC_PI_2) * CARD_RADIUS;
+            mesh.colored_vertex(center + on_arc, outside);
+        }
+        for step in 1..=STEPS {
+            mesh.add_triangle(first, first + step, first + step + 1);
+        }
+    }
+    mesh
+}
+
 /// Rounds the corners of what was drawn in `card` by covering them with `outside`, and outlines it.
 pub(super) fn paint_card_edge(painter: &egui::Painter, card: Rect, outside: Color32, border: Color32) {
     if !pane::is_gpu_used() {
-        const STEPS: u32 = 8;
-        let mut mesh = egui::Mesh::default();
-        for (i, corner) in [card.right_bottom(), card.left_bottom(), card.left_top(), card.right_top()]
-            .into_iter()
-            .enumerate()
-        {
-            let center = corner
-                + Vec2::new(
-                    (card.center().x - corner.x).signum(),
-                    (card.center().y - corner.y).signum(),
-                ) * CARD_RADIUS;
-            let first = mesh.vertices.len() as u32;
-            mesh.colored_vertex(corner, outside);
-            for step in 0..=STEPS {
-                let quarter = i as f32 + step as f32 / STEPS as f32;
-                let on_arc = Vec2::angled(quarter * std::f32::consts::FRAC_PI_2) * CARD_RADIUS;
-                mesh.colored_vertex(center + on_arc, outside);
-            }
-            for step in 1..=STEPS {
-                mesh.add_triangle(first, first + step, first + step + 1);
-            }
-        }
-        painter.add(egui::Shape::mesh(mesh));
+        painter.add(egui::Shape::mesh(card_corners(card, outside)));
         painter.rect_stroke(card, CARD_RADIUS, Stroke::new(1.0, border), StrokeKind::Inside);
         return;
     }
@@ -192,28 +196,7 @@ pub(super) fn paint_card_edge(painter: &egui::Painter, card: Rect, outside: Colo
         {
             return std::sync::Arc::clone(m);
         }
-        const STEPS: u32 = 8;
-        let mut mesh = egui::Mesh::default();
-        for (i, corner) in [card.right_bottom(), card.left_bottom(), card.left_top(), card.right_top()]
-            .into_iter()
-            .enumerate()
-        {
-            let center = corner
-                + Vec2::new(
-                    (card.center().x - corner.x).signum(),
-                    (card.center().y - corner.y).signum(),
-                ) * CARD_RADIUS;
-            let first = mesh.vertices.len() as u32;
-            mesh.colored_vertex(corner, outside);
-            for step in 0..=STEPS {
-                let quarter = i as f32 + step as f32 / STEPS as f32;
-                let on_arc = Vec2::angled(quarter * std::f32::consts::FRAC_PI_2) * CARD_RADIUS;
-                mesh.colored_vertex(center + on_arc, outside);
-            }
-            for step in 1..=STEPS {
-                mesh.add_triangle(first, first + step, first + step + 1);
-            }
-        }
+        let mut mesh = card_corners(card, outside);
         let stroke = Stroke::new(1.0, border);
         let stroke_mesh = widgets::tessellated(
             ctx,

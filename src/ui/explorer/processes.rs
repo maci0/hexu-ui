@@ -2905,6 +2905,37 @@ fn process_hover_tooltip(
     tip
 }
 
+fn group_toggle(ui: &mut Ui, p: &Palette, row: &WorkspaceProcessRow, action: &mut Option<ProcessRowAction>) {
+    let is_open = row.open == Some(true);
+    let item = MenuRow {
+        icon: Some(if is_open { Icon::ChevronRight } else { Icon::ChevronDown }),
+        label: if is_open { "Collapse" } else { "Expand" },
+        ..Default::default()
+    };
+    if menu_row(ui, p, item).clicked() {
+        *action = Some(ProcessRowAction::ToggleCollapse(row.key.clone()));
+        ui.close();
+    }
+}
+
+fn jump_to_agent(ui: &mut Ui, p: &Palette, agent_id: Option<&str>, action: &mut Option<ProcessRowAction>) {
+    let Some(id) = agent_id else { return };
+    let item = MenuRow { icon: Some(Icon::ArrowRight), label: "Jump to agent", ..Default::default() };
+    if menu_row(ui, p, item).clicked() {
+        *action = Some(ProcessRowAction::JumpToAgent(id.to_owned()));
+        ui.close();
+    }
+}
+
+fn copy_ports(ui: &mut Ui, p: &Palette, ports: &[u16], action: &mut Option<ProcessRowAction>) {
+    let item = MenuRow { icon: Some(Icon::Copy), label: "Copy ports", ..Default::default() };
+    if !ports.is_empty() && menu_row(ui, p, item).clicked() {
+        let text = ports.iter().map(|port| format!(":{port}")).collect::<Vec<_>>().join(", ");
+        *action = Some(ProcessRowAction::CopyToast(text, "Copied listening ports".to_owned()));
+        ui.close();
+    }
+}
+
 fn paint_agent_context_menu(
     p: &Palette,
     resp: &egui::Response,
@@ -2920,63 +2951,10 @@ fn paint_agent_context_menu(
     else {
         return;
     };
-    let is_open = row.open == Some(true);
-    let ports = &row.listening_ports;
     context_menu(resp, |ui| {
-        if menu_row(
-            ui,
-            p,
-            MenuRow {
-                icon: Some(if is_open { Icon::ChevronRight } else { Icon::ChevronDown }),
-                label: if is_open { "Collapse" } else { "Expand" },
-                ..Default::default()
-            },
-        )
-        .clicked()
-        {
-            *action = Some(ProcessRowAction::ToggleCollapse(row.key.clone()));
-            ui.close();
-        }
-        if let Some(id) = agent_id {
-            if menu_row(
-                ui,
-                p,
-                MenuRow {
-                    icon: Some(Icon::ArrowRight),
-                    label: "Jump to agent",
-                    ..Default::default()
-                },
-            )
-            .clicked()
-            {
-                *action = Some(ProcessRowAction::JumpToAgent(id.clone()));
-                ui.close();
-            }
-        }
-        if !ports.is_empty() {
-            let ports_str = ports
-                .iter()
-                .map(|port| format!(":{port}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if menu_row(
-                ui,
-                p,
-                MenuRow {
-                    icon: Some(Icon::Copy),
-                    label: "Copy ports",
-                    ..Default::default()
-                },
-            )
-            .clicked()
-            {
-                *action = Some(ProcessRowAction::CopyToast(
-                    ports_str,
-                    "Copied listening ports".to_owned(),
-                ));
-                ui.close();
-            }
-        }
+        group_toggle(ui, p, row, action);
+        jump_to_agent(ui, p, agent_id.as_deref(), action);
+        copy_ports(ui, p, &row.listening_ports, action);
         if can_end {
             menu_separator(ui, p);
             let end_label = format!("End all {process_count}");
@@ -3018,39 +2996,9 @@ fn paint_coalesced_context_menu(
     else {
         return;
     };
-    let is_open = row.open == Some(true);
-    let ports = &row.listening_ports;
     context_menu(resp, |ui| {
-        if menu_row(
-            ui,
-            p,
-            MenuRow {
-                icon: Some(if is_open { Icon::ChevronRight } else { Icon::ChevronDown }),
-                label: if is_open { "Collapse" } else { "Expand" },
-                ..Default::default()
-            },
-        )
-        .clicked()
-        {
-            *action = Some(ProcessRowAction::ToggleCollapse(row.key.clone()));
-            ui.close();
-        }
-        if let Some(id) = agent_id {
-            if menu_row(
-                ui,
-                p,
-                MenuRow {
-                    icon: Some(Icon::ArrowRight),
-                    label: "Jump to agent",
-                    ..Default::default()
-                },
-            )
-            .clicked()
-            {
-                *action = Some(ProcessRowAction::JumpToAgent(id.clone()));
-                ui.close();
-            }
-        }
+        group_toggle(ui, p, row, action);
+        jump_to_agent(ui, p, agent_id.as_deref(), action);
         menu_separator(ui, p);
         if menu_row(
             ui,
@@ -3091,30 +3039,7 @@ fn paint_coalesced_context_menu(
             ));
             ui.close();
         }
-        if !ports.is_empty() {
-            let ports_str = ports
-                .iter()
-                .map(|port| format!(":{port}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if menu_row(
-                ui,
-                p,
-                MenuRow {
-                    icon: Some(Icon::Copy),
-                    label: "Copy ports",
-                    ..Default::default()
-                },
-            )
-            .clicked()
-            {
-                *action = Some(ProcessRowAction::CopyToast(
-                    ports_str,
-                    "Copied listening ports".to_owned(),
-                ));
-                ui.close();
-            }
-        }
+        copy_ports(ui, p, &row.listening_ports, action);
         if can_end {
             menu_separator(ui, p);
             let end_label = format!("End group ({instance_count})");
@@ -3173,22 +3098,7 @@ fn paint_process_context_menu(
             *action = Some(ProcessRowAction::ToggleInspect(row.key.clone()));
             ui.close();
         }
-        if let Some(id) = agent_id {
-            if menu_row(
-                ui,
-                p,
-                MenuRow {
-                    icon: Some(Icon::ArrowRight),
-                    label: "Jump to agent",
-                    ..Default::default()
-                },
-            )
-            .clicked()
-            {
-                *action = Some(ProcessRowAction::JumpToAgent(id.clone()));
-                ui.close();
-            }
-        }
+        jump_to_agent(ui, p, agent_id.as_deref(), action);
         menu_separator(ui, p);
         if menu_row(
             ui,
@@ -3224,30 +3134,7 @@ fn paint_process_context_menu(
             ));
             ui.close();
         }
-        if !shown_ports.is_empty() {
-            let ports_str = shown_ports
-                .iter()
-                .map(|port| format!(":{port}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if menu_row(
-                ui,
-                p,
-                MenuRow {
-                    icon: Some(Icon::Copy),
-                    label: "Copy ports",
-                    ..Default::default()
-                },
-            )
-            .clicked()
-            {
-                *action = Some(ProcessRowAction::CopyToast(
-                    ports_str,
-                    "Copied listening ports".to_owned(),
-                ));
-                ui.close();
-            }
-        }
+        copy_ports(ui, p, shown_ports, action);
         if can_end {
             menu_separator(ui, p);
             if menu_row(

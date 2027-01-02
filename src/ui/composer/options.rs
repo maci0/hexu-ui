@@ -437,6 +437,21 @@ fn options_menu_width(
     widest.ceil().clamp(MIN_OPTIONS_WIDTH, MAX_OPTIONS_WIDTH)
 }
 
+fn option_select<'a>(pill: &'a Pill<'_>, max_text_width: f32, menu_width: f32) -> (&'a str, SelectStyle<'a>) {
+    let text = if max_text_width > 0.0 { pill.text.as_ref() } else { "" };
+    let style = SelectStyle {
+        icon: Some(pill.icon),
+        brand: pill.brand,
+        gauge: pill.gauge,
+        tooltip: &pill.tooltip,
+        max_text_width,
+        menu_width,
+        tint: pill.tint,
+        ..Default::default()
+    };
+    (text, style)
+}
+
 /// Renders the shared fold-out Options pill and popup menu for both `Conversation` and
 /// `NewWorkspace` composers.
 ///
@@ -466,21 +481,7 @@ pub(in crate::ui) fn show_options_menu(
     } else {
         264.0
     };
-    let style = SelectStyle {
-        icon: Some(pill.icon),
-        brand: pill.brand,
-        gauge: pill.gauge,
-        tooltip: &pill.tooltip,
-        max_text_width,
-        menu_width: menu_w,
-        tint: pill.tint,
-        ..Default::default()
-    };
-    let text = if max_text_width > 0.0 {
-        pill.text.as_ref()
-    } else {
-        ""
-    };
+    let (text, style) = option_select(pill, max_text_width, menu_w);
     let mut picked = None;
     select(ui, p, id_salt, text, style, |ui| {
         menu_caption(ui, p, "Options");
@@ -878,21 +879,7 @@ pub(in crate::ui) fn show_option_control(
             } else {
                 180.0
             };
-            let style = SelectStyle {
-                icon: Some(pill.icon),
-                brand: pill.brand,
-                gauge: pill.gauge,
-                tooltip: &pill.tooltip,
-                max_text_width,
-                menu_width: menu_w,
-                tint: pill.tint,
-                ..Default::default()
-            };
-            let text = if max_text_width > 0.0 {
-                pill.text.as_ref()
-            } else {
-                ""
-            };
+            let (text, style) = option_select(pill, max_text_width, menu_w);
             let mut picked = None;
             select(ui, p, id_salt, text, style, |ui| {
                 menu_caption(ui, p, control.label());

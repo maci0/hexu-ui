@@ -852,10 +852,8 @@ pub(super) fn show_settings_screen(
             update: updates::available(build, hexu_updates),
             warning: doctor::warning(ui, &config.hosts),
         };
-        let width = ui.available_width();
-        if width < STACK_WIDTH {
-            show_section_select(ui, &mut section, &p, level, signs);
-            ui.add_space(20.0);
+        let body = section_navigation(ui, &mut section, &p, level, signs, config.ui_font_size);
+        let show_body = |ui: &mut Ui| {
             show_section_body(
                 ui,
                 section,
@@ -884,82 +882,15 @@ pub(super) fn show_settings_screen(
                 &mut section,
                 &mut action,
             );
-            return;
-        }
-        let area = ui.available_rect_before_wrap();
-        let nav = Rect::from_min_size(area.min, Vec2::new(NAV_WIDTH, nav_height(level)));
-        ui.expand_to_include_rect(nav);
-        let view = ui.clip_rect();
-        let top = nav_top(nav, view);
-        crate::flow::keep_still(nav.x_range());
-        let shown = section;
-        let nav_rect = nav.translate(Vec2::new(0.0, top - nav.top()));
-        let mut column = ui.new_child(egui::UiBuilder::new().max_rect(nav_rect));
-        let nav_key = {
-            use std::hash::{Hash, Hasher};
-            let mut h = crate::ui::widgets::FxHasher::default();
-            (section as u8, level as u8, signs.update, signs.warning, config.ui_font_size.to_bits()).hash(&mut h);
-            h.finish()
         };
-        let mut picked = None;
-        let nav_part = crate::pane::Part {
-            place: nav_rect,
-            key: nav_key,
-            ..crate::pane::Part::new(crate::pane::Pane::Page, ui.scope_id().with("settings_left_nav"))
-        };
-        crate::pane::area(&mut column, nav_part, |ui| {
-            picked = show_left_nav(ui, &mut section, &p, level, signs);
-        });
-        if let Some(picked) = picked.filter(|_| section != shown) {
-            let (target, align) = if top > nav.top() {
-                // The new section starts beside the first name, not in the middle, unless that moves
-                // the picked name out of view.
-                let below = (picked.bottom() - top + 2.0 * NAV_MARGIN - view.height()).max(0.0);
-                let start = nav.top() - NAV_MARGIN + ui.spacing().item_spacing.y + below;
-                (Rect::from_min_size(Pos2::new(nav.left(), start), Vec2::splat(1.0)), Some(Align::Min))
-            } else {
-                (picked.expand2(Vec2::new(0.0, NAV_MARGIN)), None)
-            };
-            ui.scroll_to_rect_animation(target, align, egui::style::ScrollAnimation::none());
+        if let Some(body) = body {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+                ui.set_width(body.width());
+                show_body(ui);
+            });
+        } else {
+            show_body(ui);
         }
-        // The first heading stands level with the first name on the left.
-        let heading_h = ui.fonts_mut(|f| f.row_height(&heading_font()));
-        let down = ((ui_row(NAV_ROW_HEIGHT) - heading_h) * 0.5).round();
-        let body = Rect::from_min_max(
-            Pos2::new(area.left() + NAV_WIDTH + NAV_GAP, area.top() + down),
-            area.max,
-        );
-        ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-            ui.set_width(body.width());
-            show_section_body(
-                ui,
-                section,
-                config,
-                &p,
-                connection,
-                url_draft,
-                password_draft,
-                build,
-                hexu_updates,
-                daemon,
-                voice,
-                connectors_ui,
-                connectors_ctx,
-                mcp,
-                plugins_view,
-                lan_view,
-                hexu_skills_host,
-                bug_reports,
-                daemon_control,
-                local_agents,
-                microvm_install,
-                keybinding_recorder,
-                new_chat,
-                prefetch,
-                &mut section,
-                &mut action,
-            );
-        });
     });
 
     if action.open_experimental {
@@ -1019,6 +950,65 @@ impl NavStatus {
             _ => None,
         }
     }
+}
+
+/// Draw the navigation and return the body column, or continue inline on narrow screens.
+fn section_navigation(
+    ui: &mut Ui,
+    section: &mut SettingsSection,
+    p: &Palette,
+    level: SettingsLevel,
+    signs: NavStatus,
+    font_size: f32,
+) -> Option<Rect> {
+    if ui.available_width() < STACK_WIDTH {
+        show_section_select(ui, section, p, level, signs);
+        ui.add_space(20.0);
+        return None;
+    }
+    let area = ui.available_rect_before_wrap();
+    let nav = Rect::from_min_size(area.min, Vec2::new(NAV_WIDTH, nav_height(level)));
+    ui.expand_to_include_rect(nav);
+    let view = ui.clip_rect();
+    let top = nav_top(nav, view);
+    crate::flow::keep_still(nav.x_range());
+    let shown = *section;
+    let nav_rect = nav.translate(Vec2::new(0.0, top - nav.top()));
+    let mut column = ui.new_child(egui::UiBuilder::new().max_rect(nav_rect));
+    let nav_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = crate::ui::widgets::FxHasher::default();
+        (*section as u8, level as u8, signs.update, signs.warning, font_size.to_bits()).hash(&mut h);
+        h.finish()
+    };
+    let mut picked = None;
+    let nav_part = crate::pane::Part {
+        place: nav_rect,
+        key: nav_key,
+        ..crate::pane::Part::new(crate::pane::Pane::Page, ui.scope_id().with("settings_left_nav"))
+    };
+    crate::pane::area(&mut column, nav_part, |ui| {
+        picked = show_left_nav(ui, section, p, level, signs);
+    });
+    if let Some(picked) = picked.filter(|_| *section != shown) {
+        let (target, align) = if top > nav.top() {
+            // The new section starts beside the first name, not in the middle, unless that moves
+            // the picked name out of view.
+            let below = (picked.bottom() - top + 2.0 * NAV_MARGIN - view.height()).max(0.0);
+            let start = nav.top() - NAV_MARGIN + ui.spacing().item_spacing.y + below;
+            (Rect::from_min_size(Pos2::new(nav.left(), start), Vec2::splat(1.0)), Some(Align::Min))
+        } else {
+            (picked.expand2(Vec2::new(0.0, NAV_MARGIN)), None)
+        };
+        ui.scroll_to_rect_animation(target, align, egui::style::ScrollAnimation::none());
+    }
+    // The first heading stands level with the first name on the left.
+    let heading_h = ui.fonts_mut(|f| f.row_height(&heading_font()));
+    let down = ((ui_row(NAV_ROW_HEIGHT) - heading_h) * 0.5).round();
+    Some(Rect::from_min_max(
+        Pos2::new(area.left() + NAV_WIDTH + NAV_GAP, area.top() + down),
+        area.max,
+    ))
 }
 
 /// Returns where the name is that was picked.
