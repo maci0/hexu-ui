@@ -72,11 +72,7 @@ fn options(ui: &mut Ui, state: &mut AppState, id: Id) {
     let palette = state.palette;
     let p = &palette;
     let running = state.vibe.is_running();
-    let mut taste = if running {
-        current_taste(state)
-    } else {
-        recall::<Taste>(TASTE).unwrap_or_else(|| Taste { muted: false, hands_free: false, ..current_taste(state) })
-    };
+    let mut taste = preferences(state);
     let before = taste;
     if !state.dictation.is_transcribing() && !state.manager.dictation.open {
         let label = if state.dictation.is_active() { "Stop listening" } else { "Start listening" };
@@ -131,29 +127,7 @@ fn options(ui: &mut Ui, state: &mut AppState, id: Id) {
         }
     });
     submenu_row(ui, p, Icon::Disc3, "Sound style", |ui| {
-        let room = (ui.ctx().viewport_rect().height() - 120.0).max(96.0);
-        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
-            let random_label = if taste.random_style {
-                format!("Random · {}", taste.style.label())
-            } else {
-                "Random".to_owned()
-            };
-            if choice(ui, p, Icon::Disc3, &random_label, taste.random_style) {
-                taste.random_style = true;
-            }
-            menu_separator(ui, p);
-            for style in SoundStyle::ALL {
-                let label = if taste.random_style && taste.style == style {
-                    format!("{} (playing)", style.label())
-                } else {
-                    style.label().to_owned()
-                };
-                if choice(ui, p, Icon::Disc3, &label, !taste.random_style && taste.style == style) {
-                    taste.random_style = false;
-                    taste.style = style;
-                }
-            }
-        });
+        style_choices(ui, p, &mut taste);
     });
     if before != taste {
         apply_taste(ctx, state, before, taste);
@@ -292,5 +266,93 @@ fn agents(ui: &mut Ui, state: &mut AppState, targets: &[String]) {
     }
     if let Some(mode) = mode {
         state.request_set_mode(&id, mode, true);
+    }
+}
+
+
+fn preferences(state: &AppState) -> Taste {
+    if state.vibe.is_running() {
+        current_taste(state)
+    } else {
+        recall::<Taste>(TASTE).unwrap_or_else(|| Taste { muted: false, hands_free: false, ..current_taste(state) })
+    }
+}
+
+fn style_choices(ui: &mut Ui, p: &Palette, taste: &mut Taste) {
+    let room = (ui.ctx().viewport_rect().height() - 120.0).max(96.0);
+    egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+        let random_label = if taste.random_style {
+            format!("Random · {}", taste.style.label())
+        } else {
+            "Random".to_owned()
+        };
+        if choice(ui, p, Icon::Disc3, &random_label, taste.random_style) {
+            taste.random_style = true;
+        }
+        menu_separator(ui, p);
+        for style in SoundStyle::ALL {
+            let label = if taste.random_style && taste.style == style {
+                format!("{} (playing)", style.label())
+            } else {
+                style.label().to_owned()
+            };
+            if choice(ui, p, Icon::Disc3, &label, !taste.random_style && taste.style == style) {
+                taste.random_style = false;
+                taste.style = style;
+            }
+        }
+    });
+}
+
+/// The settings panel and the disc menu edit the same saved and currently playing style.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::ui) struct Playback {
+    running: bool,
+    taste: Taste,
+}
+
+impl Playback {
+    pub(in crate::ui) fn read(state: &AppState) -> Self {
+        Self { running: state.vibe.is_running(), taste: preferences(state) }
+    }
+
+    pub(in crate::ui) fn show(mut self, ui: &mut Ui, p: &Palette) -> Option<Self> {
+        use crate::ui::settings::{row_rule, section_heading, setting_row};
+        use crate::ui::widgets::{ButtonKind, SelectStyle, TextButton, card, select};
+        let before = self;
+        section_heading(ui, p, "Vibe Mode", "Play music while you work. Background playback leaves your microphone alone.");
+        card(ui, p, |ui| {
+            setting_row(ui, p, "Sound style", "Choose Epic for brass, chimes and drums.", |ui| {
+                let label = if self.taste.random_style { "Random" } else { self.taste.style.label() };
+                select(ui, p, "vibe_style", label, SelectStyle::default(), |ui| {
+                    style_choices(ui, p, &mut self.taste);
+                });
+            });
+            row_rule(ui, p);
+            setting_row(ui, p, "Background playback", "Keep your current tab open.", |ui| {
+                let label = if self.running { "Stop Vibe Mode" } else { "Start in background" };
+                if TextButton::new(ButtonKind::Secondary, label).show(ui, p).clicked() {
+                    self.running = !self.running;
+                    if self.running {
+                        self.taste.muted = false;
+                    }
+                }
+            });
+        });
+        (self != before).then_some(self)
+    }
+
+    pub(in crate::ui) fn apply(self, ctx: &egui::Context, state: &mut AppState) {
+        let before = preferences(state);
+        if before != self.taste {
+            apply_taste(ctx, state, before, self.taste);
+        }
+        if self.running != state.vibe.is_running() {
+            if self.running {
+                state.dock_vibe_mode(ctx);
+            } else {
+                state.exit_vibe_mode(ctx);
+            }
+        }
     }
 }

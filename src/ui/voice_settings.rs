@@ -221,6 +221,8 @@ impl VoiceModelsState {
 /// Unsaved form drafts for Voice settings fields.
 #[derive(Clone, Debug, Default)]
 pub struct VoiceDrafts {
+    #[cfg(not(target_arch = "wasm32"))]
+    tiny_setup: Option<crate::dictation::tiny::Setup>,
     pub dictation: SiteDraft,
     pub voice_stt: SiteDraft,
     pub voice_tts: SiteDraft,
@@ -481,6 +483,40 @@ pub fn show_context_biasing_settings(
                 }
             });
         }
+    });
+    changed
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn show_tinyasr(ui: &mut Ui, config: &mut AppConfig, drafts: &mut VoiceDrafts, p: &Palette) -> bool {
+    let mut changed = false;
+    section_heading(ui, p, "On-device dictation", "Recognize English in this app for chat, Manager and Vibe Mode.");
+    card(ui, p, |ui| {
+        setting_row(ui, p, "TinyASR", "Download the English model and voice detector once (36 MB).", |ui| {
+            let result = drafts.tiny_setup.as_ref().map(|setup| setup.get());
+            let label = match result {
+                Some(None) => {
+                    ui.label(muted(p, "Downloading…"));
+                    return;
+                }
+                Some(Some(Ok(()))) => {
+                    ui.label(muted(p, "Ready"));
+                    return;
+                }
+                Some(Some(Err(_))) => "Retry",
+                None => "Check or download",
+            };
+            if TextButton::new(ButtonKind::Secondary, label).show(ui, p).clicked() {
+                drafts.tiny_setup = Some(crate::dictation::tiny::install(ui.ctx().clone()));
+            }
+        });
+        if let Some(Err(error)) = drafts.tiny_setup.as_ref().and_then(|setup| setup.get()) {
+            ui.label(muted(p, error));
+        }
+        row_rule(ui, p);
+        setting_row(ui, p, "Use TinyASR", "Override daemon dictation. Only the transcript can be sent to a chat.", |ui| {
+            changed = toggle_switch(ui, p, &mut config.tinyasr, "Use TinyASR");
+        });
     });
     changed
 }

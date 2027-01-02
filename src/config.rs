@@ -1588,6 +1588,9 @@ pub struct AppConfig {
     /// mute state when recording ends.
     #[serde(default = "default_true")]
     pub mute_output_while_dictating: bool,
+    /// Recognize dictation in this app instead of transmitting audio to the daemon.
+    #[serde(default)]
+    pub tinyasr: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dictation_input_device: Option<String>,
     /// Keeps Manager Ctrl+Space and chat hold-Space transcripts as drafts.
@@ -1896,6 +1899,7 @@ impl Default for AppConfig {
             chat_display: ChatDisplay::Full,
             space_hold_dictation_delay_ms: DEFAULT_SPACE_HOLD_DICTATION_DELAY_MS,
             mute_output_while_dictating: true,
+            tinyasr: false,
             dictation_input_device: None,
             review_manager_dictation_before_send: false,
             instant_manager_commands: true,

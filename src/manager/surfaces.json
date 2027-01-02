@@ -1,5 +1,6 @@
 {
   "LOCAL_CONTROLS": {
+    "TinyASR": "User chooses on-device recognition and model download on this computer.",
     "New workspace launch": "Chooses between a chat, the shell and a terminal profile. Manager uses manager_workspace_action create, then manager_terminal_action create and run.",
     "Agent Office controls": "Search, status filters, camera, audio and floor selection are local viewing preferences. Manager opens agent chats directly.",
     "Composer local shell command": "Direct composer submission runs with the user's local permissions. Manager uses manager_terminal_action for its own terminal work.",
@@ -134,6 +135,7 @@
       "manager_builtin_action.install_update": "install_hexu_ui_update",
       "manager_builtin_action.reconcile_skills": "install_hexu_skills",
       "manager_builtin_action.speech_models": "voice_action",
+      "manager_views_action.vibe_options": "playback",
       "manager_builtin_action.test_alert": "test_alert",
       "manager_builtin_action.toggle_clipboard_pause": "clipboard_sync_toggle_pause",
       "manager_microvm_action.install": "install_microvm view_microvm_terminal",

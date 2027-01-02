@@ -130,6 +130,7 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
     let mut new_chat = agent_choice.clone();
     let prefetch_diag = state.prefetch_diagnostics();
     let host_statuses = state.config.hosts.iter().map(|host| super::sidebar::saved_host_status(state, host)).collect();
+    let playback = super::vibe::Playback::read(state);
     let action = settings::show_settings_screen(
         ui,
         &mut state.config,
@@ -158,6 +159,7 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
             drafts: &mut state.daemon_drafts,
         },
         settings::VoiceParams {
+            playback,
             supported: speech_supported,
             models: &mut state.voice_models,
             drafts: &mut state.voice_drafts,
@@ -257,6 +259,9 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
     state.check_updates_requested |= action.check_updates;
     state.install_update_requested |= action.install_hexu_ui_update;
     dispatch_settings(state, action.daemon_patch, action.voice_action);
+    if let Some(playback) = action.playback {
+        playback.apply(ui.ctx(), state);
+    }
     if action.test_alert {
         state.test_alert();
     }
@@ -491,6 +496,7 @@ impl AppState {
         self
             .dictation
             .set_mute_output_while_dictating(self.config.mute_output_while_dictating);
+        self.dictation.tinyasr = self.config.tinyasr;
         self.dictation.set_input_device(self.config.dictation_input_device.clone());
         self.rebuild_sorted_agents();
         self.rebuild_sorted_workspaces();

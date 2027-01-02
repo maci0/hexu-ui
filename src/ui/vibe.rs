@@ -9,7 +9,7 @@ mod random;
 mod sky;
 mod speech;
 
-pub(super) use menu::show as icon_menu;
+pub(super) use menu::{Playback, show as icon_menu};
 pub use sky::set_target_format;
 
 use crate::band::{Band, Load, MAX_VOLUME, Mood, Note, Seat, SoundStyle, TURN, Tally, Touch};

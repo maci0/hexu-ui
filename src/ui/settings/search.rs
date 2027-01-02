@@ -139,6 +139,8 @@ const GROUPS: &[Destination] = &[
         "chat agent steps simple standard detailed program icons open failed calls details panel reply details model tokens cost quote buttons",
     ),
     group(TimelineTasks, "Tasks", "board kanban fold empty lanes"),
+    group(Voice, "Vibe Mode", "epic music sound style random start background playback"),
+    capture_only(group(Voice, "On-device dictation", "tinyasr tiny asr english local offline speech recognition download")),
     capture_only(group(
         Voice,
         super::VOICE_INPUT,
@@ -560,6 +562,16 @@ pub(super) fn show(ui: &mut Ui, p: &Palette, section: &mut SettingsSection, leve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_playback_and_local_recognition_are_searchable() {
+        for query in ["epic", "background playback"] {
+            assert!(search_settings(query).any(|hit| hit.section == Voice && hit.heading == "Vibe Mode"));
+        }
+        if crate::dictation::CAPTURE_AVAILABLE {
+            assert!(search_settings("tinyasr").any(|hit| hit.section == Voice && hit.heading == "On-device dictation"));
+        }
+    }
 
     #[test]
     fn keyboard_search_only_raises_the_level_on_activation() {

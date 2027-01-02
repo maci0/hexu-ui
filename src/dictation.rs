@@ -2,6 +2,8 @@
 //! backed by the server's `dictation_stream_*` WebSocket protocol.
 
 pub mod context_bias;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod tiny;
 
 use crate::client::UiCommand;
 use crate::protocol::DICTATION_AUDIO_FORMAT;
@@ -946,6 +948,8 @@ pub enum DictationAction {
 }
 
 struct ActiveStream {
+    #[cfg(not(target_arch = "wasm32"))]
+    local: Option<tiny::Stream>,
     id: String,
     acked: bool,
     next_seq: u32,
@@ -962,9 +966,39 @@ struct ActiveStream {
     finalize_timeout: Duration,
 }
 
-/// Manages microphone capture, voice activity detection, live visualizer levels, and the
-/// The server's `dictation_stream_*` lifecycle.
+impl ActiveStream {
+    fn local(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.local.is_some() }
+        #[cfg(target_arch = "wasm32")]
+        { false }
+    }
+
+    fn push_pcm(&mut self, pcm: Vec<u8>, actions: &mut Vec<DictationAction>) -> Result<(), String> {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(local) = &self.local {
+            return local.send(Some(pcm));
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(pcm);
+        if self.acked {
+            actions.push(DictationAction::SendCommand(UiCommand::DictationStreamChunk {
+                dictation_id: self.id.clone(),
+                seq,
+                audio_base64: encoded,
+                format: DICTATION_AUDIO_FORMAT.to_owned(),
+            }));
+        } else {
+            self.queued_chunks.push_back((seq, encoded));
+        }
+        Ok(())
+    }
+}
+
+/// Manages microphone capture, voice activity detection and local or daemon recognition.
 pub struct DictationController {
+    pub tinyasr: bool,
     capture: Option<MicCapture>,
     input_device: Option<String>,
     pub listen_mode: ListenMode,
@@ -1021,6 +1055,7 @@ impl DictationController {
             noise_floor: 0.04,
             pre_roll: VecDeque::with_capacity(PRE_ROLL_FRAMES),
             stream: None,
+            tinyasr: false,
             orphan_transcribing_since: None,
             last_poll: None,
             mute_output_while_dictating,
@@ -1145,7 +1180,7 @@ impl DictationController {
         self.orphan_transcribing_since = None;
         self.release_output_mute();
         let mut actions = Vec::new();
-        if let Some(stream) = self.stream.take() {
+        if let Some(stream) = self.stream.take().filter(|s| !s.local()) {
             actions.push(DictationAction::SendCommand(
                 UiCommand::DictationStreamCancel {
                     dictation_id: stream.id,
@@ -1188,6 +1223,9 @@ impl DictationController {
         }
         let now = Instant::now();
         if let Some(ref stream) = self.stream {
+            if stream.local() {
+                return Some(Duration::from_millis(40));
+            }
             let idle_left = stream.finalizing_since.map_or(Duration::ZERO, |since| {
                 stream
                     .finalize_timeout
@@ -1268,7 +1306,7 @@ impl DictationController {
         self.release_output_mute();
         self.orphan_transcribing_since = None;
         let mut actions = Vec::new();
-        if let Some(stream) = self.stream.take() {
+        if let Some(stream) = self.stream.take().filter(|s| !s.local()) {
             actions.push(DictationAction::SendCommand(
                 UiCommand::DictationStreamCancel {
                     dictation_id: stream.id,
@@ -1300,33 +1338,13 @@ impl DictationController {
         // Flush remaining PCM as the final chunk before finishing.
         if !stream.pending_pcm.is_empty() {
             let chunk_bytes = std::mem::take(&mut stream.pending_pcm);
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&chunk_bytes);
-            let seq = stream.next_seq;
-            stream.next_seq += 1;
-            if stream.acked {
-                actions.push(DictationAction::SendCommand(
-                    UiCommand::DictationStreamChunk {
-                        dictation_id: stream.id.clone(),
-                        seq,
-                        audio_base64: encoded,
-                        format: DICTATION_AUDIO_FORMAT.to_owned(),
-                    },
-                ));
-            } else {
-                stream.queued_chunks.push_back((seq, encoded));
+            if let Err(err) = stream.push_pcm(chunk_bytes, &mut actions) {
+                let id = stream.id.clone();
+                return self.on_error(&id, err, false).into_iter().collect();
             }
         }
-
         if stream.next_seq == 0 {
-            // Cancel empty captures without finishing the stream.
-            let id = stream.id.clone();
-            self.stream = None;
-            self.partial_text.clear();
-            self.finish_session_state();
-            actions.push(DictationAction::SendCommand(
-                UiCommand::DictationStreamCancel { dictation_id: id },
-            ));
-            return actions;
+            return self.cancel_current();
         }
 
         if !self.keep_mic_warm && let Some(cap) = &self.capture {
@@ -1341,6 +1359,14 @@ impl DictationController {
         let recorded_secs = stream.recorded_frames.div_ceil(FRAMES_PER_SECOND) as u64;
         stream.finalize_timeout = (FINALIZE_TIMEOUT + Duration::from_secs(recorded_secs))
             .min(DAEMON_FINALIZE_CEILING);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(local) = &stream.local {
+            if let Err(err) = local.send(None) {
+                let id = stream.id.clone();
+                actions.extend(self.on_error(&id, err, false));
+            }
+            return actions;
+        }
         if stream.acked {
             let final_seq = stream.next_seq - 1;
             actions.push(DictationAction::SendCommand(
@@ -1371,7 +1397,22 @@ impl DictationController {
         self.phase = DictationPhase::Recording;
         self.acquire_output_mute_if_enabled();
         let recorded_frames = pending_pcm.len() / FRAME_BYTES;
+        #[cfg(not(target_arch = "wasm32"))]
+        let local = if self.tinyasr {
+            match tiny::Stream::start() {
+                Ok(worker) => Some(worker),
+                Err(err) => {
+                    self.stop_all();
+                    self.phase = DictationPhase::Error(err);
+                    return Vec::new();
+                }
+            }
+        } else {
+            None
+        };
         self.stream = Some(ActiveStream {
+            #[cfg(not(target_arch = "wasm32"))]
+            local,
             id: id.clone(),
             acked: false,
             next_seq: 0,
@@ -1387,6 +1428,9 @@ impl DictationController {
             finalize_started_at: None,
             finalize_timeout: FINALIZE_TIMEOUT,
         });
+        if self.stream.as_ref().is_some_and(ActiveStream::local) {
+            return Vec::new();
+        }
         vec![DictationAction::SendCommand(
             UiCommand::DictationStreamStart {
                 dictation_id: id,
@@ -1466,6 +1510,18 @@ impl DictationController {
             self.finish_session_state();
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        while let Some(stream) = &self.stream
+            && let Some(update) = stream.local.as_ref().and_then(tiny::Stream::poll)
+        {
+            let id = stream.id.clone();
+            match update {
+                Ok(tiny::Update::Partial(text)) => self.on_partial(&id, text),
+                Ok(tiny::Update::Final(text)) => actions.extend(self.on_final(&id, text)),
+                Err(err) => actions.extend(self.on_error(&id, err, false)),
+            }
+        }
+
         // Safety timeout if daemon never replies to finish, or if Transcribing lost its stream.
         if self.phase == DictationPhase::Transcribing {
             if let Some(ref stream) = self.stream {
@@ -1479,13 +1535,7 @@ impl DictationController {
                 });
                 if idle_expired || ceiling_expired {
                     let fallback = self.partial_text.trim().to_owned();
-                    let id = stream.id.clone();
-                    self.stream = None;
-                    self.partial_text.clear();
-                    self.finish_session_state();
-                    actions.push(DictationAction::SendCommand(
-                        UiCommand::DictationStreamCancel { dictation_id: id },
-                    ));
+                    actions.extend(self.cancel_current());
                     self.phase =
                         DictationPhase::Error("Timed out waiting for transcription".into());
                     if !fallback.is_empty() {
@@ -1570,20 +1620,10 @@ impl DictationController {
                     let chunk_target = FRAME_BYTES * FRAMES_PER_CHUNK;
                     while stream.pending_pcm.len() >= chunk_target {
                         let chunk: Vec<u8> = stream.pending_pcm.drain(..chunk_target).collect();
-                        let encoded = base64::engine::general_purpose::STANDARD.encode(&chunk);
-                        let seq = stream.next_seq;
-                        stream.next_seq += 1;
-                        if stream.acked {
-                            actions.push(DictationAction::SendCommand(
-                                UiCommand::DictationStreamChunk {
-                                    dictation_id: stream.id.clone(),
-                                    seq,
-                                    audio_base64: encoded,
-                                    format: DICTATION_AUDIO_FORMAT.to_owned(),
-                                },
-                            ));
-                        } else {
-                            stream.queued_chunks.push_back((seq, encoded));
+                        if let Err(err) = stream.push_pcm(chunk, &mut actions) {
+                            let id = stream.id.clone();
+                            actions.extend(self.on_error(&id, err, false));
+                            return actions;
                         }
                     }
 
@@ -1735,6 +1775,20 @@ impl DictationController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn local_recording_never_sends_commands_even_when_cancelled_or_settings_change() {
+        let mut c = DictationController::with_mute_output(false);
+        c.tinyasr = true;
+        assert!(c.begin_recording(true).is_empty());
+        c.tinyasr = false;
+        assert!(c.ingest_frame(synthetic_frame(0.5, 440.), true).is_empty());
+        assert!(c.cancel_current().is_empty());
+        assert!(c.stream_id().is_none());
+        assert!(matches!(c.begin_recording(true).as_slice(), [DictationAction::SendCommand(UiCommand::DictationStreamStart { .. })]));
+        assert_eq!(c.cancel_current().len(), 1);
+    }
 
     fn synthetic_frame(amplitude: f32, freq_hz: f32) -> AudioFrame {
         let mut pcm = Vec::with_capacity(FRAME_BYTES);

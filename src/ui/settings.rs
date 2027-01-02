@@ -469,6 +469,7 @@ pub struct PluginsView<'a> {
 
 /// Voice state passed into Settings → Voice (borrows `DaemonConfig` via `DaemonView`).
 pub struct VoiceParams<'a> {
+    pub(super) playback: super::vibe::Playback,
     pub supported: bool,
     pub models: &'a mut VoiceModelsState,
     pub drafts: &'a mut VoiceDrafts,
@@ -499,6 +500,7 @@ pub struct SettingsAction {
     /// Settings of the daemon to change.
     pub daemon_patch: Option<Value>,
     pub voice_action: Option<VoiceAction>,
+    pub(super) playback: Option<super::vibe::Playback>,
     pub test_alert: bool,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub install_hexu_ui_skills: bool,
@@ -1174,7 +1176,14 @@ fn show_section_body(
             });
         }
         SettingsSection::Voice => {
+            action.playback = voice.playback.show(ui, p);
+            section_gap(ui);
             if crate::dictation::CAPTURE_AVAILABLE {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    action.config_changed |= voice_settings::show_tinyasr(ui, config, voice.drafts, p);
+                    section_gap(ui);
+                }
                 show_voice_shortcuts_section(ui, config, p, action);
                 section_gap(ui);
                 if voice_settings::show_audio_settings(ui, config, p) {

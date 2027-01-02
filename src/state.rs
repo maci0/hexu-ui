@@ -795,6 +795,7 @@ impl AppState {
         config.daemon_url = daemon_url.clone();
         let show_hud = config.show_fps_hud;
         let mut dictation = crate::dictation::DictationController::with_mute_output(config.mute_output_while_dictating);
+        dictation.tinyasr = config.tinyasr;
         dictation.set_input_device(config.dictation_input_device.clone());
         let max_fps = config.max_fps;
         let adaptive_prefetch_enabled = config.adaptive_prefetch;
