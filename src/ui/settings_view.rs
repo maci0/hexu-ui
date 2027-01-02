@@ -38,20 +38,34 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                 _ if !info.is_hexu_daemon() => " · Standard Paseo",
                 _ => "",
             };
-            (
-                ConnectionTone::Connected,
-                format!("{}, version {}{}", info.hostname, info.version, proto),
-            )
+            let host = if info.hostname.is_empty() {
+                "Connected daemon"
+            } else {
+                info.hostname.as_str()
+            };
+            let version = if info.version.is_empty() {
+                String::new()
+            } else {
+                format!(", version {}", info.version)
+            };
+            (ConnectionTone::Connected, format!("{host}{version}{proto}"))
         }
         ConnectionState::Connecting(url) => (ConnectionTone::Connecting, url.clone()),
-        ConnectionState::Disconnected(reason) => (ConnectionTone::Offline, reason.clone()),
+        ConnectionState::Disconnected(reason) => (
+            ConnectionTone::Offline,
+            if reason.is_empty() {
+                "Disconnected".to_owned()
+            } else {
+                reason.clone()
+            },
+        ),
     };
     let previous_starts = [state.config.sidebar.inbox.start, state.config.sidebar.working.start, state.config.sidebar.tools.start];
     let previous_budgets = state.config.budgets;
     let previous_alert_mode = state.config.alert_mode();
     let previous_terminal_theme = state.config.terminal_theme;
     let previous_experimental = settings::experimental_state_fingerprint(&state.config);
-    let previous_vsync = state.config.vsync;
+    let previous_display_sync = (state.config.vsync, state.config.adaptive_sync);
     let previous_max_fps = state.config.effective_max_fps();
     let paseo_skills_host = match &state.connection {
         ConnectionState::Connected(info) if info.features.skill_management => {
@@ -350,7 +364,7 @@ pub(super) fn show_settings(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         if previous_max_fps != state.config.effective_max_fps() {
             state.sync_max_fps(ui.ctx());
         }
-        if previous_vsync != state.config.vsync {
+        if previous_display_sync != (state.config.vsync, state.config.adaptive_sync) {
             state.on_vsync_changed(ui.ctx());
         }
         state.sync_saved_preferences(ui.ctx());
@@ -451,7 +465,7 @@ impl AppState {
         if previous.effective_max_fps() != self.config.effective_max_fps() {
             self.sync_max_fps(ctx);
         }
-        if previous.vsync != self.config.vsync {
+        if previous.vsync != self.config.vsync || previous.adaptive_sync != self.config.adaptive_sync {
             self.on_vsync_changed(ctx);
         }
         self.sync_saved_preferences(ctx);

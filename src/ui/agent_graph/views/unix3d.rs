@@ -8,7 +8,7 @@ const STEP: f32 = 2.85;
 const DECK: f32 = 0.46;
 const NEAR: f32 = 0.15;
 const FLIGHT: f64 = 1.5;
-const SPEEDS: [(f64, &str); 5] = [(1.0, "1×"), (2.0, "2×"), (4.0, "4×"), (0.25, "0.25×"), (0.5, "0.5×")];
+const SPEEDS: [(f64, &str); 5] = art::SPEEDS_DECIMAL;
 
 #[derive(Default)]
 pub(in crate::ui::agent_graph) struct World {
@@ -19,6 +19,30 @@ pub(in crate::ui::agent_graph) struct World {
     speed: usize,
     // Preserve the first click's target as the camera starts flying under the pointer.
     click: Option<(Pos2, String)>,
+    horizon: Option<HorizonCache>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HorizonKey {
+    field: [u32; 4],
+    target: [u32; 3],
+    distance: u32,
+    pitch: u32,
+    yaw: u32,
+    sky: Color32,
+    tint: Color32,
+    dark: bool,
+}
+
+struct HorizonCache {
+    key: HorizonKey,
+    mesh: Arc<Mesh>,
+}
+
+impl World {
+    pub(in crate::ui::agent_graph) fn clear_plaza(&mut self) -> bool {
+        self.plaza.take().is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -192,6 +216,7 @@ struct Lot {
     plaza: usize,
     at: Vec3,
     links: Vec<usize>,
+    parent: Option<usize>,
     archived: Option<i64>,
 }
 
@@ -217,15 +242,10 @@ impl Map {
         for &i in &roster.order {
             let b = &g.bodies[i];
             self.births.push(b.created);
-            let owner = b.provider_parent.as_ref().unwrap_or(&b.id);
-            let snapshot = scene.graph.entry(&scene.state.agents, owner).map(|a| &a.snapshot);
+            let snapshot = art::body_snapshot(scene, b);
             let id = snapshot.and_then(|s| s.workspace_id.as_deref());
             let plaza = *groups.entry((b.system, id)).or_insert_with(|| {
-                let project = &g.systems[b.system].name;
-                let name = id
-                    .map(|k| scene.state.workspaces.get(k).map_or(k, |w| w.title.as_deref().unwrap_or(&w.name)))
-                    .filter(|s| !s.is_empty() && *s != project)
-                    .map_or_else(|| project.clone(), |s| format!("{project} / {s}"));
+                let name = art::project_workspace_label(scene, b.system, id);
                 self.plazas.push(Plaza {
                     name,
                     created: b.created,
@@ -240,13 +260,9 @@ impl Map {
             let zone = &mut self.plazas[plaza];
             zone.created = zone.created.min(b.created);
             zone.members.push(i);
-            let archived = b.archived.then(|| {
-                snapshot
-                    .and_then(|s| s.archived_at.as_deref()?.parse::<jiff::Timestamp>().ok())
-                    .map_or(b.updated, jiff::Timestamp::as_second)
-                    .max(b.created)
-            });
-            self.lots[i] = Some(Lot { plaza, at: Vec3::default(), links: vec![], archived });
+            let archived = art::archived_at(b, snapshot);
+            let parent = roster.nodes[i].parent.filter(|&p| roster.nodes[p].position.is_some());
+            self.lots[i] = Some(Lot { plaza, at: Vec3::default(), links: vec![], parent, archived });
         }
         self.births.sort_unstable();
         for (k, link) in g.links.iter().enumerate() {
@@ -305,59 +321,27 @@ impl Map {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Clock {
-    time: i64,
-    now: f64,
-    unit: f64,
-    moves: bool,
+type Clock = art::ReplayClock;
+
+fn rise(clock: Clock, at: i64, duration: f64) -> f32 {
+    if at > clock.time {
+        return 0.0;
+    }
+    clock.phase(at, duration).map_or(1.0, |t| 0.025 + 0.975 * smooth(t))
 }
 
-impl Clock {
-    fn new(scene: &Scene<'_>) -> Self {
-        let (first, last) = scene.graph.galaxy.span;
-        let time = scene.graph.view.time;
-        Self {
-            time: scene.time(),
-            now: time.unwrap_or_else(|| jiff::Timestamp::now().as_microsecond() as f64 / 1e6),
-            unit: if time.is_some() { ((last - first) as f64 / REPLAY_SECS).max(1.0) } else { 1.0 },
-            moves: motion::effect(motion::Effect::GraphAndArena),
-        }
-    }
+fn cycle(clock: Clock, seed: u32) -> f32 {
+    if clock.moves { (clock.now / (clock.unit * 2.1) + f64::from(chance(seed))).rem_euclid(1.0) as f32 } else { 0.0 }
+}
 
-    fn live(self) -> bool {
-        self.time == i64::MAX
-    }
+fn working(clock: Clock, b: &Body) -> bool {
+    if clock.live() { b.status == AgentStatus::Running && !b.archived } else { clock.entries_grew(b) }
+}
 
-    fn phase(self, at: i64, duration: f64) -> Option<f32> {
-        let seconds = if self.live() { duration + 1.0 } else { duration * self.unit };
-        let t = (self.now - at as f64) / seconds;
-        (self.moves && (0.0..1.0).contains(&t)).then_some(t as f32)
-    }
-
-    fn rise(self, at: i64, duration: f64) -> f32 {
-        if at > self.time {
-            return 0.0;
-        }
-        self.phase(at, duration).map_or(1.0, |t| 0.025 + 0.975 * smooth(t))
-    }
-
-    fn cycle(self, seed: u32) -> f32 {
-        if self.moves { (self.now / (self.unit * 2.1) + f64::from(chance(seed))).rem_euclid(1.0) as f32 } else { 0.0 }
-    }
-
-    fn working(self, b: &Body) -> bool {
-        if self.live() {
-            return b.status == AgentStatus::Running && !b.archived;
-        }
-        b.entries_at(self.time) > b.entries_at(self.time.saturating_sub((self.unit * 1.5).ceil() as i64))
-    }
-
-    fn height(self, b: &Body) -> f32 {
-        let growth = (b.entries_at(self.time) + 1.0).log2() * 0.18;
-        let activity = if self.working(b) { 0.88 } else { 0.0 };
-        (1.0 + growth + activity + b.depth.min(6) as f32 * 0.12).min(4.15) * self.rise(b.created, 0.85)
-    }
+fn tower_height(clock: Clock, b: &Body) -> f32 {
+    let growth = (b.entries_at(clock.time) + 1.0).log2() * 0.18;
+    let activity = if working(clock, b) { 0.88 } else { 0.0 };
+    (1.0 + growth + activity + b.depth.min(6) as f32 * 0.12).min(4.15) * rise(clock, b.created, 0.85)
 }
 
 fn up(y: f32) -> Vec3 {
@@ -370,17 +354,25 @@ fn corners(at: Vec3, size: Vec2) -> [Vec3; 4] {
     [at - x - z, at + x - z, at + x + z, at - x + z]
 }
 
+fn push_gradient(mesh: &mut Mesh, rect: Rect, a: Color32, b: Color32) {
+    if !rect.is_positive() {
+        return;
+    }
+    let base = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.left_top(), a);
+    mesh.colored_vertex(rect.right_top(), a);
+    mesh.colored_vertex(rect.right_bottom(), b);
+    mesh.colored_vertex(rect.left_bottom(), b);
+    mesh.add_triangle(base, base + 1, base + 2);
+    mesh.add_triangle(base + 2, base + 3, base);
+}
+
 fn gradient(paint: &Painter, rect: Rect, a: Color32, b: Color32) {
     if !rect.is_positive() {
         return;
     }
     let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), a);
-    mesh.colored_vertex(rect.right_top(), a);
-    mesh.colored_vertex(rect.right_bottom(), b);
-    mesh.colored_vertex(rect.left_bottom(), b);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(2, 3, 0);
+    push_gradient(&mut mesh, rect, a, b);
     paint.add(mesh);
 }
 
@@ -473,42 +465,78 @@ impl City<'_> {
         }
     }
 
-    fn horizon(&self, field: Rect, cam: Orbit) {
+    fn horizon(&self, cache: &mut Option<HorizonCache>, field: Rect, cam: Orbit) {
         let p = self.p;
         let l = &self.lens;
         let sky = p.surface0.to_opaque();
         let tint = if p.dark { self.teal() } else { p.foreground_muted };
         let mist = sky.lerp_to_gamma(tint, if p.dark { 0.44 } else { 0.22 });
         let y = l.center.y - l.f * cam.pitch.tan();
-        let floor = field.with_min_y(y);
         let band = field.height() * 0.22;
-        self.paint.rect_filled(field, 0, sky);
-        gradient(&self.paint, field.with_min_y(y - band).with_max_y(y), sky, mist);
-        gradient(&self.paint, floor, sky.lerp_to_gamma(tint, 0.13), sky);
+        let key = HorizonKey {
+            field: [field.min.x.to_bits(), field.min.y.to_bits(), field.max.x.to_bits(), field.max.y.to_bits()],
+            target: [cam.target.x.to_bits(), cam.target.y.to_bits(), cam.target.z.to_bits()],
+            distance: cam.distance.to_bits(),
+            pitch: cam.pitch.to_bits(),
+            yaw: cam.yaw.to_bits(),
+            sky,
+            tint,
+            dark: p.dark,
+        };
+        let static_mesh = if let Some(cached) = cache.as_ref().filter(|entry| entry.key == key) {
+            Arc::clone(&cached.mesh)
+        } else {
+            let floor = field.with_min_y(y);
+            let mut mesh = Mesh::default();
+            mesh.add_colored_rect(field, sky);
+            push_gradient(&mut mesh, field.with_min_y(y - band).with_max_y(y), sky, mist);
+            push_gradient(&mut mesh, floor, sky.lerp_to_gamma(tint, 0.13), sky);
+            // Snap grid spacing to powers of two for a stable vanishing point.
+            let step = (cam.distance / 14.0).log2().floor().exp2().max(0.5);
+            let anchor = Vec3::new((cam.target.x / step).round(), 0.0, (cam.target.z / step).round()) * step;
+            let range = 68;
+            for k in -range..=range {
+                let major = k % 4 == 0;
+                let alpha = if major { 0.40 } else { 0.16 };
+                let color = tint.gamma_multiply(alpha);
+                let dx = k as f32 * step;
+                let dz = range as f32 * step;
+                let width = if major { 1.2 } else { 0.8 };
+                if let Some([a, b]) = l.line(anchor + Vec3::new(dx, 0.0, -dz), anchor + Vec3::new(dx, 0.0, dz)) {
+                    art::push_segment(&mut mesh, a, b, width, color);
+                }
+                if let Some([a, b]) = l.line(anchor + Vec3::new(-dz, 0.0, dx), anchor + Vec3::new(dz, 0.0, dx)) {
+                    art::push_segment(&mut mesh, a, b, width, color);
+                }
+            }
+            push_gradient(&mut mesh, floor.with_max_y(y + band * 1.5), mist, mist.gamma_multiply(0.0));
+            mesh.add_colored_rect(
+                Rect::from_min_max(pos2(field.left(), y - 0.5), pos2(field.right(), y + 0.5)),
+                tint.gamma_multiply(0.75),
+            );
+            let mesh = Arc::new(mesh);
+            *cache = Some(HorizonCache { key, mesh: Arc::clone(&mesh) });
+            mesh
+        };
+        self.paint.add(Shape::Mesh(static_mesh));
         if p.dark {
+            let mut stars = Mesh::default();
             for i in 0..92 {
                 let x = (chance(i * 301) + cam.yaw / TAU).rem_euclid(1.0);
-                let point = pos2(field.left() + x * field.width(), y - chance(i * 139 + 7) * band * 1.5);
-                let glow = 0.31 + 0.16 * (TAU * self.clock.cycle(i)).sin();
-                self.paint.circle_filled(point, 0.75, p.foreground.gamma_multiply(glow));
+                let py = y - chance(i * 139 + 7) * band * 1.5;
+                if py < y - 0.75 {
+                    let point = pos2(field.left() + x * field.width(), py);
+                    let glow = 0.31 + 0.16 * (TAU * cycle(self.clock, i)).sin();
+                    stars.add_colored_rect(
+                        Rect::from_center_size(point, Vec2::splat(1.5)),
+                        p.foreground.gamma_multiply(glow),
+                    );
+                }
+            }
+            if !stars.is_empty() {
+                self.paint.add(Shape::mesh(stars));
             }
         }
-        // Snap grid spacing to powers of two for a stable vanishing point.
-        let step = (cam.distance / 14.0).log2().floor().exp2().max(0.5);
-        let anchor = Vec3::new((cam.target.x / step).round(), 0.0, (cam.target.z / step).round()) * step;
-        let range = 68;
-        for k in -range..=range {
-            let major = k % 4 == 0;
-            let alpha = if major { 0.40 } else { 0.16 };
-            let color = tint.gamma_multiply(alpha);
-            let dx = k as f32 * step;
-            let dz = range as f32 * step;
-            let width = if major { 1.2 } else { 0.8 };
-            self.line(anchor + Vec3::new(dx, 0.0, -dz), anchor + Vec3::new(dx, 0.0, dz), width, color);
-            self.line(anchor + Vec3::new(-dz, 0.0, dx), anchor + Vec3::new(dz, 0.0, dx), width, color);
-        }
-        gradient(&self.paint, floor.with_max_y(y + band * 1.5), mist, mist.gamma_multiply(0.0));
-        self.paint.hline(field.x_range(), y, Stroke::new(1.0, tint.gamma_multiply(0.75)));
     }
 
     fn signal(&self, i: usize) -> Signal {
@@ -518,7 +546,7 @@ impl City<'_> {
         if archived {
             return Signal { tint: p.foreground_muted, label: "Archived", active: false, alert: false };
         }
-        let active = self.clock.working(b);
+        let active = working(self.clock, b);
         let idle = p.foreground_muted.lerp_to_gamma(p.dot_running, 0.4);
         let (tint, label) = if self.clock.live() {
             let (_, color, label) = body_status(p, b, idle);
@@ -535,7 +563,7 @@ impl City<'_> {
 
     fn deck(&self, index: usize) -> Block {
         let zone = &self.map.plazas[index];
-        Block { at: zone.center, size: zone.size, height: DECK * self.clock.rise(zone.created, 0.45) }
+        Block { at: zone.center, size: zone.size, height: DECK * rise(self.clock, zone.created, 0.45) }
     }
 
     fn tower(&self, i: usize) -> Block {
@@ -543,7 +571,7 @@ impl City<'_> {
         Block {
             at: lot.at + up(self.deck(lot.plaza).height),
             size: Vec2::splat(1.24),
-            height: self.clock.height(&self.g.bodies[i]),
+            height: tower_height(self.clock, &self.g.bodies[i]),
         }
     }
 
@@ -630,7 +658,7 @@ impl City<'_> {
         let scale = self.lens.f / self.lens.eye(tower.at).z.max(NEAR);
         let hot = self.highlighted(Target::Tower(i));
         let edge = if hot { p.foreground } else { tint.lerp_to_gamma(p.foreground, 0.42) };
-        let cycle = self.clock.cycle(self.g.bodies[i].seed);
+        let cycle = cycle(self.clock, self.g.bodies[i].seed);
         if scale > 10.0 {
             let foot = corners(tower.at, Vec2::splat(1.62));
             let shadow = if p.dark { p.surface0.to_opaque() } else { p.foreground };
@@ -690,21 +718,7 @@ fn back_to_front<T>(items: &mut [(f32, T)]) {
 
 impl City<'_> {
     fn packets(&self, link: &Link, count: usize) -> [Option<f32>; 3] {
-        let mut phases = [None; 3];
-        if !self.clock.moves {
-            return phases;
-        }
-        if self.clock.live() && link.kind == LinkKind::Wrote {
-            let flights = self.g.flights.iter().rev().filter(|f| f.from == link.from && f.to == link.to);
-            for (slot, f) in phases.iter_mut().zip(flights) {
-                *slot = Some(f.way);
-            }
-        } else {
-            for (slot, &at) in phases.iter_mut().zip(link.times[..count].iter().rev()) {
-                *slot = self.clock.phase(at, FLIGHT);
-            }
-        }
-        phases
+        self.clock.link_packets(self.g, link, count, FLIGHT)
     }
 
     fn cable(&self, link: &Link, items: &mut Vec<(f32, Object)>) {
@@ -724,9 +738,9 @@ impl City<'_> {
                 Block { at: zone.at - Vec3::new(0.0, 0.0, zone.size.y * 0.5), size: Vec2::ZERO, height: zone.height }
             }
         };
-        let running = self.clock.working(b) || link.from.is_some_and(|i| self.clock.working(&self.g.bodies[i]));
+        let running = working(self.clock, b) || link.from.is_some_and(|i| working(self.clock, &self.g.bodies[i]));
         if parent && running && self.clock.moves && phases[0].is_none() {
-            phases[0] = Some(self.clock.cycle(b.seed));
+            phases[0] = Some(cycle(self.clock, b.seed));
         }
         if !parent && phases[0].is_none() {
             return;
@@ -784,7 +798,7 @@ impl City<'_> {
                 let prev = self.deck(j);
                 let a = prev.at + up(prev.height * 0.7);
                 let b = slab.at + up(slab.height * 0.7);
-                let end = a.lerp(b, self.clock.rise(zone.created.max(self.map.plazas[j].created), 0.65));
+                let end = a.lerp(b, rise(self.clock, zone.created.max(self.map.plazas[j].created), 0.65));
                 let teal = self.teal();
                 self.line(a, end, 13.0, teal.gamma_multiply(0.18));
                 self.line(a, end, 7.0, teal);
@@ -819,7 +833,9 @@ impl City<'_> {
         let mut cables = Vec::new();
         let mut remaining = MOST_LINES;
         for (_, object) in &items {
-            let Object::Building(i) = *object else { continue };
+            let Object::Building(i) = *object else {
+                continue;
+            };
             for &k in &self.map.lot(i).links {
                 if remaining == 0 {
                     break;
@@ -919,7 +935,7 @@ impl City<'_> {
                 clicked = Some(target);
             }
             let highlight = hot || resp.hovered() || resp.has_focus();
-            resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             let paint = &self.paint;
             paint.line_segment([anchor, rect.center()], Stroke::new(1.0, tint));
             paint.rect_filled(
@@ -935,29 +951,28 @@ impl City<'_> {
                 if highlight { 1.8 } else { 1.0 },
                 if highlight { tint } else { tint.gamma_multiply(0.65) },
             );
+            paint_focus_ring(ui, &p, rect, &resp);
             let mark = rect.left_center() + vec2(10.0, 0.0);
             if is_tower {
                 paint.circle_filled(mark, 3.2, tint);
             } else {
                 paint.rect_filled(Rect::from_center_size(mark, vec2(8.0, 6.0)), 1, tint);
             }
-            paint.galley(pos2(rect.left() + 18.0, rect.center().y - galley.size().y * 0.5), galley, p.foreground);
+            paint.galley(
+                pos2(rect.left() + 18.0, rect.center().y - galley.size().y * 0.5).round(),
+                galley,
+                p.foreground,
+            );
         }
         clicked
     }
 }
 
-fn strip(ui: &mut Ui, rect: Rect, p: Palette, contents: impl FnOnce(&mut Ui)) {
+fn strip(ui: &mut Ui, rect: Rect, p: Palette, bottom_border: bool, contents: impl FnOnce(&mut Ui)) {
     ui.painter().rect_filled(rect, 0, p.surface1);
-    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, p.border_accent));
-    let inner = rect.shrink2(vec2(10.0, 0.0));
-    ui.scope_builder(
-        egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            contents(ui);
-        },
-    );
+    let border_y = if bottom_border { rect.bottom() } else { rect.top() };
+    ui.painter().hline(rect.x_range(), border_y, Stroke::new(1.0, p.border_accent));
+    art::rtl_bar(ui, rect, 10.0, 4.0, contents);
 }
 
 impl World {
@@ -965,44 +980,26 @@ impl World {
         let p = scene.p;
         let mut fit = false;
         let mut turn = Vec2::ZERO;
-        strip(ui, rect, p, |ui| {
+        strip(ui, rect, p, true, |ui| {
             scene.mode_menu(ui);
-            let view = &mut scene.graph.view;
-            let tip = if view.archived { "Hide archived agents" } else { "Show archived agents" };
-            if IconButton::new(Icon::Archive, tip).active(view.archived).show(ui, &p).clicked() {
-                view.archived = !view.archived;
-                if !view.archived && view.selected.as_ref().is_some_and(|id| scene.graph.archived.contains_key(id)) {
-                    view.selected = None;
-                    view.follows = false;
-                }
-            }
+            art::archive_toggle(scene, ui, &p, true);
             scene.show_project_filter(ui, now);
-            fit = TextButton::new(ButtonKind::Secondary, "Fit").show(ui, &p).clicked();
-            let speed = widgets::tooltip(
-                TextButton::new(ButtonKind::Secondary, SPEEDS[self.speed].1).show(ui, &p),
-                &p,
-                "Replay speed",
-                None,
-            );
-            egui::Popup::menu(&speed).align(egui::RectAlign::BOTTOM_END).gap(4.0).show(|ui| {
-                ui.set_width(ui_row(140.0));
-                menu_caption(ui, &p, "Replay speed");
-                for i in [3, 4, 0, 1, 2] {
-                    let row = MenuRow { label: SPEEDS[i].1, selected: self.speed == i, ..Default::default() };
-                    if menu_row(ui, &p, row).clicked() {
-                        self.speed = i;
-                        ui.close();
-                    }
-                }
-            });
+            let fit_btn = TextButton::new(ButtonKind::Secondary, "Fit").show(ui, &p);
+            fit = widgets::tooltip(fit_btn, &p, "Fit landscape", Some("F or R")).clicked();
+            let speed = TextButton::new(ButtonKind::Secondary, SPEEDS[self.speed].1).show(ui, &p);
+            art::speed_menu(&p, speed, &SPEEDS, &mut self.speed, 140.0, Some(4.0));
             if ui.available_width() > ui_row(140.0) {
-                for (icon, tip, delta) in [
-                    (Icon::ChevronRight, "Turn right (E)", vec2(0.26, 0.0)),
-                    (Icon::ChevronLeft, "Turn left (Q)", vec2(-0.26, 0.0)),
-                    (Icon::ChevronDown, "Lower camera", vec2(0.0, -0.13)),
-                    (Icon::ChevronUp, "Raise camera", vec2(0.0, 0.13)),
+                for (icon, tip, shortcut, delta) in [
+                    (Icon::ChevronRight, "Turn right", Some("E"), vec2(0.26, 0.0)),
+                    (Icon::ChevronLeft, "Turn left", Some("Q"), vec2(-0.26, 0.0)),
+                    (Icon::ChevronDown, "Lower camera", None, vec2(0.0, -0.13)),
+                    (Icon::ChevronUp, "Raise camera", None, vec2(0.0, 0.13)),
                 ] {
-                    if IconButton::new(icon, tip).show(ui, &p).clicked() {
+                    let mut btn = IconButton::new(icon, tip);
+                    if let Some(keys) = shortcut {
+                        btn = btn.shortcut(keys);
+                    }
+                    if btn.show(ui, &p).clicked() {
                         turn = delta;
                     }
                 }
@@ -1018,23 +1015,18 @@ impl World {
                 let color = [p.dot_running, p.accent_bright, p.dot_success][i];
                 gradient(paint, Rect::from_min_max(a - vec2(0.0, h), a + vec2(6.0, 0.0)), color, p.surface3);
             }
-            text(paint, r.with_min_x(r.left() + 36.0), "Unix 3D", 16.0, p.foreground);
-            if r.width() > ui_row(220.0) {
-                let mode = if scene.graph.view.playing {
-                    "Playing"
-                } else if scene.graph.view.time.is_some() {
-                    "Paused"
-                } else {
-                    "Live"
-                };
-                let name =
-                    scene.graph.galaxy.only().map_or("All projects", |i| scene.graph.galaxy.systems[i].name.as_str());
-                detail(
-                    paint,
-                    r.with_min_x(r.left() + ui_row(124.0)),
-                    &format!("{mode}   /   {name}"),
-                    p.foreground_muted,
-                );
+            let show_status = r.width() > ui_row(220.0);
+            let title_box = if show_status {
+                r.with_min_x(r.left() + 36.0).with_max_x(r.left() + ui_row(116.0))
+            } else {
+                r.with_min_x(r.left() + 36.0)
+            };
+            text(paint, title_box, "Unix 3D", 16.0, p.foreground);
+            if show_status {
+                let status_box = r
+                    .with_min_x(r.left() + ui_row(124.0))
+                    .with_max_x((r.right() - 8.0).max(r.left() + ui_row(124.0)));
+                detail(paint, status_box, &art::playback_status(scene), p.foreground_muted);
             }
         });
         (fit, turn)
@@ -1042,50 +1034,89 @@ impl World {
 }
 
 impl City<'_> {
-    fn inspector(&self, ui: &mut Ui, rect: Rect) -> bool {
+    fn inspector(&self, ui: &mut Ui, rect: Rect) -> (bool, bool, Option<usize>) {
         let p = self.p;
         let mut open = false;
-        strip(ui, rect, p, |ui| match self.selected {
+        let mut close = false;
+        let mut parent_jump = None;
+        strip(ui, rect, p, false, |ui| match self.selected {
             Some(Target::Tower(i)) => {
                 let b = &self.g.bodies[i];
-                if !b.archived && rect.width() > ui_row(280.0) {
-                    open = TextButton::new(ButtonKind::Secondary, "Open agent").show(ui, &p).clicked();
+                if IconButton::new(Icon::X, "Close").shortcut("Esc").show(ui, &p).clicked() {
+                    close = true;
+                }
+                if rect.width() > ui_row(280.0) {
+                    let open_btn = TextButton::new(ButtonKind::Primary, "Open agent").enabled(!b.archived).show(ui, &p);
+                    open = open_btn.clicked();
+                    if b.archived {
+                        open_btn.on_disabled_hover_ui(|ui| {
+                            widgets::tooltip_text(ui, &p, "Archived agents cannot be opened", None);
+                        });
+                    }
+                }
+                let visible_parent = self
+                    .map
+                    .lot(i)
+                    .parent
+                    .filter(|&j| self.map.lots[j].is_some() && self.g.bodies[j].created <= self.clock.time);
+                if let Some(parent) = visible_parent
+                    && IconButton::new(Icon::ChevronUp, "Go to parent").show(ui, &p).clicked()
+                {
+                    parent_jump = Some(parent);
                 }
                 let signal = self.signal(i);
                 let r = ui.available_rect_before_wrap();
-                ui.painter().circle_filled(r.left_center() + vec2(7.0, 0.0), 4.0, signal.tint);
-                let body = r.with_min_x(r.left() + 20.0);
-                let name = &self.map.plazas[self.map.lot(i).plaza].name;
-                let entries = format_compact_count(b.entries_at(self.clock.time) as usize);
-                text(
-                    ui.painter(),
-                    half(body, false),
-                    &format!("{}   /   {}", signal.label, b.title),
-                    13.0,
-                    p.foreground,
-                );
-                detail(
-                    ui.painter(),
-                    half(body, true),
-                    &format!("{name}   /   {entries} entries   /   Depth {}", b.depth),
-                    p.foreground_muted,
-                );
+                if r.width() > 24.0 {
+                    ui.painter().circle_filled(r.left_center() + vec2(7.0, 0.0), 4.0, signal.tint);
+                    let body = r.with_min_x(r.left() + 20.0);
+                    let name = &self.map.plazas[self.map.lot(i).plaza].name;
+                    let history = b.entries.map_or_else(
+                        || "Reading history".to_owned(),
+                        |_| format!("{} entries", format_compact_count(b.entries_at(self.clock.time) as usize)),
+                    );
+                    let mut summary = match visible_parent {
+                        Some(j) => format!("{name} · From {} · {history}", self.g.bodies[j].title),
+                        None => format!("{name} · {history}"),
+                    };
+                    if let Some(context) = b.context.filter(|_| self.clock.live() && !b.archived) {
+                        summary.push_str(&format!(" · {:.0}% context", context * 100.0));
+                    }
+                    text(
+                        ui.painter(),
+                        half(body, false),
+                        &format!("{} · {}", b.title, signal.label),
+                        13.0,
+                        p.foreground,
+                    );
+                    detail(ui.painter(), half(body, true), &summary, p.foreground_muted);
+                }
             }
             Some(Target::Plaza(i)) => {
+                if IconButton::new(Icon::X, "Close").shortcut("Esc").show(ui, &p).clicked() {
+                    close = true;
+                }
                 let zone = &self.map.plazas[i];
                 let n = zone.members.iter().filter(|&&j| self.g.bodies[j].created <= self.clock.time).count();
-                text(
-                    ui.painter(),
-                    ui.available_rect_before_wrap(),
-                    &format!("{}   /   {}", zone.name, plural(n, "agent")),
-                    14.0,
-                    p.foreground,
-                );
+                let r = ui.available_rect_before_wrap();
+                if r.width() > 24.0 {
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(r.left_center() + vec2(7.0, 0.0), vec2(8.0, 6.0)),
+                        1,
+                        self.teal(),
+                    );
+                    text(
+                        ui.painter(),
+                        r.with_min_x(r.left() + 20.0),
+                        &format!("{} · {}", zone.name, plural(n, "agent")),
+                        14.0,
+                        p.foreground,
+                    );
+                }
             }
             None => {
                 let n = self.map.births.partition_point(|&t| t <= self.clock.time);
                 let mut area = ui.available_rect_before_wrap();
-                if area.width() > ui_row(660.0) {
+                if area.width() > ui_row(560.0) {
                     let count = paint_cached_text(
                         ui.painter(),
                         area.right_center(),
@@ -1096,59 +1127,44 @@ impl City<'_> {
                     );
                     area = area.with_max_x(count.left() - 12.0);
                 }
-                detail(
-                    ui.painter(),
-                    area,
-                    "Drag to pan    /    Scroll to zoom    /    Right-drag to orbit    /    Double-click to open    /    R to fit",
-                    p.foreground_muted,
-                );
+                let hint = if area.width() > ui_row(480.0) {
+                    "Drag to pan · Scroll to zoom · Right-drag to orbit · Double-click to open · F to fit"
+                } else {
+                    "Drag to pan · Scroll to zoom · Right-drag to orbit"
+                };
+                detail(ui.painter(), area, hint, p.foreground_muted);
             }
         });
-        open
+        (open, close, parent_jump)
     }
 }
 
 pub(in crate::ui::agent_graph) fn show(ui: &mut Ui, scene: &mut Scene<'_>) -> Option<String> {
     let mut world = std::mem::take(&mut scene.graph.view.unix3d);
-    let now = ui.input(|i| i.time);
     let view = scene.view;
-    let dt = (now - scene.graph.view.drawn).clamp(0.0, 0.1);
-    scene.graph.view.drawn = now;
-    scene.graph.view.rect = view;
-    scene.graph.view.card = Rect::NOTHING;
-    let free = ui.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(ui.ctx());
-    let key = |ui: &Ui, k| free && ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+    let tick = art::begin_frame(scene, ui, false, true);
     let p = scene.state.palette;
     ui.painter().rect_filled(view, 0, p.surface0);
     let transport = scene.time_line_rect();
-    let top = view.with_max_y(view.top() + ui_row(46.0));
-    let bottom = view.with_max_y(transport.top() - 5.0).with_min_y(transport.top() - ui_row(51.0));
+    let top = view.with_max_y(view.top() + ui_row(48.0));
+    let show_timeline = !scene.graph.galaxy.bodies.is_empty()
+        && transport.width() > 160.0
+        && view.height() > top.height() + ui_row(110.0);
+    let footer_bottom = if show_timeline { transport.top() - 5.0 } else { view.bottom() };
+    let bottom = view.with_max_y(footer_bottom).with_min_y(footer_bottom - ui_row(48.0));
     let field = view.with_min_y(top.bottom()).with_max_y(bottom.top());
-    if !scene.graph.galaxy.bodies.is_empty() {
-        if key(ui, Key::Space) {
-            scene.start_replay();
-        }
-        scene.play(dt * SPEEDS[world.speed].0);
-        if transport.width() > 160.0 {
-            scene.show_time_line(ui);
-        }
-    }
-    scene.p = p;
-    ui.visuals_mut().override_text_color = Some(p.foreground);
-    let (fit, mut turn) = world.toolbar(ui, scene, top, now);
-    if key(ui, Key::Q) {
+    tick.step_replay(scene, ui, SPEEDS[world.speed].0, show_timeline);
+    let (fit, mut turn) = world.toolbar(ui, scene, top, tick.now);
+    if tick.key(ui, Key::Q) {
         turn.x -= 0.26;
     }
-    if key(ui, Key::E) {
+    if tick.key(ui, Key::E) {
         turn.x += 0.26;
     }
     let clock = Clock::new(scene);
     let graph = &mut *scene.graph;
     graph.galaxy.hide_archived = !graph.view.archived;
-    graph.galaxy.flights.retain_mut(|f| {
-        f.way += (dt / FLIGHT) as f32;
-        clock.live() && clock.moves && f.way < 1.0
-    });
+    art::retain_live_flights(&mut graph.galaxy, tick.dt, FLIGHT, clock.live(), clock.moves);
     let mut roster = std::mem::take(&mut graph.view.roster);
     roster.sync(scene.state, graph);
     let filter = world.map.filter;
@@ -1176,7 +1192,8 @@ pub(in crate::ui::agent_graph) fn show(ui: &mut Ui, scene: &mut Scene<'_>) -> Op
             .filter(|_| canvas.container_contains_pointer() && !egui::Popup::is_any_open(ui.ctx()));
         if canvas.dragged() {
             let delta = canvas.drag_delta();
-            if canvas.dragged_by(PointerButton::Primary) {
+            let shift = ui.input(|i| i.modifiers.shift);
+            if canvas.dragged_by(PointerButton::Primary) && !shift {
                 cam.pan(delta, field);
             } else {
                 cam.turn(delta.x * 0.006, delta.y * 0.006);
@@ -1185,40 +1202,43 @@ pub(in crate::ui::agent_graph) fn show(ui: &mut Ui, scene: &mut Scene<'_>) -> Op
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         if let Some(at) = pointer {
-            let factor = ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta.y * 0.0024).exp());
+            let factor = art::zoom_input(ui, 0.0024);
             if factor != 1.0 {
                 goal.zoom(at, field, factor, overview.distance * 3.0);
             }
         }
         goal.turn(turn.x, turn.y);
-        if fit || key(ui, Key::R) {
+        if fit || tick.key(ui, Key::F) || tick.key(ui, Key::R) {
             goal = overview;
             graph.view.selected = None;
             graph.view.follows = false;
             world.plaza = None;
         }
-        moving = cam.approach(goal, dt as f32, clock.moves);
+        moving = cam.approach(goal, tick.dt as f32, clock.moves);
         let paint = ui.painter().with_clip_rect(ui.clip_rect().intersect(field));
         let visible = |&i: &usize| map.lots[i].is_some() && g.bodies[i].created <= clock.time;
-        let selected = graph
-            .view
-            .selected
-            .as_deref()
-            .and_then(|id| g.find(id))
-            .filter(visible)
+        let selected_tower = graph.view.selected.as_deref().and_then(|id| g.find(id)).filter(visible);
+        let stepped = art::step_selection(ui, &graph.view.roster.order, |i| visible(&i), selected_tower, 6, tick.free);
+        let selected = stepped
+            .or(selected_tower)
             .map(Target::Tower)
             .or_else(|| world.plaza.filter(|&i| map.plazas[i].created <= clock.time).map(Target::Plaza));
         let mut city = City { g, map, lens: Lens3d::new(cam, field), paint, p, clock, selected, hot: None };
-        city.horizon(field, cam);
+        if let Some(i) = stepped {
+            graph.view.selected = Some(g.bodies[i].id.clone());
+            graph.view.follows = false;
+            world.plaza = None;
+            let tower = city.tower(i);
+            goal.target = tower.at + up(tower.height * 0.5);
+            goal.distance = 7.6;
+            ui.ctx().request_repaint();
+        }
+        city.horizon(&mut world.horizon, field, cam);
         let targets = city.render(field, pointer);
         if map.births.first().is_none_or(|&t| t > clock.time) {
-            center(
-                &city.paint,
-                field,
-                if clock.live() { "No agents in view" } else { "Waiting for the first agent" },
-                14.0,
-                p.foreground,
-            );
+            let title = if clock.live() { "No agents in view" } else { "Waiting for the first agent" };
+            let note = (clock.live() && g.only().is_some()).then_some("Clear the project filter to show all agents");
+            art::empty_state(&city.paint, field, p, title, note);
         }
         if city.hot.is_some() && !canvas.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1259,7 +1279,21 @@ pub(in crate::ui::agent_graph) fn show(ui: &mut Ui, scene: &mut Scene<'_>) -> Op
             }
             ui.ctx().request_repaint();
         }
-        if (city.inspector(ui, bottom) || key(ui, Key::Enter))
+        let (inspector_open, inspector_close, parent_jump) = city.inspector(ui, bottom);
+        if let Some(parent) = parent_jump {
+            graph.view.selected = Some(g.bodies[parent].id.clone());
+            graph.view.follows = false;
+            world.plaza = None;
+            let tower = city.tower(parent);
+            goal.target = tower.at + up(tower.height * 0.5);
+            goal.distance = 7.6;
+            ui.ctx().request_repaint();
+        } else if inspector_close {
+            graph.view.selected = None;
+            graph.view.follows = false;
+            world.plaza = None;
+            ui.ctx().request_repaint();
+        } else if (inspector_open || tick.key(ui, Key::Enter))
             && let Some(Target::Tower(i)) = city.selected
             && !g.bodies[i].archived
         {
@@ -1284,145 +1318,88 @@ pub(in crate::ui::agent_graph) fn show(ui: &mut Ui, scene: &mut Scene<'_>) -> Op
 mod tests {
     use super::*;
     use crate::agent_graph::{HistoryRead, Speaker, Talk};
-    use crate::config::AppConfig;
     use crate::protocol::AgentSnapshot;
     use crate::state::{ActiveView, AgentEntry};
     use crate::ui::shader::offscreen;
+    use art::{ViewHarness, text_at};
     use egui::Event;
 
     const START: i64 = 1_767_225_600;
     const SIZE: Vec2 = vec2(1120.0, 740.0);
 
-    struct Fixture {
-        ctx: egui::Context,
-        state: AppState,
-        tick: f64,
-    }
-
-    fn text_at(out: &egui::FullOutput, title: &str) -> Option<Pos2> {
-        out.shapes.iter().find_map(|s| match &s.shape {
-            Shape::Text(t) if t.galley.text() == title => Some(t.pos + t.galley.size() * 0.5),
-            _ => None,
-        })
-    }
-
-    fn button(pos: Pos2, pressed: bool) -> Event {
-        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
-    }
-
-    impl Fixture {
-        fn new(theme: ThemeKind) -> Self {
-            let ctx = egui::Context::default();
-            egui_extras::install_image_loaders(&ctx);
-            fastframe_icons::install::<Icon>(&ctx);
-            let rendering = fastframe_text::detect();
-            let mut fonts = fastframe_fonts::FontSetup::default()
-                .primary(fastframe_fonts::Primary::Inter)
-                .system_fallbacks(false)
-                .definitions();
-            rendering.apply_to(&mut fonts);
-            ctx.set_fonts(fonts);
-            crate::theme::apply_theme(&ctx, theme, &rendering);
-            let config = AppConfig { agent_graph_mode: GraphMode::Unix3d, ..Default::default() };
-            let mut state = AppState::new(String::new(), None, theme, rendering, None, config);
-            let at = |n| jiff::Timestamp::from_second(START + n).unwrap().to_string();
-            for (id, label, born, parent, workspace) in [
-                ("a", "Build coordinator", 0, None, "Engine"),
-                ("b", "Compiler", 10, Some("a"), "Engine"),
-                ("c", "Test runner", 20, Some("a"), "Engine"),
-                ("d", "Release notes", 30, None, "Manual"),
-                ("e", "Copy editor", 40, Some("d"), "Manual"),
-                ("f", "Old build", 50, Some("a"), "Engine"),
-                ("g", "Pathfinder", 15, None, "Simulation"),
-                ("h", "Terrain", 25, Some("g"), "Simulation"),
-                ("i", "Ray tracer", 31, Some("g"), "Simulation"),
-                ("j", "Compositor", 34, Some("i"), "Simulation"),
-                ("k", "Data pipeline", 36, None, "Research"),
-                ("l", "Index", 41, Some("k"), "Research"),
-            ] {
-                let snapshot = AgentSnapshot {
-                    id: id.into(),
-                    title: Some(label.into()),
-                    provider: "Local".into(),
-                    cwd: "/work/Studio".into(),
-                    workspace_id: Some(workspace.into()),
-                    created_at: Some(at(born)),
-                    updated_at: Some(at(69)),
-                    status: if matches!(id, "a" | "b" | "e" | "g" | "j" | "l") { "running" } else { "idle" }.into(),
-                    pending_permissions: (id == "c").then(|| vec![Default::default()]),
-                    archived_at: (id == "f").then(|| at(80)),
-                    labels: parent.map(|p: &str| [("paseo.parent-agent-id".to_owned(), p.to_owned())].into()),
-                    ..Default::default()
-                };
-                let entry = AgentEntry::from_snapshot(snapshot, None);
-                if id == "f" {
-                    state.graph.add_archived([entry]);
-                } else {
-                    state.agents.insert(id.into(), entry);
-                }
-                let talks = match id {
-                    "b" => vec![Talk { from: Speaker::Agent("a".into()), at: START + 60, text: "Build ready".into() }],
-                    "d" => vec![Talk { from: Speaker::You, at: START + 61, text: "Check links".into() }],
-                    _ => vec![],
-                };
-                state.graph.learn(
-                    id.into(),
-                    Some(HistoryRead {
-                        entries: 4 + (born as u64 % 13).pow(3),
-                        growth: vec![(START + born, 1), (START + 60, 55), (START + 69, 162)],
-                        talks,
-                        ..Default::default()
-                    }),
-                );
-            }
-            state.rebuild_sorted_agents();
-            state.open_view(ActiveView::AgentGraph);
-            state.graph.sync_when_due(&state.agents, |e| e.identity().0);
-            state.graph.galaxy.measure_activity(START + 120);
-            Self { ctx, state, tick: 0.0 }
-        }
-
-        fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
-            let mut out = self.draw(events);
-            out.textures_delta.clear();
-            out
-        }
-
-        fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
-            self.tick += 1.0 / 60.0;
-            motion::tick(self.tick, true);
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
-                time: Some(self.tick),
-                events,
+    fn fixture(theme: ThemeKind) -> ViewHarness {
+        let mut h = ViewHarness::new(theme, GraphMode::Unix3d, "", SIZE, 1.0 / 60.0);
+        let state = &mut h.state;
+        let at = |n| jiff::Timestamp::from_second(START + n).unwrap().to_string();
+        for (id, label, born, parent, workspace) in [
+            ("a", "Build coordinator", 0, None, "Engine"),
+            ("b", "Compiler", 10, Some("a"), "Engine"),
+            ("c", "Test runner", 20, Some("a"), "Engine"),
+            ("d", "Release notes", 30, None, "Manual"),
+            ("e", "Copy editor", 40, Some("d"), "Manual"),
+            ("f", "Old build", 50, Some("a"), "Engine"),
+            ("g", "Pathfinder", 15, None, "Simulation"),
+            ("h", "Terrain", 25, Some("g"), "Simulation"),
+            ("i", "Ray tracer", 31, Some("g"), "Simulation"),
+            ("j", "Compositor", 34, Some("i"), "Simulation"),
+            ("k", "Data pipeline", 36, None, "Research"),
+            ("l", "Index", 41, Some("k"), "Research"),
+        ] {
+            let snapshot = AgentSnapshot {
+                id: id.into(),
+                title: Some(label.into()),
+                provider: "Local".into(),
+                cwd: "/work/Studio".into(),
+                workspace_id: Some(workspace.into()),
+                created_at: Some(at(born)),
+                updated_at: Some(at(69)),
+                status: if matches!(id, "a" | "b" | "e" | "g" | "j" | "l") { "running" } else { "idle" }.into(),
+                pending_permissions: (id == "c").then(|| vec![Default::default()]),
+                archived_at: (id == "f").then(|| at(80)),
+                labels: parent.map(|p: &str| [("paseo.parent-agent-id".to_owned(), p.to_owned())].into()),
                 ..Default::default()
             };
-            self.ctx.run_ui(input, |ui| show_agent_graph(ui, &mut self.state))
+            let entry = AgentEntry::from_snapshot(snapshot, None);
+            if id == "f" {
+                state.graph.add_archived([entry]);
+            } else {
+                state.agents.insert(id.into(), entry);
+            }
+            let talks = match id {
+                "b" => vec![Talk { from: Speaker::Agent("a".into()), at: START + 60, text: "Build ready".into() }],
+                "d" => vec![Talk { from: Speaker::You, at: START + 61, text: "Check links".into() }],
+                _ => vec![],
+            };
+            state.graph.learn(
+                id.into(),
+                Some(HistoryRead {
+                    entries: 4 + (born as u64 % 13).pow(3),
+                    growth: vec![(START + born, 1), (START + 60, 55), (START + 69, 162)],
+                    talks,
+                    ..Default::default()
+                }),
+            );
         }
-
-        fn click(&mut self, at: Pos2) -> egui::FullOutput {
-            self.frame(vec![Event::PointerMoved(at)]);
-            self.frame(vec![button(at, true)]);
-            self.frame(vec![button(at, false)])
-        }
-
-        fn seek(&mut self, seconds: f64) -> egui::FullOutput {
-            self.state.graph.view.time = Some(START as f64 + seconds);
-            self.frame(vec![])
-        }
+        state.rebuild_sorted_agents();
+        state.open_view(ActiveView::AgentGraph);
+        state.graph.sync_when_due(&state.agents, |e| e.identity().0);
+        state.graph.galaxy.measure_activity(START + 120);
+        h
     }
 
     #[test]
     fn live_and_replay_pixels_in_both_themes() {
-        let Some(render) = offscreen::render_state() else { return };
+        let Some(render) = offscreen::render_state() else {
+            return;
+        };
         for kind in [ThemeKind::PaseoDark, ThemeKind::Light] {
-            let mut app = Fixture::new(kind);
-            let frame = app.draw(vec![]);
+            let mut app = fixture(kind);
+            let frame = app.render(vec![]);
             let live = offscreen::pixels(&app.ctx, &render, frame, SIZE, eframe::wgpu::Color::default());
             let sky = &live[(54 * SIZE.x as usize + 5) * 4..][..3];
             assert_eq!(sky.iter().copied().map(u16::from).sum::<u16>() < 384, app.state.palette.dark);
             app.state.graph.view.time = Some(START as f64 + 21.0);
-            let frame = app.draw(vec![]);
+            let frame = app.render(vec![]);
             let replay = offscreen::pixels(&app.ctx, &render, frame, SIZE, eframe::wgpu::Color::default());
             let (_, changes) = offscreen::compare(&format!("unix3d-{kind:?}"), &live, &replay, SIZE);
             assert!(changes > 10_000);
@@ -1431,7 +1408,7 @@ mod tests {
 
     #[test]
     fn click_and_double_click_follow_the_original_tower_during_flight() {
-        let mut app = Fixture::new(ThemeKind::PaseoDark);
+        let mut app = fixture(ThemeKind::PaseoDark);
         let at = text_at(&app.frame(vec![]), "Compiler").unwrap();
         app.click(at);
         assert_eq!(app.state.graph.view.selected.as_deref(), Some("b"));
@@ -1443,19 +1420,19 @@ mod tests {
 
     #[test]
     fn seek_grows_towers_and_rewinds_without_repacking() {
-        let mut app = Fixture::new(ThemeKind::Light);
-        assert!(text_at(&app.seek(9.9), "Compiler").is_none());
+        let mut app = fixture(ThemeKind::Light);
+        assert!(text_at(&app.seek(START, 9.9), "Compiler").is_none());
         let map = &app.state.graph.view.unix3d.map;
         let i = app.state.graph.galaxy.find("b").unwrap();
         let pos = map.lot(i).at;
         let version = map.version;
         let b = &app.state.graph.galaxy.bodies[i];
         let clock = |t: f64| Clock { time: START + t as i64, now: START as f64 + t, unit: 4.0, moves: true };
-        assert_eq!(clock(9.9).height(b), 0.0);
-        assert!(clock(10.0).height(b) < clock(11.0).height(b));
-        assert!(clock(11.0).height(b) < clock(13.0).height(b));
-        assert!(text_at(&app.seek(16.0), "Compiler").is_some());
-        assert!(text_at(&app.seek(9.9), "Compiler").is_none());
+        assert_eq!(tower_height(clock(9.9), b), 0.0);
+        assert!(tower_height(clock(10.0), b) < tower_height(clock(11.0), b));
+        assert!(tower_height(clock(11.0), b) < tower_height(clock(13.0), b));
+        assert!(text_at(&app.seek(START, 16.0), "Compiler").is_some());
+        assert!(text_at(&app.seek(START, 9.9), "Compiler").is_none());
         let map = &app.state.graph.view.unix3d.map;
         assert_eq!(map.version, version);
         assert_eq!(map.lot(i).at, pos);
@@ -1500,7 +1477,7 @@ mod tests {
 
     #[test]
     fn empty_and_dense_maps_render_and_reset() {
-        let mut app = Fixture::new(ThemeKind::Light);
+        let mut app = fixture(ThemeKind::Light);
         app.state.graph = AgentGraph::default();
         app.state.agents = Default::default();
         assert!(text_at(&app.frame(vec![]), "No agents in view").is_some());
@@ -1526,7 +1503,7 @@ mod tests {
 
     #[test]
     fn pan_orbit_zoom_and_fit_from_the_canvas() {
-        let mut app = Fixture::new(ThemeKind::PaseoDark);
+        let mut app = fixture(ThemeKind::PaseoDark);
         app.frame(vec![]);
         let mut at = pos2(110.0, 230.0);
         for kind in [PointerButton::Primary, PointerButton::Secondary] {
@@ -1551,7 +1528,7 @@ mod tests {
 
     #[test]
     fn replay_tracks_events_in_both_directions() {
-        let mut app = Fixture::new(ThemeKind::Light);
+        let mut app = fixture(ThemeKind::Light);
         app.frame(vec![]);
         let g = &app.state.graph.galaxy;
         let link = g.links.iter().find(|l| l.kind == LinkKind::Wrote && l.from.is_some()).unwrap();
@@ -1578,8 +1555,27 @@ mod tests {
         assert_eq!(sample(58.0), None);
     }
     #[test]
+    fn f_key_fits_landscape_and_step_back_clears_selected_plaza() {
+        let mut app = fixture(ThemeKind::PaseoDark);
+        app.frame(vec![]);
+        app.state.graph.view.unix3d.plaza = Some(0);
+        assert!(app.state.graph.view.step_back());
+        assert_eq!(app.state.graph.view.unix3d.plaza, None);
+        app.frame(vec![Event::PointerMoved(pos2(400.0, 400.0)), Event::Zoom(1.4)]);
+        assert!(app.state.graph.view.unix3d.goal.is_some());
+        app.frame(vec![Event::Key {
+            key: Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!(app.state.graph.view.unix3d.goal.is_none());
+    }
+
+    #[test]
     fn shared_transport_plays_pauses_scrubs_and_returns_to_live() {
-        let mut app = Fixture::new(ThemeKind::Light);
+        let mut app = fixture(ThemeKind::Light);
         let out = app.frame(vec![]);
         assert!(text_at(&out, "Live").is_some());
         let view = app.state.graph.view.rect;
@@ -1603,5 +1599,25 @@ mod tests {
         assert_eq!(app.state.graph.view.time, Some(paused));
         app.click(center + vec2(312.0, 0.0));
         assert_eq!(app.state.graph.view.time, None);
+    }
+
+    #[test]
+    fn horizon_cache_reuses_mesh_until_viewport_camera_or_theme_changes() {
+        let mut app = fixture(ThemeKind::PaseoDark);
+        app.frame(vec![]);
+        let first = Arc::clone(&app.state.graph.view.unix3d.horizon.as_ref().unwrap().mesh);
+        app.frame(vec![]);
+        assert!(Arc::ptr_eq(&first, &app.state.graph.view.unix3d.horizon.as_ref().unwrap().mesh));
+        app.frame(vec![Event::PointerMoved(pos2(400.0, 400.0)), Event::Zoom(1.3)]);
+        let moved = Arc::clone(&app.state.graph.view.unix3d.horizon.as_ref().unwrap().mesh);
+        assert!(!Arc::ptr_eq(&first, &moved));
+        app.state.palette = Palette::for_theme(ThemeKind::Light);
+        app.frame(vec![]);
+        let themed = Arc::clone(&app.state.graph.view.unix3d.horizon.as_ref().unwrap().mesh);
+        assert!(!Arc::ptr_eq(&moved, &themed));
+        app.size.x += 40.0;
+        app.frame(vec![]);
+        let resized = Arc::clone(&app.state.graph.view.unix3d.horizon.as_ref().unwrap().mesh);
+        assert!(!Arc::ptr_eq(&themed, &resized));
     }
 }

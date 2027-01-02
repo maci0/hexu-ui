@@ -4,7 +4,7 @@ import type { PaseoApi } from "./context";
 import { z } from "zod";
 import subscriptionErrors from "../shared/subscription-errors.json";
 import { microvmAction, type subscriptionsAction, type systemAction, type SurfaceResult } from "../shared/surface";
-import { sanitizeUntrustedValue } from "./plugin-summaries";
+import { readHostUsage, resolvePaseoHome, sanitizeUntrustedValue } from "./plugin-summaries";
 import type { UiBridge } from "./actions";
 import { agentTarget, preview, workspaceTarget } from "./targets";
 
@@ -278,6 +278,7 @@ export async function subscriptions(
   paseo: PaseoApi,
   bridge: UiBridge,
   input: z.infer<typeof subscriptionsAction.input>,
+  home = resolvePaseoHome({}),
 ): Promise<SurfaceResult> {
   const { action, accountId } = input;
   const mutation = !["list", "usage", "routing", "open"].includes(action);
@@ -289,6 +290,10 @@ export async function subscriptions(
     action + " account " + (accountId ?? "") + (agentId ? " for " + agentId : ""),
   );
   if (check) return check;
+  if (action === "usage" && !agentId) {
+    const accounts = await readHostUsage(home, accountId).catch(() => null);
+    if (accounts) return { ok: true, message: "Cached subscription usage. Check fetchedAt.", data: { accounts } };
+  }
   const result = await bridge.request("subscriptions", {
     action,
     accountId,

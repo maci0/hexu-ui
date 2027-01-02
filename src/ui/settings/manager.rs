@@ -4,7 +4,7 @@ use super::{
 };
 use crate::config::AppConfig;
 use crate::icons::Icon;
-use crate::theme::Palette;
+use crate::theme::{Palette, ui_row};
 use crate::ui::plugin_settings;
 use egui::Ui;
 
@@ -17,7 +17,8 @@ pub(super) fn show(ui: &mut Ui, config: &mut AppConfig, p: &Palette, plugins: Pl
             let title = "Manager name";
             setting_row(ui, p, title, "Leave blank to use Manager.", |ui| {
                 let name = &mut config.manager_name;
-                let field = text_field(ui, p, "settings_manager_name", name, "Manager", 176.0, FieldStyle::default());
+                let width = ui_row(176.0).min(ui.available_width());
+                let field = text_field(ui, p, "settings_manager_name", name, "Manager", width, FieldStyle::default());
                 field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), title));
                 if field.changed() {
                     action.config_changed = true;

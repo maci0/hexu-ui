@@ -158,7 +158,13 @@ fn find(art: &Art, fight: &Fight, at: Pos2) -> Option<Prop> {
     }
     for (side, fighter) in fight.fighters.iter().enumerate() {
         let foot = pos2(MIDDLE + fighter.x, set.ground - fighter.lift);
-        if fighter.pose != Pose::Gone && box_at(foot, 18.0, 62.0).contains(at) {
+        let bounds = if art.theme == crate::arena::Theme::Atlantis {
+            let offset = if fighter.left { 10.0 } else { -10.0 };
+            Rect::from_center_size(foot + vec2(offset, -36.0), vec2(82.0, 48.0))
+        } else {
+            box_at(foot, 18.0, 62.0)
+        };
+        if fighter.pose != Pose::Gone && bounds.contains(at) {
             return Some(Prop::Fighter(side));
         }
     }

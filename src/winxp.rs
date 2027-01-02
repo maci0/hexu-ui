@@ -3,7 +3,8 @@
 
 use egui::emath::GuiRounding as _;
 use egui::{Color32, CornerRadius, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 
 pub const fn rgb(hex: u32) -> Color32 {
     let [_, r, g, b] = hex.to_be_bytes();
@@ -31,6 +32,10 @@ pub const FOCUS_BLUE_OUTER: Color32 = rgb(0x59_91_DC);
 pub const FOCUS_BLUE_INNER: Color32 = rgb(0x98_C0_F2);
 pub const INFO: Color32 = rgb(0xFF_FF_E1);
 pub const DISABLED_TEXT: Color32 = rgb(0x8A_88_7A);
+/// Status bar bottom gradient shade in warm Luna cream.
+pub const STATUS_BOTTOM: Color32 = rgb(0xE0_DC_CD);
+/// Iconic Windows XP Luna checkmark and radio dot green.
+pub const CHECK_GREEN: Color32 = rgb(0x21_A1_21);
 /// One step off [`SURFACE_SOFT`], since the colour tells that a rectangle is a track.
 pub const SCROLL_TRACK: Color32 = rgb(0xF5_F3_EB);
 pub const SCROLL_THUMB: Color32 = rgb(0xC2_D5_F2);
@@ -38,15 +43,31 @@ pub const SCROLL_THUMB_HOVER: Color32 = rgb(0xA8_C4_EE);
 pub const SCROLL_THUMB_ACTIVE: Color32 = rgb(0x88_AF_E6);
 pub const SCROLL_BORDER: Color32 = rgb(0x8A_A6_D4);
 
+// Internal named XP Luna chrome shades (authentic system chrome & preview art).
+const DISABLED_FILL: Color32 = rgb(0xF5_F4_EA);
+const DISABLED_BORDER: Color32 = rgb(0xC9_C7_BA);
+const SCROLL_TRACK_START: Color32 = rgb(0xF3_F1_EC);
+const SCROLL_TRACK_END: Color32 = rgb(0xFE_FE_FB);
+const SCROLL_TRACK_EDGE: Color32 = rgb(0xEE_ED_E5);
+const SCROLL_ARROW_INK: Color32 = rgb(0x4D_61_85);
+const SCROLL_OUTLINE: Color32 = rgb(0x98_B4_EA);
+const SCROLL_GRIP_LIGHT: Color32 = rgb(0xEE_F4_FE);
+const SCROLL_GRIP_SHADOW: Color32 = rgb(0x8C_B0_F8);
+const TAB_TOP_EDGE: Color32 = rgb(0xE6_8B_2C);
+const DANGER_BORDER: Color32 = rgb(0x9A_24_18);
+const ACCENT_HOVER_BLUE: Color32 = rgb(0x1B_4E_C4);
+const METER_INNER_BEVEL: Color32 = rgb(0xE2_E0_D8);
+const PREVIEW_TEXT_INK: Color32 = rgb(0x52_50_48);
+
 // Titlebar and window frame colors (active Luna Blue and inactive periwinkle)
 pub const FRAME_OUTER: Color32 = rgb(0x00_13_8C);
 pub const FRAME_MID: Color32 = rgb(0x08_31_D9);
 pub const FRAME_INNER: Color32 = rgb(0x16_65_F0);
-pub const FRAME_IDLE_OUTER: Color32 = rgb(0x68_7F_BF);
-pub const FRAME_IDLE_MID: Color32 = rgb(0x7A_96_DF);
-pub const FRAME_IDLE_INNER: Color32 = rgb(0x96_B0_E8);
+pub const FRAME_IDLE_OUTER: Color32 = rgb(0x46_5D_96);
+pub const FRAME_IDLE_MID: Color32 = rgb(0x58_71_B2);
+pub const FRAME_IDLE_INNER: Color32 = rgb(0x78_92_CC);
 pub const TITLE_SHADOW: Color32 = Color32::from_rgba_premultiplied(0, 24, 88, 185);
-pub const TITLE_IDLE_TEXT: Color32 = rgb(0xDC_E6_FA);
+pub const TITLE_IDLE_TEXT: Color32 = rgb(0xF2_F6_FF);
 
 pub const TITLEBAR_ACTIVE_STOPS: [(f32, Color32); 6] = [
     (0.00, rgb(0x3A_93_FF)),
@@ -58,10 +79,10 @@ pub const TITLEBAR_ACTIVE_STOPS: [(f32, Color32); 6] = [
 ];
 
 pub const TITLEBAR_IDLE_STOPS: [(f32, Color32); 4] = [
-    (0.00, rgb(0x9A_B4_DF)),
-    (0.20, rgb(0x7A_96_DF)),
-    (0.78, rgb(0x72_8D_D5)),
-    (1.00, rgb(0x63_7E_C8)),
+    (0.00, rgb(0x76_8E_C8)),
+    (0.18, rgb(0x56_6F_B0)),
+    (0.78, rgb(0x4E_67_A6)),
+    (1.00, rgb(0x44_5C_98)),
 ];
 
 thread_local! {
@@ -109,8 +130,88 @@ fn sample_stops(stops: &[(f32, Color32)], t: f32) -> Color32 {
     stops[stops.len() - 1].1
 }
 
-/// Builds a vertical multi-stop gradient mesh inside a rect with independent top/bottom corner radii.
-pub fn vgrad_rounded_mesh(
+const VGRAD_CACHE_LIMIT: usize = 64;
+const MAX_CACHED_STOPS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct VgradKey {
+    w_bits: u32,
+    h_bits: u32,
+    top_r_bits: u32,
+    bot_r_bits: u32,
+    len: u8,
+    stops: [(u32, [u8; 4]); MAX_CACHED_STOPS],
+}
+
+impl VgradKey {
+    fn from_inputs(size: Vec2, top_r: f32, bot_r: f32, stops: &[(f32, Color32)]) -> Option<Self> {
+        if stops.len() > MAX_CACHED_STOPS {
+            return None;
+        }
+        let mut packed = [(0u32, [0u8; 4]); MAX_CACHED_STOPS];
+        for (slot, &(t, color)) in packed.iter_mut().zip(stops.iter()) {
+            *slot = (t.clamp(0.0, 1.0).to_bits(), color.to_array());
+        }
+        Some(Self {
+            w_bits: size.x.to_bits(),
+            h_bits: size.y.to_bits(),
+            top_r_bits: top_r.to_bits(),
+            bot_r_bits: bot_r.to_bits(),
+            len: stops.len() as u8,
+            stops: packed,
+        })
+    }
+}
+
+#[derive(Default)]
+struct VgradCache {
+    entries: HashMap<VgradKey, Mesh>,
+    order: VecDeque<VgradKey>,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl VgradCache {
+    fn get_or_build(
+        &mut self,
+        key: VgradKey,
+        size: Vec2,
+        top_r: f32,
+        bot_r: f32,
+        stops: &[(f32, Color32)],
+    ) -> Mesh {
+        if let Some(cached) = self.entries.get(&key) {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return cached.clone();
+        }
+        let built = build_vgrad_rounded_mesh(Rect::from_min_size(Pos2::ZERO, size), top_r, bot_r, stops);
+        if self.entries.len() >= VGRAD_CACHE_LIMIT
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, built.clone());
+        built
+    }
+}
+
+thread_local! {
+    static VGRAD_CACHE: RefCell<VgradCache> = RefCell::new(VgradCache::default());
+}
+
+fn translate_mesh(mesh: &mut Mesh, offset: Vec2) {
+    if offset != Vec2::ZERO {
+        for v in &mut mesh.vertices {
+            v.pos += offset;
+        }
+    }
+}
+
+fn build_vgrad_rounded_mesh(
     rect: Rect,
     top_r: f32,
     bot_r: f32,
@@ -125,30 +226,70 @@ pub fn vgrad_rounded_mesh(
     let tr = top_r.clamp(0.0, (w * 0.5).min(h * 0.5));
     let br = bot_r.clamp(0.0, (w * 0.5).min(h * 0.5));
 
-    // Collect normalized Y sample positions: gradient stops + rounded corner arcs.
-    let mut ys: Vec<f32> = Vec::with_capacity(stops.len() + 12);
-    ys.push(0.0);
-    ys.push(1.0);
-    for &(t, _) in stops {
-        ys.push(t.clamp(0.0, 1.0));
-    }
     const ARC_STEPS: usize = 5;
-    if tr > 0.5 {
-        for i in 1..=ARC_STEPS {
-            let angle = std::f32::consts::FRAC_PI_2 * (i as f32 / ARC_STEPS as f32);
-            let dy = tr * (1.0 - angle.cos());
-            ys.push((dy / h).clamp(0.0, 1.0));
+    // Stack buffer avoids heap allocation for every standard XP gradient (<= 8 stops).
+    let mut stack_ys = [0.0_f32; MAX_CACHED_STOPS + 2 + ARC_STEPS * 2];
+    let mut heap_ys = Vec::new();
+    let ys: &[f32] = if stops.len() <= MAX_CACHED_STOPS {
+        let mut n = 0usize;
+        stack_ys[n] = 0.0;
+        n += 1;
+        stack_ys[n] = 1.0;
+        n += 1;
+        for &(t, _) in stops {
+            stack_ys[n] = t.clamp(0.0, 1.0);
+            n += 1;
         }
-    }
-    if br > 0.5 {
-        for i in 1..=ARC_STEPS {
-            let angle = std::f32::consts::FRAC_PI_2 * (i as f32 / ARC_STEPS as f32);
-            let dy = br * (1.0 - angle.cos());
-            ys.push((1.0 - dy / h).clamp(0.0, 1.0));
+        if tr > 0.5 {
+            for i in 1..=ARC_STEPS {
+                let angle = std::f32::consts::FRAC_PI_2 * (i as f32 / ARC_STEPS as f32);
+                let dy = tr * (1.0 - angle.cos());
+                stack_ys[n] = (dy / h).clamp(0.0, 1.0);
+                n += 1;
+            }
         }
-    }
-    ys.sort_by(f32::total_cmp);
-    ys.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+        if br > 0.5 {
+            for i in 1..=ARC_STEPS {
+                let angle = std::f32::consts::FRAC_PI_2 * (i as f32 / ARC_STEPS as f32);
+                let dy = br * (1.0 - angle.cos());
+                stack_ys[n] = (1.0 - dy / h).clamp(0.0, 1.0);
+                n += 1;
+            }
+        }
+        stack_ys[..n].sort_by(f32::total_cmp);
+        let mut out = 0usize;
+        for i in 0..n {
+            if out == 0 || (stack_ys[i] - stack_ys[out - 1]).abs() >= 1e-4 {
+                stack_ys[out] = stack_ys[i];
+                out += 1;
+            }
+        }
+        &stack_ys[..out]
+    } else {
+        heap_ys.reserve(stops.len() + 2 + ARC_STEPS * 2);
+        heap_ys.push(0.0);
+        heap_ys.push(1.0);
+        for &(t, _) in stops {
+            heap_ys.push(t.clamp(0.0, 1.0));
+        }
+        if tr > 0.5 {
+            for i in 1..=ARC_STEPS {
+                let angle = std::f32::consts::FRAC_PI_2 * (i as f32 / ARC_STEPS as f32);
+                let dy = tr * (1.0 - angle.cos());
+                heap_ys.push((dy / h).clamp(0.0, 1.0));
+            }
+        }
+        if br > 0.5 {
+            for i in 1..=ARC_STEPS {
+                let angle = std::f32::consts::FRAC_PI_2 * (i as f32 / ARC_STEPS as f32);
+                let dy = br * (1.0 - angle.cos());
+                heap_ys.push((1.0 - dy / h).clamp(0.0, 1.0));
+            }
+        }
+        heap_ys.sort_by(f32::total_cmp);
+        heap_ys.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+        &heap_ys
+    };
 
     let x_inset = |t: f32| -> f32 {
         let y = t * h;
@@ -164,7 +305,7 @@ pub fn vgrad_rounded_mesh(
         inset.min(w * 0.5)
     };
 
-    for &t in &ys {
+    for &t in ys {
         let y = rect.top() + t * h;
         let inset = x_inset(t);
         let color = sample_stops(stops, t);
@@ -179,11 +320,37 @@ pub fn vgrad_rounded_mesh(
     mesh
 }
 
+/// Builds a vertical multi-stop gradient mesh inside a rect with independent top/bottom corner radii.
+pub fn vgrad_rounded_mesh(
+    rect: Rect,
+    top_r: f32,
+    bot_r: f32,
+    stops: &[(f32, Color32)],
+) -> Mesh {
+    if !rect.is_positive() || stops.is_empty() {
+        return Mesh::default();
+    }
+    let size = rect.size();
+    let Some(key) = VgradKey::from_inputs(size, top_r, bot_r, stops) else {
+        return build_vgrad_rounded_mesh(rect, top_r, bot_r, stops);
+    };
+    let mut mesh = VGRAD_CACHE.with(|cache| cache.borrow_mut().get_or_build(key, size, top_r, bot_r, stops));
+    translate_mesh(&mut mesh, rect.min.to_vec2());
+    mesh
+}
+
 /// Paints the glossy multi-stop Windows XP Luna titlebar.
 pub fn paint_titlebar(painter: &Painter, rect: Rect, focused: bool, rounded_top: bool) {
+    paint_titlebar_with_radius(painter, rect, focused, if rounded_top { 8.0 } else { 0.0 });
+}
+
+/// Paints the glossy multi-stop Windows XP Luna titlebar with an explicit top corner radius.
+pub(crate) fn paint_titlebar_with_radius(painter: &Painter, rect: Rect, focused: bool, top_r: f32) {
     let ppp = painter.ctx().pixels_per_point();
     let rect = rect.round_to_pixels(ppp);
-    let top_r = if rounded_top { 8.0 } else { 0.0 };
+    if !rect.is_positive() {
+        return;
+    }
     let stops: &[(f32, Color32)] = if focused {
         &TITLEBAR_ACTIVE_STOPS
     } else {
@@ -197,15 +364,27 @@ pub fn paint_titlebar(painter: &Painter, rect: Rect, focused: bool, rounded_top:
     } else {
         Color32::from_rgba_unmultiplied(0xD8, 0xE6, 0xFA, 110)
     };
-    let inset = if rounded_top { 6.0 } else { 0.0 };
-    painter.hline(
-        rect.left() + inset..=rect.right() - inset,
-        rect.top() + w * 1.5,
-        Stroke::new(w, gloss),
-    );
-    // Crisp dark bottom separator line along the titlebar base.
-    let bottom_edge = if focused { FRAME_OUTER } else { FRAME_IDLE_OUTER };
-    painter.hline(rect.x_range(), rect.bottom() - w * 0.5, Stroke::new(w, bottom_edge));
+    let inset = (top_r * 0.75).min(rect.width() * 0.5);
+    if rect.width() > 2.0 * inset {
+        painter.hline(
+            rect.left() + inset..=rect.right() - inset,
+            rect.top() + w * 1.5,
+            Stroke::new(w, gloss),
+        );
+    }
+    // Crisp dark outer border around the rounded cap and along the titlebar base.
+    let outer_edge = if focused { FRAME_OUTER } else { FRAME_IDLE_OUTER };
+    if top_r > 0.0 {
+        let r = top_r.round().clamp(0.0, 255.0) as u8;
+        painter.rect_stroke(
+            rect,
+            CornerRadius { nw: r, ne: r, sw: 0, se: 0 },
+            Stroke::new(w, outer_edge),
+            StrokeKind::Inside,
+        );
+    } else {
+        painter.hline(rect.x_range(), rect.bottom() - w * 0.5, Stroke::new(w, outer_edge));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,17 +467,17 @@ pub fn paint_caption_button(
     }
 
     // Crisp white rounded outer border (signature XP Luna caption button outline).
-    let border_color = if has_focus {
-        HOVER_GOLD
+    let (border_width, border_color) = if has_focus {
+        (2.0 * w, HOVER_GOLD)
     } else if focused {
-        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 225)
+        (w, Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 225))
     } else {
-        Color32::from_rgba_unmultiplied(0xE8, 0xF0, 0xFF, 180)
+        (w, Color32::from_rgba_unmultiplied(0xE8, 0xF0, 0xFF, 180))
     };
     painter.rect_stroke(
         rect,
         CornerRadius::same(radius as u8),
-        Stroke::new(w, border_color),
+        Stroke::new(border_width, border_color),
         StrokeKind::Inside,
     );
 
@@ -310,32 +489,54 @@ pub fn paint_caption_button(
     } else {
         Color32::from_rgba_premultiplied(0, 24, 96, 150)
     };
-    let fg = if focused { Color32::WHITE } else { Color32::from_rgba_unmultiplied(0xF0, 0xF5, 0xFF, 230) };
+    let fg = if focused { WINDOW } else { TITLE_IDLE_TEXT };
 
     for (offset, color) in [(Vec2::splat(w), shadow_color), (Vec2::ZERO, fg)] {
-        let at = c + offset;
+        let at = (c + offset).round_to_pixels(ppp);
         match kind {
             CaptionKind::Minimize => {
-                let bar = Rect::from_min_size(Pos2::new(at.x - 4.0, at.y + 2.5), Vec2::new(7.5, 2.0));
+                let bar = Rect::from_min_size(Pos2::new(at.x - 4.0, at.y + 2.0), Vec2::new(8.0, 2.0 * w))
+                    .round_to_pixels(ppp);
                 painter.rect_filled(bar, 0.0, color);
             }
             CaptionKind::Maximize => {
-                let box_r = Rect::from_center_size(at, Vec2::new(9.5, 8.5));
-                painter.rect_stroke(box_r, 0.0, Stroke::new(1.25, color), StrokeKind::Inside);
-                let top = Rect::from_min_size(box_r.min, Vec2::new(box_r.width(), 2.5));
+                let box_r = Rect::from_center_size(at, Vec2::new(9.0, 9.0)).round_to_pixels(ppp);
+                painter.rect_stroke(box_r, 0.0, Stroke::new(w, color), StrokeKind::Inside);
+                let top = Rect::from_min_size(box_r.min, Vec2::new(box_r.width(), 2.0 * w));
                 painter.rect_filled(top, 0.0, color);
             }
             CaptionKind::Restore => {
-                let back = Rect::from_min_size(Pos2::new(at.x - 2.0, at.y - 4.5), Vec2::new(6.5, 6.0));
-                painter.rect_stroke(back, 0.0, Stroke::new(1.1, color), StrokeKind::Inside);
-                painter.rect_filled(Rect::from_min_size(back.min, Vec2::new(back.width(), 1.8)), 0.0, color);
-                let front = Rect::from_min_size(Pos2::new(at.x - 4.5, at.y - 1.5), Vec2::new(6.5, 6.0));
-                painter.rect_stroke(front, 0.0, Stroke::new(1.2, color), StrokeKind::Inside);
-                painter.rect_filled(Rect::from_min_size(front.min, Vec2::new(front.width(), 2.0)), 0.0, color);
+                let back = Rect::from_min_size(Pos2::new(at.x - 1.5, at.y - 4.5), Vec2::new(6.0, 6.0))
+                    .round_to_pixels(ppp);
+                let front = Rect::from_min_size(Pos2::new(at.x - 4.5, at.y - 1.5), Vec2::new(6.0, 6.0))
+                    .round_to_pixels(ppp);
+                // Clip the back window behind the front window so its lines never show through.
+                painter.rect_filled(Rect::from_min_size(back.min, Vec2::new(back.width(), 2.0 * w)), 0.0, color);
+                if front.top() > back.top() {
+                    painter.rect_filled(
+                        Rect::from_min_max(back.min, Pos2::new(back.left() + w, front.top())),
+                        0.0,
+                        color,
+                    );
+                }
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(back.right() - w, back.top()), back.max),
+                    0.0,
+                    color,
+                );
+                if back.right() > front.right() {
+                    painter.rect_filled(
+                        Rect::from_min_max(Pos2::new(front.right(), back.bottom() - w), back.max),
+                        0.0,
+                        color,
+                    );
+                }
+                painter.rect_stroke(front, 0.0, Stroke::new(w, color), StrokeKind::Inside);
+                painter.rect_filled(Rect::from_min_size(front.min, Vec2::new(front.width(), 2.0 * w)), 0.0, color);
             }
             CaptionKind::Close => {
-                let d = 3.8;
-                let stroke = Stroke::new(2.0, color);
+                let d = 3.75;
+                let stroke = Stroke::new((2.0 * w).max(1.75), color);
                 painter.line_segment([Pos2::new(at.x - d, at.y - d), Pos2::new(at.x + d, at.y + d)], stroke);
                 painter.line_segment([Pos2::new(at.x + d, at.y - d), Pos2::new(at.x - d, at.y + d)], stroke);
             }
@@ -377,8 +578,8 @@ pub enum XpButtonKind {
 /// A push button that takes no clicks: flat and gray, whatever its kind.
 pub fn paint_disabled_button(painter: &Painter, rect: Rect) {
     let ppp = painter.ctx().pixels_per_point();
-    let stroke = Stroke::new(line(ppp), rgb(0xC9_C7_BA));
-    painter.rect(rect.round_to_pixels(ppp), CornerRadius::same(4), rgb(0xF5_F4_EA), stroke, StrokeKind::Inside);
+    let stroke = Stroke::new(line(ppp), DISABLED_BORDER);
+    painter.rect(rect.round_to_pixels(ppp), CornerRadius::same(4), DISABLED_FILL, stroke, StrokeKind::Inside);
 }
 
 /// Paints an authentic Windows XP Luna rounded button with cream/white sheen, `#003C74` border,
@@ -413,16 +614,16 @@ pub fn paint_button(
                 ]
             } else if hovered {
                 [
-                    (0.0, rgb(0x64C664)),
-                    (0.18, rgb(0x48_AA_48)),
-                    (0.75, rgb(0x33_8A_33)),
-                    (1.0, rgb(0x25_72_25)),
+                    (0.0, rgb(0x52_B6_52)),
+                    (0.18, rgb(0x3B_96_3B)),
+                    (0.75, rgb(0x2C_7C_2C)),
+                    (1.0, rgb(0x21_66_21)),
                 ]
             } else {
                 [
                     (0.0, START_GREEN_TOP),
                     (0.18, START_GREEN_MID),
-                    (0.75, rgb(0x2F_82_2F)),
+                    (0.75, rgb(0x2A_78_2A)),
                     (1.0, START_GREEN_BOT),
                 ]
             };
@@ -483,7 +684,7 @@ pub fn paint_button(
                     StrokeKind::Inside,
                 );
             }
-            painter.rect_stroke(rect, cr, Stroke::new(w, rgb(0x9A_24_18)), StrokeKind::Inside);
+            painter.rect_stroke(rect, cr, Stroke::new(w, DANGER_BORDER), StrokeKind::Inside);
         }
         XpButtonKind::Standard | XpButtonKind::Toolbar => {
             let stops: [(f32, Color32); 4] = if pressed || latched {
@@ -583,13 +784,17 @@ pub fn paint_tab(painter: &Painter, rect: Rect, active: bool, hovered: bool, she
     if active || hovered {
         // The orange top replaces the outline there, one step wider per line.
         let mut top = Mesh::default();
-        for (i, color) in [rgb(0xE6_8B_2C), HOVER_AMBER, HOVER_GOLD].into_iter().enumerate() {
+        for (i, color) in [TAB_TOP_EDGE, HOVER_AMBER, HOVER_GOLD].into_iter().enumerate() {
             let line = i as f32 * w;
             let inset = 2.0 * w - line;
-            let min = Pos2::new(r.left() + inset, r.top() + line);
-            top.add_colored_rect(Rect::from_min_max(min, Pos2::new(r.right() - inset, min.y + w)), color);
+            if r.width() > 2.0 * inset {
+                let min = Pos2::new(r.left() + inset, r.top() + line);
+                top.add_colored_rect(Rect::from_min_max(min, Pos2::new(r.right() - inset, min.y + w)), color);
+            }
         }
-        painter.add(Shape::mesh(top));
+        if !top.is_empty() {
+            painter.add(Shape::mesh(top));
+        }
     }
     if active {
         // Open at the bottom, where the tab goes on as the sheet.
@@ -605,14 +810,16 @@ pub fn is_scroll_thumb(fill: Color32) -> bool {
 /// The groove of a scroll bar, darkest at its first edge.
 pub fn scroll_track(rect: Rect, vertical: bool, ppp: f32) -> Mesh {
     let w = line(ppp);
-    let mut mesh = gradient(rect, vertical, rgb(0xF3_F1_EC), rgb(0xFE_FE_FB));
+    let mut mesh = gradient(rect, vertical, SCROLL_TRACK_START, SCROLL_TRACK_END);
     let edges = if vertical {
         [rect.with_max_x(rect.left() + w), rect.with_min_x(rect.right() - w)]
     } else {
         [rect.with_max_y(rect.top() + w), rect.with_min_y(rect.bottom() - w)]
     };
     for edge in edges {
-        mesh.add_colored_rect(edge, rgb(0xEE_ED_E5));
+        if edge.is_positive() {
+            mesh.add_colored_rect(edge, SCROLL_TRACK_EDGE);
+        }
     }
     mesh
 }
@@ -624,13 +831,14 @@ pub fn scroll_arrow(rect: Rect, vertical: bool, on: bool, down: bool, ppp: f32) 
     let mut mesh = scroll_face(rect, vertical, fill, w);
     // A chevron, seven pixels wide and two strong.
     let along = if on { 1.0 } else { -1.0 };
-    let center = (rect.center() / w).floor() * w;
+    let shift = if down { Vec2::splat(w) } else { Vec2::ZERO };
+    let center = (rect.center() / w).floor() * w + shift;
     for step in -3_i32..=3 {
         let across = step as f32 * w;
         let depth = along * (1.5 - step.abs() as f32) * w;
         let at = if vertical { Vec2::new(across, depth) } else { Vec2::new(depth, across) };
         let size = if vertical { Vec2::new(w, 2.0 * w) } else { Vec2::new(2.0 * w, w) };
-        mesh.add_colored_rect(Rect::from_center_size(center + at, size).round_to_pixels(ppp), rgb(0x4D_61_85));
+        mesh.add_colored_rect(Rect::from_center_size(center + at, size).round_to_pixels(ppp), SCROLL_ARROW_INK);
     }
     [Shape::mesh(mesh), scroll_edge(rect, w)]
 }
@@ -645,7 +853,7 @@ pub fn scroll_thumb(rect: Rect, vertical: bool, fill: Color32, ppp: f32) -> [Sha
         let from = rect.center() - Vec2::splat(4.0 * w);
         for i in 0..4 {
             let at = i as f32 * 2.0 * w;
-            for (shift, color) in [(0.0, rgb(0xEE_F4_FE)), (w, rgb(0x8C_B0_F8))] {
+            for (shift, color) in [(0.0, SCROLL_GRIP_LIGHT), (w, SCROLL_GRIP_SHADOW)] {
                 let line = if vertical {
                     Rect::from_min_size(from + Vec2::new(w + shift, at + shift), Vec2::new(GRIP * w, w))
                 } else {
@@ -659,12 +867,20 @@ pub fn scroll_thumb(rect: Rect, vertical: bool, fill: Color32, ppp: f32) -> [Sha
 }
 
 fn scroll_face(rect: Rect, vertical: bool, fill: Color32, w: f32) -> Mesh {
-    let light = fill.lerp_to_gamma(Color32::WHITE, 0.45);
-    gradient(rect.shrink(w), vertical, light, fill)
+    let inner = rect.shrink(w);
+    if !inner.is_positive() {
+        return Mesh::default();
+    }
+    let light = fill.lerp_to_gamma(WINDOW, 0.45);
+    gradient(inner, vertical, light, fill)
 }
 
 fn scroll_edge(rect: Rect, w: f32) -> Shape {
-    Shape::rect_stroke(rect.shrink(w), CornerRadius::same(2), Stroke::new(w, rgb(0x98_B4_EA)), StrokeKind::Inside)
+    let inner = rect.shrink(w);
+    if !inner.is_positive() {
+        return Shape::Noop;
+    }
+    Shape::rect_stroke(inner, CornerRadius::same(2), Stroke::new(w, SCROLL_OUTLINE), StrokeKind::Inside)
 }
 
 /// Fades from `from` to `to`, across a bar that is `vertical`.
@@ -734,9 +950,15 @@ pub fn paint_checkbox(painter: &Painter, center: Pos2, checked: bool, hovered: b
     painter.rect_stroke(rect, CornerRadius::same(1), Stroke::new(w, BORDER_DARK), StrokeKind::Inside);
     if checked {
         let c = rect.center();
-        let stroke = Stroke::new(2.0, rgb(0x21_A1_21));
-        painter.line_segment([Pos2::new(c.x - 3.3, c.y + 0.2), Pos2::new(c.x - 0.8, c.y + 2.8)], stroke);
-        painter.line_segment([Pos2::new(c.x - 0.8, c.y + 2.8), Pos2::new(c.x + 3.6, c.y - 2.6)], stroke);
+        let stroke = Stroke::new((2.0 * w).max(1.75), CHECK_GREEN);
+        painter.add(Shape::line(
+            vec![
+                Pos2::new(c.x - 3.3, c.y + 0.2),
+                Pos2::new(c.x - 0.8, c.y + 2.8),
+                Pos2::new(c.x + 3.6, c.y - 2.6),
+            ],
+            stroke,
+        ));
     }
 }
 
@@ -750,7 +972,7 @@ pub fn paint_radio(painter: &Painter, center: Pos2, picked: bool, hovered: bool)
         painter.circle_stroke(center, 4.75, Stroke::new(1.5 * w, HOVER_GOLD));
     }
     if picked {
-        painter.circle_filled(center, 2.75, rgb(0x21_A1_21));
+        painter.circle_filled(center, 2.75, CHECK_GREEN);
     }
 }
 
@@ -763,11 +985,13 @@ pub fn paint_meter(painter: &Painter, rect: Rect, fraction: f32, semantic_color:
         .round_to_pixels(ppp);
     painter.rect(rect, CornerRadius::same(3), WINDOW, Stroke::new(w, BORDER), StrokeKind::Inside);
     // Subtle inner top bevel inside the white track.
-    painter.hline(
-        rect.left() + 2.0..=rect.right() - 2.0,
-        rect.top() + w * 1.5,
-        Stroke::new(w, rgb(0xE2_E0_D8)),
-    );
+    if rect.width() > 4.0 {
+        painter.hline(
+            rect.left() + 2.0..=rect.right() - 2.0,
+            rect.top() + w * 1.5,
+            Stroke::new(w, METER_INNER_BEVEL),
+        );
+    }
 
     let inside = rect.shrink2(Vec2::new(2.0 * w, 2.0 * w));
     let frac = fraction.clamp(0.0, 1.0);
@@ -775,12 +999,12 @@ pub fn paint_meter(painter: &Painter, rect: Rect, fraction: f32, semantic_color:
         return;
     }
     // Use iconic XP Luna green chunks for default/accent/success meters, or tinted chunks for warnings/errors.
-    let base = if semantic_color == LUNA_BLUE || semantic_color == LUNA_HIGHLIGHT || semantic_color == rgb(0x1B_4E_C4) {
+    let base = if semantic_color == LUNA_BLUE || semantic_color == LUNA_HIGHLIGHT || semantic_color == ACCENT_HOVER_BLUE {
         START_GREEN_MID
     } else {
         semantic_color
     };
-    let top = lerp_color(base, Color32::WHITE, 0.55);
+    let top = lerp_color(base, WINDOW, 0.55);
     let mid = base;
     let bot = lerp_color(base, Color32::BLACK, 0.22);
     let chunk_stops = [(0.0, top), (0.38, mid), (0.85, mid), (1.0, bot)];
@@ -789,14 +1013,18 @@ pub fn paint_meter(painter: &Painter, rect: Rect, fraction: f32, semantic_color:
     let gap = (2.0 * w).max(1.5);
     let step = chunk_w + gap;
     let full = (inside.width() * frac).round_to_pixels(ppp);
+    let mut chunks = Mesh::default();
     let mut x = 0.0;
     while x < full {
         let right = (x + chunk_w).min(full).min(inside.width());
         if right - x >= w {
             let chunk = Rect::from_x_y_ranges(inside.left() + x..=inside.left() + right, inside.y_range());
-            painter.add(Shape::mesh(vgrad_rounded_mesh(chunk, 1.0, 1.0, &chunk_stops)));
+            chunks.append(vgrad_rounded_mesh(chunk, 1.0, 1.0, &chunk_stops));
         }
         x += step;
+    }
+    if !chunks.is_empty() {
+        painter.add(Shape::mesh(chunks));
     }
 }
 
@@ -814,7 +1042,6 @@ pub fn paint_preview(painter: &Painter, rect: Rect) {
     let part = |x: f32, y: f32, w: f32, h: f32| {
         Rect::from_min_size(rect.min + Vec2::new(x, y), Vec2::new(w, h))
     };
-    let top = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
     // Classic Bliss-inspired sky blue + lush green rolling hill backdrop.
     let sky_stops = [
         (0.0, rgb(0x2B_78_D8)),
@@ -826,11 +1053,14 @@ pub fn paint_preview(painter: &Painter, rect: Rect) {
     painter.add(Shape::mesh(vgrad_rounded_mesh(rect, 8.0, 0.0, &sky_stops)));
 
     // Mini XP Luna window inside the preview.
-    let (w, h) = (rect.width() - 16.0, rect.height() - 8.0);
+    let (w, h) = ((rect.width() - 16.0).max(0.0), (rect.height() - 8.0).max(0.0));
+    if w < 32.0 || h < 24.0 {
+        return;
+    }
     let window = part(8.0, 8.0, w, h);
     paint_window_frame(painter, window, 2.0, true, true);
     let titlebar = part(10.0, 10.0, w - 4.0, 11.0);
-    paint_titlebar(painter, titlebar, true, true);
+    paint_titlebar_with_radius(painter, titlebar, true, 6.0);
 
     // Mini caption buttons (blue min/max + iconic coral-red close).
     let btn_y = titlebar.top() + 2.0;
@@ -844,30 +1074,48 @@ pub fn paint_preview(painter: &Painter, rect: Rect) {
 
     // Mini sidebar well + content pane with XP orange-topped active tab.
     let list_w = ((w - 8.0) * 0.30).round();
-    let list = part(12.0, 24.0, list_w, h - 16.0);
-    paint_well(painter, list);
-    painter.rect_filled(part(14.0, 34.0, list_w - 4.0, 8.0), 1.0, SELECTION);
-    for (i, share) in [0.7_f32, 0.9, 0.6, 0.75].into_iter().enumerate() {
-        let color = if i == 1 { Color32::WHITE } else { BORDER };
-        let lw = ((list_w - 10.0) * share).round();
-        painter.rect_filled(part(17.0, 29.0 + 8.0 * i as f32, lw, 2.0), 1.0, color);
+    let list = part(12.0, 24.0, list_w, (h - 16.0).max(0.0));
+    if list.height() > 10.0 {
+        paint_well(painter, list);
+        painter.rect_filled(part(14.0, 34.0, (list_w - 4.0).max(0.0), 8.0), 1.0, SELECTION);
+        for (i, share) in [0.7_f32, 0.9, 0.6, 0.75].into_iter().enumerate() {
+            let color = if i == 1 { WINDOW } else { BORDER };
+            let lw = ((list_w - 10.0).max(0.0) * share).round();
+            let y = 29.0 + 8.0 * i as f32;
+            if rect.top() + y + 2.0 < list.bottom() {
+                painter.rect_filled(part(17.0, y, lw, 2.0), 1.0, color);
+            }
+        }
     }
 
-    let tab = part(15.0 + list_w, 23.0, 34.0, 7.0);
-    painter.rect_filled(tab, CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, WINDOW);
-    painter.rect_filled(tab.with_max_y(tab.top() + 2.0), CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, HOVER_GOLD);
-
-    let page = part(15.0 + list_w, 29.0, w - list_w - 11.0, h - 29.0);
-    paint_well(painter, page);
-    for (i, share) in [0.78_f32, 0.55, 0.68].into_iter().enumerate() {
-        let lw = ((page.width() - 12.0) * share).round();
-        painter.rect_filled(part(20.0 + list_w, 34.0 + 5.5 * i as f32, lw, 2.0), 1.0, rgb(0x52_50_48));
+    let tab = part(15.0 + list_w, 23.0, 34.0_f32.min((w - list_w - 12.0).max(0.0)), 7.0);
+    if tab.is_positive() {
+        painter.rect_filled(tab, CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, WINDOW);
+        painter.rect_filled(
+            tab.with_max_y(tab.top() + 2.0),
+            CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 },
+            HOVER_GOLD,
+        );
     }
 
-    // Mini Luna green Start-accent primary button at bottom right.
-    let btn = part(w - 20.0, h - 3.0, 24.0, 9.0);
-    paint_button(painter, btn, XpButtonKind::Primary, false, false, false, false);
-    let _ = top;
+    let page_h = (h - 35.0).max(0.0);
+    let page = part(15.0 + list_w, 29.0, (w - list_w - 11.0).max(0.0), page_h);
+    if page.width() > 12.0 && page.height() > 8.0 {
+        paint_well(painter, page);
+        for (i, share) in [0.78_f32, 0.55, 0.68].into_iter().enumerate() {
+            let lw = ((page.width() - 12.0).max(0.0) * share).round();
+            let y = 34.0 + 5.5 * i as f32;
+            if rect.top() + y + 2.0 < page.bottom() - 2.0 {
+                painter.rect_filled(part(20.0 + list_w, y, lw, 2.0), 1.0, PREVIEW_TEXT_INK);
+            }
+        }
+    }
+
+    // Mini Luna green Start-accent primary button below the content well.
+    let btn = part(w - 20.0, h - 4.0, 24.0, 9.0);
+    if btn.left() > list.right() + 2.0 {
+        paint_button(painter, btn, XpButtonKind::Primary, false, false, false, false);
+    }
 }
 
 #[cfg(test)]
@@ -875,10 +1123,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_surface_has_the_colour_of_a_scroll_track() {
+    fn no_surface_has_the_colour_of_a_scroll_track_or_thumb() {
         let p = crate::theme::Palette::for_theme(crate::theme::ThemeKind::WinXp);
-        let surfaces = [p.surface0, p.surface1, p.surface2, p.surface3, p.surface4, p.surface_sidebar, p.surface_hover];
-        assert!(!surfaces.contains(&SCROLL_TRACK));
+        let surfaces = [
+            p.surface0,
+            p.surface1,
+            p.surface2,
+            p.surface3,
+            p.surface4,
+            p.surface_sidebar,
+            p.surface_hover,
+            p.surface_selected,
+        ];
+        for pen in [SCROLL_TRACK, SCROLL_THUMB, SCROLL_THUMB_HOVER, SCROLL_THUMB_ACTIVE] {
+            assert!(!surfaces.contains(&pen), "surface collides with scroll pen {pen:?}");
+        }
+    }
+
+    #[test]
+    fn active_and_idle_titlebars_meet_text_contrast() {
+        use crate::theme::contrast;
+        for t in [0.25_f32, 0.5, 0.75] {
+            let active_bg = sample_stops(&TITLEBAR_ACTIVE_STOPS, t);
+            assert!(contrast(WINDOW, active_bg) >= 4.5, "active titlebar at t={t}: {active_bg:?}");
+            let idle_bg = sample_stops(&TITLEBAR_IDLE_STOPS, t);
+            assert!(contrast(TITLE_IDLE_TEXT, idle_bg) >= 4.5, "idle titlebar at t={t}: {idle_bg:?}");
+        }
     }
 
     #[test]
@@ -890,5 +1160,47 @@ mod tests {
         assert!(idle.is_valid());
         assert!(!active.vertices.is_empty());
         assert_ne!(active, idle);
+    }
+
+    #[test]
+    fn vgrad_cache_hits_translates_accurately_and_bounds_size() {
+        let mut cache = VgradCache::default();
+        let size = Vec2::new(180.0, 28.0);
+        let key = VgradKey::from_inputs(size, 8.0, 0.0, &TITLEBAR_ACTIVE_STOPS).unwrap();
+
+        let a = cache.get_or_build(key, size, 8.0, 0.0, &TITLEBAR_ACTIVE_STOPS);
+        assert_eq!(cache.hits, 0);
+        let b = cache.get_or_build(key, size, 8.0, 0.0, &TITLEBAR_ACTIVE_STOPS);
+        assert_eq!(cache.hits, 1, "second lookup with identical key must hit cache");
+        assert_eq!(a, b);
+
+        // Verify translated cached mesh matches uncached build at a non-zero origin.
+        let r = Rect::from_min_size(Pos2::new(42.0, 17.0), size);
+        let mut translated = b;
+        translate_mesh(&mut translated, r.min.to_vec2());
+        let direct = build_vgrad_rounded_mesh(r, 8.0, 0.0, &TITLEBAR_ACTIVE_STOPS);
+        assert_eq!(translated, direct);
+
+        // Verify cache size stays bounded under eviction.
+        for i in 1..=(VGRAD_CACHE_LIMIT + 16) {
+            let sz = Vec2::new(50.0 + i as f32, 24.0);
+            let k = VgradKey::from_inputs(sz, 3.5, 3.5, &TITLEBAR_IDLE_STOPS).unwrap();
+            cache.get_or_build(k, sz, 3.5, 3.5, &TITLEBAR_IDLE_STOPS);
+        }
+        assert_eq!(cache.entries.len(), VGRAD_CACHE_LIMIT);
+        assert_eq!(cache.order.len(), VGRAD_CACHE_LIMIT);
+    }
+
+    #[test]
+    fn paint_meter_batches_all_chunks_into_one_mesh() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let r = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(200.0, 14.0));
+            paint_meter(ui.painter(), r, 1.0, LUNA_BLUE);
+        });
+        out.textures_delta.clear();
+        // Track rect + top inner bevel + 1 batched mesh for all chunks.
+        let meshes = out.shapes.iter().filter(|s| matches!(s.shape, Shape::Mesh(_))).count();
+        assert_eq!(meshes, 1, "all progress chunks must be batched into one mesh");
     }
 }

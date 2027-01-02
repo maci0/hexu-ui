@@ -33,14 +33,23 @@ impl Usage {
     }
 
     pub fn mode(self, id: &str) -> &'static str {
-        let key = match id {
-            "fast_mode" | "fast-mode" | "fastmode" | "fast mode" => "fast",
-            "ultra_fast" | "ultra-fast" | "ultra fast" => "ultrafast",
-            id => id,
+        let key = if id.eq_ignore_ascii_case("fast_mode")
+            || id.eq_ignore_ascii_case("fast-mode")
+            || id.eq_ignore_ascii_case("fastmode")
+            || id.eq_ignore_ascii_case("fast mode")
+        {
+            "fast"
+        } else if id.eq_ignore_ascii_case("ultra_fast")
+            || id.eq_ignore_ascii_case("ultra-fast")
+            || id.eq_ignore_ascii_case("ultra fast")
+        {
+            "ultrafast"
+        } else {
+            id
         };
         self.modes
             .iter()
-            .find_map(|&(k, rate)| (key == k).then_some(rate))
+            .find_map(|&(k, rate)| key.eq_ignore_ascii_case(k).then_some(rate))
             .unwrap_or("")
     }
 
@@ -55,11 +64,11 @@ pub(super) fn effort_hint(agent: &str, model: &str, level: &str) -> Option<(&'st
     match level {
         "max" if matches!(id, "claude-opus-5-5" | "claude-opus-5.5" | "claude-opus-5-5-fast") => Some((
             "5–10× vs Extra high (sample)",
-            "In three runs of one prompt, Anthropic measured 5–10× as many output tokens as Extra High on Opus 5.5. Actual usage varies.",
+            "In three runs of one prompt, Anthropic measured 5–10× as many output tokens as Extra high on Opus 5.5. Actual usage varies.",
         )),
         "xhigh" if matches!(agent, "claude" | "claude-cloud") => Some((
             "Ultrathink · more tokens",
-            "On supported Claude Code clients, ultrathink can raise one turn to Extra High. Token use varies by task.",
+            "On supported Claude Code clients, ultrathink can raise one turn to Extra high. Token use varies by task.",
         )),
         _ => None,
     }
@@ -195,7 +204,16 @@ fn kiro(id: &str) -> Usage {
 }
 
 fn qoder(id: &str) -> Usage {
-    let rate = match id {
+    let mut buf = [0u8; 32];
+    let lower = if id.len() <= buf.len() {
+        for (dst, &src) in buf.iter_mut().zip(id.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&buf[..id.len()]).unwrap_or("")
+    } else {
+        return Usage::default();
+    };
+    let rate = match lower {
         "auto" => "≈0.3×",
         "ultimate" => "≈2×",
         "fast" => "≈0.6×",
@@ -241,7 +259,7 @@ pub(super) fn lookup(agent: &str, id: &str) -> Usage {
         "grok" | "grok-cloud" | "cursor" | "cursor-acp" => grok(model.strip_suffix("-fast").unwrap_or(model)),
         "copilot" | "copilot-acp" | "github-copilot" => copilot(model.strip_suffix("-fast").unwrap_or(model)),
         "kiro" => kiro(model),
-        "qoder" => qoder(&model.to_ascii_lowercase()),
+        "qoder" => qoder(model),
         "junie" if model == "eco" => Usage::new("Lower cost", "Eco switches to a cheaper model after planning."),
         "amp-acp" => match model {
             "low" => Usage::new("Lower cost", "Amp routes by capability and cost."),
@@ -274,39 +292,42 @@ pub(super) fn option_choice_hint(
     choice_label: &str,
 ) -> (&'static str, &'static str) {
     let usage = lookup(provider, model);
-    let value_key = choice_value.trim().to_ascii_lowercase();
-    let (detail, note) = usage.hint(&value_key);
+    let value_key = choice_value.trim();
+    let (detail, note) = usage.hint(value_key);
     if !detail.is_empty() {
         return (detail, note);
     }
-    let label_key = choice_label.trim().to_ascii_lowercase();
-    if label_key != value_key {
-        let (detail, note) = usage.hint(&label_key);
+    let label_key = choice_label.trim();
+    if !label_key.eq_ignore_ascii_case(value_key) {
+        let (detail, note) = usage.hint(label_key);
         if !detail.is_empty() {
             return (detail, note);
         }
     }
-    if value_key == "priority" {
+    if value_key.eq_ignore_ascii_case("priority") {
         let (detail, note) = usage.hint("fast");
         if !detail.is_empty() {
             return (detail, note);
         }
     }
-    let key_norm = control_key.trim().to_ascii_lowercase();
-    let is_fast_key = matches!(key_norm.as_str(), "fast" | "fast_mode" | "fast-mode" | "fastmode");
+    let key_norm = control_key.trim();
+    let is_fast_key = ["fast", "fast_mode", "fast-mode", "fastmode"]
+        .iter()
+        .any(|k| key_norm.eq_ignore_ascii_case(k));
     let is_speed_key = is_fast_key
-        || matches!(key_norm.as_str(), "service_tier" | "servicetier" | "speed" | "tier" | "ultrafast");
-    let inactive_choice = matches!(
-        value_key.as_str(),
-        "" | "default" | "standard" | "normal" | "off" | "false" | "disabled" | "none"
-    ) || matches!(
-        label_key.as_str(),
-        "default" | "standard" | "normal" | "off" | "false" | "disabled" | "none"
-    );
+        || ["service_tier", "servicetier", "speed", "tier", "ultrafast"]
+            .iter()
+            .any(|k| key_norm.eq_ignore_ascii_case(k));
+    let is_inactive = |s: &str| {
+        ["default", "standard", "normal", "off", "false", "disabled", "none"]
+            .iter()
+            .any(|k| s.eq_ignore_ascii_case(k))
+    };
+    let inactive_choice = value_key.is_empty() || is_inactive(value_key) || is_inactive(label_key);
     if is_fast_key && !inactive_choice {
         return usage.hint("fast");
     }
-    if is_speed_key && (value_key == "flex" || label_key == "flex") {
+    if is_speed_key && (value_key.eq_ignore_ascii_case("flex") || label_key.eq_ignore_ascii_case("flex")) {
         return (
             "Slower · lower cost",
             "Lower-cost, slower processing that may wait for spare capacity. Best for background work.",
@@ -319,13 +340,19 @@ pub(super) fn option_choice_hint(
 }
 
 pub(super) fn command(provider: &str, model: &str, command: &str) -> &'static str {
+    let provider = provider.strip_prefix("acp:").unwrap_or(provider);
+    let claude_model = model.strip_suffix("[1m]").unwrap_or(model);
     match command {
-        "/ultrathink" if provider == "claude" => "Deeper reasoning for one turn",
-        "/ultracode" if provider == "claude" => "Extra agent work",
-        "/fast" if provider == "claude" && !claude(model).mode("fast").is_empty() => "2× · paid credits on plans",
-        "/fast" if provider == "claude" => "May switch model · paid credits on plans",
+        "/ultrathink" if matches!(provider, "claude" | "claude-cloud") => "Deeper reasoning for one turn",
+        "/ultracode" if matches!(provider, "claude" | "claude-cloud") => "Extra agent work",
+        "/fast" if matches!(provider, "claude" | "claude-cloud") && !claude(claude_model).mode("fast").is_empty() => {
+            "2× · paid credits on plans"
+        }
+        "/fast" if matches!(provider, "claude" | "claude-cloud") => "May switch model · paid credits on plans",
         "/fast" | "/priority" | "/ultrafast" | "/flex" => lookup(provider, model).mode(&command[1..]),
-        "/speed" if matches!(provider, "codex" | "grok" | "cursor") => lookup(provider, model).label,
+        "/speed" if matches!(provider, "codex" | "codex-cloud" | "grok" | "grok-cloud" | "cursor" | "cursor-acp") => {
+            lookup(provider, model).label
+        }
         _ => "",
     }
 }
@@ -414,5 +441,13 @@ mod tests {
                 "{provider}/{model} {key}={value} ({label})"
             );
         }
+    }
+
+    #[test]
+    fn command_hints_handle_context_suffixes_and_acp_prefixes() {
+        assert_eq!(command("claude", "claude-opus-5-5[1m]", "/fast"), "2× · paid credits on plans");
+        assert_eq!(command("claude-cloud", "claude-opus-5-5", "/ultrathink"), "Deeper reasoning for one turn");
+        assert_eq!(command("acp:cursor", "grok-4.7", "/speed"), "Fast 2× · 3× over 256K");
+        assert_eq!(option_choice_hint("codex", "gpt-6.2-sol", "Service_Tier", "PRIORITY", "Fast").0, "2×");
     }
 }

@@ -8,6 +8,9 @@ targets:
     info:
       path: build/Host-Info.plist
       properties:
+        UIStatusBarStyle: UIStatusBarStyleLightContent
+        UILaunchScreen:
+          UIColorName: LaunchBackground
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations:
@@ -25,9 +28,8 @@ targets:
       SWIFT_VERSION: "5.0"
       SWIFT_OBJC_BRIDGING_HEADER: Bridge.h
       GENERATE_INFOPLIST_FILE: YES
-      INFOPLIST_KEY_UILaunchScreen_Generation: YES
-      INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to your daemon on the local network.
-      INFOPLIST_KEY_NSCameraUsageDescription: Scan a daemon pairing QR code.
+      INFOPLIST_KEY_NSLocalNetworkUsageDescription: Connect to your Hexu daemon on the local network.
+      INFOPLIST_KEY_NSCameraUsageDescription: Scan a Hexu pairing QR code.
       "RUST_LIB_DIR[sdk=iphonesimulator*]": "$(PROJECT_DIR)/../../target/aarch64-apple-ios-sim/release"
       "RUST_LIB_DIR[sdk=iphoneos*]": "$(PROJECT_DIR)/../../target/aarch64-apple-ios/release"
       OTHER_LDFLAGS: '"$(RUST_LIB_DIR)/examples/libhexu_ui_ios.a" -framework Security -framework SystemConfiguration'

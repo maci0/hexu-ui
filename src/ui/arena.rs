@@ -16,9 +16,9 @@ use super::composer::{DISC, composer_frame, composer_text_well, send_disc, take_
 use super::model_picker;
 use super::plugins::PAGE_WIDTH;
 use super::widgets::{
-    ButtonKind, CONTROL_HEIGHT, IconButton, MenuRow, SelectStyle, TextButton, Tone, badge, card, menu_row,
-    menu_separator, message_box_height, message_editor, muted, page, page_column, page_header,
-    paint_edge_fade, select, tooltip_text,
+    ButtonKind, CONTROL_HEIGHT, IconButton, MenuRow, SelectStyle, TextButton, Tone, badge, card,
+    confirm_dialog, confirm_removal, menu_row, menu_separator, message_box_height, message_editor,
+    muted, page, page_column, page_header, paint_edge_fade, select, tooltip, tooltip_text,
 };
 use super::workspace_tab::{Action, Rail, Tab};
 use crate::icons::Icon;
@@ -76,14 +76,25 @@ pub fn show_rail(ui: &mut Ui, state: &mut AppState, p: &Palette, left: f32, rail
         split_content: None,
         split_pane_id: None,
     };
+    let close_confirm_id = Id::unique("arena-close-confirm");
     match rail.show(ui, state, p, "workspace_arena_tab", (left, cy), std::iter::once(entry)) {
         Some((_, Action::Select)) => state.active_view = ActiveView::Arena,
         Some((_, Action::Close)) => {
-            for command in state.arena.close_workspace(&workspace_id) {
-                state.send_cmd(command);
-            }
-            if state.active_view == ActiveView::Arena {
-                state.active_view = ActiveView::Conversation;
+            let active = state
+                .arena
+                .session(Some(&workspace_id))
+                .round
+                .as_ref()
+                .is_some_and(Round::active);
+            if active {
+                ui.ctx().data_mut(|d| d.insert_temp(close_confirm_id, workspace_id.clone()));
+            } else {
+                for command in state.arena.close_workspace(&workspace_id) {
+                    state.send_cmd(command);
+                }
+                if state.active_view == ActiveView::Arena {
+                    state.active_view = ActiveView::Conversation;
+                }
             }
         }
         Some((
@@ -97,6 +108,50 @@ pub fn show_rail(ui: &mut Ui, state: &mut AppState, p: &Palette, left: f32, rail
         ))
         | None => {}
     }
+    let pending_close = ui
+        .ctx()
+        .data(|d| d.get_temp::<String>(close_confirm_id))
+        .filter(|id| id == &workspace_id);
+    if pending_close.is_some() {
+        let active = state
+            .arena
+            .session(Some(&workspace_id))
+            .round
+            .as_ref()
+            .is_some_and(Round::active);
+        if !active {
+            ui.ctx().data_mut(|d| d.remove::<String>(close_confirm_id));
+        } else {
+            let answer = confirm_dialog(
+                ui.ctx(),
+                p,
+                "arena_close_confirm",
+                ui_row(420.0),
+                "Close Agent Arena?",
+                |ui| {
+                    ui.add(
+                        egui::Label::new(muted(
+                            p,
+                            "Closing Agent Arena stops the active round and cancels its running agents.",
+                        ))
+                        .wrap(),
+                    );
+                },
+                TextButton::new(ButtonKind::Danger, "Stop and close"),
+            );
+            if let Some(confirmed) = answer {
+                ui.ctx().data_mut(|d| d.remove::<String>(close_confirm_id));
+                if confirmed {
+                    for command in state.arena.close_workspace(&workspace_id) {
+                        state.send_cmd(command);
+                    }
+                    if state.active_view == ActiveView::Arena {
+                        state.active_view = ActiveView::Conversation;
+                    }
+                }
+            }
+        }
+    }
     left + rail.width
 }
 
@@ -108,7 +163,7 @@ struct Show {
     badges: [Option<(Icon, u32, TextureHandle)>; 2],
     last: f64,
     player: Option<Arc<Effects>>,
-    lobby_audio: bool,
+    loop_audio: bool,
     last_sound: f64,
     workspace: Option<Arc<str>>,
 }
@@ -226,7 +281,7 @@ fn show_stage(ui: &mut Ui, state: &mut AppState, height: f32) -> Seen {
         badges: [None, None],
         last: ui.input(|i| i.time),
         player: None,
-        lobby_audio: false,
+        loop_audio: false,
         last_sound: 0.0,
         workspace: workspace.map(Arc::from),
     });
@@ -258,19 +313,20 @@ fn show_stage(ui: &mut Ui, state: &mut AppState, height: f32) -> Seen {
     }
     if show.player.as_ref().is_some_and(|player| player.has_failed()) {
         state.arena.session_mut(workspace).sound_enabled = false;
-        state.show_toast(Toast::warning("No program here can play the arena sounds"));
+        state.show_toast(Toast::warning("Audio playback is unavailable for Arena sounds"));
     }
     let session = state.arena.session_mut(workspace);
     let fight = session.fight.get_or_insert_with(Fight::lobby);
     let audible = session.sound_enabled && visible && !cfg!(test);
     let lobby = audible && session.round.is_none();
-    if !audible || lobby != show.lobby_audio || (!lobby && now - show.last_sound >= AUDIO_IDLE.as_secs_f64()) {
+    let looping = lobby || (audible && theme == Theme::Atlantis);
+    if !audible || looping != show.loop_audio || (!looping && now - show.last_sound >= AUDIO_IDLE.as_secs_f64()) {
         show.player = None;
     }
-    show.lobby_audio = lobby;
-    if lobby && show.player.is_none() {
+    show.loop_audio = looping;
+    if looping && show.player.is_none() {
         let player = Arc::new(Effects::start());
-        player.play(audio::ambience());
+        player.play(audio::ambience(theme));
         show.player = Some(player);
     }
     let before = (audible && !lobby).then(|| audio::Frame::capture(fight));
@@ -312,7 +368,7 @@ fn show_stage(ui: &mut Ui, state: &mut AppState, height: f32) -> Seen {
             }
         }
     } else if let Some(before) = before {
-        before.play(fight, art::set(theme).wet, |sample| {
+        before.play(fight, theme, art::set(theme).wet, |sample| {
             show.player.get_or_insert_with(|| Arc::new(Effects::start())).play(sample);
             show.last_sound = now;
             ctx.request_repaint_after(AUDIO_IDLE);
@@ -342,19 +398,33 @@ fn show_stage(ui: &mut Ui, state: &mut AppState, height: f32) -> Seen {
     response.widget_info(|| {
         let label = match fight.winner() {
             Some(winner) if fight.is_over() => format!("{} wins", cards[winner].name),
+            None if fight.is_over() && ruling == Ruling::Tie => {
+                format!("{} and {} tied", cards[0].name, cards[1].name)
+            }
             _ => format!("{} against {}", cards[0].name, cards[1].name),
         };
         egui::WidgetInfo::labeled(Role::Image, true, label)
     });
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(18, 12, 28));
-    if visible && let Some(art) = show.art.get() {
-        let judge = if asking[2] { "The judge needs you" } else { "The judge is thinking" };
-        let notice = (bout.ruling == Ruling::Deliberating).then_some(judge);
-        let unit = zoom / ppp;
-        let origin = rect.min - vec2(0.0, view.top * unit);
-        let mut canvas = canvas::Canvas::new(painter, origin, unit, view.left);
-        stage::paint(&mut canvas, art, fight, view, &cards, notice);
+    painter.rect_filled(rect, 0.0, stage::INK);
+    if visible {
+        if let Some(art) = show.art.get() {
+            let judge = if asking[2] { "The judge needs you" } else { "The judge is thinking" };
+            let notice = (bout.ruling == Ruling::Deliberating).then_some(judge);
+            let unit = zoom / ppp;
+            let origin = rect.min - vec2(0.0, view.top * unit);
+            let mut canvas = canvas::Canvas::new(painter, origin, unit, view.left);
+            stage::paint(&mut canvas, art, fight, view, &cards, notice);
+        } else {
+            super::widgets::paint_spinner(&painter, rect.center() - vec2(0.0, 10.0), 10.0, stage::CREAM, now);
+            painter.text(
+                rect.center() + vec2(0.0, 14.0),
+                egui::Align2::CENTER_CENTER,
+                "Loading scene…",
+                ui_font(Weight::Regular, 12.0),
+                stage::CREAM.gamma_multiply(0.8),
+            );
+        }
     }
     ctx.data_mut(|d| d.insert_temp(show_id(), show));
     Seen { names, ruling, status }
@@ -369,17 +439,42 @@ fn role_color(p: &Palette, index: usize) -> Color32 {
     ][index]
 }
 
-/// The letter of a role on a disc in its colour, and a title beside it.
-fn role_title(ui: &mut Ui, p: &Palette, index: usize, title: &str) {
+/// The letter of a role on a disc in its theme colour.
+pub(super) fn role_disc(ui: &mut Ui, p: &Palette, index: usize) {
     let color = role_color(p, index);
-    let (rect, _) = ui.allocate_exact_size(vec2(22., 22.), Sense::hover());
+    let disc = ui_row(22.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(disc, disc), Sense::hover());
     let at = rect.center();
-    ui.painter().circle(at, 10., color.linear_multiply(0.16), Stroke::new(1.5, color));
+    let fill = if p.high_contrast || p.eink { Color32::TRANSPARENT } else { color.linear_multiply(0.16) };
+    ui.painter().circle(at, disc * 0.5 - 1.0, fill, Stroke::new(1.5, color));
     let font = ui_font(Weight::SemiBold, 12.);
     ui.painter().text(at, egui::Align2::CENTER_CENTER, ["A", "B", "J"][index], font, p.foreground);
+}
+
+/// The letter of a role on a disc in its colour, and a title beside it.
+fn role_title(ui: &mut Ui, p: &Palette, index: usize, title: &str) {
+    role_disc(ui, p, index);
     ui.add_space(8.);
-    let title = RichText::new(title).font(ui_font(Weight::SemiBold, 14.)).color(p.foreground);
-    ui.add(egui::Label::new(title).truncate());
+    let font = ui_font(Weight::SemiBold, 14.);
+    let resp = ui.add(egui::Label::new(RichText::new(title).font(font.clone()).color(p.foreground)).truncate());
+    if resp.hovered() {
+        let full_w = super::widgets::cached_no_wrap_galley(ui.painter(), title, font, p.foreground).size().x;
+        if full_w > resp.rect.width() + 1.0 {
+            tooltip(resp, p, title, None);
+        }
+    }
+}
+
+/// Truncated muted label with a hover tooltip only when clipped.
+fn truncated_muted(ui: &mut Ui, p: &Palette, text: &str) {
+    let font = ui_font(Weight::Regular, 13.0);
+    let resp = ui.add(egui::Label::new(muted(p, text)).truncate());
+    if resp.hovered() {
+        let full_w = super::widgets::cached_no_wrap_galley(ui.painter(), text, font, p.foreground_muted).size().x;
+        if full_w > resp.rect.width() + 1.0 {
+            tooltip(resp, p, text, None);
+        }
+    }
 }
 
 pub fn show(ui: &mut Ui, state: &mut AppState) {
@@ -402,13 +497,26 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
     } else {
         (PAGE_WIDTH, 0.0)
     };
+    let col_width = page_column(avail, PAGE_WIDTH);
+    let round_exists = state.arena.session(state.selected_workspace_id.as_deref()).round.is_some();
+    let inline_round_actions = !round_exists || col_width >= if show_viz { ui_row(460.0) } else { ui_row(360.0) };
     page(ui, "arena", width, |ui| {
         let purpose = if show_viz {
             "Two agents answer the same question. A third judges the duel."
         } else {
             "Compare two answers to the same question."
         };
-        in_column(ui, inset, |ui| page_header(ui, &p, TITLE, purpose, |ui| show_actions(ui, state, &p)));
+        in_column(ui, inset, |ui| {
+            page_header(ui, &p, TITLE, purpose, |ui| show_actions(ui, state, &p, inline_round_actions));
+            if !inline_round_actions {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.set_min_height(ui_row(CONTROL_HEIGHT));
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    show_round_actions(ui, state, &p);
+                });
+                ui.add_space(10.0);
+            }
+        });
         let seen = if state.config.show_arena_visualizations() {
             let seen = show_stage(ui, state, stage_height);
             ui.add_space(16.);
@@ -442,10 +550,31 @@ fn in_column(ui: &mut Ui, inset: f32, content: impl FnOnce(&mut Ui)) {
     ui.scope_builder(UiBuilder::new().max_rect(column), content);
 }
 
-/// Fixed-position visualization toggle, theme picker, and round actions.
-fn show_actions(ui: &mut Ui, state: &mut AppState, p: &Palette) {
+/// Fixed-position visualization toggle, theme picker, and (when wide enough) round actions.
+fn show_actions(ui: &mut Ui, state: &mut AppState, p: &Palette, include_round_actions: bool) {
     let workspace = state.selected_workspace_id.clone();
     let workspace = workspace.as_deref();
+    let stop_confirm_id = Id::unique("arena-stop-confirm").with(workspace);
+    let round_exists = state.arena.session(workspace).round.is_some();
+    let round_active = state
+        .arena
+        .session(workspace)
+        .round
+        .as_ref()
+        .is_some_and(Round::active);
+    let confirming = round_active
+        && ui.data(|d| d.get_temp::<bool>(stop_confirm_id).unwrap_or(false));
+    if include_round_actions && confirming && ui.available_width() < ui_row(360.0) {
+        if let Some(stop) = confirm_removal(ui, p, "Stop round") {
+            ui.data_mut(|d| d.remove::<bool>(stop_confirm_id));
+            if stop {
+                for command in state.arena.stop_for(workspace) {
+                    state.send_cmd(command);
+                }
+            }
+        }
+        return;
+    }
     let zen = state.config.zen_mode;
     let show_viz = state.config.show_arena_visualizations();
     let (viz_icon, viz_tip) = if zen {
@@ -467,17 +596,27 @@ fn show_actions(ui: &mut Ui, state: &mut AppState, p: &Palette) {
     let show_viz = state.config.show_arena_visualizations();
     if show_viz {
         let theme = state.arena.theme();
-        let label = Theme::ALL.iter().find(|(value, _)| *value == theme).map_or("", |(_, label)| label);
-        let style = SelectStyle { icon: Some(Icon::Palette), tooltip: "Setting", max_text_width: 120., menu_width: 170., ..Default::default() };
-        // Narrow window fits icon only.
-        let label = if ui.available_width() < 300. { "" } else { label };
+        let scene_name = Theme::ALL.iter().find(|(value, _)| *value == theme).map_or("", |(_, label)| label);
+        let style = SelectStyle {
+            icon: Some(Icon::Palette),
+            tooltip: "Arena scene",
+            max_text_width: ui_row(120.0),
+            menu_width: ui_row(170.0),
+            ..Default::default()
+        };
+        // Narrow window fits icon only so actions never crowd the page title.
+        let icon_only_below = if include_round_actions && round_exists { ui_row(380.0) } else { ui_row(300.0) };
+        let label = if ui.available_width() < icon_only_below { "" } else { scene_name };
         let mut picked = None;
-        select(ui, p, "arena-theme", label, style, |ui| {
+        let resp = select(ui, p, "arena-theme", label, style, |ui| {
             for (value, label) in Theme::ALL {
                 if menu_row(ui, p, MenuRow { label, selected: value == theme, ..Default::default() }).clicked() {
                     picked = Some(value);
                 }
             }
+        });
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(Role::ComboBox, ui.is_enabled(), format!("Arena scene: {scene_name}"))
         });
         if let Some(theme) = picked {
             state.arena.set_theme(theme);
@@ -493,22 +632,45 @@ fn show_actions(ui: &mut Ui, state: &mut AppState, p: &Palette) {
             session.remember_setup();
         }
     }
-    let Some(round) = &state.arena.session(workspace).round else { return };
+    if include_round_actions {
+        show_round_actions(ui, state, p);
+    }
+}
+
+/// Active/completed round actions (Stop round with confirmation, New round, Replay duel ending).
+fn show_round_actions(ui: &mut Ui, state: &mut AppState, p: &Palette) {
+    let workspace = state.selected_workspace_id.clone();
+    let workspace = workspace.as_deref();
+    let stop_confirm_id = Id::unique("arena-stop-confirm").with(workspace);
+    let show_viz = state.config.show_arena_visualizations();
+    let Some(round) = &state.arena.session(workspace).round else {
+        ui.data_mut(|d| d.remove::<bool>(stop_confirm_id));
+        return;
+    };
     if round.active() {
-        if TextButton::new(ButtonKind::Danger, "Stop round").show(ui, p).clicked() {
-            for command in state.arena.stop_for(workspace) {
-                state.send_cmd(command);
+        let confirming = ui.data(|d| d.get_temp::<bool>(stop_confirm_id).unwrap_or(false));
+        if confirming {
+            if let Some(stop) = confirm_removal(ui, p, "Stop round") {
+                ui.data_mut(|d| d.remove::<bool>(stop_confirm_id));
+                if stop {
+                    for command in state.arena.stop_for(workspace) {
+                        state.send_cmd(command);
+                    }
+                }
             }
+        } else if TextButton::new(ButtonKind::Danger, "Stop round").show(ui, p).clicked() {
+            ui.data_mut(|d| d.insert_temp(stop_confirm_id, true));
         }
         return;
     }
+    ui.data_mut(|d| d.remove::<bool>(stop_confirm_id));
     let reset = TextButton::new(ButtonKind::Secondary, "New round").show(ui, p).clicked();
     let animates = state.config.animates_interface() && state.config.animation_effects.graph_and_arena;
     let session = state.arena.session_mut(workspace);
     let mut replay = false;
     if show_viz
         && let Some(fight) = session.fight.as_mut().filter(|fight| animates && fight.winner().is_some() && fight.is_over())
-        && IconButton::new(Icon::RotateCcw, "Watch the end again").show(ui, p).clicked()
+        && IconButton::new(Icon::RotateCcw, "Replay duel ending").show(ui, p).clicked()
     {
         fight.replay();
         replay = true;
@@ -585,7 +747,7 @@ fn show_sides(ui: &mut Ui, p: &Palette, mut content: impl FnMut(&mut Ui, usize))
                 });
             }
         });
-        if tallest != height {
+        if (tallest - height).abs() > 0.5 {
             ui.data_mut(|d| d.insert_temp(id, tallest));
             ui.ctx().request_discard("the cards of the arena take the height of the taller one");
             ui.ctx().request_repaint();
@@ -598,29 +760,29 @@ fn show_sides(ui: &mut Ui, p: &Palette, mut content: impl FnMut(&mut Ui, usize))
 }
 
 /// Compact model preset selector reusing the shared quota and benchmark ranking helpers.
+/// Benchmark candidate pools are computed lazily only while the popup menu is open.
 fn show_arena_presets(ui: &mut Ui, p: &Palette, state: &mut AppState, selected: Option<&str>) {
-    let eligible = model_picker::eligible_providers(&state.providers, &state.subscriptions);
-    if eligible.providers.is_empty() {
-        return;
-    }
-    let store = crate::benchmarks::current();
-    let pools = model_picker::ranked_pools(&store, &eligible.providers);
-    let current_first = state.arena.session(selected).choices[0].provider.clone();
     let style = SelectStyle {
         icon: Some(Icon::Sparkles),
         tooltip: "Apply a model preset to Agent A, Agent B, and Judge",
-        max_text_width: 96.0,
-        menu_width: 320.0,
+        max_text_width: ui_row(96.0),
+        menu_width: ui_row(320.0),
         ..Default::default()
     };
     let mut picked: Option<[ModelChoice; 3]> = None;
-    let label = if ui.available_width() < 160.0 { "" } else { "Presets" };
+    let label = if ui.available_width() < ui_row(160.0) { "" } else { "Presets" };
     let resp = select(ui, p, "arena-presets", label, style, |ui| {
+        let eligible = model_picker::eligible_providers(&state.providers, &state.subscriptions);
+        let store = crate::benchmarks::current();
+        let pools = model_picker::ranked_pools(&store, &eligible.providers);
+        let current_first = state.arena.session(selected).choices[0].provider.clone();
         if !pools.is_empty() {
+            let mut any_ranked = false;
             for (icon, title, value) in [(Icon::Star, "Highest quality", false), (Icon::Wallet, "Best value", true)] {
                 if let Ok((worker, other)) = pools.pick(value)
                     && let Some(first) = worker.or(other)
                 {
+                    any_ranked = true;
                     let choice_of = |c: crate::benchmarks::Candidate<'_>| ModelChoice {
                         provider: c.provider.into(),
                         model: Some(c.id.into()),
@@ -652,7 +814,9 @@ fn show_arena_presets(ui: &mut Ui, p: &Palette, state: &mut AppState, selected: 
                     }
                 }
             }
-            menu_separator(ui, p);
+            if any_ranked {
+                menu_separator(ui, p);
+            }
         }
         if let Some(first) = eligible.providers.first() {
             let second = model_picker::alternate_provider(&eligible.providers, &first.provider, "codex")
@@ -665,15 +829,17 @@ fn show_arena_presets(ui: &mut Ui, p: &Palette, state: &mut AppState, selected: 
                 model: None,
                 thinking_option_id: None,
             };
-            let row = MenuRow {
-                icon: Some(Icon::GitFork),
-                label: "Diverse mix",
-                detail: "Different providers",
-                detail_at_edge: true,
-                ..Default::default()
-            };
-            if menu_row(ui, p, row).clicked() {
-                picked = Some([make(&first.provider), make(second), make(judge)]);
+            if eligible.providers.len() > 1 {
+                let row = MenuRow {
+                    icon: Some(Icon::GitFork),
+                    label: "Diverse mix",
+                    detail: "Different providers",
+                    detail_at_edge: true,
+                    ..Default::default()
+                };
+                if menu_row(ui, p, row).clicked() {
+                    picked = Some([make(&first.provider), make(second), make(judge)]);
+                }
             }
             let row = MenuRow {
                 icon: Some(Icon::Copy),
@@ -739,7 +905,7 @@ fn show_setup(ui: &mut Ui, state: &mut AppState) {
     let selected = selected.as_deref();
     if selected.is_none_or(|id| !state.arena.is_pinned_to(id)) {
         show_workspace_choice(ui, state, &p);
-        ui.add_space(6.);
+        ui.add_space(8.);
     }
     let id = Id::unique("arena-question").with(selected);
     let focused = ui.memory(|m| m.has_focus(id));
@@ -772,11 +938,14 @@ fn show_setup(ui: &mut Ui, state: &mut AppState) {
         let avail = ui.available_width();
         let row_h = DISC.max(ui_row(CONTROL_HEIGHT));
         if avail < 420.0 {
-            ui.horizontal(|ui| {
-                picked |= show_judge_inline(ui, &p, providers, &mut session.choices[2], false);
-            });
+            let (judge_bar, _) = ui.allocate_exact_size(vec2(avail, row_h), Sense::hover());
+            let row = judge_bar.with_min_x((judge_bar.left() + 8.).min(judge_bar.right()));
+            let layout = Layout::left_to_right(Align::Center);
+            let mut line = ui.new_child(UiBuilder::new().max_rect(row).layout(layout));
+            line.set_clip_rect(row.intersect(ui.clip_rect()));
+            picked |= show_judge_inline(&mut line, &p, providers, &mut session.choices[2], false);
             ui.add_space(6.);
-            let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
+            let (bar, _) = ui.allocate_exact_size(vec2(avail, row_h), Sense::hover());
             let disc = pos2(bar.right() - DISC * 0.5, bar.center().y);
             let keys = config.send_shortcut.label();
             start |= send_disc(ui, &p, disc, id, lack.unwrap_or("Start round"), keys, lack.is_none());
@@ -785,9 +954,12 @@ fn show_setup(ui: &mut Ui, state: &mut AppState) {
             let disc = pos2(bar.right() - DISC * 0.5, bar.center().y);
             let keys = config.send_shortcut.label();
             start |= send_disc(ui, &p, disc, id, lack.unwrap_or("Start round"), keys, lack.is_none());
-            let row = bar.with_min_x(bar.left() + 8.).with_max_x(bar.right() - DISC - 10.);
+            let row_left = (bar.left() + 8.).min(bar.right());
+            let row_right = (bar.right() - DISC - 10.).max(row_left);
+            let row = bar.with_min_x(row_left).with_max_x(row_right);
             let layout = Layout::left_to_right(Align::Center);
             let mut line = ui.new_child(UiBuilder::new().max_rect(row).layout(layout));
+            line.set_clip_rect(row.intersect(ui.clip_rect()));
             picked |= show_judge_inline(&mut line, &p, providers, &mut session.choices[2], true);
         }
     });
@@ -799,22 +971,42 @@ fn show_setup(ui: &mut Ui, state: &mut AppState) {
         session.remember_setup();
     }
     ui.add_space(GAP);
-    let size = vec2(ui.available_width(), ui_row(CONTROL_HEIGHT));
-    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        if !state.providers.is_empty() {
-            show_arena_presets(ui, &p, state, selected);
+    // An empty question explains itself unless connected with zero available providers.
+    let no_providers = matches!(state.connection, crate::state::ConnectionState::Connected(_))
+        && !state.providers.iter().any(arena::available);
+    let status_text = match lack.filter(|_| asked) {
+        Some(lack) => muted(&p, lack).color(p.status_text(p.status_warning, p.surface0)),
+        None if no_providers => {
+            muted(&p, "No available providers. Enable a provider in Settings to start a round.")
+                .color(p.status_text(p.status_warning, p.surface0))
         }
-        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            // An empty question explains itself.
-            let text = match lack.filter(|_| asked) {
-                Some(lack) => muted(&p, lack).color(p.status_warning),
-                None => muted(&p, note),
-            };
-            ui.add(egui::Label::new(text).wrap());
+        None => muted(&p, note),
+    };
+    let has_presets = !model_picker::eligible_providers(&state.providers, &state.subscriptions)
+        .providers
+        .is_empty();
+    if ui.available_width() < 420.0 {
+        ui.add(egui::Label::new(status_text).wrap());
+        if has_presets {
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                show_arena_presets(ui, &p, state, selected);
+            });
+        }
+    } else if has_presets {
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            ui.set_min_height(ui_row(CONTROL_HEIGHT));
+            ui.spacing_mut().item_spacing.x = 10.0;
+            show_arena_presets(ui, &p, state, selected);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_height(ui_row(CONTROL_HEIGHT));
+                ui.add(egui::Label::new(status_text).wrap());
+            });
         });
-    });
-    if start {
+    } else {
+        ui.add(egui::Label::new(status_text).wrap());
+    }
+    if start && lack.is_none() {
         arena::start(state);
         ui.ctx().request_repaint();
     }
@@ -823,7 +1015,7 @@ fn show_setup(ui: &mut Ui, state: &mut AppState) {
 /// Where the round takes place, for an arena that belongs to no workspace.
 fn show_workspace_choice(ui: &mut Ui, state: &mut AppState, p: &Palette) {
     let mut current = state.arena.session(None).workspace.clone();
-    let width = ui.available_width().min(320.0);
+    let width = ui.available_width().min(ui_row(320.0));
     if super::workspace_picker::show(ui, state, p, "arena-workspace", width, &mut current, None) {
         state.arena.session_mut(None).workspace = current;
     }
@@ -850,15 +1042,16 @@ fn show_round(ui: &mut Ui, state: &AppState, round: &Round, seen: &Seen) -> Opti
             Ruling::None | Ruling::Deliberating => (2, ROLES[2].to_owned()),
         };
         let decided = !matches!(seen.ruling, Ruling::None | Ruling::Deliberating);
-        let who = model_line(&state.providers, &judge.choice, "");
+        let judge_choice = resolved_choice(state, judge);
+        let who = model_line(&state.providers, &judge_choice, "");
         let unasked = round.roles[..2].iter().any(|role| matches!(role.stage, Stage::Failed(_)));
         let line = match &judge.stage {
-            Stage::Answer(_) if decided => format!("judged by {who}"),
+            Stage::Answer(_) if decided && !who.is_empty() => format!("judged by {who}"),
             _ if unasked => String::new(),
             _ => who,
         };
         let status = (!decided).then_some(&seen.status[2]);
-        open = role_row(ui, state, judge, (role, &title), &line, status);
+        open = role_row(ui, state, judge, 2, (role, &title), &line, status);
         if decided {
             match &judge.stage {
                 Stage::Answer(answer) => show_reply(ui, state, judge, arena::opinion(answer)),
@@ -871,8 +1064,9 @@ fn show_round(ui: &mut Ui, state: &AppState, round: &Round, seen: &Seen) -> Opti
     show_sides(ui, p, |ui, side| {
         let role = &round.roles[side];
         let name = &seen.names[side];
-        let line = model_line(&state.providers, &role.choice, name);
-        if let Some(id) = role_row(ui, state, role, (side, name), &line, Some(&seen.status[side])) {
+        let choice = resolved_choice(state, role);
+        let line = model_line(&state.providers, &choice, name);
+        if let Some(id) = role_row(ui, state, role, side, (side, name), &line, Some(&seen.status[side])) {
             open = Some(id);
         }
         match &role.stage {
@@ -884,40 +1078,107 @@ fn show_round(ui: &mut Ui, state: &AppState, round: &Round, seen: &Seen) -> Opti
     open
 }
 
+/// Resolves a participant's effective model and thinking option from its live agent snapshot when available.
+fn resolved_choice(state: &AppState, role: &Participant) -> ModelChoice {
+    let mut choice = role.choice.clone();
+    if let Some(agent) = role.agent_id.as_ref().and_then(|id| state.agents.get(id)) {
+        choice.model = agent.snapshot.model.clone().or(choice.model);
+        choice.thinking_option_id = agent
+            .snapshot
+            .effective_thinking_option_id
+            .clone()
+            .or_else(|| agent.snapshot.thinking_option_id.clone())
+            .or(choice.thinking_option_id);
+    }
+    choice
+}
+
 /// The provider, model, and effort of a role, omitting duplicates of `name`.
 fn model_line(providers: &[ProviderSnapshotEntry], choice: &ModelChoice, name: &str) -> String {
     model_picker::summary_line(providers, choice, name)
 }
 
 /// Who it is and what it runs, and on the right its status and its chat. Returns the chat to open.
-fn role_row(ui: &mut Ui, state: &AppState, role: &Participant, (letter, title): (usize, &str), line: &str, status: Option<&Status>) -> Option<String> {
+/// `role_index` (0 = Agent A, 1 = Agent B, 2 = Judge) salts child widget IDs so Judge's winner disc
+/// never collides with a fighter's card when cards are stacked vertically.
+fn role_row(
+    ui: &mut Ui,
+    state: &AppState,
+    role: &Participant,
+    role_index: usize,
+    (letter, title): (usize, &str),
+    line: &str,
+    status: Option<&Status>,
+) -> Option<String> {
     let p = &state.palette;
-    let size = vec2(ui.available_width(), ui_row(CONTROL_HEIGHT));
+    let chat = role.agent_id.as_ref().filter(|id| state.agents.contains_key(*id));
+    let width = ui.available_width();
+    let show_status_badge = |ui: &mut Ui, tone: Tone, text: &str| {
+        badge(ui, p, tone, text).widget_info(|| {
+            egui::WidgetInfo::labeled(Role::Label, ui.is_enabled(), format!("{title}, {text}"))
+        });
+    };
+    if width < ui_row(360.0) && status.is_some() && chat.is_some() {
+        let size = vec2(width, ui_row(CONTROL_HEIGHT));
+        let (top, _) = ui.allocate_exact_size(size, Sense::hover());
+        let mut right = ui.new_child(UiBuilder::new().id_salt(("arena-row-status", role_index)).max_rect(top).layout(Layout::right_to_left(Align::Center)));
+        if let Some((tone, text)) = status {
+            show_status_badge(&mut right, *tone, text);
+        }
+        let rest = top.with_max_x((right.min_rect().left() - 8.).max(top.left()));
+        let mut left = ui.new_child(UiBuilder::new().id_salt(("arena-row-title", role_index)).max_rect(rest).layout(Layout::left_to_right(Align::Center)));
+        left.set_clip_rect(rest.intersect(ui.clip_rect()));
+        left.spacing_mut().item_spacing.x = 0.;
+        role_title(&mut left, p, letter, title);
+
+        ui.add_space(4.);
+        let (bottom, _) = ui.allocate_exact_size(size, Sense::hover());
+        let mut actions = ui.new_child(UiBuilder::new().id_salt(("arena-row-open", role_index)).max_rect(bottom).layout(Layout::right_to_left(Align::Center)));
+        let open = chat.filter(|_| TextButton::new(ButtonKind::Ghost, "Open chat").show(&mut actions, p).clicked());
+        if !line.is_empty() {
+            let meta_rect = bottom.with_max_x((actions.min_rect().left() - 8.).max(bottom.left()));
+            let mut meta = ui.new_child(UiBuilder::new().id_salt(("arena-row-meta", role_index)).max_rect(meta_rect).layout(Layout::left_to_right(Align::Center)));
+            meta.set_clip_rect(meta_rect.intersect(ui.clip_rect()));
+            truncated_muted(&mut meta, p, line);
+        }
+        return open.cloned();
+    }
+    let size = vec2(width, ui_row(CONTROL_HEIGHT));
     let (row, _) = ui.allocate_exact_size(size, Sense::hover());
     let layout = Layout::right_to_left(Align::Center);
-    let mut right = ui.new_child(UiBuilder::new().id_salt("arena-row-end").max_rect(row).layout(layout));
+    let mut right = ui.new_child(UiBuilder::new().id_salt(("arena-row-end", role_index)).max_rect(row).layout(layout));
     right.spacing_mut().item_spacing.x = 8.;
-    let chat = role.agent_id.as_ref().filter(|id| state.agents.contains_key(*id));
     let open = chat.filter(|_| TextButton::new(ButtonKind::Ghost, "Open chat").show(&mut right, p).clicked());
     if let Some((tone, text)) = status {
-        badge(&mut right, p, *tone, text);
+        show_status_badge(&mut right, *tone, text);
     }
     let rest = row.with_max_x((right.min_rect().left() - 10.).max(row.left()));
     let layout = Layout::left_to_right(Align::Center);
-    let mut left = ui.new_child(UiBuilder::new().id_salt("arena-row-start").max_rect(rest).layout(layout));
+    let mut left = ui.new_child(UiBuilder::new().id_salt(("arena-row-start", role_index)).max_rect(rest).layout(layout));
     left.set_clip_rect(rest.intersect(ui.clip_rect()));
     left.spacing_mut().item_spacing.x = 0.;
     role_title(&mut left, p, letter, title);
-    left.add_space(10.);
-    if left.available_width() > 50. {
-        left.add(egui::Label::new(muted(p, line)).truncate());
+    let mut showed_inline_line = false;
+    if !line.is_empty() && left.available_width() > 60. {
+        left.add_space(10.);
+        truncated_muted(&mut left, p, line);
+        showed_inline_line = true;
+    }
+    if !line.is_empty() && !showed_inline_line {
+        ui.add_space(2.0);
+        let sub = if let Some(rest) = line.strip_prefix("judged by ") {
+            format!("Judged by {rest}")
+        } else {
+            line.to_owned()
+        };
+        truncated_muted(ui, p, &sub);
     }
     open.cloned()
 }
 
 fn show_failure(ui: &mut Ui, p: &Palette, error: &str, expected: bool) {
     ui.add_space(8.);
-    let color = if expected { p.foreground_muted } else { p.status_danger };
+    let color = if expected { p.foreground_muted } else { p.status_text(p.status_danger, p.surface1) };
     ui.add(egui::Label::new(muted(p, error).color(color)).wrap().selectable(true));
 }
 
@@ -943,24 +1204,34 @@ fn show_reply(ui: &mut Ui, state: &AppState, role: &Participant, text: &str) {
     show_reply_labeled(ui, state, role, text, None);
 }
 
+/// Bounds a folded markdown slice to avoid parsing multi-kilobyte single-paragraph responses every frame.
+fn preview_cap(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let end = text.floor_char_boundary(max_bytes);
+    &text[..end]
+}
+
 fn show_reply_labeled(ui: &mut Ui, state: &AppState, role: &Participant, text: &str, name: Option<&str>) {
-    /// The most a folded reply takes.
-    const FOLDED: f32 = 130.;
     /// Longer lines are hard to read.
     const WIDEST: f32 = 820.;
+    /// Maximum folded markdown bytes laid out per frame (well past the 130 px clip).
+    const FOLDED_BYTES_CAP: usize = 2048;
+    let folded = ui_row(130.0);
     let text = text.trim();
     if text.is_empty() {
         return;
     }
     let p = &state.palette;
     ui.add_space(8.);
-    let id = Id::unique("arena-reply").with(&role.agent_id);
+    let id = Id::unique("arena-reply").with(&role.agent_id).with(name);
     let unfolded = ui.data(|d| d.get_temp(id).unwrap_or(false));
-    let shown = if unfolded { text } else { lead(text) };
+    let shown = if unfolded { text } else { preview_cap(lead(text), FOLDED_BYTES_CAP) };
     let start = ui.cursor().min;
     let width = ui.available_width();
     let room = Rect::from_min_size(start, vec2(width.min(WIDEST), f32::INFINITY));
-    let view = Rect::from_min_size(start, vec2(width, FOLDED));
+    let view = Rect::from_min_size(start, vec2(width, folded));
     let mut reply = ui.new_child(UiBuilder::new().id_salt(id).max_rect(room));
     if !unfolded {
         reply.set_clip_rect(view.expand(4.).intersect(ui.clip_rect()));
@@ -972,10 +1243,16 @@ fn show_reply_labeled(ui: &mut Ui, state: &AppState, role: &Participant, text: &
     };
     super::timeline::show_markdown(&mut reply, p, shown, style, None);
     let full = reply.min_rect().height();
-    let is_cut = !unfolded && full > FOLDED;
-    ui.allocate_exact_size(vec2(width, if is_cut { FOLDED } else { full }), Sense::hover());
+    let is_cut = !unfolded && full > folded;
+    ui.allocate_exact_size(vec2(width, if is_cut { folded } else { full }), Sense::hover());
     if is_cut {
-        paint_edge_fade(ui, view.with_max_y(view.bottom() + 4.), egui::Direction::BottomUp, full - FOLDED, p.surface1);
+        let fade_bg = if p.win2k || p.nextstep {
+            let bg = ui.stack().bg_color();
+            if bg == Color32::TRANSPARENT { p.on_face().surface0 } else { bg }
+        } else {
+            p.surface1
+        };
+        paint_edge_fade(ui, view.with_max_y(view.bottom() + 4.), egui::Direction::BottomUp, full - folded, fade_bg);
     }
     if !unfolded && !is_cut && shown.len() == text.len() {
         return;
@@ -1811,6 +2088,386 @@ mod tests {
         assert_eq!(
             state.arena.session(Some("ws")).choices.clone().map(|c| c.provider),
             ["claude", "claude", "claude"]
+        );
+    }
+
+    #[test]
+    fn logo_cache_reuses_texture_for_same_icon_and_size() {
+        let ctx = egui::Context::default();
+        let mut kept = None;
+        let first = logo(&ctx, &mut kept, Icon::Bot, 24).expect("first badge");
+        let second = logo(&ctx, &mut kept, Icon::Bot, 24).expect("cached badge");
+        assert_eq!(first.id(), second.id(), "same icon and size must hit cache");
+
+        let resized = logo(&ctx, &mut kept, Icon::Bot, 32).expect("resized badge");
+        assert_ne!(first.id(), resized.id(), "size change must regenerate badge");
+    }
+
+    #[test]
+    fn stop_round_requires_confirmation_before_stopping() {
+        let (ctx, mut state) = arena_with_a_question();
+        state.config.arena_visualizations = false;
+        let mut time = 0.0;
+        let mut frame = |state: &mut AppState, events: Vec<egui::Event>| {
+            time += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980., 900.))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| show(ui, state));
+            let texts: Vec<(String, Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Text(text) => Some((
+                        text.galley.text().to_owned(),
+                        Rect::from_min_size(text.pos, text.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            out.drop_without_applying_deltas();
+            texts
+        };
+        let click_label = |frame: &mut dyn FnMut(&mut AppState, Vec<egui::Event>) -> Vec<(String, Rect)>,
+                           state: &mut AppState,
+                           label: &str| {
+            let texts = frame(state, vec![]);
+            let pos = texts
+                .iter()
+                .find(|(text, _)| text == label)
+                .unwrap_or_else(|| panic!("missing {label} in {texts:?}"))
+                .1
+                .center();
+            frame(state, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    state,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+
+        frame(&mut state, vec![]);
+        arena::start(&mut state);
+        assert!(state.arena.session(Some("ws")).round.as_ref().unwrap().active());
+
+        // First click opens inline Keep / Stop round confirmation without stopping yet.
+        click_label(&mut frame, &mut state, "Stop round");
+        assert!(
+            state.arena.session(Some("ws")).round.as_ref().unwrap().active(),
+            "first click must not stop an active round"
+        );
+        let texts = frame(&mut state, vec![]);
+        assert!(texts.iter().any(|(t, _)| t == "Keep"), "expected Keep confirmation button");
+
+        // Clicking Keep dismisses confirmation and leaves the round running.
+        click_label(&mut frame, &mut state, "Keep");
+        assert!(state.arena.session(Some("ws")).round.as_ref().unwrap().active());
+
+        // Clicking Stop round then confirming stops the round.
+        click_label(&mut frame, &mut state, "Stop round");
+        click_label(&mut frame, &mut state, "Stop round");
+        assert!(!state.arena.session(Some("ws")).round.as_ref().unwrap().active());
+        assert!(state.arena.session(Some("ws")).round.as_ref().unwrap().stopped);
+    }
+
+    #[test]
+    fn closing_active_arena_tab_confirms_while_idle_closes_immediately() {
+        let (ctx, mut state) = arena_with_a_question();
+        ctx.enable_accesskit();
+        state.active_view = ActiveView::Arena;
+        let p = state.palette;
+        let mut time = 0.0;
+        let mut frame = |state: &mut AppState, events: Vec<egui::Event>| {
+            time += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980., 900.))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let tabs = rail(ui, state, 600.);
+                show_rail(ui, state, &p, 0., &tabs, 20.);
+            });
+            let tree = out.platform_output.accesskit_update.take().unwrap();
+            let texts: Vec<(String, Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Text(text) => Some((
+                        text.galley.text().to_owned(),
+                        Rect::from_min_size(text.pos, text.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            out.drop_without_applying_deltas();
+            (tree, texts)
+        };
+        let click_at = |frame: &mut dyn FnMut(&mut AppState, Vec<egui::Event>) -> (egui::accesskit::TreeUpdate, Vec<(String, Rect)>),
+                        state: &mut AppState,
+                        pos: egui::Pos2| {
+            frame(state, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(
+                    state,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+
+        // Start an active round so closing the tab must prompt.
+        arena::start(&mut state);
+        assert!(state.arena.is_pinned_to("ws"));
+        let (tree, _) = frame(&mut state, vec![]);
+        let close_pos = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some("Close Agent Arena")).then(|| {
+                    let b = node.bounds().unwrap();
+                    pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5)
+                })
+            })
+            .expect("Close Agent Arena button");
+        click_at(&mut frame, &mut state, close_pos);
+        assert!(state.arena.is_pinned_to("ws"), "active round must not close without confirmation");
+        let (_, texts) = frame(&mut state, vec![]);
+        assert!(texts.iter().any(|(t, _)| t == "Close Agent Arena?"));
+        let confirm_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Stop and close")
+            .expect("Stop and close button")
+            .1
+            .center();
+        click_at(&mut frame, &mut state, confirm_pos);
+        assert!(!state.arena.is_pinned_to("ws"));
+        assert_eq!(state.active_view, ActiveView::Conversation);
+
+        // Idle arena tab closes immediately with no dialog.
+        state.arena.open_in_workspace(Some("ws"));
+        state.active_view = ActiveView::Arena;
+        let (tree, _) = frame(&mut state, vec![]);
+        let close_pos = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some("Close Agent Arena")).then(|| {
+                    let b = node.bounds().unwrap();
+                    pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5)
+                })
+            })
+            .expect("Close Agent Arena button");
+        click_at(&mut frame, &mut state, close_pos);
+        assert!(!state.arena.is_pinned_to("ws"));
+        assert_eq!(state.active_view, ActiveView::Conversation);
+    }
+
+    #[test]
+    fn preview_cap_bounds_giant_paragraphs_at_utf8_boundaries() {
+        let short = "Short reply.";
+        assert_eq!(preview_cap(short, 64), short);
+
+        let multi = "é".repeat(40);
+        let capped = preview_cap(&multi, 15);
+        assert!(capped.len() <= 15 && capped.len() % 'é'.len_utf8() == 0);
+        assert!(capped.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn connected_without_providers_explains_empty_state_in_setup() {
+        let (ctx, mut state) = arena_with_a_question();
+        state.providers.clear();
+        state.arena.session_mut(Some("ws")).prompt.clear();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980., 900.))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| show(ui, &mut state));
+        out.textures_delta.clear();
+        let texts: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("No available providers")),
+            "expected no-provider empty state in {texts:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_stacked_round_open_chat_buttons_open_each_distinct_agent() {
+        let (ctx, mut state) = arena_with_a_question();
+        state.config.animate_interface = false;
+        let mut clock = 0.0;
+        watch(&ctx, &mut state, &mut clock, 0.1);
+        arena::start(&mut state);
+        answer(&mut state, ["Use one writer.", "Use shards.", "Winner: B\n\nIt scales."]);
+        for i in 0..3 {
+            let id = format!("agent {i}");
+            let snap = crate::protocol::AgentSnapshot {
+                id: id.clone(),
+                provider: "claude".into(),
+                cwd: "/repo".into(),
+                status: "idle".into(),
+                title: Some(format!("Chat {i}")),
+                ..Default::default()
+            };
+            state
+                .agents
+                .insert(id, crate::state::AgentEntry::from_snapshot(snap, None));
+        }
+        let mut run = |state: &mut AppState, events: Vec<egui::Event>| {
+            clock += 0.2;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(340., 1600.))),
+                time: Some(clock),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| show(ui, state));
+            let buttons: Vec<Pos2> = out
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Open chat" => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .collect();
+            out.drop_without_applying_deltas();
+            buttons
+        };
+        let buttons = run(&mut state, vec![]);
+        assert_eq!(buttons.len(), 3, "expected 3 Open chat buttons in narrow stacked round");
+        for (pos, expected_id) in buttons.into_iter().zip(["agent 2", "agent 0", "agent 1"]) {
+            run(&mut state, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                run(
+                    &mut state,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+            assert_eq!(state.selected_agent_id.as_deref(), Some(expected_id));
+        }
+    }
+
+    #[test]
+    fn mid_width_stacked_round_open_chat_buttons_have_distinct_ids() {
+        // Width 440 keeps cards stacked (< 610) while role rows use the single-row layout (>= 360).
+        // Judge displays the winning fighter's disc letter (1), so role_row must salt by role_index.
+        let (ctx, mut state) = arena_with_a_question();
+        state.config.animate_interface = false;
+        let mut clock = 0.0;
+        watch(&ctx, &mut state, &mut clock, 0.1);
+        arena::start(&mut state);
+        answer(&mut state, ["Use one writer.", "Use shards.", "Winner: B\n\nIt scales."]);
+        for i in 0..3 {
+            let id = format!("agent {i}");
+            let snap = crate::protocol::AgentSnapshot {
+                id: id.clone(),
+                provider: "claude".into(),
+                cwd: "/repo".into(),
+                status: "idle".into(),
+                title: Some(format!("Chat {i}")),
+                ..Default::default()
+            };
+            state
+                .agents
+                .insert(id, crate::state::AgentEntry::from_snapshot(snap, None));
+        }
+        let mut run = |state: &mut AppState, events: Vec<egui::Event>| {
+            clock += 0.2;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(440., 1600.))),
+                time: Some(clock),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| show(ui, state));
+            let buttons: Vec<Pos2> = out
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Open chat" => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .collect();
+            out.drop_without_applying_deltas();
+            buttons
+        };
+        let buttons = run(&mut state, vec![]);
+        assert_eq!(buttons.len(), 3, "expected 3 Open chat buttons at 440px");
+        for (pos, expected_id) in buttons.into_iter().zip(["agent 2", "agent 0", "agent 1"]) {
+            run(&mut state, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                run(
+                    &mut state,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+            assert_eq!(state.selected_agent_id.as_deref(), Some(expected_id));
+        }
+    }
+
+    #[test]
+    fn narrow_round_actions_never_overlap_page_title() {
+        let (ctx, mut state) = arena_with_a_question();
+        state.config.animate_interface = false;
+        arena::start(&mut state);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(340., 900.))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| show(ui, &mut state));
+        out.textures_delta.clear();
+        let rect_of = |label: &str| {
+            out.shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(Rect::from_min_size(text.pos, text.galley.size()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let title = rect_of("Agent Arena");
+        let stop = rect_of("Stop round");
+        assert!(
+            !title.intersects(stop),
+            "Stop round {stop:?} must not overlap Agent Arena title {title:?} on narrow viewports"
         );
     }
 }

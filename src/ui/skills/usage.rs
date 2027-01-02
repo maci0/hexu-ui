@@ -10,7 +10,7 @@ use crate::ui::timeline_tasks::format_tokens;
 use crate::ui::plugins::list_card;
 use crate::ui::scratch::time_ago;
 use crate::ui::widgets::{
-    CONTROL_HEIGHT, MenuRow, SelectStyle, empty_state, hairline, lines_tooltip, menu_row, muted, paint_cached_text,
+    ButtonKind, CONTROL_HEIGHT, MenuRow, SelectStyle, TextButton, empty_state, hairline, lines_tooltip, menu_row, muted, paint_cached_text,
     paint_hover, paint_icon, paint_meter, paint_selection, paint_truncated_text, search_field, segmented_control, select,
     selected_fill,
     tooltip,
@@ -114,7 +114,12 @@ pub(super) fn show(
             View::Dormant => ("No dormant skills", "Skills without a read in 30 days appear here."),
             _ => ("No reads in these days", "Choose a longer time to see earlier reads."),
         };
-        empty_state(ui, p, Icon::ChartColumn, title, detail, None);
+        let clear = is_searching
+            .then(|| TextButton::new(ButtonKind::Secondary, "Clear search"));
+        if empty_state(ui, p, Icon::ChartColumn, title, detail, clear) {
+            library.query.clear();
+            ui.ctx().request_repaint();
+        }
         return None;
     }
     show_browser(ui, p, view, stats, now, agents, error)
@@ -201,8 +206,8 @@ fn show_summary(ui: &mut Ui, p: &Palette, view: View, period: UsagePeriod, stats
         about.push(format!("The size is known for {} of {skills}.", stats.sized_skills));
     }
     let about: Vec<_> = about.into_iter().map(|line| (line, false)).collect();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
         ui.label(muted(p, text));
         let (rect, response) = ui.allocate_exact_size(Vec2::splat(ui_row(18.0)), Sense::hover());
         let color = if response.hovered() { p.foreground } else { p.foreground_muted };
@@ -232,7 +237,11 @@ fn show_browser(
     let previous = ui.ctx().data(|data| data.get_temp::<String>(selection_id));
     let selected = previous.and_then(|name| stats.skill(&name)).unwrap_or(&stats.rows[0]);
     let list = |ui: &mut Ui, height: f32, fills: bool| {
-        let top = Top::of(&stats.rows);
+        let top = if matches!(view, View::Recent | View::Dormant) {
+            Top { reads: 1, tokens: 1 }
+        } else {
+            Top::of(&stats.rows)
+        };
         let row_height = ui_row(ROW_HEIGHT);
         list_card(ui, p, |ui| {
             egui::ScrollArea::vertical()
@@ -341,17 +350,27 @@ fn note(skill: &SkillStats, view: View, now: i64) -> String {
 fn usage_row(ui: &mut Ui, p: &Palette, skill: &SkillStats, view: View, top: &Top, selected: bool, now: i64) -> bool {
     let size = Vec2::new(ui.available_width(), ui_row(ROW_HEIGHT));
     let (rect, response) = ui.push_id(&skill.name, |ui| ui.allocate_exact_size(size, Sense::click())).inner;
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    crate::render_cache::record_widget(&response);
     let (figure, share) = figure(skill, view, top, now);
     response.widget_info(|| {
         let name = format!("{}, {figure}", skill.name);
         egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, name)
     });
+    let radius_px = if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        6
+    };
     if selected {
-        paint_selection(ui.painter(), p, rect, 6, selected_fill(p));
+        paint_selection(ui.painter(), p, rect, radius_px, selected_fill(p));
     } else {
         let hot = response.hovered() || response.has_focus();
-        paint_hover(ui, p, response.id, rect, CornerRadius::same(6), hot);
+        paint_hover(ui, p, response.id, rect, CornerRadius::same(radius_px), hot);
     }
+    crate::ui::widgets::paint_focus_ring(ui, p, rect, &response);
     let p = &p.in_row(selected);
     let (left, right) = (rect.left() + 10.0, rect.right() - 10.0);
     let offset = ui_row(9.0);
@@ -363,7 +382,7 @@ fn usage_row(ui: &mut Ui, p: &Palette, skill: &SkillStats, view: View, top: &Top
         let at = Pos2::new(right - BAR.x, (lower - BAR.y * 0.5).round());
         paint_meter(ui, p, Rect::from_min_size(at, BAR), share, p.meter());
     }
-    let width = right - left - taken.max(if share.is_some() { BAR.x } else { 0.0 }) - 12.0;
+    let width = (right - left - taken.max(if share.is_some() { BAR.x } else { 0.0 }) - 12.0).max(0.0);
     let font = ui_font(Weight::Medium, 13.0);
     paint_truncated_text(ui.painter(), left, upper, width, &skill.name, font, p.foreground);
     let font = ui_font(Weight::Regular, 12.0);
@@ -383,9 +402,16 @@ fn show_details(
     egui::Frame::new().inner_margin(egui::Margin::same(16)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 7.0;
-        ui.label(RichText::new(&skill.name).font(ui_font(Weight::SemiBold, 16.0)).color(p.foreground));
+        ui.add(
+            egui::Label::new(
+                RichText::new(&skill.name)
+                    .font(ui_font(Weight::SemiBold, 16.0))
+                    .color(p.foreground),
+            )
+            .wrap(),
+        );
         let used = last_read(skill, now).map_or_else(|| "never read".to_owned(), |ago| format!("read {ago}"));
-        ui.label(muted(p, format!("{} · {used}", size_text(skill))));
+        ui.add(egui::Label::new(muted(p, format!("{} · {used}", size_text(skill)))).wrap());
         ui.add_space(4.0);
         file_buttons(ui, p, &skill.file, None, error);
         ui.add_space(4.0);
@@ -396,10 +422,10 @@ fn show_details(
             show_shares(ui, p, "Projects", &skill.projects, |name| name.into());
             show_shares(ui, p, "Providers", &skill.providers, |id| provider_label_cow(id));
         } else {
-            ui.label(muted(p, "No conversation this computer has seen reads this skill."));
+            ui.add(egui::Label::new(muted(p, "No conversation this computer has seen reads this skill.")).wrap());
         }
         if !skill.recent.is_empty() {
-            heading(ui, "Recent reads");
+            heading(ui, p, "Recent reads");
             ui.spacing_mut().item_spacing.y = 0.0;
             for read in &skill.recent {
                 if recent_row(ui, p, read, now, agents) {
@@ -411,21 +437,25 @@ fn show_details(
     open
 }
 
-fn heading(ui: &mut Ui, title: &str) {
+fn heading(ui: &mut Ui, p: &Palette, title: &str) {
     ui.add_space(8.0);
-    ui.label(RichText::new(title).font(ui_font(Weight::SemiBold, 12.0)));
+    ui.label(
+        RichText::new(title)
+            .font(ui_font(Weight::SemiBold, 12.0))
+            .color(p.foreground),
+    );
 }
 
 fn show_figures(ui: &mut Ui, p: &Palette, skill: &SkillStats) {
     let sessions = match skill.session_count() {
-        0 => "—".to_owned(),
+        0 => "-".to_owned(),
         count => count.to_string(),
     };
     let (output, about) = if skill.reads_with_output > 0 {
         let about = format!("Text that {} of {} gave to agents", skill.reads_with_output, plural(skill.reads, "read"));
         (format!("~{}", format_tokens(skill.output_tokens)), about)
     } else {
-        ("—".to_owned(), "How much text the reads gave to agents is not known".to_owned())
+        ("-".to_owned(), "How much text the reads gave to agents is not known".to_owned())
     };
     let figures = [("Reads", skill.reads.to_string(), ""), ("Sessions", sessions, ""), ("Tokens read", output, &about)];
     ui.columns(figures.len(), |columns| {
@@ -447,7 +477,7 @@ fn show_shares<'a>(
     name: impl Fn(&'a str) -> std::borrow::Cow<'a, str>,
 ) {
     let Some(most) = counts.values().max() else { return };
-    heading(ui, title);
+    heading(ui, p, title);
     let mut counts: Vec<_> = counts.iter().collect();
     counts.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
     ui.scope(|ui| {
@@ -463,7 +493,7 @@ fn show_shares<'a>(
             let bar_left = rect.right() - ui_row(36.0) - BAR.x;
             let bar = Rect::from_min_size(Pos2::new(bar_left, (cy - BAR.y * 0.5).round()), BAR);
             paint_meter(ui, p, bar, *count as f32 / *most as f32, p.meter());
-            let width = bar_left - rect.left() - 12.0;
+            let width = (bar_left - rect.left() - 12.0).max(0.0);
             let font = ui_font(Weight::Regular, 13.0);
             paint_truncated_text(ui.painter(), rect.left(), cy, width, &name, font, p.foreground_muted);
             let text = format!("{name}, {}", plural(*count, "read"));
@@ -484,10 +514,21 @@ fn recent_row(ui: &mut Ui, p: &Palette, read: &RecentRead, now: i64, agents: &Ha
     let detail = parts.into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let sense = if entry.is_some() { Sense::click() } else { Sense::hover() };
     let size = Vec2::new(ui.available_width(), ui_row(42.0));
-    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let (rect, mut response) = ui.allocate_exact_size(size, sense);
     if entry.is_some() {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        crate::render_cache::record_widget(&response);
         let hot = response.hovered() || response.has_focus();
-        paint_hover(ui, p, response.id, rect.expand2(Vec2::new(8.0, 0.0)), CornerRadius::same(6), hot);
+        let highlight = rect.expand2(Vec2::new(8.0, 0.0));
+        let radius = if p.win2k || p.macos9 || p.nextstep {
+            CornerRadius::ZERO
+        } else if p.winxp {
+            CornerRadius::same(4)
+        } else {
+            CornerRadius::same(6)
+        };
+        paint_hover(ui, p, response.id, highlight, radius, hot);
+        crate::ui::widgets::paint_focus_ring(ui, p, highlight, &response);
     }
     let offset = ui_row(8.5);
     let (upper, lower) = (rect.center().y - offset, rect.center().y + offset);
@@ -495,7 +536,7 @@ fn recent_row(ui: &mut Ui, p: &Palette, read: &RecentRead, now: i64, agents: &Ha
     let font = ui_font(Weight::Regular, 12.0);
     let at = Pos2::new(rect.right(), upper);
     let taken = paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, ago.clone(), font.clone(), p.foreground_muted);
-    let width = rect.width() - taken.width() - 12.0;
+    let width = (rect.width() - taken.width() - 12.0).max(0.0);
     let color = if entry.is_some() { p.foreground } else { p.foreground_muted };
     let title_font = ui_font(Weight::Medium, 13.0);
     paint_truncated_text(ui.painter(), rect.left(), upper, width, title, title_font, color);

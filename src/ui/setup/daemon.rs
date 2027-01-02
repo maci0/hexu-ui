@@ -519,18 +519,30 @@ impl Daemon {
         if let Some(error) = self.error.as_deref().filter(|_| self.action().is_some() || self.offers_cli_install()) {
             notice(ui, p, Icon::CircleAlert, Tone::Danger, error);
         } else if self.action().is_some() {
-            ui.label(muted(p, "You can skip this step and connect later in Settings → Connection."));
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    "You can skip this step and connect later in Settings → Connection.",
+                ))
+                .wrap(),
+            );
         }
         if let Some(choice) = self.confirm {
             let title = format!("Switch to {}?", choice.short_label());
             let content = |ui: &mut Ui| {
-                ui.label(muted(p, "This stops the current service and interrupts all agents working on this computer. Projects and conversations stay in place."));
+                ui.add(
+                    egui::Label::new(muted(
+                        p,
+                        "This stops the current service and interrupts all agents working on this computer. Projects and conversations stay in place.",
+                    ))
+                    .wrap(),
+                );
                 if choice == Runtime::StandardPaseo {
                     ui.add_space(8.0);
                     notice(ui, p, Icon::TriangleAlert, Tone::Warning, hexu_cli::standard_paseo_notice());
                 }
             };
-            let ok = TextButton::new(ButtonKind::Primary, "Switch");
+            let ok = TextButton::new(ButtonKind::Danger, "Switch");
             if let Some(yes) = confirm_dialog(ui.ctx(), p, "setup_daemon", 420.0, &title, content, ok) {
                 self.confirm = None;
                 if yes {

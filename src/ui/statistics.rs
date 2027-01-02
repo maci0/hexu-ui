@@ -14,9 +14,10 @@ use crate::toast::Toast;
 use crate::ui::plugins::{PAGE_WIDTH, list_card};
 use crate::ui::units::project_label;
 use crate::ui::widgets::{
-    CONTROL_HEIGHT, ButtonKind, IconButton, TextButton, Tone, card, empty_state, hairline, lines_tooltip, muted,
-    notice, page, page_header, paint_cached_text, paint_hover, paint_icon, paint_meter, TILE_GAP, TILE_PAD,
-    paint_project_icon, paint_spinner, paint_truncated_text, segmented_control, wrapped_galley,
+    CONTROL_HEIGHT, CONTROL_RADIUS, ButtonKind, IconButton, TextButton, Tone, cached_no_wrap_galley, card, empty_state,
+    hairline, lines_tooltip, muted, notice, page, page_header, paint_cached_text, paint_focus_ring, paint_hover,
+    paint_icon, paint_meter, TILE_GAP, TILE_PAD, paint_project_icon, paint_spinner, paint_truncated_text,
+    row_galley_top, segmented_control, tooltip, wrapped_galley,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
@@ -52,6 +53,9 @@ struct Key {
     part: Part,
     hour: jiff::civil::DateTime,
     providers: usize,
+    workspaces_version: u64,
+    projects_len: usize,
+    empty_projects_len: usize,
 }
 
 /// Rendered breakdown row.
@@ -195,6 +199,36 @@ fn day_text(day: Date) -> String {
     day.strftime("%a, %b %-d, %Y").to_string()
 }
 
+const fn card_radius(p: &Palette) -> u8 {
+    if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        8
+    }
+}
+
+const fn row_inner_radius(p: &Palette) -> u8 {
+    if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        3
+    } else {
+        7
+    }
+}
+
+const fn chip_radius(p: &Palette) -> CornerRadius {
+    if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(3)
+    } else {
+        CONTROL_RADIUS
+    }
+}
+
 /// The colour of a provider stays the same whatever else is shown. The order is that of
 /// [`PROVIDERS`], in which neighbours are told apart by people who do not see all colours.
 fn provider_color(p: &Palette, provider: &str) -> Color32 {
@@ -214,7 +248,8 @@ fn provider_color(p: &Palette, provider: &str) -> Color32 {
     ];
     let colors = if p.dark { DARK } else { LIGHT };
     let at = PROVIDERS.iter().position(|known| *known == provider);
-    at.map_or(p.foreground_extra_muted, |at| colors[at])
+    let color = at.map_or(p.foreground_extra_muted, |at| colors[at]);
+    if p.eink { crate::eink::grey(color) } else { color }
 }
 
 /// Calendar heatmap color (0 = none .. 4 = busiest).
@@ -225,10 +260,11 @@ fn level_color(p: &Palette, level: u8) -> Color32 {
     } else {
         (Color32::from_rgb(0x1a, 0x6b, 0x35), p.surface3)
     };
-    match level {
+    let color = match level {
         0 => empty,
         level => p.surface1.lerp_to_gamma(full, [0.32, 0.54, 0.77, 1.0][usize::from(level.min(4)) - 1]),
-    }
+    };
+    if p.eink { crate::eink::grey(color) } else { color }
 }
 
 fn effort_name(effort: &str) -> String {
@@ -341,7 +377,7 @@ fn prompt_cell(favorites: &Favorites) -> FavoriteCell {
         None if favorites.prompts_unknown => {
             ("Not known".into(), "for one model or thinking level".into())
         }
-        // Also true before the history of Paseo is read, and when it cannot be.
+        // Also true before agent prompt history is read, and when it cannot be.
         None => ("None yet".into(), "no repeated prompt found".into()),
     };
     let line = |(text, count): &(String, u64)| {
@@ -375,6 +411,9 @@ impl StatisticsPage {
             part: self.part,
             hour: hour.date().at(hour.hour(), 0, 0, 0),
             providers: state.providers.len(),
+            workspaces_version: state.workspaces_version,
+            projects_len: state.projects.len(),
+            empty_projects_len: state.empty_projects.len(),
         }
     }
 
@@ -454,7 +493,7 @@ fn page_content(
     let p = state.palette;
     let progress = state.statistics.progress().filter(|progress| *progress > 0.0);
     let mut action = None;
-    page(ui, "paseo_statistics_screen", PAGE_WIDTH, |ui| {
+    page(ui, "hexu_statistics_screen", PAGE_WIDTH, |ui| {
         let subtitle = "Usage and activity from agent transcripts on this computer.";
         page_header(ui, &p, "Statistics", subtitle, |ui| {
             if let Some(progress) = progress {
@@ -520,7 +559,7 @@ fn show_controls(ui: &mut Ui, p: &Palette, own: &StatisticsPage, action: &mut Op
             *action = Some(Action::Metric(metric));
         }
     };
-    if ui.available_width() < 640.0 {
+    if ui.available_width() < ui_row(640.0) {
         range(ui, action);
         ui.add_space(2.0);
         metric(ui, action);
@@ -575,19 +614,29 @@ fn show_filters(
 fn show_chip(ui: &mut Ui, p: &Palette, text: &str) -> bool {
     const MAX_WIDTH: f32 = 260.0;
     let font = ui_font(Weight::Medium, 12.0);
-    let galley = crate::ui::widgets::truncated_galley(ui.painter(), text, font, p.foreground, MAX_WIDTH);
+    let max_text = (ui.available_width() - 34.0).clamp(0.0, MAX_WIDTH);
+    let galley = crate::ui::widgets::truncated_galley(ui.painter(), text, font, p.foreground, max_text);
+    let truncated = galley.text() != text;
     let size = Vec2::new(galley.size().x + 34.0, ui_row(26.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let radius = CornerRadius::same(6);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hot = resp.hovered() || resp.has_focus();
+    let radius = chip_radius(p);
     ui.painter().rect(rect, radius, p.surface2, Stroke::new(1.0, p.border), StrokeKind::Inside);
-    paint_hover(ui, p, resp.id, rect, radius, resp.hovered() || resp.has_focus());
-    let top = rect.center().y - galley.size().y * 0.5;
+    paint_hover(ui, p, resp.id, rect, radius, hot);
+    paint_focus_ring(ui, p, rect, &resp);
+    let top = row_galley_top(ui.painter(), rect.center().y, &galley);
     ui.painter().galley(Pos2::new(rect.left() + 9.0, top), galley, p.foreground);
     let close = Pos2::new(rect.right() - 13.0, rect.center().y);
-    paint_icon(ui, Icon::X, close, 12.0, p.foreground_muted);
+    paint_icon(ui, Icon::X, close, 12.0, if hot { p.foreground } else { p.foreground_muted });
     resp.widget_info(|| {
         WidgetInfo::labeled(egui::accesskit::Role::Button, true, format!("Remove filter {text}"))
     });
+    let resp = if truncated {
+        lines_tooltip(resp, p, &[(text.to_owned(), false), ("Remove filter".to_owned(), false)])
+    } else {
+        tooltip(resp, p, "Remove filter", None)
+    };
     resp.clicked()
 }
 
@@ -605,16 +654,22 @@ fn show_tiles(ui: &mut Ui, p: &Palette, own: &StatisticsPage, report: &Report) {
     let (change, before) = match (&report.before, report.first_day) {
         (Some(before), _) => {
             let before = before.dollars.total();
-            let change = if cost < before { "down" } else { "up" };
-            let before = dollars(before);
-            (format!("{change} from {before}"), format!("{before} in {span}"))
+            let before_str = dollars(before);
+            let summary = if (cost - before).abs() < 0.005 {
+                format!("same as {before_str}")
+            } else if cost < before {
+                format!("down from {before_str}")
+            } else {
+                format!("up from {before_str}")
+            };
+            (summary, format!("{before_str} in {span}"))
         }
         (None, Some(first)) if own.filter.range == Range::All && own.filter.day.is_none() => {
             (format!("since {}", first.strftime("%b %-d, %Y")), String::new())
         }
         _ => ("nothing before".to_owned(), String::new()),
     };
-    let prompt = amount.tokens() - amount.output;
+    let prompt = amount.tokens().saturating_sub(amount.output);
     let cached = if prompt == 0 { 0.0 } else { amount.cache_read as f64 / prompt as f64 };
     let searches = match amount.searches {
         0 => String::new(),
@@ -654,7 +709,8 @@ fn show_tiles(ui: &mut Ui, p: &Palette, own: &StatisticsPage, report: &Report) {
     let least = ui_row(128.0 + 2.0 * TILE_PAD);
     let width = ui.available_width();
     let fits = (((width + TILE_GAP) / (least + TILE_GAP)) as usize).clamp(2, tiles.len());
-    for row in tiles.chunks(fits) {
+    let row_count = tiles.len().div_ceil(fits);
+    for (row_idx, row) in tiles.chunks(fits).enumerate() {
         let tile = ((width - TILE_GAP * (fits - 1) as f32) / fits as f32).floor();
         let height = ui_row(84.0);
         let (rect, slot) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
@@ -669,14 +725,27 @@ fn show_tiles(ui: &mut Ui, p: &Palette, own: &StatisticsPage, report: &Report) {
                 lines_tooltip(resp, p, &[(more.clone(), false)]);
             }
         }
-        ui.add_space(TILE_GAP - ui.spacing().item_spacing.y);
+        if row_idx + 1 < row_count {
+            ui.add_space(TILE_GAP - ui.spacing().item_spacing.y);
+        }
     }
 }
 
 fn paint_tile(ui: &Ui, p: &Palette, rect: Rect, title: &str, value: &str, detail: &str) {
+    let fill = if p.win2k || p.nextstep {
+        Color32::TRANSPARENT
+    } else if p.glass.is_some() {
+        Color32::from_rgba_unmultiplied(p.surface1.r(), p.surface1.g(), p.surface1.b(), 212)
+    } else {
+        p.surface1
+    };
+    let radius = card_radius(p);
     let stroke = Stroke::new(1.0, p.border);
-    ui.painter().rect(rect, CornerRadius::same(8), p.surface1, stroke, StrokeKind::Inside);
-    let (left, room) = (rect.left() + TILE_PAD, rect.width() - 2.0 * TILE_PAD);
+    ui.painter().rect(rect, CornerRadius::same(radius), fill, stroke, StrokeKind::Inside);
+    if let Some(g) = p.glass {
+        super::glass::paint_glass_overlay_chrome(ui.painter(), rect, f32::from(radius), g, 0.78);
+    }
+    let (left, room) = (rect.left() + TILE_PAD, (rect.width() - 2.0 * TILE_PAD).max(0.0));
     let line = |y: f32, text: &str, weight: Weight, size: f32, color: Color32| {
         let y = rect.top() + rect.height() * y;
         paint_truncated_text(ui.painter(), left, y, room, text, ui_font(weight, size), color);
@@ -713,17 +782,27 @@ fn bar_name(step: Step, bar: &Bar, short: bool) -> String {
     bar.start.strftime(format).to_string()
 }
 
-fn show_legend(ui: &mut Ui, p: &Palette, shown: &Shown) {
+fn show_legend_item(ui: &mut Ui, p: &Palette, name: &str, provider: &str) {
+    let font = ui_font(Weight::Regular, 12.0);
+    let galley = cached_no_wrap_galley(ui.painter(), name, font, p.foreground_muted);
+    let size = Vec2::new(galley.size().x + 14.0, galley.size().y);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let swatch = Rect::from_center_size(rect.left_center() + Vec2::new(4.0, 0.0), Vec2::splat(8.0));
+    ui.painter().rect_filled(swatch, CornerRadius::same(2), provider_color(p, provider));
+    ui.painter().galley(rect.min + Vec2::new(14.0, 0.0), galley, p.foreground_muted);
+}
+
+fn show_legend(ui: &mut Ui, p: &Palette, shown: &Shown, rtl: bool) {
     ui.spacing_mut().item_spacing.x = 12.0;
-    // From the right, so that they read in the order of the bars.
-    for (name, provider) in shown.providers.iter().zip(&shown.report.providers).rev() {
-        let font = ui_font(Weight::Regular, 12.0);
-        let galley = ui.painter().layout_no_wrap(name.clone(), font, p.foreground_muted);
-        let size = Vec2::new(galley.size().x + 14.0, galley.size().y);
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        let swatch = Rect::from_center_size(rect.left_center() + Vec2::new(4.0, 0.0), Vec2::splat(8.0));
-        ui.painter().rect_filled(swatch, CornerRadius::same(2), provider_color(p, provider));
-        ui.painter().galley(rect.min + Vec2::new(14.0, 0.0), galley, p.foreground_muted);
+    if rtl {
+        // From the right, so that they read in the order of the bars.
+        for (name, provider) in shown.providers.iter().zip(&shown.report.providers).rev() {
+            show_legend_item(ui, p, name, provider);
+        }
+    } else {
+        for (name, provider) in shown.providers.iter().zip(&shown.report.providers) {
+            show_legend_item(ui, p, name, provider);
+        }
     }
 }
 
@@ -742,31 +821,43 @@ fn show_chart(
         Step::Month => "month",
     };
     let name = Metric::ALL.iter().find(|(known, _)| *known == metric).map_or("", |(_, name)| *name);
-    ui.horizontal(|ui| {
-        heading(ui, p, &format!("{name} per {per}"));
-        if shown.providers.len() > 1 {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| show_legend(ui, p, shown));
-        }
-    });
+    let title = format!("{name} per {per}");
+    if shown.providers.len() > 1 && ui.available_width() < ui_row(520.0) {
+        heading(ui, p, &title);
+        ui.add_space(2.0);
+        ui.horizontal_wrapped(|ui| show_legend(ui, p, shown, false));
+    } else {
+        ui.horizontal(|ui| {
+            heading(ui, p, &title);
+            if shown.providers.len() > 1 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| show_legend(ui, p, shown, true));
+            }
+        });
+    }
     ui.add_space(6.0);
-    let size = Vec2::new(ui.available_width(), CHART_HEIGHT + ui_row(20.0));
-    let (area, slot) = ui.allocate_exact_size(size, Sense::hover());
-    let plot = Rect::from_min_max(
-        area.min + Vec2::new(ui_row(AXIS_WIDTH), 6.0),
-        Pos2::new(area.right(), area.top() + CHART_HEIGHT),
-    );
     let most = report.bars.iter().map(|bar| bar.total().of(metric)).fold(0.0, f64::max);
     // Integer axes omit fractional ticks.
     let least = if metric == Metric::Cost { 0.0 } else { 4.0 };
     let top = nice_ceiling(most.max(least));
     let small = ui_font(Weight::Regular, 11.0);
+    let ticks = [0.0_f32, 0.5, 1.0].map(|quarter| (quarter, short_value(metric, top * f64::from(quarter))));
+    let max_label_w = ticks
+        .iter()
+        .map(|(_, value)| cached_no_wrap_galley(ui.painter(), value, small.clone(), Color32::PLACEHOLDER).size().x)
+        .fold(0.0_f32, f32::max);
+    let axis_width = ui_row(AXIS_WIDTH).max((max_label_w + 10.0).ceil());
+    let size = Vec2::new(ui.available_width(), CHART_HEIGHT + ui_row(20.0));
+    let (area, slot) = ui.allocate_exact_size(size, Sense::hover());
+    let plot = Rect::from_min_max(
+        area.min + Vec2::new(axis_width.min(area.width() * 0.4), 6.0),
+        Pos2::new(area.right(), area.top() + CHART_HEIGHT),
+    );
     let text = |at: Pos2, anchor: Align2, text: String| {
         paint_cached_text(ui.painter(), at, anchor, text, small.clone(), p.foreground_muted);
     };
-    for quarter in [0.0, 0.5, 1.0] {
+    for (quarter, value) in ticks {
         let y = plot.bottom() - plot.height() * quarter;
         ui.painter().hline(plot.x_range(), y, Stroke::new(1.0, p.border));
-        let value = short_value(metric, top * f64::from(quarter));
         text(Pos2::new(plot.left() - 8.0, y), Align2::RIGHT_CENTER, value);
     }
     let count = report.bars.len().max(1);
@@ -775,21 +866,35 @@ fn show_chart(
     let width = (pitch - gap).clamp(1.0, MAX_BAR_WIDTH);
     let label_width = ui_row(if report.step == Step::Month { 62.0 } else { 52.0 });
     let every = (label_width / pitch).ceil().max(1.0) as usize;
+    let hover_alpha = if p.high_contrast { 0.14 } else { 0.06 };
     for (at, bar) in report.bars.iter().enumerate() {
         let left = plot.left() + pitch * at as f32;
         let column = Rect::from_x_y_ranges(left..=left + pitch, plot.y_range());
         let is_day = report.step == Step::Day;
         let sense = if is_day { Sense::CLICK } else { Sense::hover() };
-        let resp = ui.interact(column, slot.id.with(at), sense | Sense::HOVER);
-        if resp.hovered() {
-            ui.painter().rect_filled(column, CornerRadius::ZERO, p.foreground.gamma_multiply(0.06));
+        let mut resp = ui.interact(column, slot.id.with(at), sense | Sense::HOVER);
+        if is_day {
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        if resp.hovered() || (is_day && resp.has_focus()) {
+            ui.painter().rect_filled(column, CornerRadius::ZERO, p.foreground.gamma_multiply(hover_alpha));
+        }
+        if is_day {
+            paint_focus_ring(ui, p, column, &resp);
+            resp.widget_info(|| {
+                let label = format!("{}, {}", bar_name(report.step, bar, false), long_value(metric, &bar.total()));
+                WidgetInfo::labeled(egui::accesskit::Role::Button, true, label)
+            });
         }
         paint_bar(ui, p, report, bar, metric, top, plot, column.center().x, width);
-        if at % every == 0 && column.center().x + label_width * 0.4 < area.right() {
+        if at % every == 0
+            && column.center().x - label_width * 0.4 >= area.left()
+            && column.center().x + label_width * 0.4 < area.right()
+        {
             let below = Pos2::new(column.center().x, area.bottom() - ui_row(8.0));
             text(below, Align2::CENTER_CENTER, bar_name(report.step, bar, true));
         }
-        if resp.clicked() {
+        if is_day && resp.clicked() {
             *action = Some(Action::Day(Some(bar.start.date())));
         }
         if resp.hovered() {
@@ -856,18 +961,23 @@ fn show_calendar(
     const MIN_CELL: f32 = 9.0;
     let report = &shown.report;
     let streaks = report.streaks;
-    ui.horizontal(|ui| {
+    let streak_text = format!(
+        "{}, current streak {}, longest {}",
+        plural(streaks.active_days as u64, "active day"),
+        plural(streaks.current as u64, "day"),
+        plural(streaks.longest as u64, "day"),
+    );
+    if ui.available_width() < ui_row(480.0) {
         heading(ui, p, "Activity");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let text = format!(
-                "{}, current streak {}, longest {}",
-                plural(streaks.active_days as u64, "active day"),
-                plural(streaks.current as u64, "day"),
-                plural(streaks.longest as u64, "day"),
-            );
-            ui.label(RichText::new(text).font(ui_font(Weight::Regular, 12.0)).color(p.foreground_muted));
+        ui.label(RichText::new(&streak_text).font(ui_font(Weight::Regular, 12.0)).color(p.foreground_muted));
+    } else {
+        ui.horizontal(|ui| {
+            heading(ui, p, "Activity");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(&streak_text).font(ui_font(Weight::Regular, 12.0)).color(p.foreground_muted));
+            });
         });
-    });
+    }
     let room = ui.available_width() - ui_row(30.0);
     let weeks = (((room + CELL_GAP) / (MIN_CELL + CELL_GAP)) as usize).clamp(1, WEEKS);
     // A narrow window has no room for a year.
@@ -912,7 +1022,9 @@ fn show_calendar(
             named = Some(day.month());
         }
         let rect = Rect::from_min_size(min, Vec2::splat(cell));
-        let resp = ui.interact(rect.expand(CELL_GAP * 0.5), slot.id.with(at), Sense::CLICK | Sense::HOVER);
+        let resp = ui
+            .interact(rect.expand(CELL_GAP * 0.5), slot.id.with(at), Sense::CLICK | Sense::HOVER)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let radius = CornerRadius::same(2);
         ui.painter().rect_filled(rect, radius, level_color(p, *level));
         let is_picked = own.filter.day == Some(day);
@@ -920,6 +1032,11 @@ fn show_calendar(
             let color = if is_picked { p.foreground } else { p.foreground_muted };
             ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, color), StrokeKind::Outside);
         }
+        paint_focus_ring(ui, p, rect, &resp);
+        resp.widget_info(|| {
+            let used = if sum.is_empty() { "Nothing".into() } else { long_value(own.metric, sum) };
+            WidgetInfo::selected(egui::accesskit::Role::Button, true, is_picked, format!("{}, {used}", day_text(day)))
+        });
         if resp.clicked() {
             *action = Some(Action::Day((!is_picked).then_some(day)));
         }
@@ -973,10 +1090,16 @@ fn show_favorites(
             };
             let target = favorite.only.as_ref().filter(|only| !is_only(only));
             let sense = if target.is_some() { Sense::click() } else { Sense::hover() };
-            let resp = ui.interact(area, slot.id.with((row, at)), sense);
+            let mut resp = ui.interact(area, slot.id.with((row, at)), sense);
+            if target.is_some() {
+                resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
             let hot = target.is_some() && (resp.hovered() || resp.has_focus());
             let glow = area.expand2(Vec2::new(PAD, 0.0));
-            paint_hover(ui, p, resp.id, glow, CornerRadius::same(6), hot);
+            paint_hover(ui, p, resp.id, glow, chip_radius(p), hot);
+            if target.is_some() {
+                paint_focus_ring(ui, p, glow, &resp);
+            }
             paint_favorite(ui, state, area, favorite);
             if let Some((part, found)) = target {
                 resp.widget_info(|| {
@@ -999,7 +1122,7 @@ fn paint_favorite(ui: &Ui, state: &AppState, area: Rect, favorite: &FavoriteCell
     let p = &state.palette;
     let y = |share: f32| area.top() + area.height() * share;
     let line = |left: f32, y: f32, text: &str, weight: Weight, size: f32, color: Color32| {
-        let room = area.right() - left;
+        let room = (area.right() - left).max(0.0);
         paint_truncated_text(ui.painter(), left, y, room, text, ui_font(weight, size), color);
     };
     line(area.left(), y(0.18), favorite.title, Weight::Regular, 12.0, p.foreground_muted);
@@ -1044,7 +1167,7 @@ fn show_kinds(ui: &mut Ui, p: &Palette, report: &Report) {
     let font = ui_font(Weight::Regular, 13.0);
     for (name, tokens, dollar) in rows {
         let size = Vec2::new(ui.available_width(), ui_row(26.0));
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
         let y = rect.center().y;
         let mut title = name.to_owned();
         if name == "Output" && amount.reasoning > 0 {
@@ -1055,16 +1178,35 @@ fn show_kinds(ui: &mut Ui, p: &Palette, report: &Report) {
             let at = Pos2::new(x, y);
             paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, text, font.clone(), color);
         };
-        let meter = (rect.width() * 0.2).min(140.0);
-        right(rect.right(), dollars(dollar), p.foreground);
+        let show_meter = rect.width() >= ui_row(380.0);
+        let meter = if show_meter { (rect.width() * 0.2).min(140.0) } else { 0.0 };
+        let cost_text = dollars(dollar);
+        right(rect.right(), cost_text.clone(), p.foreground);
         let meter_right = rect.right() - ui_row(88.0);
-        let bar = Rect::from_x_y_ranges(meter_right - meter..=meter_right, y - 2.0..=y + 2.0);
-        paint_meter(ui, p, bar, (dollar / total) as f32, p.foreground_muted);
-        if let Some(tokens) = tokens {
-            right(bar.left() - 16.0, compact(tokens as f64), p.foreground);
-        }
-        let room = bar.left() - ui_row(80.0) - rect.left();
+        let left_of_meter = if show_meter {
+            let bar = Rect::from_x_y_ranges(meter_right - meter..=meter_right, y - 2.0..=y + 2.0);
+            paint_meter(ui, p, bar, (dollar / total) as f32, p.foreground_muted);
+            bar.left() - 16.0
+        } else {
+            rect.right() - ui_row(76.0)
+        };
+        let title_right = if let Some(tokens) = tokens {
+            right(left_of_meter, compact(tokens as f64), p.foreground);
+            left_of_meter - ui_row(64.0)
+        } else {
+            left_of_meter - 12.0
+        };
+        let room = (title_right - rect.left()).max(0.0);
         paint_truncated_text(ui.painter(), rect.left(), y, room, &title, font.clone(), p.foreground_muted);
+        if resp.hovered() {
+            let mut tip = vec![(title, false)];
+            if let Some(tokens) = tokens {
+                tip.push((format!("{} · {cost_text}", plural(tokens, "token")), false));
+            } else {
+                tip.push((cost_text, false));
+            }
+            lines_tooltip(resp, p, &tip);
+        }
     }
 }
 
@@ -1091,24 +1233,48 @@ fn show_breakdown(
     let most = report.lines[0].sum.of(own.metric).max(f64::MIN_POSITIVE);
     let count = if own.show_all { report.lines.len() } else { report.lines.len().min(SHORT_LIST) };
     list_card(ui, &p, |ui| {
-        show_columns(ui, &p, own.metric);
+        show_columns(ui, &p, own.metric, action);
         let height = ui_row(ROW_HEIGHT);
-        for (line, label) in report.lines.iter().zip(&shown.labels).take(count) {
-            let size = Vec2::new(ui.available_width(), height);
-            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-            if !ui.is_rect_visible(rect) {
-                continue;
-            }
+        let (block, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height * count as f32), Sense::hover());
+        let clip = ui.clip_rect();
+        let first = ((clip.top() - block.top()) / height).floor().max(0.0) as usize;
+        let end = ((clip.bottom() - block.top()) / height).ceil().max(0.0) as usize;
+        for at in first..end.min(count) {
+            let line = &report.lines[at];
+            let label = &shown.labels[at];
+            let top = block.top() + height * at as f32;
+            let rect = Rect::from_x_y_ranges(block.x_range(), top..=top + height);
             let is_only = own.filter.only.iter().any(|(known, key)| *known == part && *key == line.key);
+            let sense = if is_only { Sense::hover() } else { Sense::click() };
+            let mut resp = ui.interact(rect, ui.scope_id().with((part as u8, &line.key, at)), sense);
+            if !is_only {
+                resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            }
             let hot = !is_only && (resp.hovered() || resp.has_focus());
-            paint_hover(ui, &p, resp.id, rect, CornerRadius::ZERO, hot);
+            let bottom = if at + 1 == count { row_inner_radius(&p) } else { 0 };
+            let radius = CornerRadius { nw: 0, ne: 0, sw: bottom, se: bottom };
+            paint_hover(ui, &p, resp.id, rect, radius, hot);
+            if !is_only {
+                paint_focus_ring(ui, &p, rect, &resp);
+            }
             let share = (line.sum.of(own.metric) / most) as f32;
-            paint_line(ui, state, own, data, part, line, label, rect, share, action);
+            let truncated = paint_line(ui, state, own, data, part, line, label, rect, share, action);
             resp.widget_info(|| {
-                WidgetInfo::labeled(egui::accesskit::Role::Button, true, format!("Show only {}", label.title))
+                if is_only {
+                    WidgetInfo::labeled(egui::accesskit::Role::Label, true, &label.title)
+                } else {
+                    WidgetInfo::labeled(egui::accesskit::Role::Button, true, format!("Show only {}", label.title))
+                }
             });
             if resp.clicked() && !is_only && action.is_none() {
                 *action = Some(Action::Only(part, line.key.clone()));
+            }
+            if truncated && resp.hovered() {
+                let mut tip = vec![(label.title.clone(), false)];
+                if !label.detail.is_empty() {
+                    tip.push((label.detail.clone(), false));
+                }
+                lines_tooltip(resp, &p, &tip);
             }
         }
     });
@@ -1135,16 +1301,42 @@ fn columns(rect: Rect, current: Metric) -> (Vec<(Metric, &'static str, f32)>, f3
     (found, right)
 }
 
-fn show_columns(ui: &mut Ui, p: &Palette, current: Metric) {
+fn show_columns(ui: &mut Ui, p: &Palette, current: Metric, action: &mut Option<Action>) {
     let size = Vec2::new(ui.available_width(), ui_row(28.0));
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, slot) = ui.allocate_exact_size(size, Sense::hover());
     let font = ui_font(Weight::Medium, 11.5);
     let at = Pos2::new(rect.left() + 14.0, rect.center().y);
     paint_cached_text(ui.painter(), at, Align2::LEFT_CENTER, "Name", font.clone(), p.foreground_muted);
     for (metric, name, right) in columns(rect, current).0 {
-        let color = if metric == current { p.foreground } else { p.foreground_muted };
+        let active = metric == current;
+        let col_font = if active { ui_font(Weight::SemiBold, 11.5) } else { font.clone() };
+        let galley = cached_no_wrap_galley(ui.painter(), name, col_font.clone(), Color32::PLACEHOLDER);
+        let hit = Rect::from_x_y_ranges(right - galley.size().x - 6.0..=right + 4.0, rect.y_range());
+        let resp = ui
+            .interact(hit, slot.id.with(name), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let hot = resp.hovered() || resp.has_focus();
+        let hover_radius = if p.win2k || p.macos9 || p.nextstep { CornerRadius::ZERO } else { CornerRadius::same(4) };
+        paint_hover(ui, p, resp.id, hit.shrink2(Vec2::new(0.0, 3.0)), hover_radius, hot);
+        paint_focus_ring(ui, p, hit, &resp);
+        let color = if active || hot {
+            p.foreground
+        } else {
+            p.foreground_muted
+        };
         let at = Pos2::new(right, rect.center().y);
-        paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, name, font.clone(), color);
+        paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, name, col_font, color);
+        resp.widget_info(|| {
+            WidgetInfo::selected(egui::accesskit::Role::Button, ui.is_enabled(), active, name)
+        });
+        let resp = if !active {
+            tooltip(resp, p, &format!("Sort by {}", name.to_lowercase()), None)
+        } else {
+            resp
+        };
+        if resp.clicked() && !active {
+            *action = Some(Action::Metric(metric));
+        }
     }
     hairline(ui, p);
 }
@@ -1161,7 +1353,7 @@ fn paint_line(
     rect: Rect,
     share: f32,
     action: &mut Option<Action>,
-) {
+) -> bool {
     let p = &state.palette;
     let (columns, mut end) = columns(rect, own.metric);
     let font = ui_font(Weight::Regular, 13.0);
@@ -1213,11 +1405,16 @@ fn paint_line(
         let bar = Rect::from_x_y_ranges(bar_right - meter..=bar_right, y - 2.0..=y + 2.0);
         paint_meter(ui, p, bar, share, p.foreground_muted);
     }
-    let room = room - if meter > 40.0 { meter + 12.0 } else { 0.0 };
+    let room = (room - if meter > 40.0 { meter + 12.0 } else { 0.0 }).max(0.0);
     let (up, down) = (rect.top() + rect.height() * 0.32, rect.top() + rect.height() * 0.70);
     let (title, detail) = (ui_font(Weight::Medium, 13.0), ui_font(Weight::Regular, 11.5));
-    paint_truncated_text(ui.painter(), left, up, room, &label.title, title, p.foreground);
-    paint_truncated_text(ui.painter(), left, down, room, &label.detail, detail, p.foreground_muted);
+    let title_w = paint_truncated_text(ui.painter(), left, up, room, &label.title, title.clone(), p.foreground);
+    let detail_w = paint_truncated_text(ui.painter(), left, down, room, &label.detail, detail.clone(), p.foreground_muted);
+    let title_cut = !label.title.is_empty()
+        && cached_no_wrap_galley(ui.painter(), &label.title, title, Color32::PLACEHOLDER).size().x > title_w + 1.0;
+    let detail_cut = !label.detail.is_empty()
+        && cached_no_wrap_galley(ui.painter(), &label.detail, detail, Color32::PLACEHOLDER).size().x > detail_w + 1.0;
+    title_cut || detail_cut
 }
 
 fn show_notes(
@@ -1271,20 +1468,29 @@ fn show_notes(
             .to_owned(),
     );
     card(ui, &p, |ui| {
-        ui.horizontal(|ui| {
-            ui.set_min_height(ui_row(CONTROL_HEIGHT));
+        let update_button = |ui: &mut Ui, action: &mut Option<Action>| {
+            let button = TextButton::new(ButtonKind::Secondary, "Update prices");
+            if state.statistics.is_downloading() {
+                button.busy().enabled(false).show(ui, &p);
+            } else if button.icon(Icon::RefreshCw).show(ui, &p).clicked() {
+                *action = Some(Action::UpdatePrices);
+            }
+        };
+        if ui.available_width() < ui_row(340.0) {
             heading(ui, &p, "About these numbers");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let button = TextButton::new(ButtonKind::Secondary, "Update prices");
-                if state.statistics.is_downloading() {
-                    button.busy().show(ui, &p);
-                } else if button.icon(Icon::RefreshCw).show(ui, &p).clicked() {
-                    *action = Some(Action::UpdatePrices);
-                }
+            ui.add_space(4.0);
+            update_button(ui, action);
+        } else {
+            ui.horizontal(|ui| {
+                ui.set_min_height(ui_row(CONTROL_HEIGHT));
+                heading(ui, &p, "About these numbers");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| update_button(ui, action));
             });
-        });
+        }
         if let Some(issue) = state.statistics.price_issue {
+            ui.add_space(6.0);
             notice(ui, &p, Icon::TriangleAlert, Tone::Warning, issue);
+            ui.add_space(4.0);
         }
         for note in notes {
             ui.add_space(2.0);

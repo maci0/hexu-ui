@@ -2200,12 +2200,108 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hexu-activity-api"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+]
+
+[[package]]
+name = "hexu-activity-presentation-plugin"
+version = "0.1.0"
+dependencies = [
+ "hexu-activity-api",
+ "hexu-plugin-api",
+]
+
+[[package]]
+name = "hexu-endpoint-api"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+ "url",
+]
+
+[[package]]
+name = "hexu-endpoint-plugin"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "hexu-endpoint-api",
+ "hexu-plugin-api",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
+name = "hexu-files-api"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+]
+
+[[package]]
+name = "hexu-files-presentation-plugin"
+version = "0.1.0"
+dependencies = [
+ "hexu-files-api",
+ "hexu-plugin-api",
+]
+
+[[package]]
+name = "hexu-home-api"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+]
+
+[[package]]
+name = "hexu-paseo-home-plugin"
+version = "0.1.0"
+dependencies = [
+ "hexu-home-api",
+ "hexu-plugin-api",
+]
+
+[[package]]
 name = "hexu-plugin-api"
 version = "0.1.0"
-source = "git+https://github.com/hexuai/hexu-core.git?rev=1587c3d64184853da6459ce5254a8a63e1163280#1587c3d64184853da6459ce5254a8a63e1163280"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "hexu-provider-api"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+ "hexu-usage-api",
+]
+
+[[package]]
+name = "hexu-provider-plugin"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+ "hexu-provider-api",
+]
+
+[[package]]
+name = "hexu-skills-api"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+]
+
+[[package]]
+name = "hexu-skills-catalog-plugin"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+ "hexu-skills-api",
 ]
 
 [[package]]
@@ -2232,9 +2328,25 @@ dependencies = [
  "flate2",
  "futures-util",
  "getrandom 0.4.4",
+ "hexu-activity-api",
+ "hexu-activity-presentation-plugin",
+ "hexu-endpoint-api",
+ "hexu-endpoint-plugin",
+ "hexu-files-api",
+ "hexu-files-presentation-plugin",
+ "hexu-home-api",
+ "hexu-paseo-home-plugin",
  "hexu-plugin-api",
+ "hexu-provider-api",
+ "hexu-provider-plugin",
+ "hexu-skills-api",
+ "hexu-skills-catalog-plugin",
  "hexu-update-api",
  "hexu-update-policy-plugin",
+ "hexu-updates-replacement-api",
+ "hexu-updates-replacement-plugin",
+ "hexu-updates-selection-api",
+ "hexu-updates-selection-plugin",
  "image",
  "jiff",
  "js-sys",
@@ -2285,7 +2397,6 @@ dependencies = [
 [[package]]
 name = "hexu-update-api"
 version = "0.1.0"
-source = "git+https://github.com/hexuai/hexu-core.git?rev=1587c3d64184853da6459ce5254a8a63e1163280#1587c3d64184853da6459ce5254a8a63e1163280"
 dependencies = [
  "hexu-plugin-api",
 ]
@@ -2293,10 +2404,47 @@ dependencies = [
 [[package]]
 name = "hexu-update-policy-plugin"
 version = "0.1.0"
-source = "git+https://github.com/hexuai/hexu-core.git?rev=1587c3d64184853da6459ce5254a8a63e1163280#1587c3d64184853da6459ce5254a8a63e1163280"
 dependencies = [
  "hexu-plugin-api",
  "hexu-update-api",
+]
+
+[[package]]
+name = "hexu-updates-replacement-api"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+]
+
+[[package]]
+name = "hexu-updates-replacement-plugin"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+ "hexu-updates-replacement-api",
+]
+
+[[package]]
+name = "hexu-updates-selection-api"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+]
+
+[[package]]
+name = "hexu-updates-selection-plugin"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+ "hexu-updates-selection-api",
+]
+
+[[package]]
+name = "hexu-usage-api"
+version = "0.1.0"
+dependencies = [
+ "hexu-plugin-api",
+ "serde",
 ]
 
 [[package]]

@@ -29,9 +29,74 @@ pub fn boost_ui_thread_priority() {
     }
 }
 
+/// Tracks Linux real-time scheduling state for frame-drawing threads.
+#[cfg(target_os = "linux")]
+struct FrameThreadScheduling {
+    /// Whether real-time scheduling is permitted by config (requires vsync).
+    realtime_allowed: bool,
+    /// Whether the application window is currently focused (false when unfocused/hidden/minimized).
+    window_focused: bool,
+    /// Whether registered frame threads are currently promoted to `SCHED_RR`.
+    currently_realtime: bool,
+    /// Registered frame-drawing thread IDs (deduplicated).
+    threads: Vec<libc::pid_t>,
+}
+
+#[cfg(target_os = "linux")]
+impl FrameThreadScheduling {
+    const fn new() -> Self {
+        Self {
+            realtime_allowed: true,
+            window_focused: true,
+            currently_realtime: true,
+            threads: Vec::new(),
+        }
+    }
+
+    const fn should_be_realtime(&self) -> bool {
+        self.realtime_allowed && self.window_focused
+    }
+
+    /// Registers `thread` if not already tracked and returns whether it should be promoted now.
+    fn register(&mut self, thread: libc::pid_t) -> bool {
+        if !self.threads.contains(&thread) {
+            self.threads.push(thread);
+        }
+        let desired = self.should_be_realtime();
+        self.currently_realtime = desired;
+        desired
+    }
+
+    /// Updates `realtime_allowed` and returns `Some(desired)` only when the effective policy changes.
+    fn set_realtime_allowed(&mut self, on: bool) -> Option<bool> {
+        self.realtime_allowed = on;
+        self.reconcile()
+    }
+
+    /// Updates `window_focused` and returns `Some(desired)` only when the effective policy changes.
+    fn set_window_focused(&mut self, focused: bool) -> Option<bool> {
+        self.window_focused = focused;
+        self.reconcile()
+    }
+
+    fn reconcile(&mut self) -> Option<bool> {
+        let desired = self.should_be_realtime();
+        if desired == self.currently_realtime {
+            return None;
+        }
+        self.currently_realtime = desired;
+        Some(desired)
+    }
+}
+
 /// The threads that draw frames, and whether they are real-time.
 #[cfg(target_os = "linux")]
-static FRAME_THREADS: std::sync::Mutex<(bool, Vec<libc::pid_t>)> = std::sync::Mutex::new((true, Vec::new()));
+static FRAME_THREADS: std::sync::Mutex<FrameThreadScheduling> =
+    std::sync::Mutex::new(FrameThreadScheduling::new());
+
+/// Lock-free mirror of `window_focused` so per-frame focus checks avoid mutex contention.
+#[cfg(target_os = "linux")]
+static FRAME_THREADS_FOCUSED: AtomicBool = AtomicBool::new(true);
 
 /// The id of the calling thread. `libc::gettid` needs glibc 2.30, and releases are linked for 2.28.
 #[cfg(target_os = "linux")]
@@ -44,15 +109,15 @@ fn thread_id() -> libc::pid_t {
 /// so typing, navigation, and scrolling preempt normal CFS/EEVDF workloads in < 50 µs even under
 /// extreme system load (500+). Call after `eframe`/GPU driver threads are created so only the UI
 /// thread and the one that draws hold real-time priority. Falls back to `boost_ui_thread_priority` when unprivileged.
-/// While [`set_frame_threads_realtime`] is off, the promotion waits until it is on.
+/// Promotion is active only while both [`set_frame_threads_realtime`] and [`set_frame_threads_focused`] are on.
 pub fn promote_ui_thread_realtime() {
     boost_ui_thread_priority();
     #[cfg(target_os = "linux")]
     {
         let thread = thread_id();
-        let mut threads = FRAME_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        threads.1.push(thread);
-        set_realtime(thread, threads.0);
+        let mut state = FRAME_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let desired = state.register(thread);
+        set_realtime(thread, desired);
     }
 }
 
@@ -61,14 +126,43 @@ pub fn promote_ui_thread_realtime() {
 pub fn set_frame_threads_realtime(on: bool) {
     #[cfg(target_os = "linux")]
     {
-        let mut threads = FRAME_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        threads.0 = on;
-        for thread in &threads.1 {
-            set_realtime(*thread, on);
+        let mut state = FRAME_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(desired) = state.set_realtime_allowed(on) {
+            for &thread in &state.threads {
+                set_realtime(thread, desired);
+            }
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = on;
+}
+
+/// Scopes Linux real-time scheduling to focused interaction windows: when the window loses focus,
+/// minimizes, or is occluded, promoted frame threads demote back to `SCHED_OTHER` so kernel
+/// energy-aware scheduling (EAS) and CFS frequency pacing work normally while backgrounded.
+pub fn set_frame_threads_focused(focused: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        if FRAME_THREADS_FOCUSED.load(Relaxed) == focused {
+            return;
+        }
+        let mut state = FRAME_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        FRAME_THREADS_FOCUSED.store(focused, Relaxed);
+        if let Some(desired) = state.set_window_focused(focused) {
+            for &thread in &state.threads {
+                set_realtime(thread, desired);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = focused;
+}
+
+/// Reports whether Linux frame-thread real-time scheduling is currently active.
+#[cfg(all(test, target_os = "linux"))]
+fn frame_threads_realtime_active() -> bool {
+    let state = FRAME_THREADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.currently_realtime
 }
 
 #[cfg(target_os = "linux")]
@@ -895,5 +989,51 @@ mod tests {
             assert_eq!(policy, libc::SCHED_OTHER);
         });
         handle.join().expect("worker thread finished");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn frame_scheduling_demotes_when_unfocused_and_avoids_redundant_transitions() {
+        let mut sched = FrameThreadScheduling::new();
+        assert!(sched.register(101));
+        assert!(sched.register(101));
+        assert_eq!(sched.threads, vec![101], "duplicate thread IDs must be deduplicated");
+        assert!(sched.should_be_realtime());
+
+        // Losing focus (or minimizing/hiding) immediately transitions to SCHED_OTHER.
+        assert_eq!(sched.set_window_focused(false), Some(false));
+        assert!(!sched.should_be_realtime());
+        // Repeated unfocused frames trigger zero transitions.
+        assert_eq!(sched.set_window_focused(false), None);
+
+        // Toggling vsync off while already unfocused triggers zero transitions.
+        assert_eq!(sched.set_realtime_allowed(false), None);
+        // Regaining focus while vsync is disabled stays in SCHED_OTHER.
+        assert_eq!(sched.set_window_focused(true), None);
+        assert!(!sched.should_be_realtime());
+
+        // Re-enabling vsync while focused restores SCHED_RR.
+        assert_eq!(sched.set_realtime_allowed(true), Some(true));
+        assert!(sched.should_be_realtime());
+        assert_eq!(sched.set_window_focused(true), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn focus_demotion_clears_realtime_policy_on_promoted_thread() {
+        set_frame_threads_realtime(true);
+        set_frame_threads_focused(true);
+        assert!(frame_threads_realtime_active());
+
+        let handle = std::thread::spawn(|| {
+            promote_ui_thread_realtime();
+            set_frame_threads_focused(false);
+            assert!(!frame_threads_realtime_active());
+            let policy = unsafe { libc::sched_getscheduler(0) } & !libc::SCHED_RESET_ON_FORK;
+            assert_eq!(policy, libc::SCHED_OTHER);
+            set_frame_threads_focused(true);
+            assert!(frame_threads_realtime_active());
+        });
+        handle.join().expect("focus demotion thread finished");
     }
 }

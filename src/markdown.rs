@@ -3,14 +3,14 @@ use crate::display::{error_text, home_relative};
 use crate::highlight::{LineHighlighter, Tokens, append_line, is_ready, prepare, tokens};
 use crate::icons::{FileIcon, Icon};
 use crate::session::kept_scroll;
-use crate::theme::{Palette, ui_font, ui_row};
+use crate::theme::{Palette, icon_px, ui_font, ui_row};
 use crate::ui::explorer::{sub_bar, sub_bar_height};
 use crate::ui::find;
 use crate::ui::widgets::{
-    ButtonKind, IconButton, MenuRow, ScrollKey, TextButton, Tone, copy_button, dialog_backdrop,
-    empty_state, hairline, hover_fill, menu_row, notice, paint_edge_fade, paint_file_icon,
-    paint_icon, paint_spinner, paint_truncated_text, scroll_with_key, segmented_control,
-    titled_block,
+    ButtonKind, IconButton, MenuRow, ScrollKey, TextButton, Tone, cached_no_wrap_galley,
+    copy_button, dialog_backdrop, empty_state, frame_ctx_uid, hairline, hover_fill, menu_row,
+    notice, paint_edge_fade, paint_file_icon, paint_icon, paint_spinner, paint_truncated_text,
+    row_galley_top, scroll_with_key, segmented_control, titled_block,
 };
 use crate::win2k;
 use crate::winxp;
@@ -188,6 +188,9 @@ fn highlight_code_job(code: &str, lang: &str, p: &Palette, font_size: f32) -> La
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LayoutCacheKey {
     dark: bool,
+    win2k: bool,
+    winxp: bool,
+    macos9: bool,
     tokyo_night: bool,
     catppuccin: bool,
     gruvbox: bool,
@@ -198,14 +201,27 @@ struct LayoutCacheKey {
     surface0: Color32,
     code_fill: Color32,
     foreground: Color32,
+    foreground_muted: Color32,
+    foreground_extra_muted: Color32,
     accent: Color32,
+    accent_text: Color32,
+    diff_add_text: Color32,
+    diff_del_text: Color32,
+    text_color: Color32,
     font_size_bits: u32,
 }
 
 impl LayoutCacheKey {
     fn new(p: &Palette, font_size: f32) -> Self {
+        Self::with_text_color(p, font_size, p.foreground)
+    }
+
+    fn with_text_color(p: &Palette, font_size: f32, text_color: Color32) -> Self {
         Self {
             dark: p.dark,
+            win2k: p.win2k,
+            winxp: p.winxp,
+            macos9: p.macos9,
             tokyo_night: p.tokyo_night,
             catppuccin: p.catppuccin,
             gruvbox: p.gruvbox,
@@ -216,7 +232,13 @@ impl LayoutCacheKey {
             surface0: p.surface0,
             code_fill: p.surface2,
             foreground: p.foreground,
+            foreground_muted: p.foreground_muted,
+            foreground_extra_muted: p.foreground_extra_muted,
             accent: p.accent_bright,
+            accent_text: p.accent_text(),
+            diff_add_text: p.diff_add_text,
+            diff_del_text: p.diff_del_text,
+            text_color,
             font_size_bits: font_size.to_bits(),
         }
     }
@@ -228,6 +250,7 @@ struct GalleyCacheKey {
     wrap_width_px: u32,
     ppp_bits: u32,
     atlas_resets: u32,
+    ctx_uid: u64,
 }
 
 /// Cache each block’s `LayoutJob` and shaped `Arc<Galley>`. Steady frames allocate nothing and shape no
@@ -256,11 +279,13 @@ impl CachedJob {
         let lang = if self.plain { "" } else { lang };
         let layout_key = LayoutCacheKey::new(p, size);
         let (ppp_bits, atlas_resets) = crate::ui::widgets::frame_render_metrics(ui.ctx());
+        let ctx_uid = frame_ctx_uid();
         let gkey = GalleyCacheKey {
             layout: layout_key,
             wrap_width_px: u32::MAX,
             ppp_bits,
             atlas_resets,
+            ctx_uid,
         };
         if self.galley_key == Some(gkey)
             && let Some(ref g) = self.galley
@@ -311,18 +336,36 @@ impl CachedJob {
         max_width: f32,
         build: impl FnOnce() -> LayoutJob,
     ) -> Arc<Galley> {
-        let layout_key = LayoutCacheKey::new(p, font_size);
-        let max_width = max_width.max(24.0);
+        self.get_or_build_galley_colored(ui, p, font_size, p.foreground, max_width, build)
+    }
+
+    fn get_or_build_galley_colored(
+        &mut self,
+        ui: &Ui,
+        p: &Palette,
+        font_size: f32,
+        text_color: Color32,
+        max_width: f32,
+        build: impl FnOnce() -> LayoutJob,
+    ) -> Arc<Galley> {
+        let layout_key = LayoutCacheKey::with_text_color(p, font_size, text_color);
+        let max_width = if max_width.is_finite() {
+            max_width.max(24.0).round()
+        } else {
+            f32::INFINITY
+        };
         let (ppp_bits, atlas_resets) = crate::ui::widgets::frame_render_metrics(ui.ctx());
+        let ctx_uid = frame_ctx_uid();
         let gkey = GalleyCacheKey {
             layout: layout_key,
             wrap_width_px: if max_width.is_finite() {
-                max_width.round() as u32
+                max_width as u32
             } else {
                 u32::MAX
             },
             ppp_bits,
             atlas_resets,
+            ctx_uid,
         };
 
         if self.galley_key == Some(gkey)
@@ -393,8 +436,8 @@ pub enum ListMarker {
     Task(bool),
 }
 
-/// The style, scale and font atlas used to measure a cell.
-type TableMeasureKey = (LayoutCacheKey, u32, u32);
+/// The style, scale, font atlas, and context used to measure a cell.
+type TableMeasureKey = (LayoutCacheKey, u32, u32, u64);
 
 #[derive(Clone, Debug)]
 pub struct TableCell {
@@ -475,7 +518,7 @@ struct TableCache {
     /// Maxima for the first `measured_rows`, excluding the final row whose markup can shrink.
     natural_cols: Vec<f32>,
     appended: bool,
-    layout_key: Option<(LayoutCacheKey, u32, u32, u32)>,
+    layout_key: Option<(LayoutCacheKey, u32, u32, u32, u64)>,
     widths: Vec<f32>,
     row_heights: Vec<f32>,
     #[cfg(test)]
@@ -525,6 +568,7 @@ impl BlockGapKind {
 fn gap_between_kinds(prev: (BlockGapKind, f32), block: (BlockGapKind, f32)) -> f32 {
     match (prev.0, block.0) {
         (_, BlockGapKind::Rule) | (BlockGapKind::Rule, _) => 16.0,
+        (BlockGapKind::Heading, BlockGapKind::Heading) => 10.0,
         (_, BlockGapKind::Heading) => 20.0,
         (BlockGapKind::Heading, _) => 8.0,
         (
@@ -799,7 +843,8 @@ pub(crate) fn show_file_preview(ctx: &egui::Context, p: &Palette, style: MdStyle
         true
     };
     let mut close = dialog_backdrop(ctx, p, panel);
-    close |= ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    close |= !egui::Popup::is_any_open(ctx)
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     if let Some(key) = ScrollKey::take(ctx) {
         key.set(ctx);
     }
@@ -906,9 +951,12 @@ pub(crate) fn show_file_preview(ctx: &egui::Context, p: &Palette, style: MdStyle
                     return;
                 }
                 let row_h = ui_row(30.0);
-                scroll_with_key(ui, ui.available_height(), true);
+                let footer_h = if *truncated { ui_row(26.0) } else { 0.0 };
+                let list_h = (ui.available_height() - footer_h).max(row_h);
+                scroll_with_key(ui, list_h, true);
                 egui::ScrollArea::vertical()
                     .id_salt(("dir_listing", &path))
+                    .max_height(list_h)
                     .auto_shrink(false)
                     .show_rows(ui, row_h, entries.len(), |ui, row_range| {
                         ui.set_width(ui.available_width());
@@ -927,19 +975,27 @@ pub(crate) fn show_file_preview(ctx: &egui::Context, p: &Palette, style: MdStyle
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             let cy = rect.center().y;
+                            let icon_size = icon_px(16.0);
                             let icon_at = pos2(rect.left() + 18.0, cy);
                             if entry.is_dir {
-                                paint_icon(ui, Icon::Folder, icon_at, 15.0, p.foreground_muted);
+                                paint_icon(ui, Icon::Folder, icon_at, icon_size, p.foreground_muted);
                             } else {
-                                paint_file_icon(ui, FileIcon::for_name(&entry.name), icon_at, 15.0);
+                                paint_file_icon(ui, FileIcon::for_name(&entry.name), icon_at, icon_size);
                             }
-                            let size_text = if entry.is_dir {
-                                String::new()
-                            } else {
-                                crate::diff_cache::format_file_size(entry.bytes)
+                            let size_galley = (!entry.is_dir).then(|| {
+                                let size_text = crate::diff_cache::format_file_size(entry.bytes);
+                                cached_no_wrap_galley(
+                                    ui.painter(),
+                                    &size_text,
+                                    ui_font(Weight::Regular, 11.5),
+                                    p.foreground_extra_muted,
+                                )
+                            });
+                            let right_pad = match &size_galley {
+                                Some(galley) => 16.0 + galley.size().x + 12.0,
+                                None => 16.0,
                             };
-                            let right_pad = if size_text.is_empty() { 16.0 } else { 88.0 };
-                            let name_left = rect.left() + 34.0;
+                            let name_left = rect.left() + 18.0 + icon_size * 0.5 + 8.0;
                             let name_width = (rect.right() - right_pad - name_left).max(1.0);
                             paint_truncated_text(
                                 ui.painter(),
@@ -950,14 +1006,10 @@ pub(crate) fn show_file_preview(ctx: &egui::Context, p: &Palette, style: MdStyle
                                 ui_font(Weight::Regular, 13.0),
                                 p.foreground,
                             );
-                            if !size_text.is_empty() {
-                                let galley = ui.painter().layout_no_wrap(
-                                    size_text,
-                                    ui_font(Weight::Regular, 11.5),
-                                    p.foreground_extra_muted,
-                                );
+                            if let Some(galley) = size_galley {
+                                let size_top = row_galley_top(ui.painter(), cy, &galley);
                                 ui.painter().galley(
-                                    pos2(rect.right() - 16.0 - galley.size().x, cy - galley.size().y * 0.5),
+                                    pos2((rect.right() - 16.0 - galley.size().x).round(), size_top),
                                     galley,
                                     p.foreground_extra_muted,
                                 );
@@ -970,22 +1022,29 @@ pub(crate) fn show_file_preview(ctx: &egui::Context, p: &Palette, style: MdStyle
                                 }
                             }
                         }
-                        if *truncated {
-                            ui.add_space(6.0);
-                            let msg = format!("Showing first {} items", entries.len());
-                            ui.painter().text(
-                                pos2(ui.min_rect().left() + 16.0, ui.cursor().top() + 8.0),
-                                egui::Align2::LEFT_CENTER,
-                                msg,
-                                ui_font(Weight::Regular, 11.5),
-                                p.foreground_extra_muted,
-                            );
-                            ui.add_space(20.0);
-                        }
                     });
+                if *truncated {
+                    hairline(ui, p);
+                    let (rect, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), footer_h - 1.0),
+                        Sense::hover(),
+                    );
+                    let msg = format!("Showing first {} items", entries.len());
+                    paint_truncated_text(
+                        ui.painter(),
+                        rect.left() + 16.0,
+                        rect.center().y,
+                        (rect.width() - 32.0).max(1.0),
+                        &msg,
+                        ui_font(Weight::Regular, 11.5),
+                        p.foreground_extra_muted,
+                    );
+                }
             }
             FilePreviewBody::Loaded(FilePreviewContent::Text(document)) => {
-                if source {
+                if source && document.source.is_empty() && state.anchor.is_none() {
+                    empty_state(ui, p, Icon::File, "Empty file", "This file has no content", None);
+                } else if source {
                     let scroll_line = (!ui.is_sizing_pass())
                         .then(|| state.pending_scroll_line.take())
                         .flatten();
@@ -1003,6 +1062,8 @@ pub(crate) fn show_file_preview(ctx: &egui::Context, p: &Palette, style: MdStyle
                         scroll_line,
                         highlight_range,
                     );
+                } else if document.source.trim().is_empty() {
+                    empty_state(ui, p, Icon::File, "Empty file", "This file has no content", None);
                 } else {
                     scroll_with_key(ui, ui.available_height(), true);
                     let scroll = egui::ScrollArea::vertical()
@@ -1054,16 +1115,32 @@ pub(crate) fn show_file_preview(ctx: &egui::Context, p: &Palette, style: MdStyle
         .fixed_pos(pos)
         .fade_in(false)
         .show(ctx, |ui| {
-            egui::Frame::new()
+            let corner_r = if p.macos9 || p.win2k || p.nextstep {
+                0
+            } else if p.winxp {
+                4
+            } else {
+                12
+            };
+            let shown = egui::Frame::new()
                 .fill(p.surface1)
                 .stroke(Stroke::new(1.0, p.surface1.blend(p.border_accent)))
-                .corner_radius(egui::CornerRadius::same(12))
+                .corner_radius(egui::CornerRadius::same(corner_r))
                 .shadow(ui.visuals().window_shadow)
                 .inner_margin(Margin {
                     bottom: BOTTOM as i8,
                     ..Margin::ZERO
                 })
                 .show(ui, content);
+            if let Some(g) = p.glass {
+                crate::ui::glass::paint_glass_overlay_chrome(
+                    ui.painter(),
+                    shown.response.rect,
+                    f32::from(corner_r),
+                    g,
+                    0.92,
+                );
+            }
         });
     if let Some(next_dir) = navigate_to {
         request_file_preview(ctx, next_dir);
@@ -1086,12 +1163,13 @@ fn show_file_name(ui: &Ui, p: &Palette, path: &std::path::Path, is_directory: bo
     let folder = path.parent().map(home_relative).unwrap_or_default();
     let rect = ui.available_rect_before_wrap();
     let cy = rect.center().y;
+    let icon_size = icon_px(16.0);
     if is_directory {
-        paint_icon(ui, Icon::Folder, pos2(rect.left() + 12.0, cy), 16.0, p.foreground_muted);
+        paint_icon(ui, Icon::Folder, pos2(rect.left() + 12.0, cy), icon_size, p.foreground_muted);
     } else {
-        paint_file_icon(ui, FileIcon::for_name(&name), pos2(rect.left() + 12.0, cy), 16.0);
+        paint_file_icon(ui, FileIcon::for_name(&name), pos2(rect.left() + 12.0, cy), icon_size);
     }
-    let left = rect.left() + 28.0;
+    let left = rect.left() + 12.0 + icon_size * 0.5 + 8.0;
     let width = (rect.right() - left - 12.0).max(0.0);
     let font = ui_font(Weight::Medium, 13.0);
     let shown = paint_truncated_text(ui.painter(), left, cy, width, &name, font, p.foreground);
@@ -1154,7 +1232,7 @@ fn load_file_preview(path: &std::path::Path) -> FilePreviewContent {
     }
     if metadata.len() > MAX_BYTES {
         return FilePreviewContent::Error(format!(
-            "It is larger than 2 MiB ({})",
+            "File is larger than 2 MiB ({})",
             crate::diff_cache::format_file_size(metadata.len())
         ));
     }
@@ -1165,7 +1243,7 @@ fn load_file_preview(path: &std::path::Path) -> FilePreviewContent {
         return FilePreviewContent::Error(error_text(&err));
     }
     if raw.len() as u64 > MAX_BYTES {
-        return FilePreviewContent::Error("It is larger than 2 MiB".into());
+        return FilePreviewContent::Error("File is larger than 2 MiB".into());
     }
     let sniff_len = raw.len().min(8 * 1024);
     if raw[..sniff_len].contains(&0) {
@@ -1419,7 +1497,7 @@ pub(crate) fn active_chat_selection(
 }
 
 fn keyboard_copy_reservation_id(ctx: &egui::Context) -> Id {
-    Id::new(("markdown_keyboard_copy_reserved", ctx.viewport_id()))
+    Id::unique(("markdown_keyboard_copy_reserved", ctx.viewport_id()))
 }
 
 pub(crate) fn reserve_keyboard_copy(ctx: &egui::Context) {
@@ -2268,12 +2346,15 @@ fn finish_doc_selection(
 
 fn paint_doc_highlights(p: &Palette, visible: &[VisibleBlock], start: TextPos, end: TextPos) {
     let fill = p.text_selection_fill();
+    let text_r = CornerRadius::same(if p.win2k || p.nextstep { 0 } else { 2 });
+    let image_r = CornerRadius::same(if p.win2k || p.nextstep { 0 } else { 6 });
+    let image_stroke = if p.high_contrast { 2.0 } else { 1.5 };
     // What is painted over the content. The fill of the High Contrast themes would hide it.
     let over = |rect: Rect| {
         if p.high_contrast {
-            Shape::rect_stroke(rect, CornerRadius::same(2), Stroke::new(2.0, p.accent_bright), StrokeKind::Inside)
+            Shape::rect_stroke(rect, text_r, Stroke::new(2.0, p.accent_bright), StrokeKind::Inside)
         } else {
-            Shape::rect_filled(rect, CornerRadius::same(2), fill)
+            Shape::rect_filled(rect, text_r, fill)
         }
     };
     for vb in visible {
@@ -2292,12 +2373,12 @@ fn paint_doc_highlights(p: &Palette, visible: &[VisibleBlock], start: TextPos, e
                         if p.high_contrast {
                             Shape::Noop
                         } else {
-                            Shape::rect_filled(*rect, CornerRadius::same(6), fill)
+                            Shape::rect_filled(*rect, image_r, fill)
                         },
                         Shape::rect_stroke(
                             *rect,
-                            CornerRadius::same(6),
-                            Stroke::new(1.5, p.accent_bright),
+                            image_r,
+                            Stroke::new(image_stroke, p.accent_bright),
                             StrokeKind::Inside,
                         ),
                     ];
@@ -2310,7 +2391,7 @@ fn paint_doc_highlights(p: &Palette, visible: &[VisibleBlock], start: TextPos, e
                     if !rects.is_empty() {
                         let shapes = rects
                             .into_iter()
-                            .map(|r| Shape::rect_filled(r, CornerRadius::same(2), fill))
+                            .map(|r| Shape::rect_filled(r, text_r, fill))
                             .collect();
                         vb.painter.set(slot, Shape::Vec(shapes));
                     }
@@ -2999,6 +3080,9 @@ impl CachedMarkdown {
                 ui.add_space(std::mem::take(&mut skipped_space));
             }
             let mut left = (block.indent * style.font_size).round();
+            if matches!(block.kind, BlockKind::ListItem { marker: ListMarker::Task(_), .. }) {
+                left = left.max(21.0);
+            }
             if block.quoted {
                 left += QUOTE_INSET;
             }
@@ -3039,9 +3123,11 @@ impl CachedMarkdown {
 }
 
 fn paint_quote_bar(ui: &Ui, p: &Palette, x: f32, top: f32, bottom: f32) {
-    let bar = Rect::from_min_max(pos2(x, top), pos2(x + 3.0, bottom));
+    let x = x.round();
+    let bar = Rect::from_min_max(pos2(x, top.round()), pos2(x + 3.0, bottom.round()));
     if ui.is_rect_visible(bar) {
-        ui.painter().rect_filled(bar, CornerRadius::same(2), p.border_accent);
+        let radius = if p.win2k || p.nextstep { 0 } else { 2 };
+        ui.painter().rect_filled(bar, CornerRadius::same(radius), p.border_accent);
     }
 }
 
@@ -3163,14 +3249,14 @@ impl MdBlock {
                     color
                 };
                 let width = ui.available_width();
-                let galley = cache.get_or_build_galley(ui, p, size, width, || {
+                let galley = cache.get_or_build_galley_colored(ui, p, size, color, width, || {
                     build_inline_job(spans, p, size, Weight::SemiBold, color)
                 });
                 doc_inline_text(ui, p, galley, spans, cwd, doc_ctx, key, Some(width), incoming);
             }
             BlockKind::Paragraph { spans } => {
                 let width = ui.available_width();
-                let galley = cache.get_or_build_galley(ui, p, size, width, || {
+                let galley = cache.get_or_build_galley_colored(ui, p, size, color, width, || {
                     build_inline_job(spans, p, size, Weight::Regular, color)
                 });
                 doc_inline_text(ui, p, galley, spans, cwd, doc_ctx, key, Some(width), incoming);
@@ -3231,7 +3317,8 @@ impl MdBlock {
                     |ui| {
                         let size = style.code_font_size;
                         let galley = cache.code_galley(ui, p, size, lang, code);
-                        doc_code_area(ui, ("code_block", idx), galley, p, doc_ctx, key, incoming);
+                        let min_h = line_height(size, 1.45);
+                        doc_code_area(ui, ("code_block", idx), galley, min_h, p, doc_ctx, key, incoming);
                     },
                 );
             }
@@ -3247,8 +3334,9 @@ impl MdBlock {
                     let task_index = doc_ctx.task_counter;
                     doc_ctx.task_counter += 1;
                     let row_height = cache
-                        .galley
-                        .as_ref()
+                        .galley_key
+                        .filter(|k| k.layout.font_size_bits == size.to_bits())
+                        .and_then(|_| cache.galley.as_ref())
                         .and_then(|g| g.rows.first())
                         .map_or_else(|| line_height(size, 1.4), |row| row.size.y);
                     let (toggled, pressed_or_down) = paint_interactive_task_checkbox(
@@ -3279,12 +3367,12 @@ impl MdBlock {
                         ui.ctx().request_repaint();
                     }
                     let color = if *done { p.foreground_muted } else { color };
-                    let galley = cache.get_or_build_galley(ui, p, size, width, || {
+                    let galley = cache.get_or_build_galley_colored(ui, p, size, color, width, || {
                         build_inline_job(spans, p, size, Weight::Regular, color)
                     });
                     doc_inline_text(ui, p, galley, spans, cwd, doc_ctx, key, Some(width), incoming);
                 } else {
-                    let galley = cache.get_or_build_galley(ui, p, size, width, || {
+                    let galley = cache.get_or_build_galley_colored(ui, p, size, color, width, || {
                         build_inline_job(spans, p, size, Weight::Regular, color)
                     });
                     let first_row = galley.rows.first().map_or(size, |row| row.size.y);
@@ -3297,7 +3385,7 @@ impl MdBlock {
                 has_header,
                 rows,
             } => {
-                let size = style.font_size - 1.0;
+                let size = (style.font_size - 1.0).max(8.0);
                 let tc = self.table_cache.get_or_insert_with(Default::default);
                 render_table(ui, idx, alignments, *has_header, rows, tc, p, size, color, cwd, doc_ctx);
             }
@@ -3325,7 +3413,7 @@ fn paint_interactive_task_checkbox(
     spans: &[InlineSpan],
 ) -> (bool, bool) {
     let side = 14.0;
-    let min = pos2(pos.x - side - 7.0, pos.y + (row_height - side) * 0.5);
+    let min = pos2(pos.x - side - 5.0, pos.y + (row_height - side) * 0.5);
     let rect = Rect::from_min_size(min.round(), vec2(side, side));
     let hit_rect = Rect::from_min_max(
         pos2(rect.left() - 2.0, rect.top() - 3.0),
@@ -3347,10 +3435,10 @@ fn paint_interactive_task_checkbox(
         let fill = if down { win2k::FACE } else { win2k::WINDOW };
         win2k::paint_bevel(painter, box_rect, fill, win2k::Edge::Sunken);
         if visual_done {
-            win2k::paint_glyph(painter, win2k::Glyph::Tick, box_rect.center(), Color32::BLACK);
+            win2k::paint_glyph(painter, win2k::Glyph::Tick, box_rect.center(), p.foreground);
         }
         if focused {
-            win2k::paint_focus(painter, box_rect.expand(2.0), Color32::BLACK);
+            win2k::paint_focus(painter, box_rect.expand(2.0), p.foreground);
         }
     } else if p.macos9 {
         crate::macos9::choice(painter, rect.center(), visual_done, false, hovered || focused, down);
@@ -3382,10 +3470,11 @@ fn paint_interactive_task_checkbox(
             painter.rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0, border), StrokeKind::Inside);
         }
         if focused {
+            let focus_w = if p.high_contrast { crate::high_contrast::FOCUS_WIDTH } else { 1.5 };
             painter.rect_stroke(
                 rect.expand(2.0),
                 CornerRadius::same(5),
-                Stroke::new(1.5, p.border_focus),
+                Stroke::new(focus_w, p.border_focus),
                 StrokeKind::Outside,
             );
         }
@@ -3426,17 +3515,16 @@ fn paint_list_marker(
             }
         }
         ListMarker::Number(n) => {
-            let galley = painter.layout_job(LayoutJob::single_section(
-                format!("{n}."),
-                TextFormat {
-                    font_id: Weight::Regular.font_id(size),
-                    color: p.foreground_muted,
-                    line_height: Some(line_height(size, 1.4)),
-                    ..Default::default()
-                },
-            ));
-            let x = pos.x - (size * 0.4).round() - galley.size().x;
-            painter.galley(pos2(x, pos.y), galley, p.foreground_muted);
+            let label = format!("{n}.");
+            let galley = cached_no_wrap_galley(
+                painter,
+                &label,
+                Weight::Regular.font_id(size),
+                p.foreground_muted,
+            );
+            let x = (pos.x - (size * 0.4).round() - galley.size().x).round();
+            let y = (pos.y + (row_height - galley.size().y) * 0.5).round();
+            painter.galley(pos2(x, y), galley, p.foreground_muted);
         }
         ListMarker::Task(_) => {}
     }
@@ -3615,11 +3703,11 @@ fn doc_inline_text(
         .or_else(|| resp.secondary_clicked().then(|| resp.interact_pointer_pos()).flatten())
         .map(|pointer| pointer - origin);
     let hit = pointer.and_then(|pointer| char_at(&galley, pointer));
-    let line = |part: Rect, y: f32, color: Color32| {
+    let line = |part: Rect, y: f32, color: Color32, width: f32| {
         let part = part.translate(origin);
         let y = (y + origin.y).round() + 0.5;
         ui.painter()
-            .hline(part.x_range(), y, Stroke::new(1.0, color));
+            .hline(part.x_range(), y, Stroke::new(width, color));
     };
     let mut start = 0;
     let mut target = None;
@@ -3628,23 +3716,33 @@ fn doc_inline_text(
         start = range.end;
         match span {
             InlineSpan::Strikethrough(_) => {
-                let size = galley.job.sections.first().map_or(0.0, |s| s.format.font_id.size);
+                let size = galley
+                    .job
+                    .sections
+                    .get(span_idx)
+                    .or_else(|| galley.job.sections.first())
+                    .map_or(0.0, |s| s.format.font_id.size);
                 for (part, baseline) in row_parts(&galley, range) {
                     // Half the height of a lowercase letter.
-                    line(part, baseline - size * 0.27 - 0.5, p.foreground_muted);
+                    line(part, baseline - size * 0.27 - 0.5, p.foreground_muted, 1.0);
                 }
             }
             InlineSpan::Link { url, .. } => {
                 let hot = !doc_ctx.selection_dragged && hit.is_some_and(|hit| range.contains(&hit));
                 let color = if hot {
-                    p.accent_bright
+                    p.accent_text()
                 } else if p.underlines_links() {
-                    p.foreground_extra_muted
+                    if p.high_contrast || p.win2k {
+                        p.accent_text()
+                    } else {
+                        p.foreground_extra_muted
+                    }
                 } else {
                     continue;
                 };
+                let thickness = if hot && p.high_contrast { 2.0 } else { 1.0 };
                 for (part, baseline) in row_parts(&galley, range) {
-                    line(part, baseline + 2.0, color);
+                    line(part, baseline + 2.0, color, thickness);
                     if hot && pointer.is_some_and(|pointer| part.y_range().contains(pointer.y)) {
                         target = Some((span_idx, part.translate(origin), url.as_str()));
                     }
@@ -3804,6 +3902,79 @@ pub fn prepare_code<'a>(texts: impl Iterator<Item = &'a str>) {
     }
 }
 
+const MAX_HIGHLIGHTED_SOURCES: usize = 16;
+const MAX_HIGHLIGHTED_SOURCE_BYTES: usize = 1 << 20;
+
+struct CachedHighlightedSource {
+    key: LayoutCacheKey,
+    lang: Box<str>,
+    source: Box<str>,
+    job: Arc<LayoutJob>,
+}
+
+#[derive(Default)]
+struct HighlightedSourceCache {
+    entries: Vec<CachedHighlightedSource>,
+    bytes: usize,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl HighlightedSourceCache {
+    fn get(&mut self, key: LayoutCacheKey, lang: &str, source: &str) -> Option<Arc<LayoutJob>> {
+        let pos = self.entries.iter().position(|e| {
+            e.key == key && e.lang.as_ref() == lang && e.source.as_ref() == source
+        })?;
+        if pos != 0 {
+            let entry = self.entries.remove(pos);
+            self.entries.insert(0, entry);
+        }
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
+        Some(Arc::clone(&self.entries[0].job))
+    }
+
+    fn insert(&mut self, key: LayoutCacheKey, lang: &str, source: &str, job: Arc<LayoutJob>) {
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        let weight = lang.len() + source.len();
+        if weight > MAX_HIGHLIGHTED_SOURCE_BYTES {
+            return;
+        }
+        while self.entries.len() >= MAX_HIGHLIGHTED_SOURCES
+            || self.bytes.saturating_add(weight) > MAX_HIGHLIGHTED_SOURCE_BYTES
+        {
+            let Some(evicted) = self.entries.pop() else {
+                break;
+            };
+            self.bytes = self
+                .bytes
+                .saturating_sub(evicted.lang.len() + evicted.source.len());
+        }
+        self.bytes = self.bytes.saturating_add(weight);
+        self.entries.insert(
+            0,
+            CachedHighlightedSource {
+                key,
+                lang: Box::from(lang),
+                source: Box::from(source),
+                job,
+            },
+        );
+    }
+}
+
+thread_local! {
+    static HIGHLIGHTED_SOURCE_CACHE: std::cell::RefCell<HighlightedSourceCache> =
+        std::cell::RefCell::new(HighlightedSourceCache::default());
+}
+
 /// Highlighted source for a viewer that has no block to cache it in.
 pub fn highlighted_source(
     ui: &Ui,
@@ -3813,31 +3984,31 @@ pub fn highlighted_source(
     font_size: f32,
 ) -> Arc<LayoutJob> {
     let key = LayoutCacheKey::new(p, font_size);
-    let id = egui::Id::unique(("highlighted_source", lang, source));
-    let cached = ui.data(|d| d.get_temp::<(LayoutCacheKey, Arc<LayoutJob>)>(id));
-    if let Some((_, job)) = cached.filter(|(k, _)| *k == key) {
+    if let Some(job) = HIGHLIGHTED_SOURCE_CACHE.with(|c| c.borrow_mut().get(key, lang, source)) {
         return job;
     }
     if !is_ready(lang, source, ui.ctx()) {
         return Arc::new(highlight_code_job(source, "", p, font_size));
     }
     let job = Arc::new(highlight_code_job(source, lang, p, font_size));
-    ui.data_mut(|d| d.insert_temp(id, (key, Arc::clone(&job))));
+    HIGHLIGHTED_SOURCE_CACHE.with(|c| c.borrow_mut().insert(key, lang, source, Arc::clone(&job)));
     job
 }
 
 /// Code block inside a [`CachedMarkdown`] document that participates in cross-block selection.
+#[allow(clippy::too_many_arguments)]
 fn doc_code_area(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
     galley: Arc<Galley>,
+    min_line_height: f32,
     p: &Palette,
     doc_ctx: &mut DocRenderCtx<'_>,
     key: DocBlockKey,
     incoming: Option<&IncomingText>,
 ) {
     const CORNER: f32 = 8.0;
-    let corner = if win2k::is_active() { 0.0 } else { CORNER };
+    let corner = if p.win2k || p.nextstep { 0.0 } else { CORNER };
     let scroll_key = format!("code/{:016x}", ui.make_persistent_id(id_salt).value());
     let bar = ui.available_rect_before_wrap().shrink2(vec2(corner, 0.0));
     let area = egui::ScrollArea::horizontal().auto_shrink([false, true]).scroll_bar_rect(bar);
@@ -3852,7 +4023,11 @@ fn doc_code_area(
                         let highlight_slot = doc_ctx.tracking.then(|| ui.painter().add(Shape::Noop));
                         let find_slot = find::slot(ui);
                         let sense = select_sense(ui);
-                        let (rect, resp) = ui.allocate_exact_size(galley.size(), sense);
+                        let alloc_size = vec2(
+                            galley.size().x.max(ui.available_width()),
+                            galley.size().y.max(min_line_height),
+                        );
+                        let (rect, resp) = ui.allocate_exact_size(alloc_size, sense);
                         resp.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), galley.text())
                         });
@@ -3886,8 +4061,10 @@ fn doc_code_area(
         let left = output.state.clamped_offset().x;
         let right = output.content_size.x - view.width() - left;
         let fill = ui.stack().bg_color();
-        paint_edge_fade(ui, view, egui::Direction::LeftToRight, left, fill);
-        paint_edge_fade(ui, view, egui::Direction::RightToLeft, right, fill);
+        if fill != Color32::TRANSPARENT {
+            paint_edge_fade(ui, view, egui::Direction::LeftToRight, left, fill);
+            paint_edge_fade(ui, view, egui::Direction::RightToLeft, right, fill);
+        }
     });
 }
 
@@ -3896,7 +4073,7 @@ pub fn code_area(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, t
     let text = text.into();
     /// Corner radius cleared by scrollbar and edge fades.
     const CORNER: f32 = 8.0;
-    let corner = if win2k::is_active() { 0.0 } else { CORNER };
+    let corner = if win2k::is_active() || crate::nextstep::is_active() { 0.0 } else { CORNER };
     let key = format!("code/{:016x}", ui.make_persistent_id(id_salt).value());
     let bar = ui.available_rect_before_wrap().shrink2(vec2(corner, 0.0));
     let area = egui::ScrollArea::horizontal().auto_shrink([false, true]).scroll_bar_rect(bar);
@@ -3921,8 +4098,10 @@ pub fn code_area(ui: &mut Ui, id_salt: impl std::hash::Hash + std::fmt::Debug, t
         let left = output.state.clamped_offset().x;
         let right = output.content_size.x - view.width() - left;
         let fill = ui.stack().bg_color();
-        paint_edge_fade(ui, view, egui::Direction::LeftToRight, left, fill);
-        paint_edge_fade(ui, view, egui::Direction::RightToLeft, right, fill);
+        if fill != Color32::TRANSPARENT {
+            paint_edge_fade(ui, view, egui::Direction::LeftToRight, left, fill);
+            paint_edge_fade(ui, view, egui::Direction::RightToLeft, right, fill);
+        }
     });
 }
 
@@ -3984,9 +4163,10 @@ fn render_table(
             Weight::Regular
         }
     };
-    let key = LayoutCacheKey::new(p, font_size);
+    let key = LayoutCacheKey::with_text_color(p, font_size, color);
     let (ppp_bits, atlas_resets) = crate::ui::widgets::frame_render_metrics(ui.ctx());
-    let measure_key = (key, ppp_bits, atlas_resets);
+    let ctx_uid = frame_ctx_uid();
+    let measure_key = (key, ppp_bits, atlas_resets, ctx_uid);
     if tc.natural_key != Some(measure_key) || tc.natural_cols.len() != columns {
         tc.natural_key = Some(measure_key);
         tc.measured_rows = 0;
@@ -4016,18 +4196,26 @@ fn render_table(
         } else {
             &mut tc.natural_cols
         };
+        let row_palette = palette_of(r);
+        let row_key = LayoutCacheKey::with_text_color(row_palette, font_size, color);
         for (cell, widest) in row.iter_mut().zip(maxima) {
             let width = match cell.natural_width {
                 Some((k, width)) if k == measure_key => width,
                 _ => {
-                    let mut job = build_inline_job(&cell.spans, palette_of(r), font_size, weight_of(r), color);
+                    let mut job = build_inline_job(&cell.spans, row_palette, font_size, weight_of(r), color);
                     job.wrap.max_width = f32::INFINITY;
-                    let natural = ui.painter().layout_job(job);
-                    if cell.cache.job_key != Some(key) || cell.cache.job.is_none() {
+                    let mut natural = ui.painter().layout_job(job);
+                    align_filled_rows(&mut natural);
+                    if cell.cache.job_key != Some(row_key) || cell.cache.job.is_none() {
                         cell.cache.job = Some(Arc::clone(&natural.job));
-                        cell.cache.job_key = Some(key);
+                        cell.cache.job_key = Some(row_key);
                     }
-                    let width = natural.size().x.ceil() + 1.0;
+                    let right_extent = if natural.mesh_bounds.is_finite() {
+                        natural.size().x.max(natural.mesh_bounds.right())
+                    } else {
+                        natural.size().x
+                    };
+                    let width = right_extent.ceil() + 1.0;
                     cell.natural_width = Some((measure_key, width));
                     width
                 }
@@ -4038,7 +4226,7 @@ fn render_table(
     tc.measured_rows = last;
 
     let avail_w = ui.available_width() - if p.win2k { 4.0 } else { 2.0 };
-    let layout_key = (key, avail_w.to_bits(), ppp_bits, atlas_resets);
+    let layout_key = (key, avail_w.to_bits(), ppp_bits, atlas_resets, ctx_uid);
     let widths = column_widths(natural, avail_w, MIN_COLUMN);
     if tc.layout_key != Some(layout_key) || tc.widths != widths {
         tc.layout_key = Some(layout_key);
@@ -4049,9 +4237,20 @@ fn render_table(
     #[cfg(test)]
     { tc.laid_out = 0; }
 
+    let corner_radius: u8 = if p.win2k || p.nextstep {
+        0
+    } else if p.macos9 || p.winxp {
+        4
+    } else {
+        8
+    };
     let framed = |ui: &mut Ui| {
+        let corner = f32::from(corner_radius);
         let key_str = format!("table/{:016x}", ui.make_persistent_id(idx).value());
-        kept_scroll(ui, &key_str, egui::ScrollArea::horizontal(), |ui, area| {
+        let bar = ui.available_rect_before_wrap().shrink2(vec2(corner, 0.0));
+        let area = egui::ScrollArea::horizontal().scroll_bar_rect(bar);
+        let fade = std::mem::take(&mut ui.spacing_mut().scroll.fade.strength);
+        let output = kept_scroll(ui, &key_str, area, |ui, area| {
             area.show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 ui.set_width(total);
@@ -4064,7 +4263,7 @@ fn render_table(
                 for (r, row) in rows.iter_mut().enumerate() {
                     let has_rule = r + 1 < row_count;
                     if let Some(&cached_h) = tc.row_heights.get(r) {
-                        let step = cached_h + if has_rule { 1.0 } else { 0.0 };
+                        let step = cached_h + if has_rule && !p.win2k { 1.0 } else { 0.0 };
                         if cur_y + cached_h < clip.top() - 120.0 || cur_y > clip.bottom() + 120.0 {
                             if find_active {
                                 let area = Rect::from_min_size(
@@ -4088,17 +4287,19 @@ fn render_table(
                     }
                     #[cfg(test)]
                     { tc.laid_out += 1; }
+                    let row_palette = palette_of(r);
                     let galleys: Vec<_> = row
                         .iter_mut()
                         .zip(&tc.widths)
                         .map(|(cell, width)| {
                             let spans = &cell.spans;
-                            cell.cache.get_or_build_galley(
+                            cell.cache.get_or_build_galley_colored(
                                 ui,
-                                p,
+                                row_palette,
                                 font_size,
+                                color,
                                 width - 2.0 * PAD_X,
-                                || build_inline_job(spans, palette_of(r), font_size, weight_of(r), color),
+                                || build_inline_job(spans, row_palette, font_size, weight_of(r), color),
                             )
                         })
                         .collect();
@@ -4116,12 +4317,13 @@ fn render_table(
                     let (rect, _) = ui.allocate_exact_size(vec2(total, height), Sense::hover());
                     if r == 0 && has_header {
                         let last = row_count == 1;
-                        let bottom = if last { 7 } else { 0 };
+                        let top_r = corner_radius.saturating_sub(1);
+                        let bottom_r = if last { top_r } else { 0 };
                         let radius = CornerRadius {
-                            nw: 7,
-                            ne: 7,
-                            sw: bottom,
-                            se: bottom,
+                            nw: top_r,
+                            ne: top_r,
+                            sw: bottom_r,
+                            se: bottom_r,
                         };
                         if p.win2k {
                             // The header of a list.
@@ -4137,13 +4339,18 @@ fn render_table(
                     }
                     let mut x = rect.left();
                     for (c, (galley, width)) in galleys.into_iter().zip(&tc.widths).enumerate() {
-                        let slack = width - 2.0 * PAD_X - galley.size().x;
+                        let visual_w = if galley.mesh_bounds.is_finite() {
+                            galley.size().x.max(galley.mesh_bounds.right())
+                        } else {
+                            galley.size().x
+                        };
+                        let slack = (width - 2.0 * PAD_X - visual_w).max(0.0);
                         let shift = match alignments.get(c) {
                             Some(Alignment::Right) => slack,
                             Some(Alignment::Center) => slack * 0.5,
                             _ => 0.0,
                         };
-                        let min = pos2((x + PAD_X + shift).round(), rect.top() + PAD_Y);
+                        let min = pos2((x + PAD_X + shift).round(), (rect.top() + PAD_Y).round());
                         let cell_box = Rect::from_min_size(pos2(x, rect.top()), vec2(*width, height));
                         let mut cell_ui = ui.new_child(
                             UiBuilder::new()
@@ -4151,13 +4358,14 @@ fn render_table(
                                 .max_rect(Rect::from_min_size(min, galley.size()))
                                 .layout(Layout::top_down(Align::Min)),
                         );
+                        cell_ui.set_clip_rect(cell_box.intersect(ui.clip_rect()));
                         let cell_key = DocBlockKey { block: idx, row: r, col: c };
                         let cell = &mut row[c];
                         let incoming = IncomingText::active(&mut cell.incoming);
                         let before_len = doc_ctx.visible.len();
                         doc_inline_text(
                             &mut cell_ui,
-                            p,
+                            row_palette,
                             galley,
                             &cell.spans,
                             cwd,
@@ -4195,10 +4403,19 @@ fn render_table(
                 }
             })
         });
+        ui.spacing_mut().scroll.fade.strength = fade;
+        let view = output.inner_rect.intersect(ui.min_rect());
+        let left = output.state.clamped_offset().x;
+        let right = output.content_size.x - view.width() - left;
+        let fill = ui.stack().bg_color();
+        if fill != Color32::TRANSPARENT {
+            paint_edge_fade(ui, view, egui::Direction::LeftToRight, left, fill);
+            paint_edge_fade(ui, view, egui::Direction::RightToLeft, right, fill);
+        }
     };
     let mut frame = egui::Frame::new()
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(8));
+        .corner_radius(CornerRadius::same(corner_radius));
     if p.win2k {
         frame = frame.fill(win2k::WINDOW).inner_margin(1.0);
     }
@@ -4294,6 +4511,7 @@ fn build_inline_job(
             },
             InlineSpan::Code(_) => TextFormat {
                 font_id: inline_code_font(size),
+                color: p.status_text(color, p.surface2),
                 background: p.surface2,
                 background_margin: Margin::symmetric(4, 1),
                 background_corner_radius: CornerRadius::same(if p.win2k || p.nextstep { 0 } else { 4 }),
@@ -5576,6 +5794,25 @@ mod tests {
     fn code_is_laid_out_anew_for_a_theme_with_bold_tokens() {
         let p = Palette::for_theme(crate::theme::ThemeKind::Light);
         assert_ne!(LayoutCacheKey::new(&p, 14.0), LayoutCacheKey::new(&Palette { eink: true, ..p }, 14.0));
+        assert_ne!(LayoutCacheKey::new(&p, 14.0), LayoutCacheKey::new(&Palette { win2k: true, ..p }, 14.0));
+        assert_ne!(LayoutCacheKey::new(&p, 14.0), LayoutCacheKey::new(&Palette { winxp: true, ..p }, 14.0));
+        assert_ne!(LayoutCacheKey::new(&p, 14.0), LayoutCacheKey::new(&Palette { macos9: true, ..p }, 14.0));
+    }
+
+    #[test]
+    fn consecutive_headings_use_tighter_vertical_gap() {
+        assert_eq!(
+            gap_between_kinds((BlockGapKind::Heading, 0.0), (BlockGapKind::Heading, 0.0)),
+            10.0
+        );
+        assert_eq!(
+            gap_between_kinds((BlockGapKind::Other, 0.0), (BlockGapKind::Heading, 0.0)),
+            20.0
+        );
+        assert_eq!(
+            gap_between_kinds((BlockGapKind::Heading, 0.0), (BlockGapKind::Other, 0.0)),
+            8.0
+        );
     }
 
     #[test]
@@ -5587,7 +5824,7 @@ mod tests {
             };
             let key = LayoutCacheKey::new(&Palette::for_theme(crate::theme::ThemeKind::Light), 14.0);
             let had: Vec<_> = rows.iter().flatten().map(|cell| cell.natural_width.is_some()).collect();
-            rows.iter_mut().flatten().for_each(|cell| cell.natural_width = Some(((key, 1f32.to_bits(), 0), 1.0)));
+            rows.iter_mut().flatten().for_each(|cell| cell.natural_width = Some(((key, 1f32.to_bits(), 0, 0), 1.0)));
             had
         };
         widths(&mut md);
@@ -6230,9 +6467,9 @@ mod tests {
 
         let first_text = find_substring_edge(&out, "Ship selection", false).expect("first task");
         let second_text = find_substring_edge(&out, "Verify tests", false).expect("second task");
-        // Checkbox sits centered 14px left of the task item text (side=14, gap=7).
-        let first_checkbox = pos2(first_text.x - 14.0, first_text.y);
-        let second_checkbox = pos2(second_text.x - 14.0, second_text.y);
+        // Checkbox sits centered 12px left of the task item text (side=14, gap=5).
+        let first_checkbox = pos2(first_text.x - 12.0, first_text.y);
+        let second_checkbox = pos2(second_text.x - 12.0, second_text.y);
 
         // Click first checkbox -> false becomes true, callback fires, no text selection starts.
         run_md_frame(
@@ -6337,5 +6574,238 @@ mod tests {
         assert_eq!(md.task_checked(0), Some(true));
         assert_eq!(md.task_checked(1), Some(false));
         assert_eq!(md.task_checked(2), Some(false));
+    }
+
+    #[test]
+    fn muted_style_toggle_updates_cached_markdown_text_color() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::theme::fonts_of(false));
+        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let mut md = CachedMarkdown::from_text("Hello world".into());
+
+        let first_color = |md: &mut CachedMarkdown, muted: bool| -> Color32 {
+            let style = MdStyle { font_size: 14.0, code_font_size: 13.0, muted };
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                crate::ui::widgets::begin_frame(ui.ctx());
+                md.render(ui, &p, style, None);
+            });
+            let color = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == "Hello world" => {
+                        t.galley.job.sections.first().map(|sec| sec.format.color)
+                    }
+                    _ => None,
+                })
+                .expect("paragraph rendered");
+            out.drop_without_applying_deltas();
+            color
+        };
+
+        assert_eq!(first_color(&mut md, false), p.foreground);
+        assert_eq!(first_color(&mut md, true), p.foreground_muted);
+        assert_eq!(first_color(&mut md, false), p.foreground);
+    }
+
+    #[test]
+    fn highlighted_source_cache_hits_invalidates_and_stays_bounded() {
+        let ctx = egui::Context::default();
+        let code = "fn cached_demo() -> usize { 42 }";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !is_ready("rust", code, &ctx) {
+            assert!(std::time::Instant::now() < deadline, "rust grammar timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        HIGHLIGHTED_SOURCE_CACHE.with(|c| *c.borrow_mut() = HighlightedSourceCache::default());
+        let dark = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let light = Palette::for_theme(crate::theme::ThemeKind::Light);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let first = highlighted_source(ui, &dark, code, "rust", 13.0);
+            let second = highlighted_source(ui, &dark, code, "rust", 13.0);
+            assert!(Arc::ptr_eq(&first, &second), "steady frame must reuse cached LayoutJob");
+            HIGHLIGHTED_SOURCE_CACHE.with(|c| {
+                let c = c.borrow();
+                assert_eq!(c.misses, 1);
+                assert_eq!(c.hits, 1);
+            });
+
+            // Theme and font size changes invalidate cleanly.
+            let third = highlighted_source(ui, &light, code, "rust", 13.0);
+            assert!(!Arc::ptr_eq(&first, &third));
+            let fourth = highlighted_source(ui, &dark, code, "rust", 15.0);
+            assert!(!Arc::ptr_eq(&first, &fourth));
+
+            // Filling past MAX_HIGHLIGHTED_SOURCES stays strictly bounded.
+            for i in 0..(MAX_HIGHLIGHTED_SOURCES * 3) {
+                let snippet = format!("fn f_{i}() -> usize {{ {i} }}");
+                let _ = highlighted_source(ui, &dark, &snippet, "rust", 13.0);
+            }
+            HIGHLIGHTED_SOURCE_CACHE.with(|c| {
+                let c = c.borrow();
+                assert!(c.entries.len() <= MAX_HIGHLIGHTED_SOURCES);
+                assert!(c.bytes <= MAX_HIGHLIGHTED_SOURCE_BYTES);
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn markdown_inline_styles_meet_contrast_in_every_theme() {
+        use crate::theme::{ThemeKind, contrast};
+        let spans = [
+            InlineSpan::Text("plain ".into()),
+            InlineSpan::Code("code".into()),
+            InlineSpan::Strikethrough("strike".into()),
+            InlineSpan::Link {
+                label: "link".into(),
+                url: "https://example.com".into(),
+            },
+        ];
+        for kind in ThemeKind::ALL {
+            let p = Palette::for_theme(kind);
+            let min = p.least_contrast();
+            for surface in [p.surface0, p.surface1] {
+                for color in [p.foreground, p.foreground_muted, p.accent_text()] {
+                    let ratio = contrast(color, surface);
+                    assert!(ratio >= min, "{kind:?} text {color:?} on {surface:?}: {ratio:.2} < {min}");
+                }
+            }
+            // Inline code pill text on `surface2` (both on page and on card).
+            for pal in [p, p.on_card()] {
+                let job = build_inline_job(&spans, &pal, 14.0, Weight::Regular, pal.foreground);
+                let code_sec = &job.sections[1];
+                assert_eq!(code_sec.format.background, pal.surface2);
+                let ratio = contrast(code_sec.format.color, code_sec.format.background);
+                assert!(
+                    ratio >= min,
+                    "{kind:?} inline code on {:?}: {ratio:.2} < {min}",
+                    code_sec.format.background
+                );
+                let muted_job =
+                    build_inline_job(&spans, &pal, 14.0, Weight::Regular, pal.foreground_muted);
+                let muted_code = &muted_job.sections[1];
+                let muted_ratio = contrast(muted_code.format.color, muted_code.format.background);
+                assert!(
+                    muted_ratio >= min,
+                    "{kind:?} muted inline code on {:?}: {muted_ratio:.2} < {min}",
+                    muted_code.format.background
+                );
+            }
+            // Table header surface contrast across all themes.
+            let header_bg = p.surface1.blend(hover_fill(&p));
+            for color in [p.foreground, p.foreground_muted, p.accent_text()] {
+                let ratio = contrast(color, header_bg);
+                assert!(
+                    ratio >= min,
+                    "{kind:?} table header text {color:?} on {header_bg:?}: {ratio:.2} < {min}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn table_cells_with_inline_code_measure_including_pill_margins() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::theme::fonts_of(false));
+        let p = Palette::for_theme(crate::theme::ThemeKind::Light);
+        let style = MdStyle { font_size: 14.0, code_font_size: 13.0, muted: false };
+        let mut md = CachedMarkdown::from_text(
+            "| Flag | Value |\n|---|---:|\n| `--locked` | `cargo_test` |\n".into(),
+        );
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 240.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            crate::ui::widgets::begin_frame(ui.ctx());
+            md.render(ui, &p, style, None);
+        });
+        out.drop_without_applying_deltas();
+
+        let BlockKind::Table { rows, .. } = &md.blocks[0].kind else {
+            panic!("expected table");
+        };
+        let tc = md.blocks[0].table_cache.as_ref().expect("table cache");
+        for (c, cell) in rows[1].iter().enumerate() {
+            let galley = cell.cache.galley.as_ref().expect("cell galley");
+            assert_eq!(galley.rows.len(), 1, "inline code cell {c} should stay on one line");
+            let col_inner = tc.widths[c] - 24.0;
+            assert!(
+                galley.mesh_bounds.right() <= col_inner + 0.5,
+                "cell {c} pill right {} exceeds inner width {}",
+                galley.mesh_bounds.right(),
+                col_inner
+            );
+        }
+    }
+
+    #[test]
+    fn small_font_task_checkbox_stays_inside_left_margin() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::theme::fonts_of(false));
+        let p = Palette::for_theme(crate::theme::ThemeKind::Light);
+        let style = MdStyle { font_size: 11.0, code_font_size: 10.0, muted: false };
+        let mut md = CachedMarkdown::from_text("- [x] Compact task\n".into());
+        let origin = pos2(40.0, 20.0);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            crate::ui::widgets::begin_frame(ui.ctx());
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(Rect::from_min_size(origin, vec2(320.0, 160.0)))
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| md.render(ui, &p, style, None),
+            );
+        });
+        let checkbox = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.fill == p.accent => Some(r.rect),
+                _ => None,
+            })
+            .expect("checked task box");
+        out.drop_without_applying_deltas();
+        assert!(
+            checkbox.left() >= origin.x,
+            "checkbox left {} clipped past origin {}",
+            checkbox.left(),
+            origin.x
+        );
+    }
+
+    #[test]
+    fn win2k_culled_table_preserves_exact_total_height() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::theme::fonts_of(false));
+        let p = Palette::for_theme(crate::theme::ThemeKind::Windows2000);
+        let style = MdStyle { font_size: 13.0, code_font_size: 12.0, muted: false };
+        let mut source = String::from("| Col A | Col B |\n|---|---|\n");
+        for i in 0..40 {
+            source.push_str(&format!("| row {i} | val {i} |\n"));
+        }
+        let mut md = CachedMarkdown::from_text(source);
+        let render_height = |md: &mut CachedMarkdown, viewport_h: f32| -> f32 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, viewport_h))),
+                ..Default::default()
+            };
+            let out = ctx.run_ui(input, |ui| {
+                crate::ui::widgets::begin_frame(ui.ctx());
+                md.render(ui, &p, style, None);
+            });
+            out.drop_without_applying_deltas();
+            md.blocks[0].height
+        };
+        let full_h = render_height(&mut md, 4000.0);
+        let culled_h = render_height(&mut md, 200.0);
+        assert_eq!(
+            culled_h, full_h,
+            "win2k culled table height should match unculled height without 1px/row drift"
+        );
     }
 }

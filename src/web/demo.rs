@@ -1,6 +1,7 @@
-//! In-memory simulated Paseo daemon driving the real desktop `AppState` via `UiCommand` and
+//! In-memory simulated Hexu server driving the real desktop `AppState` via `UiCommand` and
 //! `DaemonEvent` for the interactive `?demo` browser experience.
 
+use crate::ask::{Ask, RenameTarget};
 use crate::board::{Feed as BoardFeed, Member as BoardMember, Post as BoardPost};
 use crate::client::{
     ArchiveTarget, DaemonEvent, ExplorerPrefetchResult, LiveItem, TimelinePage, TurnOutcome,
@@ -11,10 +12,10 @@ use crate::protocol::{
     CheckoutStatus, DiffCompare, DiffHunk, DiffLine, FileEntry, ParsedDiffFile, PermissionAction,
     PermissionAnswer, ProjectDescriptor, ProjectPlacement, ProviderSnapshotEntry, ServerFeatures,
     ServerInfo, ThinkingOption, TimelineCursor, TimelineEntryPayload, TimelineItem, TodoItem,
-    ToolCallDetail, WorkspaceDescriptor, WorkspaceDiffStat,
+    ToolCallDetail, WorkspaceDescriptor, WorkspaceDiffStat, WorkspaceSource,
 };
 use crossbeam_channel::Sender;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -30,7 +31,11 @@ pub struct DemoBackend {
     files: HashMap<(String, String), String>,
     next_seq: u64,
     next_agent_num: u64,
+    next_workspace_num: u64,
     board_posts: Vec<BoardPost>,
+    board_pinned_ids: Vec<u64>,
+    next_board_post_id: u64,
+    board_watch: Option<(u64, String)>,
 }
 
 impl DemoBackend {
@@ -43,7 +48,11 @@ impl DemoBackend {
             files: seed_files(),
             next_seq: 200,
             next_agent_num: 7,
+            next_workspace_num: 4,
             board_posts: seed_board_posts(),
+            board_pinned_ids: vec![1],
+            next_board_post_id: 3,
+            board_watch: None,
         };
         demo.seed_timelines();
         demo
@@ -53,13 +62,14 @@ impl DemoBackend {
         self.agents.first().map(|a| a.id.clone())
     }
 
-    /// Emits the initial daemon handshake, providers, workspaces, agents, and primary timeline.
+    /// Emits the initial server handshake, providers, workspaces, agents, and primary timeline.
     pub fn emit_bootstrap(&self, tx: &Sender<DaemonEvent>, ctx: &egui::Context) {
+        let pkg_ver = env!("CARGO_PKG_VERSION");
         let info = ServerInfo {
             server_id: "demo-hexu-ui-web".to_owned(),
             hostname: "hexu-demo".to_owned(),
-            version: "0.23.0-hexu-demo".to_owned(),
-            hexu_tag: Some("v0.23.0-hexu-demo".to_owned()),
+            version: format!("{pkg_ver}-hexu-demo"),
+            hexu_tag: Some(format!("v{pkg_ver}-hexu-demo")),
             machine_kind: Some("browser-wasm".to_owned()),
             desktop_managed: false,
             password_configured: false,
@@ -167,7 +177,7 @@ impl DemoBackend {
                     mcp: None,
                     detail: Some(ToolCallDetail {
                         kind: "read".to_owned(),
-                        file_path: Some("native/hexu-ui/src/web/app.rs".to_owned()),
+                        file_path: Some("hexu-ui/src/web/app.rs".to_owned()),
                         output: Some("Verified real desktop render_app() running in WebAssembly."
                             .to_owned()),
                         ..Default::default()
@@ -219,7 +229,7 @@ impl DemoBackend {
                 let seq = self.alloc_seq();
                 let ts = now_iso();
                 let msg = if allowed {
-                    "Permission approved. Ran `make hexu-ui-web`: WebGL2 bundle passed with **0 console errors** and sub-millisecond idle frames."
+                    "Permission approved. Ran `make web`: WebGL2 bundle passed with **0 console errors** and sub-millisecond idle frames."
                 } else {
                     "Permission denied. Skipped the command and kept the working tree clean."
                 };
@@ -259,7 +269,10 @@ impl DemoBackend {
                     provider: params.provider.clone(),
                     cwd: cwd.clone(),
                     workspace_id: ws_id,
-                    model: params.model.clone().or_else(|| Some("claude-sonnet-4-5".to_owned())),
+                    model: params
+                        .model
+                        .clone()
+                        .or_else(|| Some(default_model_for_provider(&params.provider).to_owned())),
                     status: "idle".to_owned(),
                     title: params
                         .title
@@ -278,7 +291,7 @@ impl DemoBackend {
                     vec![TimelineEntryPayload {
                         provider: snap.provider.clone(),
                         item: TimelineItem::AssistantMessage {
-                            text: "Ready in browser demo mode! Ask me anything or try switching themes from **Settings → Theme** or the **Command Palette** (`Ctrl+K`).".to_owned(),
+                            text: "Ready in browser demo mode. Ask anything, or switch themes from **Settings -> Appearance** or the **Command Palette** (`Ctrl+K` / `Cmd+K`).".to_owned(),
                             message_id: Some(format!("msg-{seq}")),
                         },
                         turn_id: Some(format!("turn-{seq}")),
@@ -294,6 +307,141 @@ impl DemoBackend {
                     agent: snap,
                     error: None,
                 });
+                ctx.request_repaint();
+            }
+            UiCommand::CreateWorkspace(params) => {
+                let ws_num = self.next_workspace_num;
+                self.next_workspace_num += 1;
+                let ws_id = format!("wks-demo-{ws_num}");
+                let (cwd, branch) = match &params.source {
+                    WorkspaceSource::Directory { path, .. } if !path.trim().is_empty() => {
+                        (path.clone(), Some("main".to_owned()))
+                    }
+                    WorkspaceSource::Worktree {
+                        cwd,
+                        branch_name,
+                        ref_name,
+                        ..
+                    } => (
+                        if cwd.trim().is_empty() {
+                            DEMO_REPO_ROOT.to_owned()
+                        } else {
+                            cwd.clone()
+                        },
+                        branch_name
+                            .clone()
+                            .or_else(|| ref_name.clone())
+                            .or_else(|| Some(format!("demo/workspace-{ws_num}"))),
+                    ),
+                    _ => (DEMO_REPO_ROOT.to_owned(), Some(format!("demo/workspace-{ws_num}"))),
+                };
+                let title = params
+                    .title
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| format!("Demo Workspace {ws_num}"));
+                let ts = now_iso();
+                let placement = placement_for_cwd(&cwd);
+                let workspace = WorkspaceDescriptor {
+                    id: ws_id.clone(),
+                    project_id: placement.project_key.clone(),
+                    project_display_name: placement.project_name.clone(),
+                    project_root_path: placement.path.clone(),
+                    workspace_directory: Some(cwd.clone()),
+                    project_kind: Some("git".to_owned()),
+                    workspace_kind: "git".to_owned(),
+                    name: title.clone(),
+                    title: Some(title),
+                    branch,
+                    status: "active".to_owned(),
+                    activity_at: Some(ts.clone()),
+                    created_at: Some(ts.clone()),
+                    updated_at: Some(ts.clone()),
+                    project: Some(placement.clone()),
+                    ..Default::default()
+                };
+                self.workspaces.push(workspace.clone());
+                let created_agent = params.agent.map(|agent_params| {
+                    let id = format!("ag-demo-{}", self.next_agent_num);
+                    self.next_agent_num += 1;
+                    let snap = AgentSnapshot {
+                        id: id.clone(),
+                        provider: agent_params.provider.clone(),
+                        cwd: cwd.clone(),
+                        workspace_id: Some(ws_id.clone()),
+                        model: agent_params.model.clone().or_else(|| {
+                            Some(default_model_for_provider(&agent_params.provider).to_owned())
+                        }),
+                        status: "idle".to_owned(),
+                        title: agent_params
+                            .title
+                            .clone()
+                            .or_else(|| Some("Workspace demo agent".to_owned())),
+                        created_at: Some(ts.clone()),
+                        updated_at: Some(ts.clone()),
+                        current_mode_id: agent_params
+                            .mode_id
+                            .clone()
+                            .or_else(|| Some("code".to_owned())),
+                        available_modes: Some(default_modes()),
+                        ..Default::default()
+                    };
+                    self.agents.push(snap.clone());
+                    let seq = self.alloc_seq();
+                    self.timelines.insert(
+                        id,
+                        vec![TimelineEntryPayload {
+                            provider: snap.provider.clone(),
+                            item: TimelineItem::AssistantMessage {
+                                text: "Workspace created in browser demo mode.".to_owned(),
+                                message_id: Some(format!("msg-{seq}")),
+                            },
+                            turn_id: Some(format!("turn-{seq}")),
+                            timestamp: ts.clone(),
+                            seq_start: seq,
+                            seq_end: seq,
+                            turn_metrics: Vec::new(),
+                        }],
+                    );
+                    let _ = tx.send(DaemonEvent::AgentUpsert(snap.clone(), Some(placement)));
+                    snap
+                });
+                let _ = tx.send(DaemonEvent::WorkspaceUpsert(workspace.clone()));
+                let _ = tx.send(DaemonEvent::WorkspaceCreated {
+                    workspace,
+                    agent: created_agent,
+                    error: None,
+                });
+                ctx.request_repaint();
+            }
+            UiCommand::ClearAttention { agent_id } => {
+                if let Some(agent) = self.agents.iter_mut().find(|a| a.id == agent_id) {
+                    agent.requires_attention = Some(false);
+                    agent.attention_reason = None;
+                    let snap = agent.clone();
+                    let placement = placement_for_cwd(&snap.cwd);
+                    let _ = tx.send(DaemonEvent::AgentUpsert(snap, Some(placement)));
+                    ctx.request_repaint();
+                }
+            }
+            UiCommand::CancelAgent { agent_id } => {
+                if let Some(agent) = self.agents.iter_mut().find(|a| a.id == agent_id) {
+                    agent.status = "idle".to_owned();
+                    agent.updated_at = Some(now_iso());
+                    let snap = agent.clone();
+                    let placement = placement_for_cwd(&snap.cwd);
+                    let _ = tx.send(DaemonEvent::AgentUpsert(snap, Some(placement)));
+                }
+                let _ = tx.send(DaemonEvent::TurnEnded {
+                    agent_id,
+                    outcome: TurnOutcome::Canceled,
+                });
+                ctx.request_repaint();
+            }
+            UiCommand::DeleteAgent { agent_id } => {
+                self.agents.retain(|a| a.id != agent_id);
+                self.timelines.remove(&agent_id);
+                let _ = tx.send(DaemonEvent::AgentRemove(agent_id));
                 ctx.request_repaint();
             }
             UiCommand::Archive(target) => {
@@ -384,7 +532,7 @@ impl DemoBackend {
                     .or_else(|| self.files.get(&(DEMO_REPO_ROOT.to_owned(), path.clone())))
                     .cloned()
                     .unwrap_or_else(|| {
-                        format!("// Demo preview for `{path}`\n// Connect a live daemon to browse local repositories.\n")
+                        format!("// Demo preview for `{path}`\n// Connect a live Hexu server to browse local repositories.\n")
                     });
                 let _ = tx.send(DaemonEvent::FileContentLoaded {
                     request_id: Some(request_id),
@@ -435,17 +583,35 @@ impl DemoBackend {
                 });
                 ctx.request_repaint();
             }
-            UiCommand::WatchBoard(Some((watch, _workspace))) => {
-                let _ = tx.send(DaemonEvent::BoardFeed {
-                    watch,
-                    result: Ok(self.board_feed()),
-                });
-                ctx.request_repaint();
+            UiCommand::WatchBoard(watch_target) => {
+                self.board_watch = watch_target.clone();
+                if let Some((watch, _workspace)) = watch_target {
+                    let _ = tx.send(DaemonEvent::BoardFeed {
+                        watch,
+                        result: Ok(self.board_feed()),
+                    });
+                    ctx.request_repaint();
+                }
             }
             UiCommand::PrefetchBoard(workspace) => {
                 let _ = tx.send(DaemonEvent::BoardPrefetched {
                     workspace,
                     feed: Some(self.board_feed()),
+                });
+                ctx.request_repaint();
+            }
+            UiCommand::PluginCall {
+                plugin_id,
+                method,
+                input,
+                call,
+            } => {
+                let output = self.handle_plugin_call(&plugin_id, &method, &input, tx);
+                let _ = tx.send(DaemonEvent::PluginCallAnswered {
+                    plugin_id,
+                    method,
+                    call,
+                    output,
                 });
                 ctx.request_repaint();
             }
@@ -461,11 +627,142 @@ impl DemoBackend {
                 ctx.request_repaint();
             }
             UiCommand::Ask(ask) => {
+                self.handle_ask(&ask, tx);
                 let _ = tx.send(DaemonEvent::Answered {
                     ask,
                     output: Ok(json!({ "ok": true, "demo": true })),
                 });
                 ctx.request_repaint();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_plugin_call(
+        &mut self,
+        plugin_id: &str,
+        method: &str,
+        input: &Value,
+        tx: &Sender<DaemonEvent>,
+    ) -> Result<Value, String> {
+        if plugin_id != crate::board::PLUGIN {
+            return Err("This plugin action requires a live Hexu server.".to_owned());
+        }
+        match method {
+            "post" => {
+                let text = input
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    return Err("Post text cannot be empty.".to_owned());
+                }
+                let parent_id = input.get("parentId").and_then(Value::as_u64);
+                let id = self.next_board_post_id;
+                self.next_board_post_id += 1;
+                let ts = now_iso();
+                let clock = ts
+                    .get(11..16)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "now".to_owned());
+                self.board_posts.push(BoardPost {
+                    id,
+                    time: ts,
+                    author: "You".to_owned(),
+                    agent_id: None,
+                    recipients: vec!["@all".to_owned()],
+                    text: text.to_owned(),
+                    parent_id,
+                    kind: None,
+                    swarm_seq: None,
+                    swarm_id: None,
+                    swarm_thread_id: None,
+                    at: None,
+                    clock,
+                    rich_body: None,
+                });
+                if let Some((watch, _)) = self.board_watch {
+                    let _ = tx.send(DaemonEvent::BoardFeed {
+                        watch,
+                        result: Ok(self.board_feed()),
+                    });
+                }
+                Ok(json!({ "ok": true, "post": { "id": id } }))
+            }
+            "pin" => {
+                let Some(post_id) = input.get("postId").and_then(Value::as_u64) else {
+                    return Err("Missing postId.".to_owned());
+                };
+                let pinned = input.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+                if pinned {
+                    if !self.board_pinned_ids.contains(&post_id) {
+                        self.board_pinned_ids.insert(0, post_id);
+                    }
+                } else {
+                    self.board_pinned_ids.retain(|&id| id != post_id);
+                }
+                if let Some((watch, _)) = self.board_watch {
+                    let _ = tx.send(DaemonEvent::BoardFeed {
+                        watch,
+                        result: Ok(self.board_feed()),
+                    });
+                }
+                Ok(json!({ "ok": true, "pinnedIds": self.board_pinned_ids }))
+            }
+            _ => Err("Not available in browser demo mode.".to_owned()),
+        }
+    }
+
+    fn handle_ask(&mut self, ask: &Ask, tx: &Sender<DaemonEvent>) {
+        match ask {
+            Ask::Rename { target, name } => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                match target {
+                    RenameTarget::Agent(agent_id) => {
+                        if let Some(agent) = self.agents.iter_mut().find(|a| a.id == *agent_id) {
+                            agent.title = Some(trimmed.to_owned());
+                            let snap = agent.clone();
+                            let placement = placement_for_cwd(&snap.cwd);
+                            let _ = tx.send(DaemonEvent::AgentUpsert(snap, Some(placement)));
+                        }
+                    }
+                    RenameTarget::Workspace(workspace_id) => {
+                        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == *workspace_id)
+                        {
+                            ws.title = Some(trimmed.to_owned());
+                            let _ = tx.send(DaemonEvent::WorkspaceUpsert(ws.clone()));
+                        }
+                    }
+                    RenameTarget::Terminal(_) => {}
+                }
+            }
+            Ask::MarkWorkspaceRead { workspace_id } => {
+                for agent in &mut self.agents {
+                    if agent.workspace_id.as_deref() == Some(workspace_id.as_str()) {
+                        agent.requires_attention = Some(false);
+                        agent.attention_reason = None;
+                        let snap = agent.clone();
+                        let placement = placement_for_cwd(&snap.cwd);
+                        let _ = tx.send(DaemonEvent::AgentUpsert(snap, Some(placement)));
+                    }
+                }
+            }
+            Ask::MarkWorkspaceUnread { workspace_id } => {
+                if let Some(agent) = self
+                    .agents
+                    .iter_mut()
+                    .find(|a| a.workspace_id.as_deref() == Some(workspace_id.as_str()))
+                {
+                    agent.requires_attention = Some(true);
+                    agent.attention_reason = Some("unread".to_owned());
+                    let snap = agent.clone();
+                    let placement = placement_for_cwd(&snap.cwd);
+                    let _ = tx.send(DaemonEvent::AgentUpsert(snap, Some(placement)));
+                }
             }
             _ => {}
         }
@@ -574,7 +871,7 @@ impl DemoBackend {
                     coordinator_agent_id: None,
                 },
             ],
-            pinned_ids: Some(vec![1]),
+            pinned_ids: Some(self.board_pinned_ids.clone()),
             swarm: None,
             replace: true,
         }
@@ -587,7 +884,7 @@ impl DemoBackend {
                 TimelineEntryPayload {
                     provider: "claude".to_owned(),
                     item: TimelineItem::UserMessage {
-                        text: "Compile the full desktop `native/hexu-ui` UI to `wasm32-unknown-unknown` so the browser demo renders the exact same themes, sidebar, timeline, explorer, and widgets as native desktop.".to_owned(),
+                        text: "Compile the full desktop `hexu-ui` UI to `wasm32-unknown-unknown` so the browser demo renders the exact same themes, sidebar, timeline, explorer, and widgets as native desktop.".to_owned(),
                         message_id: Some("msg-1".to_owned()),
                         client_message_id: None,
                         images: Vec::new(),
@@ -601,7 +898,7 @@ impl DemoBackend {
                 TimelineEntryPayload {
                     provider: "claude".to_owned(),
                     item: TimelineItem::Reasoning {
-                        text: "Audit `native/hexu-ui/Cargo.toml` for native-only dependencies (rusqlite, tokio, ring, arboard, ureq), move them behind `cfg(not(target_arch = \"wasm32\"))`, introduce `crate::time` backed by `web-time`, and drive `AppState` through `UiCommand` / `DaemonEvent` so 100% of `src/ui/` renders untouched.".to_owned(),
+                        text: "Audit `hexu-ui/Cargo.toml` for native-only dependencies (rusqlite, tokio, ring, arboard, ureq), move them behind `cfg(not(target_arch = \"wasm32\"))`, introduce `crate::time` backed by `web-time`, and drive `AppState` through `UiCommand` / `DaemonEvent` so 100% of `src/ui/` renders untouched.".to_owned(),
                     },
                     turn_id: Some("turn-1".to_owned()),
                     timestamp: "2026-12-31T04:42:14Z".to_owned(),
@@ -650,8 +947,8 @@ impl DemoBackend {
                         mcp: None,
                         detail: Some(ToolCallDetail {
                             kind: "edit".to_owned(),
-                            file_path: Some("native/hexu-ui/src/time.rs".to_owned()),
-                            unified_diff: Some("@@ -0,0 +1,6 @@\n+#[cfg(not(target_arch = \"wasm32\"))]\n+pub use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};\n+\n+#[cfg(target_arch = \"wasm32\")]\n+pub use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};\n".to_owned()),
+                            file_path: Some("hexu-ui/src/time.rs".to_owned()),
+                            unified_diff: Some("@@ -0,0 +1,5 @@\n+#[cfg(not(target_arch = \"wasm32\"))]\n+pub use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};\n+\n+#[cfg(target_arch = \"wasm32\")]\n+pub use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};\n".to_owned()),
                             ..Default::default()
                         }),
                         error: None,
@@ -672,8 +969,8 @@ impl DemoBackend {
                         mcp: None,
                         detail: Some(ToolCallDetail {
                             kind: "shell".to_owned(),
-                            command: Some("cargo check --manifest-path native/hexu-ui/Cargo.toml --target wasm32-unknown-unknown --locked".to_owned()),
-                            output: Some("    Checking hexu-ui v1.1.12 (native/hexu-ui)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 14.2s".to_owned()),
+                            command: Some("cargo check --manifest-path hexu-ui/Cargo.toml --target wasm32-unknown-unknown --locked".to_owned()),
+                            output: Some("    Checking hexu-ui (hexu-ui)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 14.2s".to_owned()),
                             ..Default::default()
                         }),
                         error: None,
@@ -688,7 +985,10 @@ impl DemoBackend {
                 TimelineEntryPayload {
                     provider: "claude".to_owned(),
                     item: TimelineItem::AssistantMessage {
-                        text: "## Full Desktop hexu Running in WebAssembly\n\nYou are looking at the **real desktop `native/hexu-ui` Rust/egui UI** compiled directly to `wasm32-unknown-unknown` — not a mock shell.\n\n- **All 16 built-in themes** work live: open **Settings → Theme** or press `Ctrl+K` to switch between **Light**, **Dark**, **Midnight**, **macOS Liquid Glass**, **Windows Vista Aero**, **Windows 2000**, **Windows XP**, and **Mac OS 9**.\n- **Explorer Files, Changes & Board** on the right inspect virtual workspace files and unified diffs with syntax highlighting.\n- **Interactive Composer**: type any message below or approve/deny the pending permission request below.\n\n```rust\n#[wasm_bindgen]\npub async fn start_hexu_ui_web(canvas_id: &str) -> Result<String, JsValue> {\n    // Runs the exact desktop `ui::render_app(&mut ui, &mut state)`\n    // on fast opaque WebGL2 by default (?renderer=webgpu supported).\n    boot_full_hexu_ui(canvas_id).await\n}\n```\n\n| Subsystem | Desktop (`native`) | Browser (`wasm32`) |\n| --- | --- | --- |\n| UI & Themes | `ui::render_app` + `theme.rs` | Identical (`ui::render_app` + `theme.rs`) |\n| Renderer | wgpu / glow | Opaque WebGL2 (WebGPU via `?renderer=webgpu`) |\n| Daemon link | Tokio WS / TP3 | Browser `WebSocket` (`/ws`) or `?demo` |".to_owned(),
+                        text: format!(
+                            "## Full Desktop hexu Running in WebAssembly\n\nYou are looking at the **real desktop `hexu-ui` Rust/egui UI** compiled directly to `wasm32-unknown-unknown`, not a mock shell.\n\n- **All {} built-in themes** work live: open **Settings -> Appearance** or press `Ctrl+K` / `Cmd+K` to switch between **Light**, **Dark**, **Midnight**, **macOS Liquid Glass**, **Windows Vista Aero**, **Windows 2000**, **Windows XP**, and **Mac OS 9**.\n- **Explorer Files, Changes & Board** on the right inspect virtual workspace files and unified diffs with syntax highlighting.\n- **Interactive Composer**: type any message below or approve/deny the pending permission request below.\n\n```rust\n#[wasm_bindgen]\npub async fn start_hexu_ui_web(canvas_id: &str) -> Result<String, JsValue> {{\n    // Runs the exact desktop `ui::render_app(&mut ui, &mut state)`\n    // on fast opaque WebGL2 by default (?renderer=webgpu supported).\n    boot_full_hexu_ui(canvas_id).await\n}}\n```\n\n| Subsystem | Desktop (`native`) | Browser (`wasm32`) |\n| --- | --- | --- |\n| UI & Themes | `ui::render_app` + `theme.rs` | Identical (`ui::render_app` + `theme.rs`) |\n| Renderer | wgpu / glow | Opaque WebGL2 (WebGPU via `?renderer=webgpu`) |\n| Server link | Tokio WS / TP3 | Browser `WebSocket` (`/ws`) or `?demo` |",
+                            crate::theme::ThemeKind::ALL.len(),
+                        ),
                         message_id: Some("msg-6".to_owned()),
                     },
                     turn_id: Some("turn-1".to_owned()),
@@ -752,7 +1052,7 @@ impl DemoBackend {
                 TimelineEntryPayload {
                     provider: "codex".to_owned(),
                     item: TimelineItem::AssistantMessage {
-                        text: "TP3 combines dictionary-trained zstd frames with string-table interning and compact fast-delta opcodes:\n\n- **82% smaller** initial workspace/agent snapshots\n- Zero-allocation delta decoding directly into `AgentEntry`\n- Cross-checked bidirectionally by `make hexu-ui-wire-check`".to_owned(),
+                        text: "TP3 combines dictionary-trained zstd frames with string-table interning and compact fast-delta opcodes:\n\n- **82% smaller** initial workspace/agent snapshots\n- Zero-allocation delta decoding directly into `AgentEntry`\n- Cross-checked bidirectionally by `make wire-check`".to_owned(),
                         message_id: Some("msg-31".to_owned()),
                     },
                     turn_id: Some("turn-30".to_owned()),
@@ -801,7 +1101,7 @@ impl DemoBackend {
             vec![TimelineEntryPayload {
                 provider: "opencode".to_owned(),
                 item: TimelineItem::AssistantMessage {
-                    text: "MicroVM pool warm pool is idle at 2/4 sandboxes ready (`smolvm 1.46.5`). Local MicroVM execution requires the native desktop build.".to_owned(),
+                    text: "MicroVM warm pool is idle with 2/4 sandboxes ready (`smolvm 1.46.5`). Local MicroVM execution requires the native desktop build.".to_owned(),
                     message_id: Some("msg-50".to_owned()),
                 },
                 turn_id: Some("turn-50".to_owned()),
@@ -834,17 +1134,35 @@ fn now_iso() -> String {
     jiff::Timestamp::now().to_string()
 }
 
+fn default_model_for_provider(provider: &str) -> &'static str {
+    match provider {
+        "antigravity" => "gemini-3-pro",
+        "codex" => "gpt-5.3-codex",
+        "gemini" => "gemini-2.5-pro",
+        _ => "claude-sonnet-4-5",
+    }
+}
+
 fn build_demo_reply(prompt: &str) -> String {
     let trimmed = prompt.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("theme") || lower.contains("glass") || lower.contains("win2k") {
-        return "You can switch themes immediately in this browser build! Open **Settings → Appearance** (or press `Ctrl+K` and type a theme name) to preview **Light**, **Dark**, **Midnight**, **macOS Liquid Glass**, **Windows Vista Aero**, **Windows 2000**, **Windows XP**, and **Mac OS 9**.".to_owned();
+        return "You can switch themes immediately in this browser build. Open **Settings -> Appearance** (or press `Ctrl+K` / `Cmd+K` and type a theme name) to preview **Light**, **Dark**, **Midnight**, **macOS Liquid Glass**, **Windows Vista Aero**, **Windows 2000**, **Windows XP**, and **Mac OS 9**.".to_owned();
     }
-    if lower.contains("connect") || lower.contains("daemon") || lower.contains("live") {
-        return "To connect to a live daemon from the browser, open `/app/?url=ws://127.0.0.1:6767/ws` or serve `/app/` behind your reverse proxy on the same origin as `/ws`.".to_owned();
+    if lower.contains("connect")
+        || lower.contains("daemon")
+        || lower.contains("server")
+        || lower.contains("live")
+    {
+        return "To connect to a live Hexu server from the browser, open `/?url=ws://127.0.0.1:6767/ws` (or your hosted path with `?url=...`) or serve the bundle behind your reverse proxy on the same origin as `/ws`.".to_owned();
     }
+    let quoted = trimmed
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     format!(
-        "Received in interactive browser demo:\n\n> {trimmed}\n\nEverything you see is rendered by the **real desktop `native/hexu-ui` Rust/egui codebase** compiled to `wasm32-unknown-unknown`. Try switching agents in the sidebar, browsing **Files / Changes / Board** in the right Explorer, opening the **Command Palette** (`Ctrl+K`), or changing themes!"
+        "Received in interactive browser demo:\n\n{quoted}\n\nEverything you see is rendered by the **real desktop `hexu-ui` Rust/egui codebase** compiled to `wasm32-unknown-unknown`. Switch agents in the sidebar, browse **Files / Changes / Board** in the right Explorer, open the **Command Palette** (`Ctrl+K` / `Cmd+K`), or try another theme."
     )
 }
 
@@ -1147,12 +1465,12 @@ fn seed_agents() -> Vec<AgentSnapshot> {
                 provider: "claude".to_owned(),
                 name: "Bash".to_owned(),
                 kind: "shell".to_owned(),
-                title: Some("Build optimized WebAssembly bundle & website".to_owned()),
-                description: Some("Runs `make hexu-ui-web` and checks output sizes.".to_owned()),
-                input: Some(json!({ "command": "make hexu-ui-web" })),
+                title: Some("Build optimized WebAssembly bundle".to_owned()),
+                description: Some("Runs `make web` and checks output sizes.".to_owned()),
+                input: Some(json!({ "command": "make web" })),
                 detail: Some(ToolCallDetail {
                     kind: "shell".to_owned(),
-                    command: Some("make hexu-ui-web".to_owned()),
+                    command: Some("make web".to_owned()),
                     ..Default::default()
                 }),
                 actions: Some(vec![
@@ -1270,7 +1588,10 @@ fn seed_board_posts() -> Vec<BoardPost> {
             author: "WASM Renderer".to_owned(),
             agent_id: Some("ag-wasm-renderer".to_owned()),
             recipients: vec!["@all".to_owned()],
-            text: "Full desktop `native/hexu-ui` compiles cleanly to `wasm32-unknown-unknown` with all 16 themes, retained panes, and interactive Explorer.".to_owned(),
+            text: format!(
+                "Full desktop `hexu-ui` compiles cleanly to `wasm32-unknown-unknown` with all {} themes, retained panes, and interactive Explorer.",
+                crate::theme::ThemeKind::ALL.len(),
+            ),
             parent_id: None,
             kind: Some("update".to_owned()),
             swarm_seq: None,
@@ -1351,17 +1672,42 @@ fn demo_entries(cwd: &str, rel: &str) -> Vec<FileEntry> {
             },
         ];
     }
+    if cwd == SORTIE_ROOT {
+        return match rel {
+            "" => vec![
+                FileEntry {
+                    name: "src".to_owned(),
+                    path: "src".to_owned(),
+                    kind: "directory".to_owned(),
+                    size: None,
+                },
+                FileEntry {
+                    name: "Cargo.toml".to_owned(),
+                    path: "Cargo.toml".to_owned(),
+                    kind: "file".to_owned(),
+                    size: Some(1_580),
+                },
+                FileEntry {
+                    name: "README.md".to_owned(),
+                    path: "README.md".to_owned(),
+                    kind: "file".to_owned(),
+                    size: Some(3_410),
+                },
+            ],
+            "src" => vec![FileEntry {
+                name: "pool.rs".to_owned(),
+                path: "src/pool.rs".to_owned(),
+                kind: "file".to_owned(),
+                size: Some(6_920),
+            }],
+            _ => Vec::new(),
+        };
+    }
     match rel {
         "" => vec![
             FileEntry {
-                name: "native".to_owned(),
-                path: "native".to_owned(),
-                kind: "directory".to_owned(),
-                size: None,
-            },
-            FileEntry {
-                name: "site".to_owned(),
-                path: "site".to_owned(),
+                name: "hexu-ui".to_owned(),
+                path: "hexu-ui".to_owned(),
                 kind: "directory".to_owned(),
                 size: None,
             },
@@ -1369,7 +1715,7 @@ fn demo_entries(cwd: &str, rel: &str) -> Vec<FileEntry> {
                 name: "Makefile".to_owned(),
                 path: "Makefile".to_owned(),
                 kind: "file".to_owned(),
-                size: Some(24_110),
+                size: Some(7_712),
             },
             FileEntry {
                 name: "README.md".to_owned(),
@@ -1378,84 +1724,96 @@ fn demo_entries(cwd: &str, rel: &str) -> Vec<FileEntry> {
                 size: Some(9_480),
             },
         ],
-        "native" => vec![FileEntry {
-            name: "hexu-ui".to_owned(),
-            path: "native/hexu-ui".to_owned(),
-            kind: "directory".to_owned(),
-            size: None,
-        }],
-        "native/hexu-ui" => vec![
+        "hexu-ui" => vec![
             FileEntry {
                 name: "src".to_owned(),
-                path: "native/hexu-ui/src".to_owned(),
+                path: "hexu-ui/src".to_owned(),
+                kind: "directory".to_owned(),
+                size: None,
+            },
+            FileEntry {
+                name: "web".to_owned(),
+                path: "hexu-ui/web".to_owned(),
                 kind: "directory".to_owned(),
                 size: None,
             },
             FileEntry {
                 name: "Cargo.toml".to_owned(),
-                path: "native/hexu-ui/Cargo.toml".to_owned(),
+                path: "hexu-ui/Cargo.toml".to_owned(),
                 kind: "file".to_owned(),
                 size: Some(6_120),
             },
         ],
-        "native/hexu-ui/src" => vec![
+        "hexu-ui/src" => vec![
             FileEntry {
                 name: "web".to_owned(),
-                path: "native/hexu-ui/src/web".to_owned(),
+                path: "hexu-ui/src/web".to_owned(),
                 kind: "directory".to_owned(),
                 size: None,
             },
             FileEntry {
                 name: "lib.rs".to_owned(),
-                path: "native/hexu-ui/src/lib.rs".to_owned(),
+                path: "hexu-ui/src/lib.rs".to_owned(),
                 kind: "file".to_owned(),
                 size: Some(68_400),
             },
             FileEntry {
                 name: "theme.rs".to_owned(),
-                path: "native/hexu-ui/src/theme.rs".to_owned(),
+                path: "hexu-ui/src/theme.rs".to_owned(),
                 kind: "file".to_owned(),
                 size: Some(91_200),
             },
             FileEntry {
                 name: "time.rs".to_owned(),
-                path: "native/hexu-ui/src/time.rs".to_owned(),
+                path: "hexu-ui/src/time.rs".to_owned(),
                 kind: "file".to_owned(),
                 size: Some(240),
             },
         ],
-        "native/hexu-ui/src/web" => vec![
+        "hexu-ui/src/web" => vec![
             FileEntry {
                 name: "app.rs".to_owned(),
-                path: "native/hexu-ui/src/web/app.rs".to_owned(),
+                path: "hexu-ui/src/web/app.rs".to_owned(),
                 kind: "file".to_owned(),
-                size: Some(5_400),
+                size: Some(7_200),
             },
             FileEntry {
                 name: "demo.rs".to_owned(),
-                path: "native/hexu-ui/src/web/demo.rs".to_owned(),
+                path: "hexu-ui/src/web/demo.rs".to_owned(),
                 kind: "file".to_owned(),
-                size: Some(18_200),
+                size: Some(21_400),
+            },
+            FileEntry {
+                name: "mod.rs".to_owned(),
+                path: "hexu-ui/src/web/mod.rs".to_owned(),
+                kind: "file".to_owned(),
+                size: Some(12_300),
             },
             FileEntry {
                 name: "transport.rs".to_owned(),
-                path: "native/hexu-ui/src/web/transport.rs".to_owned(),
+                path: "hexu-ui/src/web/transport.rs".to_owned(),
+                kind: "file".to_owned(),
+                size: Some(11_400),
+            },
+            FileEntry {
+                name: "url_util.rs".to_owned(),
+                path: "hexu-ui/src/web/url_util.rs".to_owned(),
                 kind: "file".to_owned(),
                 size: Some(9_100),
             },
         ],
-        "site" => vec![
+        "hexu-ui/web" => vec![
             FileEntry {
                 name: "build.ts".to_owned(),
-                path: "site/build.ts".to_owned(),
+                path: "hexu-ui/web/build.ts".to_owned(),
                 kind: "file".to_owned(),
-                size: Some(31_374),
+                size: Some(11_200),
             },
             FileEntry {
                 name: "index.html".to_owned(),
-                path: "site/index.html".to_owned(),
+                path: "hexu-ui/web/index.html".to_owned(),
                 kind: "file".to_owned(),
-                size: Some(36_844),
+                size: Some(8_400),
             },
         ],
         _ => Vec::new(),
@@ -1465,41 +1823,142 @@ fn demo_entries(cwd: &str, rel: &str) -> Vec<FileEntry> {
 fn seed_files() -> HashMap<(String, String), String> {
     let mut map = HashMap::new();
     let r = DEMO_REPO_ROOT.to_owned();
+    let ff = FASTFRAME_ROOT.to_owned();
+    let so = SORTIE_ROOT.to_owned();
     map.insert(
-        (r.clone(), "native/hexu-ui/src/time.rs".to_owned()),
+        (r.clone(), "hexu-ui/src/time.rs".to_owned()),
         "//! Platform-portable monotonic and wall-clock time types.\n\n#[cfg(not(target_arch = \"wasm32\"))]\npub use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};\n\n#[cfg(target_arch = \"wasm32\")]\npub use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};\n".to_owned(),
     );
     map.insert(
-        (r.clone(), "native/hexu-ui/src/web/app.rs".to_owned()),
+        (r.clone(), "hexu-ui/src/web/app.rs".to_owned()),
         "//! Hosts the full desktop `AppState` and `ui::render_app` inside `eframe::WebRunner`.\n\nimpl eframe::App for HexuUiWebApp {\n    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {\n        self.pump_backend();\n        crate::ui::render_app(ui, &mut self.state);\n        self.pump_backend();\n    }\n\n    fn persist_egui_memory(&self) -> bool {\n        false\n    }\n}\n".to_owned(),
     );
     map.insert(
         (r.clone(), "README.md".to_owned()),
-        "# hexu\n\nUltra-fast native desktop & WebAssembly UI built with Rust, `egui`, and `fastframe`.\n\n- **Native speed**: sub-millisecond retained frame budget.\n- **16 built-in themes**: Light, Dark, Midnight, Liquid Glass, Windows Vista Aero, Windows 2000, Windows XP, Mac OS 9, and more.\n- **Runs in the browser**: full desktop hexu compiled to `wasm32-unknown-unknown`.\n".to_owned(),
+        format!(
+            "# hexu\n\nUltra-fast native desktop & WebAssembly UI built with Rust, `egui`, and `fastframe`.\n\n- **Native speed**: sub-millisecond retained frame budget.\n- **{} built-in themes**: Light, Dark, Midnight, Liquid Glass, Windows Vista Aero, Windows 2000, Windows XP, Mac OS 9, and more.\n- **Runs in the browser**: full desktop hexu compiled to `wasm32-unknown-unknown`.\n",
+            crate::theme::ThemeKind::ALL.len(),
+        ),
     );
     map.insert(
-        (r.clone(), "native/hexu-ui/Cargo.toml".to_owned()),
-        "[package]\nname = \"hexu-ui\"\nversion = \"1.1.12\"\nedition = \"2024\"\n\n[profile.wasm-release]\ninherits = \"release\"\nopt-level = 3\nlto = true\ncodegen-units = 1\npanic = \"abort\"\n".to_owned(),
+        (r.clone(), "hexu-ui/Cargo.toml".to_owned()),
+        format!(
+            "[package]\nname = \"hexu-ui\"\nversion = \"{}\"\nedition = \"2024\"\n\n[profile.wasm-release]\ninherits = \"release\"\nopt-level = \"z\"\nlto = \"fat\"\ncodegen-units = 1\npanic = \"abort\"\n",
+            env!("CARGO_PKG_VERSION"),
+        ),
+    );
+    map.insert(
+        (r.clone(), "hexu-ui/src/web/mod.rs".to_owned()),
+        "//! WebAssembly (`wasm32-unknown-unknown`) browser runtime for full desktop hexu-ui.\n\npub mod demo;\npub mod transport;\npub mod url_util;\n".to_owned(),
+    );
+    map.insert(
+        (r.clone(), "hexu-ui/src/web/url_util.rs".to_owned()),
+        "//! Browser URL, query parameter, renderer preference, viewport layout, and initial theme helpers.\n\npub fn resolve_initial_theme(search: &str) -> ThemeKind {\n    query_param(search, \"theme\")\n        .as_deref()\n        .map(str::trim)\n        .and_then(ThemeKind::from_name)\n        .unwrap_or(ThemeKind::Light)\n}\n".to_owned(),
+    );
+    map.insert(
+        (r.clone(), "hexu-ui/web/index.html".to_owned()),
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\" />\n  <title>hexu</title>\n</head>\n<body>\n  <div id=\"hexu-ui-stage\">\n    <canvas id=\"hexu_ui_canvas\" aria-label=\"hexu workspace\"></canvas>\n  </div>\n</body>\n</html>\n".to_owned(),
+    );
+    map.insert(
+        (ff.clone(), "README.md".to_owned()),
+        "# fastframe\n\nRetained UI frame helpers, bundled Inter fonts, and HarfRust shape-plan caching for `hexu-ui`.\n".to_owned(),
+    );
+    map.insert(
+        (ff, "Cargo.toml".to_owned()),
+        "[package]\nname = \"fastframe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned(),
+    );
+    map.insert(
+        (so.clone(), "README.md".to_owned()),
+        "# sortie\n\nWarm MicroVM sandbox pool scheduler for isolated agent execution.\n".to_owned(),
+    );
+    map.insert(
+        (so.clone(), "Cargo.toml".to_owned()),
+        "[package]\nname = \"sortie\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned(),
+    );
+    map.insert(
+        (so, "src/pool.rs".to_owned()),
+        "//! Warm MicroVM pool scheduler.\n\npub struct PoolConfig {\n    pub min_warm: usize,\n    pub max_sandboxes: usize,\n}\n".to_owned(),
     );
     map
 }
 
 fn demo_diffs(cwd: &str) -> Vec<ParsedDiffFile> {
+    if cwd == SORTIE_ROOT {
+        return vec![ParsedDiffFile {
+            path: "src/pool.rs".to_owned(),
+            old_path: None,
+            status: Some("modified".to_owned()),
+            is_new: false,
+            is_deleted: false,
+            additions: 3,
+            deletions: 1,
+            is_binary: false,
+            hunks: vec![DiffHunk {
+                header: Some("@@ -1,4 +1,6 @@".to_owned()),
+                old_start: Some(1),
+                new_start: Some(1),
+                lines: vec![
+                    DiffLine {
+                        kind: Cow::Borrowed("context"),
+                        content: "pub struct PoolConfig {".to_owned(),
+                        old_line_number: Some(1),
+                        new_line_number: Some(1),
+                    },
+                    DiffLine {
+                        kind: Cow::Borrowed("del"),
+                        content: "    pub min_warm: usize,".to_owned(),
+                        old_line_number: Some(2),
+                        new_line_number: None,
+                    },
+                    DiffLine {
+                        kind: Cow::Borrowed("add"),
+                        content: "    pub min_warm: usize, // keep 2 sandboxes pre-booted".to_owned(),
+                        old_line_number: None,
+                        new_line_number: Some(2),
+                    },
+                    DiffLine {
+                        kind: Cow::Borrowed("add"),
+                        content: "    pub idle_ttl_secs: u64,".to_owned(),
+                        old_line_number: None,
+                        new_line_number: Some(3),
+                    },
+                    DiffLine {
+                        kind: Cow::Borrowed("context"),
+                        content: "    pub max_sandboxes: usize,".to_owned(),
+                        old_line_number: Some(3),
+                        new_line_number: Some(4),
+                    },
+                    DiffLine {
+                        kind: Cow::Borrowed("add"),
+                        content: "    pub snapshot_dir: String,".to_owned(),
+                        old_line_number: None,
+                        new_line_number: Some(5),
+                    },
+                    DiffLine {
+                        kind: Cow::Borrowed("context"),
+                        content: "}".to_owned(),
+                        old_line_number: Some(4),
+                        new_line_number: Some(6),
+                    },
+                ],
+            }],
+        }];
+    }
     if cwd != DEMO_REPO_ROOT {
         return Vec::new();
     }
     vec![
         ParsedDiffFile {
-            path: "native/hexu-ui/src/time.rs".to_owned(),
+            path: "hexu-ui/src/time.rs".to_owned(),
             old_path: None,
             status: Some("added".to_owned()),
             is_new: true,
             is_deleted: false,
-            additions: 6,
+            additions: 5,
             deletions: 0,
             is_binary: false,
             hunks: vec![DiffHunk {
-                header: Some("@@ -0,0 +1,6 @@".to_owned()),
+                header: Some("@@ -0,0 +1,5 @@".to_owned()),
                 old_start: Some(0),
                 new_start: Some(1),
                 lines: vec![
@@ -1537,42 +1996,48 @@ fn demo_diffs(cwd: &str) -> Vec<ParsedDiffFile> {
             }],
         },
         ParsedDiffFile {
-            path: "native/hexu-ui/Cargo.toml".to_owned(),
+            path: "hexu-ui/Cargo.toml".to_owned(),
             old_path: None,
             status: Some("modified".to_owned()),
             is_new: false,
             is_deleted: false,
-            additions: 14,
-            deletions: 2,
+            additions: 4,
+            deletions: 0,
             is_binary: false,
             hunks: vec![DiffHunk {
-                header: Some("@@ -12,6 +12,12 @@".to_owned()),
-                old_start: Some(12),
-                new_start: Some(12),
+                header: Some("@@ -25,1 +25,5 @@".to_owned()),
+                old_start: Some(25),
+                new_start: Some(25),
                 lines: vec![
                     DiffLine {
                         kind: Cow::Borrowed("context"),
+                        content: "crate-type = [\"staticlib\"]".to_owned(),
+                        old_line_number: Some(25),
+                        new_line_number: Some(25),
+                    },
+                    DiffLine {
+                        kind: Cow::Borrowed("add"),
                         content: "[[example]]".to_owned(),
-                        old_line_number: Some(12),
-                        new_line_number: Some(12),
+                        old_line_number: None,
+                        new_line_number: Some(26),
                     },
                     DiffLine {
                         kind: Cow::Borrowed("add"),
                         content: "name = \"hexu_ui_web\"".to_owned(),
                         old_line_number: None,
-                        new_line_number: Some(13),
+                        new_line_number: Some(27),
                     },
                     DiffLine {
                         kind: Cow::Borrowed("add"),
                         content: "path = \"web/bridge.rs\"".to_owned(),
                         old_line_number: None,
-                        new_line_number: Some(14),
+                        new_line_number: Some(28),
                     },
                     DiffLine {
                         kind: Cow::Borrowed("add"),
                         content: "crate-type = [\"cdylib\"]".to_owned(),
                         old_line_number: None,
-                        new_line_number: Some(15),
+                        new_line_number: Some(29),
                     },
                 ],
             }],
@@ -1628,5 +2093,249 @@ mod tests {
         let events: Vec<_> = rx.try_iter().collect();
         assert!(events.iter().any(|e| matches!(e, DaemonEvent::MessageAnswered { .. })));
         assert!(events.iter().any(|e| matches!(e, DaemonEvent::TurnEnded { .. })));
+    }
+
+    #[test]
+    fn demo_backend_handles_attention_cancel_delete_and_sortie_explorer() {
+        let mut demo = DemoBackend::new();
+        let (tx, rx) = unbounded();
+        let ctx = egui::Context::default();
+
+        demo.handle_command(
+            UiCommand::ClearAttention {
+                agent_id: "ag-theme-shaders".to_owned(),
+            },
+            &tx,
+            &ctx,
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            DaemonEvent::AgentUpsert(snap, _)
+                if snap.id == "ag-theme-shaders" && snap.requires_attention == Some(false)
+        ));
+
+        demo.handle_command(
+            UiCommand::CancelAgent {
+                agent_id: "ag-font-shaper".to_owned(),
+            },
+            &tx,
+            &ctx,
+        );
+        let cancel_events: Vec<_> = rx.try_iter().collect();
+        assert!(cancel_events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::TurnEnded {
+                agent_id,
+                outcome: TurnOutcome::Canceled
+            } if agent_id == "ag-font-shaper"
+        )));
+
+        demo.handle_command(
+            UiCommand::ListFiles {
+                cwd: SORTIE_ROOT.to_owned(),
+                path: Some("src".to_owned()),
+            },
+            &tx,
+            &ctx,
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            DaemonEvent::FileListLoaded { entries, .. }
+                if entries.iter().any(|entry| entry.path == "src/pool.rs")
+        ));
+
+        demo.handle_command(
+            UiCommand::DeleteAgent {
+                agent_id: "ag-vm-pool".to_owned(),
+            },
+            &tx,
+            &ctx,
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            DaemonEvent::AgentRemove(id) if id == "ag-vm-pool"
+        ));
+    }
+
+    #[test]
+    fn demo_backend_supports_board_post_pin_and_rename() {
+        let mut demo = DemoBackend::new();
+        let (tx, rx) = unbounded();
+        let ctx = egui::Context::default();
+
+        demo.handle_command(
+            UiCommand::WatchBoard(Some((1, "wks-hexu".to_owned()))),
+            &tx,
+            &ctx,
+        );
+        let initial_feed = rx.try_recv().expect("initial board feed");
+        assert!(matches!(
+            initial_feed,
+            DaemonEvent::BoardFeed { watch: 1, result: Ok(ref feed) } if feed.posts.len() == 2
+        ));
+
+        demo.handle_command(
+            UiCommand::PluginCall {
+                plugin_id: crate::board::PLUGIN.to_owned(),
+                method: "post".to_owned(),
+                input: json!({ "workspaceId": "wks-hexu", "text": "Hello board" }),
+                call: 11,
+            },
+            &tx,
+            &ctx,
+        );
+        let post_events: Vec<_> = rx.try_iter().collect();
+        assert!(post_events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::PluginCallAnswered {
+                call: 11,
+                output: Ok(val),
+                ..
+            } if val.pointer("/post/id").and_then(Value::as_u64) == Some(3)
+        )));
+        assert!(post_events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::BoardFeed { watch: 1, result: Ok(feed) }
+                if feed.posts.iter().any(|p| p.id == 3 && p.text == "Hello board")
+        )));
+
+        demo.handle_command(
+            UiCommand::PluginCall {
+                plugin_id: crate::board::PLUGIN.to_owned(),
+                method: "post".to_owned(),
+                input: json!({
+                    "workspaceId": "wks-hexu",
+                    "text": "Thread reply",
+                    "parentId": 1,
+                }),
+                call: 13,
+            },
+            &tx,
+            &ctx,
+        );
+        let reply_events: Vec<_> = rx.try_iter().collect();
+        assert!(reply_events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::PluginCallAnswered {
+                call: 13,
+                output: Ok(val),
+                ..
+            } if val.pointer("/post/id").and_then(Value::as_u64) == Some(4)
+        )));
+        assert!(reply_events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::BoardFeed { watch: 1, result: Ok(feed) }
+                if feed.posts.iter().any(|p| p.id == 4 && p.parent_id == Some(1) && p.text == "Thread reply")
+        )));
+
+        demo.handle_command(
+            UiCommand::PluginCall {
+                plugin_id: crate::board::PLUGIN.to_owned(),
+                method: "pin".to_owned(),
+                input: json!({ "workspaceId": "wks-hexu", "postId": 2, "pinned": true }),
+                call: 12,
+            },
+            &tx,
+            &ctx,
+        );
+        let pin_events: Vec<_> = rx.try_iter().collect();
+        assert!(pin_events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::PluginCallAnswered {
+                call: 12,
+                output: Ok(val),
+                ..
+            } if val["pinnedIds"] == json!([2, 1])
+        )));
+        assert!(pin_events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::BoardFeed { watch: 1, result: Ok(feed) }
+                if feed.pinned_ids.as_deref() == Some(&[2, 1])
+        )));
+
+        demo.handle_command(
+            UiCommand::Ask(Ask::Rename {
+                target: RenameTarget::Workspace("wks-hexu".to_owned()),
+                name: "Renamed Hexu".to_owned(),
+            }),
+            &tx,
+            &ctx,
+        );
+        let rename_events: Vec<_> = rx.try_iter().collect();
+        assert!(rename_events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::WorkspaceUpsert(ws) if ws.title.as_deref() == Some("Renamed Hexu")
+        )));
+    }
+
+    #[test]
+    fn demo_copy_has_no_em_dashes_and_quotes_multiline_prompts() {
+        let demo = DemoBackend::new();
+        for entries in demo.timelines.values() {
+            for entry in entries {
+                if let TimelineItem::AssistantMessage { text, .. } = &entry.item {
+                    assert!(
+                        !text.contains('\u{2014}'),
+                        "demo assistant message must not contain em dashes"
+                    );
+                }
+            }
+        }
+        let reply = build_demo_reply("line one\nline two");
+        assert!(reply.contains("> line one\n> line two"));
+        assert_eq!(default_model_for_provider("codex"), "gpt-5.3-codex");
+        assert_eq!(default_model_for_provider("gemini"), "gemini-2.5-pro");
+        assert!(!demo_diffs(SORTIE_ROOT).is_empty());
+    }
+
+    #[test]
+    fn demo_diffs_have_consistent_hunk_headers_and_line_counts() {
+        for root in [DEMO_REPO_ROOT, SORTIE_ROOT] {
+            let files = demo_diffs(root);
+            assert!(!files.is_empty(), "expected demo diffs for {root}");
+            for file in files {
+                let mut total_add = 0usize;
+                let mut total_del = 0usize;
+                for hunk in &file.hunks {
+                    let old_count = hunk
+                        .lines
+                        .iter()
+                        .filter(|l| matches!(l.kind.as_ref(), "context" | "del"))
+                        .count();
+                    let new_count = hunk
+                        .lines
+                        .iter()
+                        .filter(|l| matches!(l.kind.as_ref(), "context" | "add"))
+                        .count();
+                    total_add += hunk.lines.iter().filter(|l| l.kind.as_ref() == "add").count();
+                    total_del += hunk.lines.iter().filter(|l| l.kind.as_ref() == "del").count();
+                    let expected_header = format!(
+                        "@@ -{},{} +{},{} @@",
+                        hunk.old_start.unwrap_or(0),
+                        old_count,
+                        hunk.new_start.unwrap_or(0),
+                        new_count,
+                    );
+                    assert_eq!(
+                        hunk.header.as_deref(),
+                        Some(expected_header.as_str()),
+                        "hunk header mismatch in {}",
+                        file.path
+                    );
+                }
+                assert_eq!(
+                    file.additions,
+                    total_add as u32,
+                    "additions mismatch in {}",
+                    file.path
+                );
+                assert_eq!(
+                    file.deletions,
+                    total_del as u32,
+                    "deletions mismatch in {}",
+                    file.path
+                );
+            }
+        }
     }
 }

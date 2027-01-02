@@ -3,7 +3,10 @@
 use crate::motion;
 use crate::theme::{Palette, ui_font, ui_row};
 use crate::icons::Icon;
-use crate::ui::widgets::{cached_no_wrap_galley, hover_fill, muted, paint_icon_at, tooltip};
+use crate::ui::widgets::{
+    cached_no_wrap_galley, hover_fill, muted, paint_icon_at, paint_truncated_text, selected_fill,
+    tooltip, wrapped_galley,
+};
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
 use fastframe_fonts::Weight;
 use std::f32::consts::TAU;
@@ -135,10 +138,37 @@ pub fn show_home(
     let starter_width = (area.width() - 2.0 * STARTER_MARGIN).max(0.0);
     let columns = (((starter_width + STARTER_GAP) / (card_width() + STARTER_GAP)) as usize)
         .clamp(1, STARTERS.len());
-    let text_h = ui_row(34.0) + if detail.is_empty() { 0.0 } else { ui_row(20.0) + 8.0 };
+    let font = |size| ui_font(Weight::Medium, size);
+    let line = cached_no_wrap_galley(ui.painter(), greeting, font(25.0), p.foreground).size().x;
+    let greeting_size = (25.0 * starter_width / line.max(1.0)).clamp(16.0, 25.0);
+    let greeting_h = if starter_width > 0.0 {
+        wrapped_galley(ui, greeting, font(greeting_size), p.foreground, starter_width)
+            .size()
+            .y
+            .max(ui_row(34.0))
+    } else {
+        ui_row(34.0)
+    };
+    let detail_width = starter_width.min(520.0);
+    let detail_h = if detail.is_empty() {
+        0.0
+    } else if detail_width > 0.0 {
+        wrapped_galley(ui, detail, ui_font(Weight::Regular, 13.0), p.foreground_muted, detail_width)
+            .size()
+            .y
+            .max(ui_row(20.0))
+            + 8.0
+    } else {
+        ui_row(20.0) + 8.0
+    };
+    let text_h = greeting_h + detail_h;
     let starter_row = ui_row(STARTER_HEIGHT) + STARTER_GAP;
     let room = area.height() - text_h - 2.0 * STARTER_MARGIN - 24.0 + STARTER_GAP;
-    let rows = if starters { (room / starter_row).max(0.0) as usize } else { 0 };
+    let rows = if starters && starter_width >= ui_row(100.0) {
+        (room / starter_row).max(0.0) as usize
+    } else {
+        0
+    };
     let rows = rows.min(STARTERS.len().div_ceil(columns));
     let starters_h = if rows > 0 { 24.0 + rows as f32 * starter_row - STARTER_GAP } else { 0.0 };
     let has_hero = !zen && area.height() > HERO_H + text_h + starters_h + 32.0;
@@ -150,19 +180,26 @@ pub fn show_home(
         show_hero(ui, p, area, center, animate);
     }
     let mut picked = None;
-    let body = Rect::from_min_max(Pos2::new(area.left(), top + hero_h), area.max);
+    let body = Rect::from_min_max(Pos2::new(area.left(), (top + hero_h).min(area.max.y)), area.max);
     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let font = |size| ui_font(Weight::Medium, size);
-            let line = cached_no_wrap_galley(ui.painter(), greeting, font(25.0), p.foreground).size().x;
-            let size = (25.0 * starter_width / line.max(1.0)).clamp(16.0, 25.0);
-            ui.label(egui::RichText::new(greeting).font(font(size)).color(p.foreground));
+            ui.scope(|ui| {
+                ui.set_max_width(starter_width);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(greeting)
+                            .font(font(greeting_size))
+                            .color(p.foreground),
+                    )
+                    .wrap(),
+                );
+            });
             if !detail.is_empty() {
                 ui.add_space(8.0);
                 ui.scope(|ui| {
-                    ui.set_max_width(ui.available_width().min(520.0));
-                    ui.add(egui::Label::new(muted(p, detail)).selectable(true));
+                    ui.set_max_width(detail_width);
+                    ui.add(egui::Label::new(muted(p, detail)).selectable(true).wrap());
                 });
             }
             if rows > 0 {
@@ -199,27 +236,90 @@ fn show_starters(
         let top = area.top() + row as f32 * (height + STARTER_GAP);
         let rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, height));
         let response = ui.interact(rect, ui.scope_id().with(label), Sense::click());
+        crate::render_cache::record_widget(&response);
         let hot = response.hovered() || response.has_focus();
+        let pressed = response.is_pointer_button_down_on() && response.hovered();
         let glow = motion::hover(response.id, hot);
-        let fill = p.surface1.blend(hover_fill(p).gamma_multiply(glow));
-        let border = if hot { p.hover_border() } else { p.border_accent };
-        ui.painter().rect(rect, CornerRadius::same(10), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        let fill = if pressed {
+            p.surface1.blend(selected_fill(p))
+        } else {
+            p.surface1.blend(hover_fill(p).gamma_multiply(glow))
+        };
+        let border = if response.has_focus() {
+            p.border_focus
+        } else if hot || pressed {
+            p.hover_border()
+        } else {
+            p.border_accent
+        };
+        let card_radius = if p.macos9 || p.win2k || p.nextstep {
+            CornerRadius::ZERO
+        } else if p.winxp {
+            CornerRadius::same(4)
+        } else {
+            CornerRadius::same(10)
+        };
+        let badge_radius = if p.macos9 || p.win2k || p.nextstep {
+            CornerRadius::ZERO
+        } else if p.winxp {
+            CornerRadius::same(3)
+        } else {
+            CornerRadius::same(7)
+        };
+        let stroke_w = if response.has_focus() { 1.5 } else { 1.0 };
+        if let Some(g) = p.glass {
+            super::glass::paint_glass_control(
+                ui.painter(),
+                rect,
+                f32::from(card_radius.nw),
+                p,
+                g,
+                super::glass::GlassStyle::SecondaryButton,
+                fill,
+                if pressed { 1.0 } else { glow },
+            );
+            if response.has_focus() {
+                let r = super::glass::effective_radius(
+                    rect,
+                    f32::from(card_radius.nw),
+                    g,
+                    super::glass::GlassStyle::SecondaryButton,
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(r.round() as u8),
+                    Stroke::new(stroke_w, border),
+                    StrokeKind::Inside,
+                );
+            }
+        } else {
+            ui.painter().rect(rect, card_radius, fill, Stroke::new(stroke_w, border), StrokeKind::Inside);
+            if p.win2k && response.has_focus() {
+                crate::win2k::paint_focus(ui.painter(), rect.shrink(3.0), p.foreground);
+            }
+        }
         let icon_center = Pos2::new(rect.left() + 22.0, rect.center().y);
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        let badge_fill = p.accent_tint(0.13 + 0.10 * glow);
         painter.rect_filled(
             Rect::from_center_size(icon_center, Vec2::splat(26.0)),
-            CornerRadius::same(7),
-            p.accent_tint(0.13 + 0.10 * glow),
+            badge_radius,
+            badge_fill,
         );
-        paint_icon_at(ui.ctx(), &painter, icon, icon_center, 14.0, p.accent_bright);
-        painter.text(
-            Pos2::new(rect.left() + 43.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
+        let icon_color = p.status_text(p.accent_bright, fill.blend(badge_fill));
+        paint_icon_at(ui.ctx(), &painter, icon, icon_center, 14.0, icon_color);
+        let label_left = rect.left() + 43.0;
+        let label_room = (rect.right() - 10.0 - label_left).max(0.0);
+        paint_truncated_text(
+            &painter,
+            label_left,
+            rect.center().y,
+            label_room,
             label,
             ui_font(Weight::Medium, 13.0),
             p.foreground,
         );
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
         if tooltip(response, p, prompt, None).clicked() {
             picked = Some(prompt);
         }
@@ -255,13 +355,18 @@ pub(super) fn show_hero(ui: &Ui, p: &Palette, area: Rect, center: Pos2, animate:
             }
         }
     };
-    paint(true, Color32::from_rgb(81, 176, 255));
+    let back_dust = if p.eink { p.foreground_muted } else { Color32::from_rgb(81, 176, 255) };
+    let front_dust = if p.eink { p.foreground } else { Color32::from_rgb(245, 158, 11) };
+    paint(true, back_dust);
     paint_logo(&painter, center, MARK, motion.angle, bend(center, motion.pointer, motion.lens), p.dark);
-    paint(false, Color32::from_rgb(245, 158, 11));
+    paint(false, front_dust);
 }
 
 /// A soft glow in the accent colour behind the mark, `reach` wide to each side.
 fn paint_halo(painter: &egui::Painter, p: &Palette, center: Pos2, reach: f32) {
+    if reach <= 0.0 {
+        return;
+    }
     const STEPS: u32 = 48;
     let opacity = if p.dark { 0.17 } else { 0.10 };
     let rings = [(0.0, opacity), (0.35, opacity * 0.55), (0.65, opacity * 0.16), (1.0, 0.0)];
@@ -416,5 +521,30 @@ mod tests {
         }
         assert!(!motion.is_moving(Some(CENTER), CENTER, false));
         assert_eq!((motion.phase, motion.lens), (0.0, 0.0));
+    }
+
+    #[test]
+    fn show_home_handles_tiny_and_narrow_viewports_cleanly() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        for size in [Vec2::new(160.0, 120.0), Vec2::new(20.0, 8.0), Vec2::new(320.0, 480.0)] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let picked = show_home(
+                    ui,
+                    &p,
+                    "What should we build in a-very-long-workspace-name?",
+                    "Choose a project below, then write the first message.",
+                    true,
+                    false,
+                    false,
+                );
+                assert!(picked.is_none());
+            });
+            out.textures_delta.clear();
+        }
     }
 }

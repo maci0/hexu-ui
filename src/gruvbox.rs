@@ -45,7 +45,7 @@ const FADED_PURPLE: Color32 = Color32::from_rgb(0x8F, 0x3F, 0x71);
 const FADED_AQUA: Color32 = Color32::from_rgb(0x42, 0x7B, 0x58);
 pub const FADED_ORANGE: Color32 = Color32::from_rgb(0xAF, 0x3A, 0x03);
 
-const BRIGHT_RED_TEXT: Color32 = Color32::from_rgb(0xFB, 0x7D, 0x62);
+const BRIGHT_RED_TEXT: Color32 = Color32::from_rgb(0xFC, 0x82, 0x68);
 const BRIGHT_BLUE_TEXT: Color32 = Color32::from_rgb(0x89, 0xA9, 0x9A);
 const BRIGHT_PURPLE_TEXT: Color32 = Color32::from_rgb(0xD6, 0x8E, 0x9E);
 const RATE_LIMIT_STATUS: Color32 = Color32::from_rgb(0xD5, 0x8E, 0xA6);
@@ -259,6 +259,13 @@ mod tests {
             };
             let ring = contrast(p.border_focus, segment);
             assert!(ring >= 3.0, "{kind:?} ring on a segment: {ring}");
+            for surface in [p.surface0, p.surface1] {
+                for (text, fill) in [(p.diff_add_text, p.diff_add_bg), (p.diff_del_text, p.diff_del_bg)] {
+                    let under = surface.blend(fill);
+                    let ratio = contrast(text, under);
+                    assert!(ratio >= 4.5, "{kind:?} diff {text:?} on {under:?}: {ratio:.2}");
+                }
+            }
         }
     }
 

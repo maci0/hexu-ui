@@ -1,6 +1,6 @@
 use super::{
     CARD_PAD, ICON_X, LABEL_X, OPEN_CARD_GAP, ROW_OUTSET, RowContext, TOOL_ROW_HEIGHT, TimelineAction,
-    paint_call_icon, shorten_path,
+    paint_call_icon, shorten_path, themed_radius,
 };
 use crate::flow;
 use crate::icons::Icon;
@@ -9,7 +9,7 @@ use crate::ui::timeline_tasks::BlockDetailsTarget;
 use crate::ui::widgets::{
     IconButton, MenuRow, Tone, cached_no_wrap_galley, context_menu, hairline, has_open_menu, menu_row,
     paint_cached_text, paint_hover, paint_icon, paint_pulsing_text, paint_truncated_text, painted_fill,
-    pointer_in, row_galley_top,
+    pointer_in, row_galley_top, tooltip,
 };
 use egui::{
     Align, Align2, CornerRadius, FontId, Layout, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui,
@@ -73,7 +73,7 @@ fn show_open_card(ui: &mut Ui, p: &Palette, frame: egui::layers::ShapeIdx, row: 
     body(&mut child);
     let card = row.with_max_y(child.min_rect().bottom());
     ui.add_space(card.bottom() - row.bottom() + OPEN_CARD_GAP);
-    let radius = CornerRadius::same(8);
+    let radius = themed_radius(p, 8);
     let stroke = Stroke::new(1.0, p.border);
     let shape = egui::epaint::RectShape::new(card, radius, p.surface1, stroke, StrokeKind::Inside);
     ui.painter().set(frame, shape);
@@ -124,7 +124,8 @@ pub(super) fn expandable_with_hover(
     let mut opened_panel = false;
     let mut copied = false;
     if has_button && pointer_in(ui, resp.rect) {
-        let at = Pos2::new(resp.rect.right() - 14.0, resp.rect.center().y);
+        let inset = if open { 18.0 } else { 14.0 };
+        let at = Pos2::new(resp.rect.right() - inset, resp.rect.center().y);
         let id = ui.scope_id().with(("timeline_tasks_row_details_btn", row_id));
         let button = IconButton::new(Icon::PanelRight, "Open in the details panel").small();
         if button.show_at(ui, p, at, id).clicked() {
@@ -155,7 +156,7 @@ pub(super) fn expandable_with_hover(
             }
         });
         if copied {
-            ui.ctx().copy_text(copy_payload.to_owned());
+            crate::clipboard::write_clipboard_text(ui.ctx(), copy_payload);
         }
     }
 
@@ -191,11 +192,21 @@ pub(in crate::ui) fn row_header(
         .interact(row, slot.id.with("header"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = resp.hovered() || resp.has_focus() || has_open_menu(ui, &resp);
-    let bottom = if in_card { 0 } else { 8 };
-    let radius = CornerRadius { nw: 8, ne: 8, sw: bottom, se: bottom };
+    let r = themed_radius(ctx.p, 8).nw;
+    let bottom = if in_card { 0 } else { r };
+    let radius = CornerRadius { nw: r, ne: r, sw: bottom, se: bottom };
     paint_hover(ui, ctx.p, resp.id, row, radius, hovered || in_card);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            row,
+            radius,
+            Stroke::new(1.0, ctx.p.border_focus),
+            StrokeKind::Inside,
+        );
+    }
     let show_tail = !(has_button && pointer_in(ui, row));
-    paint_row_header(ui, ctx, header, inner, hovered, open, show_tail, true);
+    let truncated_tip =
+        paint_row_header(ui, ctx, header, inner, hovered, open, in_card, show_tail, true);
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::DisclosureTriangle,
@@ -204,17 +215,29 @@ pub(in crate::ui) fn row_header(
             header.label,
         )
     });
+    ui.ctx()
+        .accesskit_node_builder(resp.id, |node| node.set_expanded(open));
     flow::opens(&resp);
+    if show_tail
+        && let Some(tip) = truncated_tip
+    {
+        return tooltip(resp, ctx.p, &tip, None);
+    }
     resp
 }
 
 /// A tool row with nothing to expand.
 pub(super) fn static_row_header(ui: &mut Ui, ctx: &RowContext<'_>, header: &RowHeader<'_>) {
     let size = Vec2::new(ui.available_width(), ui_row(TOOL_ROW_HEIGHT));
-    let (slot_rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    paint_row_header(ui, ctx, header, slot_rect, false, false, true, false);
+    let (slot_rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    if let Some(tip) =
+        paint_row_header(ui, ctx, header, slot_rect, false, false, false, true, false)
+    {
+        tooltip(resp, ctx.p, &tip, None);
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_row_header(
     ui: &Ui,
     ctx: &RowContext<'_>,
@@ -222,10 +245,12 @@ fn paint_row_header(
     rect: Rect,
     hovered: bool,
     open: bool,
+    in_card: bool,
     show_tail: bool,
     expandable: bool,
-) {
+) -> Option<String> {
     let p = ctx.p;
+    let bg = if in_card { p.surface1 } else { p.surface0 };
     let cy = rect.center().y;
     let quiet = if hovered || open {
         p.foreground
@@ -244,75 +269,133 @@ fn paint_row_header(
         paint_call_icon(ui, p, slot, header.icon, (header.running, header.failed), ctx.anim_time);
     }
 
+    let left = rect.left() + LABEL_X;
+    let min_tail_x = left + 24.0;
     let mut right = rect.right();
     let small = ui_font(Weight::Medium, 12.0);
     if !show_tail {
         right -= 28.0;
     } else if header.failed {
-        let at = Pos2::new(right, cy);
-        right -= paint_cached_text(
-            ui.painter(),
-            at,
-            Align2::RIGHT_CENTER,
-            "Failed",
-            small,
-            p.status_danger,
-        )
+        let measured = cached_no_wrap_galley(ui.painter(), "Failed", small.clone(), p.status_danger);
+        if right - measured.size().x >= min_tail_x {
+            let at = Pos2::new(right, cy);
+            right -= paint_cached_text(
+                ui.painter(),
+                at,
+                Align2::RIGHT_CENTER,
+                "Failed",
+                small,
+                p.status_text(p.status_danger, bg),
+            )
             .width()
-            + 12.0;
+                + 12.0;
+        }
     } else if header.interrupted {
-        let at = Pos2::new(right, cy);
-        right -= paint_cached_text(
-            ui.painter(),
-            at,
-            Align2::RIGHT_CENTER,
-            "Unfinished",
-            small,
-            p.status_warning,
-        )
+        let measured =
+            cached_no_wrap_galley(ui.painter(), "Unfinished", small.clone(), p.status_warning);
+        if right - measured.size().x >= min_tail_x {
+            let at = Pos2::new(right, cy);
+            right -= paint_cached_text(
+                ui.painter(),
+                at,
+                Align2::RIGHT_CENTER,
+                "Unfinished",
+                small,
+                p.status_text(p.status_warning, bg),
+            )
             .width()
-            + 12.0;
+                + 12.0;
+        }
     } else if let Some((badge_text, warn)) = &header.running_badge {
         let tone = if *warn { Tone::Warning } else { Tone::Info };
+        let badge_fill = tone.badge_fill(p);
+        let ink = p.status_text(tone.color(p), bg.blend(badge_fill));
         let font = ui_font(Weight::Medium, 11.0);
-        let text = cached_no_wrap_galley(ui.painter(), badge_text, font, tone.color(p));
+        let text = cached_no_wrap_galley(ui.painter(), badge_text, font, ink);
         let size = Vec2::new((text.size().x + 12.0).ceil(), ui_row(18.0));
-        let badge = Rect::from_min_size(Pos2::new(right - size.x, cy - size.y * 0.5), size);
-        ui.painter()
-            .rect_filled(badge, CornerRadius::same(5), tone.badge_fill(p));
-        let at = Pos2::new(
-            badge.center().x - text.size().x * 0.5,
-            row_galley_top(ui.painter(), badge.center().y, &text),
-        );
-        ui.painter().galley(at, text, tone.color(p));
-        right = badge.left() - 10.0;
-    } else {
-        right -= paint_diff_stats(ui, p, right, cy, header.diff_stats);
+        if right - size.x >= min_tail_x {
+            let badge = Rect::from_min_size(Pos2::new(right - size.x, cy - size.y * 0.5), size);
+            ui.painter()
+                .rect_filled(badge, themed_radius(p, 5), badge_fill);
+            let at = Pos2::new(
+                badge.center().x - text.size().x * 0.5,
+                row_galley_top(ui.painter(), badge.center().y, &text),
+            );
+            ui.painter().galley(at, text, ink);
+            right = badge.left() - 10.0;
+        }
+    } else if header.diff_stats != (0, 0) {
+        let stats_w = diff_stats_width(ui, p, header.diff_stats);
+        if right - stats_w >= min_tail_x {
+            right -= paint_diff_stats(ui, p, right, cy, header.diff_stats);
+        }
     }
-    let left = rect.left() + LABEL_X;
+    let label_room = (right - left).max(0.0);
     let font = ui_font(Weight::Medium, 13.0);
+    let label_full_w = cached_no_wrap_galley(ui.painter(), header.label, font.clone(), quiet)
+        .size()
+        .x;
     let label_w = if header.running {
         let (base, bright) = (p.foreground_muted, p.foreground);
-        paint_pulsing_text(ui.painter(), left, cy, right - left, header.label, font, base, bright, ctx.anim_time)
+        paint_pulsing_text(ui.painter(), left, cy, label_room, header.label, font, base, bright, ctx.anim_time)
     } else {
-        paint_truncated_text(ui.painter(), left, cy, right - left, header.label, font, quiet)
+        paint_truncated_text(ui.painter(), left, cy, label_room, header.label, font, quiet)
     };
-    let after = left + label_w + 10.0;
-    let (text, font) = if header.note.is_empty() {
+    let label_cut = label_full_w > label_room + 0.5;
+    let (raw_tail, tail_font) = if header.note.is_empty() {
         (header.summary, FontId::monospace(ctx.opts.code_font_size))
     } else {
         (header.note, ui_font(Weight::Regular, 13.0))
     };
-    let shortened;
-    let text = if header.is_path {
-        let column = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
-        shortened = shorten_path(text, ((right - after) / column).max(0.0) as usize);
-        &*shortened
+    let after = left + label_w + 10.0;
+    let tail_room = (right - after).max(0.0);
+    let mut tail_cut = false;
+    if !raw_tail.is_empty() {
+        if tail_room > 12.0 {
+            let shortened;
+            let text = if header.is_path {
+                let column = ui.fonts_mut(|f| f.glyph_width(&tail_font, '0')).max(1.0);
+                shortened = shorten_path(raw_tail, (tail_room / column).max(0.0) as usize);
+                tail_cut = shortened.as_ref() != raw_tail;
+                &*shortened
+            } else {
+                raw_tail
+            };
+            let color = p.foreground_extra_muted;
+            let full_w = cached_no_wrap_galley(ui.painter(), text, tail_font.clone(), color)
+                .size()
+                .x;
+            tail_cut |= full_w > tail_room + 0.5;
+            paint_truncated_text(ui.painter(), after, cy, tail_room, text, tail_font, color);
+        } else {
+            tail_cut = true;
+        }
+    }
+    if label_cut || tail_cut {
+        Some(if raw_tail.is_empty() {
+            header.label.to_owned()
+        } else {
+            format!("{} · {raw_tail}", header.label)
+        })
     } else {
-        text
-    };
-    let color = p.foreground_extra_muted;
-    paint_truncated_text(ui.painter(), after, cy, right - after, text, font, color);
+        None
+    }
+}
+
+/// Width needed by [`paint_diff_stats`] (including leading gap), or zero when nothing changed.
+pub(super) fn diff_stats_width(ui: &Ui, p: &Palette, stats: (usize, usize)) -> f32 {
+    let mut width = 0.0;
+    let font = ui_font(Weight::Medium, 12.0);
+    for (sign, count, color) in [('−', stats.1, p.diff_del_text), ('+', stats.0, p.diff_add_text)] {
+        if count > 0 {
+            let text = format!("{sign}{count}");
+            width += cached_no_wrap_galley(ui.painter(), &text, font.clone(), color)
+                .size()
+                .x
+                + 6.0;
+        }
+    }
+    if width > 0.0 { width + 6.0 } else { 0.0 }
 }
 
 /// Paints the added and removed lines so that they end at `right`. Returns the width they need with

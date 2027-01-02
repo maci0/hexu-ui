@@ -359,3 +359,97 @@ fn a_press_of_the_mouse_shows_a_tab_before_the_release() {
     }
     assert!(state.broadcast.is_targeted("tab-1"));
 }
+
+#[test]
+fn tab_context_menu_lists_split_panes_by_title_and_replaces_target_pane() {
+    let (ctx, mut state) = state_with_tabs(3);
+    state.config.animate_interface = false;
+    state.show_left_sidebar = false;
+    for (id, title) in [("tab-0", "Alpha"), ("tab-1", "Beta"), ("tab-2", "Gamma")] {
+        state.agents.get_mut(id).unwrap().snapshot.title = Some(title.into());
+    }
+    state.select_agent("tab-0".into());
+    state.split_active(crate::tabs_layout::SplitAxis::Horizontal, Some("tab-1".into()));
+    for _ in 0..4 {
+        run_pass(&ctx, &mut state, Vec::new());
+    }
+    let find_text = |state: &mut AppState, label: &str| {
+        shapes_and_page(state, &ctx).0.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        })
+    };
+    let gamma = find_text(&mut state, "Gamma").expect("Gamma tab in strip");
+    click_button(&ctx, &mut state, gamma, egui::PointerButton::Secondary);
+    run_pass(&ctx, &mut state, Vec::new());
+
+    assert!(find_text(&mut state, "Move to pane 1").is_none(), "pane rows should name panes by title");
+    let replace_beta = find_text(&mut state, "Show in place of “Beta”")
+        .expect("context menu should offer replacing Beta pane by title");
+    click_at(&ctx, &mut state, replace_beta);
+    assert_eq!(state.split_visible_agents(), vec!["tab-0", "tab-2"]);
+}
+
+#[test]
+fn tab_close_button_stays_visible_when_focused_by_keyboard() {
+    let (ctx, mut state) = state_with_tabs(2);
+    state.config.animate_interface = false;
+    state.show_left_sidebar = false;
+    state.agents.get_mut("tab-0").unwrap().snapshot.title = Some("Alpha".into());
+    state.agents.get_mut("tab-1").unwrap().snapshot.title = Some("Beta".into());
+    state.select_agent("tab-0".into());
+    ctx.enable_accesskit();
+
+    let access_nodes = |state: &mut AppState, events: Vec<egui::Event>| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| crate::ui::render_app(ui, state),
+        );
+        out.textures_delta.clear();
+        out.platform_output.accesskit_update
+    };
+
+    // Move pointer away from the tab bar so hover does not keep the close button alive.
+    let _ = access_nodes(&mut state, vec![egui::Event::PointerMoved(Pos2::new(640.0, 600.0))]);
+
+    // Tab until the inactive "Beta" tab receives keyboard focus, then Tab once more onto its Close button.
+    let mut focused_beta = false;
+    for _ in 0..40 {
+        if let Some(update) = access_nodes(&mut state, key_press(Key::Tab)) {
+            let focus = update.focus;
+            if update
+                .nodes
+                .iter()
+                .any(|(id, node)| *id == focus && node.label() == Some("Beta"))
+            {
+                focused_beta = true;
+                break;
+            }
+        }
+    }
+    assert!(focused_beta, "keyboard Tab should reach inactive Beta tab");
+
+    let update = access_nodes(&mut state, key_press(Key::Tab)).expect("accesskit update");
+    let close_focus = update.focus;
+    assert!(
+        update
+            .nodes
+            .iter()
+            .any(|(id, node)| *id == close_focus && node.label() == Some("Close tab")),
+        "stepping from focused inactive tab must focus its Close tab button"
+    );
+
+    // Run another idle pass: the Close tab button must remain rendered and keep focus.
+    let next = access_nodes(&mut state, Vec::new()).expect("next accesskit update");
+    assert_eq!(next.focus, close_focus, "Close tab button must retain keyboard focus across frames");
+    assert!(
+        next.nodes
+            .iter()
+            .any(|(id, node)| *id == close_focus && node.label() == Some("Close tab")),
+        "Close tab button must remain visible while keyboard-focused"
+    );
+}

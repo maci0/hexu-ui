@@ -284,10 +284,13 @@ impl Default for LanPairingState {
     }
 }
 
+mod local_slot;
+
 pub struct AppState {
     pub arena: crate::arena::Arena,
     pub spydr: crate::spydr::Spydr,
     pub bug_reports: crate::bug_reports::BugReports,
+    pub(crate) local_slot: local_slot::LocalSlot,
     pub client: Option<DaemonClientHandle>,
     pub daemon_url: String,
     pub daemon_password: Option<String>,
@@ -762,6 +765,7 @@ impl AppState {
         let started_in = std::env::current_dir().ok().filter(is_project);
         let default_cwd = started_in.map_or_else(String::new, |dir| dir.to_string_lossy().into_owned());
         Self {
+            local_slot: Default::default(),
             client,
             setup: config.setup_pending.then(|| Box::new(crate::ui::setup::Wizard::new(&config))),
             settings_url_draft: String::new(),
@@ -1368,11 +1372,15 @@ impl AppState {
         self.lan.active_outbound = None;
         self.lan.submitting_pin = false;
         self.lan.self_fingerprint = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let switched = self.switch_local_client(&url, password.clone());
+        #[cfg(target_arch = "wasm32")]
+        let switched = false;
         self.daemon_url.clone_from(&url);
         self.restore_layout();
         let shown = self.selected_agent_id.clone();
         self.swap_draft(None, shown.as_deref());
-        self.moving_to = self.client.is_some().then(|| url.clone());
+        self.moving_to = (self.client.is_some() && !switched).then(|| url.clone());
         self.daemon_password.clone_from(&password);
         self.settings_url_draft.clear();
         self.settings_password_draft.clear();
@@ -1382,7 +1390,9 @@ impl AppState {
             self.config.save();
         }
         self.connection = ConnectionState::Connecting(url.clone());
-        self.send_cmd(UiCommand::Reconnect { url, password });
+        if !switched {
+            self.send_cmd(UiCommand::Reconnect { url, password });
+        }
     }
 
     pub fn show_toast(&mut self, toast: impl Into<Toast>) {

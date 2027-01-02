@@ -5,8 +5,8 @@ use crate::markdown::{CachedMarkdown, MdStyle, line_height};
 use crate::theme::{Palette, ui_font, ui_row};
 use crate::ui::timeline::DetailStyle;
 use crate::ui::widgets::{
-    Tone, badge, cached_no_wrap_galley, frame_render_metrics, label_at, muted, paint_text_fades, paint_truncated_text,
-    row_galley_top,
+    Tone, badge, cached_no_wrap_galley, frame_ctx_uid, frame_render_metrics, label_at, muted,
+    paint_text_fades, paint_truncated_text, row_galley_top,
 };
 use egui::{
     Color32, CornerRadius, FontFamily, FontId, Galley, Margin, Pos2, Rangef, Stroke, TextFormat, Ui,
@@ -118,7 +118,8 @@ pub struct CacheStats {
     pub galley_hits: u64,
 }
 
-/// Resolves a [`JsonToken`] to a semantic [`Palette`] color with guaranteed AA contrast on `bg`.
+/// Resolves a [`JsonToken`] to a semantic [`Palette`] color with guaranteed contrast on `bg`
+/// (WCAG AA 4.5:1 on standard themes, AAA 7:1 on High Contrast themes).
 pub fn json_token_color(token: JsonToken, p: &Palette, bg: Color32) -> Color32 {
     match token {
         JsonToken::Key => p.status_text(p.dot_running, bg),
@@ -127,13 +128,14 @@ pub fn json_token_color(token: JsonToken, p: &Palette, bg: Color32) -> Color32 {
         JsonToken::Bool => p.status_text(p.status_merged, bg),
         JsonToken::Null => p.status_text(p.status_danger, bg),
         JsonToken::Punct => p.status_text(p.foreground_extra_muted, bg),
-        JsonToken::Plain => p.foreground,
+        JsonToken::Plain => p.status_text(p.foreground, bg),
     }
 }
 
-/// All palette colors read while shaping a JSON or raw detail galley.
+/// All palette colors read while shaping a JSON, command, or raw detail galley.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct DetailPaletteKey {
+    eink: bool,
     bg: Color32,
     key: Color32,
     string: Color32,
@@ -141,12 +143,15 @@ struct DetailPaletteKey {
     bool_color: Color32,
     null_color: Color32,
     punct: Color32,
+    json_plain: Color32,
     plain: Color32,
+    accent: Color32,
 }
 
 impl DetailPaletteKey {
     fn new(p: &Palette, bg: Color32, plain: Color32) -> Self {
         Self {
+            eink: p.eink,
             bg,
             key: json_token_color(JsonToken::Key, p, bg),
             string: json_token_color(JsonToken::String, p, bg),
@@ -154,7 +159,9 @@ impl DetailPaletteKey {
             bool_color: json_token_color(JsonToken::Bool, p, bg),
             null_color: json_token_color(JsonToken::Null, p, bg),
             punct: json_token_color(JsonToken::Punct, p, bg),
+            json_plain: json_token_color(JsonToken::Plain, p, bg),
             plain,
+            accent: p.status_text(p.accent_bright, bg),
         }
     }
 }
@@ -175,6 +182,7 @@ struct DetailGalleyKey {
     wrap_width_px: u32,
     ppp_bits: u32,
     atlas_resets: u32,
+    ctx_uid: u64,
     max_lines: usize,
 }
 
@@ -213,6 +221,9 @@ impl<K: Eq + Hash, V: Clone> BoundedMap<K, V> {
 
     fn insert(&mut self, key: K, value: V, weight: usize) {
         let weight = weight.max(1);
+        if weight > self.max_bytes {
+            return;
+        }
         if self.new.len() >= self.max_entries || self.bytes.saturating_add(weight) > self.max_bytes {
             self.old = std::mem::take(&mut self.new);
             self.bytes = 0;
@@ -518,7 +529,7 @@ pub fn build_json_layout_job(
 ) -> LayoutJob {
     let base = TextFormat {
         font_id: FontId::new(font_size, FontFamily::Monospace),
-        color: p.foreground,
+        color: json_token_color(JsonToken::Plain, p, bg),
         line_height: Some(line_height(font_size, 1.4)),
         ..Default::default()
     };
@@ -530,10 +541,15 @@ pub fn build_json_layout_job(
             job.append(&pretty[end..span.range.start], 0.0, base.clone());
         }
         let color = json_token_color(span.token, p, bg);
+        let font_id = if p.eink && span.token == JsonToken::Key {
+            crate::mono_font::face(font_size, true, false)
+        } else {
+            base.font_id.clone()
+        };
         job.append(
             &pretty[span.range.clone()],
             0.0,
-            TextFormat { color, ..base.clone() },
+            TextFormat { font_id, color, ..base.clone() },
         );
         end = span.range.end;
     }
@@ -1084,10 +1100,17 @@ fn show_label(ui: &mut Ui, p: &Palette, label: egui::RichText, format: Option<&s
 }
 
 pub(super) fn code_well_frame(p: &Palette) -> egui::Frame {
+    let radius = if p.win2k || p.nextstep {
+        0
+    } else if p.macos9 || p.winxp {
+        4
+    } else {
+        6
+    };
     egui::Frame::new()
         .fill(p.surface2)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(if p.win2k { 0 } else { 6 }))
+        .corner_radius(CornerRadius::same(radius))
         .inner_margin(Margin::symmetric(10, 8))
 }
 
@@ -1104,8 +1127,14 @@ fn cached_galley_inner(
     max_lines: usize,
 ) -> (Arc<Galley>, bool) {
     let (ppp_bits, atlas_resets) = frame_render_metrics(ui.ctx());
-    let wrap_width_px = if wrap_width.is_finite() {
-        wrap_width.max(24.0).round() as u32
+    let ctx_uid = frame_ctx_uid();
+    let effective_wrap = if wrap_width.is_finite() {
+        wrap_width.max(24.0).round()
+    } else {
+        f32::INFINITY
+    };
+    let wrap_width_px = if effective_wrap.is_finite() {
+        effective_wrap as u32
     } else {
         u32::MAX
     };
@@ -1117,6 +1146,7 @@ fn cached_galley_inner(
         wrap_width_px,
         ppp_bits,
         atlas_resets,
+        ctx_uid,
         max_lines,
     };
 
@@ -1131,11 +1161,6 @@ fn cached_galley_inner(
         return hit;
     }
 
-    let effective_wrap = if wrap_width.is_finite() {
-        wrap_width.max(24.0)
-    } else {
-        f32::INFINITY
-    };
     let (job, truncated) = match mode {
         GalleyMode::Json => {
             if let Some(parsed) = cached_parsed_json(text, max_lines) {
@@ -1151,7 +1176,7 @@ fn cached_galley_inner(
             } else {
                 let (visible, cut) = first_lines(text, max_lines);
                 let mut job = LayoutJob::single_section(
-                    visible.to_owned(),
+                    with_tab_stops(visible).into_owned(),
                     TextFormat {
                         font_id: FontId::new(font_size, FontFamily::Monospace),
                         color: plain_color,
@@ -1194,7 +1219,7 @@ fn cached_galley_inner(
                 },
             );
             job.append(
-                visible,
+                &with_tab_stops(visible),
                 0.0,
                 TextFormat {
                     font_id: mono,
@@ -1272,7 +1297,7 @@ fn show_json_well_inner(ui: &mut Ui, text: &str, style: DetailStyle<'_>, max_lin
             text,
             p,
             p.surface2,
-            p.foreground,
+            p.status_text(p.foreground, p.surface2),
             style.code_font_size,
             wrap_w,
             false,
@@ -1352,7 +1377,9 @@ pub fn show_structured_fields(
                     FieldValueKind::Markdown => show_markdown_block(ui, val, style),
                     _ => show_plain_well_inner(ui, val, p.foreground, style, max_lines),
                 }
-                ui.add_space(8.0);
+                if idx + 1 < fields.len() {
+                    ui.add_space(8.0);
+                }
             }
         });
     true
@@ -1369,10 +1396,10 @@ fn scalar_value_color(value: &str, p: &Palette, bg: Color32) -> Color32 {
         json_token_color(JsonToken::Bool, p, bg)
     } else if trimmed == "null" {
         json_token_color(JsonToken::Null, p, bg)
-    } else if !trimmed.is_empty() && trimmed.parse::<f64>().is_ok() {
+    } else if !trimmed.is_empty() && trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
         json_token_color(JsonToken::Number, p, bg)
     } else {
-        p.foreground
+        p.status_text(p.foreground, bg)
     }
 }
 
@@ -1381,18 +1408,23 @@ fn show_scalar_field(ui: &mut Ui, key: &str, value: &str, column: f32, style: De
     let p = style.p;
     let width = ui.available_width();
     let color = scalar_value_color(value, p, p.surface1);
-    let room = if style.wrap { width - column } else { f32::INFINITY };
+    let room = if style.wrap { (width - column).max(24.0) } else { f32::INFINITY };
     let size = style.code_font_size;
     let (galley, _) = cached_detail_galley(ui, value, p, p.surface1, color, size, room, true, MAX_DETAIL_LINES);
     let line = galley.rows.first().map_or(0.0, |row| row.height());
     let row = ui_row(24.0).max(line);
-    let size = Vec2::new(width.max(column + galley.size().x), row + galley.size().y - line);
+    let size = Vec2::new(width.max(column + galley.size().x), row + (galley.size().y - line).max(0.0));
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let center = rect.top() + row * 0.5;
-    let room = column - 12.0;
+    let room = (column - 12.0).max(1.0);
     paint_truncated_text(ui.painter(), rect.left(), center, room, key, field_font(), p.foreground_muted);
     let top = row_galley_top(ui.painter(), center, &galley);
+    let text_width = galley.size().x;
     label_at(ui, Pos2::new(rect.left() + column, top), galley);
+    if !style.wrap {
+        let range = Rangef::new(rect.left() + column, rect.left() + column + text_width);
+        paint_text_fades(ui, style.band(ui, rect), range, Color32::TRANSPARENT);
+    }
 }
 
 fn show_plain_well_inner(
@@ -1403,6 +1435,7 @@ fn show_plain_well_inner(
     max_lines: usize,
 ) {
     let p = &style.p.on_card();
+    let color = p.status_text(color, p.surface2);
     let avail = ui.available_width();
     code_well_frame(p).show(ui, |ui| {
         let inner_w = (avail - 22.0).max(24.0);
@@ -1473,7 +1506,7 @@ pub fn show_command_well(ui: &mut Ui, command: &str, style: DetailStyle<'_>, max
                     command,
                     p,
                     p.surface2,
-                    p.foreground,
+                    p.status_text(p.foreground, p.surface2),
                     style.code_font_size,
                     wrap_w,
                     GalleyMode::Command,
@@ -1518,6 +1551,7 @@ pub fn show_raw_block(
             } else {
                 f32::INFINITY
             };
+            let color = p.status_text(color, p.surface1);
             let (galley, cut) = cached_detail_galley(
                 ui,
                 text,
@@ -1686,12 +1720,21 @@ mod tests {
         ];
         for kind in ThemeKind::ALL {
             let p = Palette::for_theme(kind).on_card();
-            let bg = p.surface2;
-            for tok in JsonToken::ALL {
-                let c = json_token_color(tok, &p, bg);
-                let ratio = contrast(c, bg);
-                assert!(ratio >= 4.5, "{kind:?} {tok:?} contrast={ratio:.2}");
+            let min = p.least_contrast();
+            for bg in [p.surface1, p.surface2] {
+                for tok in JsonToken::ALL {
+                    let c = json_token_color(tok, &p, bg);
+                    let ratio = contrast(c, bg);
+                    assert!(ratio >= min, "{kind:?} {tok:?} on {bg:?} contrast={ratio:.2} < {min}");
+                }
             }
+            let bg = p.surface2;
+            let prompt_color = p.status_text(p.accent_bright, bg);
+            let prompt_ratio = contrast(prompt_color, bg);
+            assert!(
+                prompt_ratio >= min,
+                "{kind:?} command prompt contrast={prompt_ratio:.2} < {min}"
+            );
             let colors: Vec<_> = semantic
                 .iter()
                 .map(|&tok| (tok, json_token_color(tok, &p, bg)))
@@ -1948,7 +1991,14 @@ mod tests {
                 g.job
                     .sections
                     .iter()
-                    .map(|s| (s.byte_range.clone(), s.format.color, s.format.font_id.size.to_bits()))
+                    .map(|s| {
+                        (
+                            s.byte_range.clone(),
+                            s.format.color,
+                            s.format.font_id.size.to_bits(),
+                            s.format.font_id.family.clone(),
+                        )
+                    })
                     .collect::<Vec<_>>(),
             )
         };
@@ -2011,6 +2061,119 @@ mod tests {
             // Restore base entry before testing the next single-input change.
             let _ = fetch(json_a, &dark, 12.0, 320.0, false);
         }
+
+        // Command prompt accent change must also invalidate cached command galleys.
+        clear_cache();
+        let mut alt_accent = dark;
+        alt_accent.accent_bright = Color32::from_rgb(0xFF, 0xA0, 0x40);
+        let cmd_prompt_color = |p: &Palette| {
+            let mut color = None;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let (g, _) = cached_galley_inner(
+                    ui,
+                    "cargo test --locked",
+                    p,
+                    p.surface2,
+                    p.foreground,
+                    12.0,
+                    320.0,
+                    GalleyMode::Command,
+                    MAX_DETAIL_LINES,
+                );
+                color = Some(g.job.sections[0].format.color);
+            });
+            out.textures_delta.clear();
+            color.unwrap()
+        };
+        let c1 = cmd_prompt_color(&dark);
+        assert_eq!(cache_stats().galley_builds, 1);
+        let _ = cmd_prompt_color(&dark);
+        assert_eq!(cache_stats().galley_hits, 1);
+        let c2 = cmd_prompt_color(&alt_accent);
+        assert_eq!(cache_stats().galley_builds, 2, "accent change must miss command cache");
+        assert_ne!(c1, c2);
+
+        // E-ink bold JSON keys must invalidate the galley cache and use bold monospace.
+        clear_cache();
+        let light_eink = Palette { eink: true, ..light };
+        let g_light = fetch(json_a, &light, 12.0, 320.0, false);
+        let before = cache_stats().galley_builds;
+        let g_eink = fetch(json_a, &light_eink, 12.0, 320.0, false);
+        assert_eq!(cache_stats().galley_builds, before + 1, "eink toggle must miss JSON galley cache");
+        let bold_mono = crate::mono_font::face(12.0, true, false);
+        let key_font = g_eink
+            .job
+            .sections
+            .iter()
+            .find(|s| &g_eink.job.text[s.byte_range.start.0..s.byte_range.end.0] == "\"ok\"")
+            .map(|s| s.format.font_id.clone());
+        assert_eq!(key_font, Some(bold_mono));
+        assert_ne!(galley_snapshot(&g_light), galley_snapshot(&g_eink));
+
+        // Changing `p.foreground` must invalidate JSON galleys even when `plain_color` is fixed.
+        clear_cache();
+        let mut alt_fg = dark;
+        alt_fg.foreground = Color32::from_rgb(0xE8, 0xF0, 0xFF);
+        let mut fetch_fixed_plain = |p: &Palette| {
+            let mut out_galley = None;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let (g, _) = cached_detail_galley(
+                    ui,
+                    json_a,
+                    p,
+                    p.surface2,
+                    dark.foreground,
+                    12.0,
+                    320.0,
+                    false,
+                    MAX_DETAIL_LINES,
+                );
+                out_galley = Some(g);
+            });
+            out.textures_delta.clear();
+            out_galley.unwrap()
+        };
+        let g_fg1 = fetch_fixed_plain(&dark);
+        let builds_before = cache_stats().galley_builds;
+        let g_fg2 = fetch_fixed_plain(&alt_fg);
+        assert_eq!(
+            cache_stats().galley_builds,
+            builds_before + 1,
+            "palette foreground change must miss JSON galley cache"
+        );
+        assert_ne!(galley_snapshot(&g_fg1), galley_snapshot(&g_fg2));
+    }
+
+    #[test]
+    fn scalar_value_color_rejects_non_finite_floats_and_command_expands_tabs() {
+        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let num = json_token_color(JsonToken::Number, &p, p.surface1);
+        let plain = p.status_text(p.foreground, p.surface1);
+        assert_eq!(scalar_value_color("-42.5", &p, p.surface1), num);
+        assert_eq!(scalar_value_color("NaN", &p, p.surface1), plain);
+        assert_eq!(scalar_value_color("inf", &p, p.surface1), plain);
+        assert_eq!(scalar_value_color("infinity", &p, p.surface1), plain);
+
+        clear_cache();
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let (g, _) = cached_galley_inner(
+                ui,
+                "echo\thello",
+                &p,
+                p.surface2,
+                p.foreground,
+                12.0,
+                320.0,
+                GalleyMode::Command,
+                MAX_DETAIL_LINES,
+            );
+            text = g.text().to_owned();
+        });
+        out.textures_delta.clear();
+        assert!(!text.contains('\t'), "command well should expand tabs: {text:?}");
+        assert!(text.contains("echo    hello"), "expected tab-stop alignment: {text:?}");
     }
 
     #[test]

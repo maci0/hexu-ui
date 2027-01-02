@@ -11,10 +11,11 @@ use crate::theme::{Palette, ui_font, ui_row};
 use crate::ui::subagents::{Mark, draggable_pill, pill, pill_frame};
 use crate::ui::timeline::show_todo_items;
 use crate::ui::widgets::{
-    CONTROL_HEIGHT, MenuRow, context_menu, menu_row, menu_separator, row_galley_top, tooltip,
+    CONTROL_HEIGHT, MenuRow, cached_no_wrap_galley, context_menu, menu_row, menu_separator,
+    paint_icon, paint_truncated_text, row_galley_top, tooltip,
 };
 use crate::ui::{pull_request, tab_drag};
-use egui::{Align, Pos2, Rect, Ui, Vec2};
+use egui::{Align, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use fastframe_fonts::Weight;
 
 /// Where the pills above the composer lead.
@@ -114,12 +115,53 @@ pub(super) fn show_status_pills(
             Some(status) => format!("{status}: {}%", progress.percent),
             None => format!("Progress: {}%", progress.percent),
         };
-        let icon = if progress.percent >= 100 {
-            Mark::Tinted(Icon::CircleCheck, p.status_success)
+        let (icon, icon_tint) = if progress.percent >= 100 {
+            (Icon::CircleCheck, p.status_text(p.status_success, p.surface1))
         } else {
-            Mark::Icon(Icon::Gauge)
+            (Icon::Gauge, p.foreground_muted)
         };
-        let resp = pill(ui, state, p, &[(icon, label.clone())], false);
+        let font = ui_font(Weight::Regular, 12.0);
+        let galley = cached_no_wrap_galley(ui.painter(), &label, font.clone(), p.foreground_muted);
+        let max_w = ui.available_width().max(40.0);
+        let max_text_w = (max_w - 40.0).max(0.0);
+        let size = Vec2::new(
+            (20.0 + 14.0 + 6.0 + galley.size().x.min(max_text_w)).ceil(),
+            ui_row(CONTROL_HEIGHT),
+        );
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+        let radius = if p.win2k || p.macos9 || p.nextstep {
+            CornerRadius::ZERO
+        } else if p.winxp {
+            CornerRadius::same(4)
+        } else {
+            CornerRadius::same((rect.height() * 0.5).round() as u8)
+        };
+        ui.painter().rect(
+            rect,
+            radius,
+            p.surface1,
+            Stroke::new(1.0, p.border_accent),
+            StrokeKind::Inside,
+        );
+        let cy = rect.center().y;
+        paint_icon(ui, icon, Pos2::new(rect.left() + 17.0, cy), 14.0, icon_tint);
+        if galley.size().x <= max_text_w {
+            ui.painter().galley(
+                Pos2::new(rect.left() + 30.0, row_galley_top(ui.painter(), cy, &galley)),
+                galley,
+                p.foreground_muted,
+            );
+        } else if max_text_w > 0.0 {
+            paint_truncated_text(
+                ui.painter(),
+                rect.left() + 30.0,
+                cy,
+                max_text_w,
+                &label,
+                font,
+                p.foreground_muted,
+            );
+        }
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, false, &tip));
         tooltip(resp, p, &tip, None);
     }
@@ -136,9 +178,14 @@ pub(super) fn show_status_pills(
             .align(egui::RectAlign::TOP_START)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                ui.set_width(320.0);
+                let max_w = (ui.ctx().viewport_rect().width() - 24.0).max(180.0);
+                let max_h = (ui.ctx().viewport_rect().height() - 140.0).clamp(120.0, 320.0);
+                ui.set_width(ui_row(320.0).min(max_w));
                 ui.spacing_mut().item_spacing.y = 0.0;
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("composer_tasks_scroll")
+                    .max_height(max_h)
+                    .show(ui, |ui| {
                     egui::Frame::new()
                         .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| show_todo_items(ui, p, items, 14.0));
@@ -158,7 +205,7 @@ pub(super) fn show_status_pills(
             .filter(|(_, count, _)| *count > 0)
             .map(|(sign, count, color)| {
                 let text = format!("{sign}{}", format_compact_count(count));
-                ui.painter().layout_no_wrap(text, ui_font(Weight::Medium, 12.0), color)
+                cached_no_wrap_galley(ui.painter(), &text, ui_font(Weight::Medium, 12.0), color)
             })
             .collect();
         let gap = 6.0;
@@ -206,7 +253,8 @@ pub(super) fn show_status_pills(
             .gap(4.0)
             .align(egui::RectAlign::TOP_START)
             .show(|ui| {
-                ui.set_width(140.0);
+                let max_w = (ui.ctx().viewport_rect().width() - 24.0).max(120.0);
+                ui.set_width(ui_row(140.0).min(max_w));
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for choice in AgentStepsLevel::ALL {
                     let row = MenuRow {
@@ -229,7 +277,8 @@ pub(super) fn show_status_pills(
         && let Some(label) = state.agents.get(agent_id)
             .and_then(|agent| budgets.reached(&agent.snapshot).label())
     {
-        let resp = pill(ui, state, p, &[(Mark::Icon(Icon::CircleAlert), label.to_owned())], false);
+        let warn = p.status_text(p.status_warning, p.surface1);
+        let resp = pill(ui, state, p, &[(Mark::Tinted(Icon::CircleAlert, warn), label.to_owned())], false);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
         if tooltip(resp, p, "Open budget settings", None).clicked() {
             action = Some(PillAction::Budgets);
@@ -324,6 +373,7 @@ pub(super) fn show_cpu_pill(ui: &mut Ui, state: &AppState, p: &Palette, agent_id
     {
         let label = format!("{cpu:.0}% CPU");
         let resp = pill(ui, state, p, &[(Mark::Icon(Icon::Cpu), label)], false);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Inspect running processes"));
         if tooltip(resp, p, "Inspect running processes", None).clicked() {
             return Some(PillAction::Resources);
         }

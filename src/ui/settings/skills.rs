@@ -114,13 +114,14 @@ pub(super) fn show(ui: &mut Ui, p: &Palette) {
         status_row(ui, p, (&title, &detail, color), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if check.can_update() {
-                let update = busy_button(TextButton::new(ButtonKind::Primary, "Update"), busy && job.updating);
+                let update = busy_button(TextButton::new(ButtonKind::Primary, "Update"), busy && job.updating)
+                    .enabled(!busy);
                 if update.show(ui, p).clicked() && !busy {
                     Job::start(ui.ctx(), check.clone(), true);
                 }
             }
             let again = TextButton::new(ButtonKind::Secondary, "Check again").icon(Icon::RefreshCw);
-            if busy_button(again, busy && !job.updating).show(ui, p).clicked() && !busy {
+            if busy_button(again, busy && !job.updating).enabled(!busy).show(ui, p).clicked() && !busy {
                 refresh(ui.ctx());
             }
         });
@@ -130,9 +131,16 @@ pub(super) fn show(ui: &mut Ui, p: &Palette) {
             } else {
                 ui.add_space(8.0);
             }
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(RichText::new(&folder.folder).font(ui_font(Weight::Regular, 13.0)).color(p.foreground));
-            ui.label(muted(p, folder.skills.join(", ")));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&folder.folder)
+                        .font(ui_font(Weight::Medium, 13.0))
+                        .color(p.foreground),
+                )
+                .wrap(),
+            );
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(muted(p, folder.skills.join(", "))).wrap());
         }
         for error in &check.errors {
             ui.add_space(12.0);

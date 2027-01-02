@@ -9,6 +9,7 @@ use crate::ask::Ask;
 use crate::display::plural;
 use crate::qr::Qr;
 use crate::state::AppState;
+use crate::theme::ui_row;
 use crate::time::{Duration, Instant};
 use crate::toast::Toast;
 use crate::ui::widgets::{CONTROL_HEIGHT, command_box, loading_mark};
@@ -294,7 +295,7 @@ impl Pairing {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             if matches!(self.view, View::Waiting(..)) {
-                ui.set_min_height(CONTROL_HEIGHT);
+                ui.set_min_height(ui_row(CONTROL_HEIGHT));
                 loading_mark(ui, p);
                 ui.label(muted(p, "Requesting pairing link"));
                 if TextButton::new(ButtonKind::Secondary, "Cancel").show(ui, p).clicked() {
@@ -456,9 +457,18 @@ fn paint(ui: &mut Ui, p: &Palette, texture: &TextureHandle) {
     let rect = Rect::from_min_size(origin.to_pos2(), size);
     if ui.is_rect_visible(rect) {
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-        let radius = if p.win2k { 0.0 } else { 6.0 };
+        let radius = if p.win2k || p.macos9 || p.nextstep {
+            0.0
+        } else if p.winxp {
+            4.0
+        } else {
+            6.0
+        };
         ui.painter()
             .add(egui::epaint::RectShape::filled(rect, radius, Color32::WHITE).with_texture(texture.id(), uv));
+        if !p.dark {
+            ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, p.border), egui::StrokeKind::Outside);
+        }
     }
 }
 

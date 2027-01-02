@@ -76,7 +76,14 @@ fn window_title_formats_workspaces_worktrees_agents_and_views() {
     state.agents.get_mut("a-wt").unwrap().snapshot.title = Some("fix-inbox".into());
     assert_eq!(window_title(&state), "hexu/fix-inbox - hexu");
 
-    // Long agent title is truncated cleanly while keeping workspace and app name intact.
+    // Long agent title is truncated cleanly while keeping workspace and app name intact,
+    // without leaving trailing whitespace before the ellipsis.
+    state.agents.get_mut("a-wt").unwrap().snapshot.title =
+        Some("1234567890123456789012345678901234567890123456 more text here".into());
+    let spaced_long = window_title(&state);
+    assert!(spaced_long.starts_with("1234567890123456789012345678901234567890123456…"));
+    assert!(!spaced_long.contains(" …"));
+
     state.agents.get_mut("a-wt").unwrap().snapshot.title =
         Some("This is an extraordinarily verbose agent session title that exceeds the limit".into());
     let long_title = window_title(&state);
@@ -190,4 +197,59 @@ fn window_title_emits_viewport_command_only_when_title_changes() {
     state.open_view(ActiveView::Settings);
     assert_eq!(run_titles(&mut state), vec!["Settings - hexu".to_owned()]);
     assert!(run_titles(&mut state).is_empty());
+}
+
+#[test]
+fn window_title_normalizes_multiline_agent_titles_and_ignores_blank_titles() {
+    let (_, mut state) = test_ctx_and_state();
+    state.agents.clear();
+    state.workspaces.clear();
+    state.selected_agent_id = None;
+    state.selected_workspace_id = None;
+
+    let ws: crate::protocol::WorkspaceDescriptor = serde_json::from_value(serde_json::json!({
+        "id": "ws-main",
+        "projectDisplayName": "hexu",
+        "workspaceDirectory": "/tmp/hexu",
+        "workspaceKind": "main",
+        "name": "main"
+    }))
+    .expect("workspace");
+    state.workspaces.insert("ws-main".into(), ws);
+    state.selected_workspace_id = Some("ws-main".into());
+
+    let agent = AgentEntry::from_snapshot(
+        AgentSnapshot {
+            id: "a-multi".into(),
+            workspace_id: Some("ws-main".into()),
+            cwd: "/tmp/hexu".into(),
+            title: Some("Fix\n\ttitle   whitespace".into()),
+            ..Default::default()
+        },
+        None,
+    );
+    state.agents.insert("a-multi".into(), agent);
+    state.selected_agent_id = Some("a-multi".into());
+    assert_eq!(window_title(&state), "Fix title whitespace · hexu - hexu");
+
+    // Control-only title collapses to empty without leaving a dangling separator.
+    state.agents.get_mut("a-multi").unwrap().snapshot.title = Some("\x00\x07".into());
+    assert_eq!(window_title(&state), "hexu - hexu");
+
+    // Workspace and project names with newlines or control characters collapse to single line.
+    let messy_ws: crate::protocol::WorkspaceDescriptor = serde_json::from_value(serde_json::json!({
+        "id": "ws-messy",
+        "projectDisplayName": "my\nproject\tname",
+        "workspaceDirectory": "/tmp/messy",
+        "workspaceKind": "worktree",
+        "name": "feat/\r\nbranch\x07",
+        "branch": "feat/branch"
+    }))
+    .expect("messy workspace");
+    state.workspaces.insert("ws-messy".into(), messy_ws);
+    state.selected_workspace_id = Some("ws-messy".into());
+    state.selected_agent_id = None;
+    let cleaned = window_title(&state);
+    assert_eq!(cleaned, "my project name/feat/ branch - hexu");
+    assert!(!cleaned.chars().any(char::is_control));
 }

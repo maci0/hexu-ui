@@ -1,5 +1,8 @@
 use super::workspace_tab::{Action, Rail, Tab};
+#[cfg(hexu_ui_ghostty)]
 use crate::toast::Toast;
+#[cfg(hexu_ui_ghostty)]
+use crate::ui::widgets::{ButtonKind, TextButton};
 use crate::{
     ask::RenameTarget,
     icons::Icon,
@@ -7,7 +10,7 @@ use crate::{
     state::{ActiveView, AppState},
     tabs_layout::PaneContent,
     theme::Palette,
-    ui::widgets::{ButtonKind, TextButton, empty_state},
+    ui::widgets::empty_state,
 };
 use egui::Ui;
 
@@ -16,7 +19,7 @@ use crate::{
     client::{TerminalSlot, UiCommand},
     clipboard::write_clipboard_text,
     mono_font, motion,
-    state::{ConnectionState, TerminalImePreedit, TerminalLinkHover},
+    state::{ConnectionState, FileTreeStore, TerminalImePreedit, TerminalLinkHover},
     terminal::{
         ImageLayer, KeyAction, KeyCode, KeyInput, MouseAction, Pointer, SearchSpan, SearchStatus,
         key_mods, mouse_button,
@@ -25,14 +28,14 @@ use crate::{
         DetectedLink, TerminalLinkKind, detect_immediate_links, detect_terminal_links,
         extract_local_file_candidates,
     },
-    theme::{TerminalPalette, contrast, packed_rgb, ui_font, ui_row},
+    theme::{TerminalPalette, contrast, icon_px, packed_rgb, ui_font, ui_row},
     ui::{
         cell_lines,
         composer::take_enter,
         widgets::{
-            FxBuildHasher, IconButton, MenuRow, cached_no_wrap_galley, context_menu, menu_row,
-            menu_separator, paint_icon, paint_spinner, put_line_edit, row_galley_top,
-            tooltip_text,
+            FxBuildHasher, IconButton, MenuRow, cached_no_wrap_galley, context_menu, field_fill,
+            menu_row, menu_separator, paint_icon, paint_spinner, put_line_edit, row_galley_top,
+            tooltip, tooltip_text,
         },
     },
 };
@@ -61,7 +64,6 @@ use crate::time::{Duration, Instant};
 const CLAIM_AFTER: f64 = 5.0;
 
 const FIND_BAR_WIDTH: f32 = 316.0;
-const FIND_BAR_MIN_WIDTH: f32 = 210.0;
 const FIND_BAR_MARGIN: f32 = 8.0;
 #[cfg(hexu_ui_ghostty)]
 const LINK_PROBE_CACHE_MAX: usize = 256;
@@ -72,14 +74,23 @@ const SEARCH_TICKS_PER_FRAME: u32 = 16;
 
 /// Computes the terminal find bar rect at top-right or bottom-right of `pane`.
 pub(crate) fn find_bar_rect(pane: egui::Rect, width: f32, height: f32, bottom: bool) -> egui::Rect {
-    let w = width.min((pane.width() - 2.0 * FIND_BAR_MARGIN).max(FIND_BAR_MIN_WIDTH.min(pane.width())));
-    let x = (pane.right() - FIND_BAR_MARGIN - w).max(pane.left() + FIND_BAR_MARGIN).round();
+    let margin_x = FIND_BAR_MARGIN.min((pane.width() * 0.5).max(0.0));
+    let margin_y = FIND_BAR_MARGIN.min((pane.height() * 0.5).max(0.0));
+    let max_w = (pane.width() - 2.0 * margin_x).max(0.0);
+    let max_h = (pane.height() - 2.0 * margin_y).max(0.0);
+    let w = width.min(max_w);
+    let h = height.min(max_h);
+    let x = (pane.right() - margin_x - w)
+        .max(pane.left() + margin_x)
+        .round();
     let y = if bottom {
-        (pane.bottom() - FIND_BAR_MARGIN - height).max(pane.top() + FIND_BAR_MARGIN).round()
+        (pane.bottom() - margin_y - h)
+            .max(pane.top() + margin_y)
+            .round()
     } else {
-        (pane.top() + FIND_BAR_MARGIN).round()
+        (pane.top() + margin_y).round()
     };
-    egui::Rect::from_min_size(egui::Pos2::new(x, y), egui::Vec2::new(w, height))
+    egui::Rect::from_min_size(egui::Pos2::new(x, y), egui::Vec2::new(w, h))
 }
 
 /// Returns true when placing the find bar at top-right would cover the active search match.
@@ -302,12 +313,37 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
     let p = state.palette;
     let Some(id) = state.terminal_tabs.selected.clone() else {
         let tabs = &state.terminal_tabs;
-        let (title, hint) = match &tabs.error {
-            Some(error) => ("No terminal", error.as_str()),
-            None if tabs.creating => ("Starting a terminal", "The daemon opens a shell in this folder."),
-            None => ("No terminals", "Open one from the + menu in the tab bar."),
+        let connected = matches!(state.connection, ConnectionState::Connected(_));
+        let has_dir = state.selected_directory().is_some();
+        let can_create = connected && has_dir && !tabs.creating;
+        let (icon, title, hint) = match &tabs.error {
+            Some(error) => (Icon::CircleAlert, "Could not start terminal", error.as_str()),
+            None if !connected => (
+                Icon::SquareTerminal,
+                "Not connected",
+                "Terminals are available once the daemon is connected.",
+            ),
+            None if !has_dir => (
+                Icon::SquareTerminal,
+                "No workspace selected",
+                "Select a workspace to open a terminal.",
+            ),
+            None if tabs.creating => (
+                Icon::SquareTerminal,
+                "Starting a terminal",
+                "Starting a shell in this workspace.",
+            ),
+            None => (
+                Icon::SquareTerminal,
+                "No terminals",
+                "Start a new terminal in this workspace.",
+            ),
         };
-        empty_state(ui, &p, Icon::SquareTerminal, title, hint, None);
+        let btn_label = if tabs.error.is_some() { "Try again" } else { "New terminal" };
+        let btn = can_create.then(|| TextButton::new(ButtonKind::Primary, btn_label));
+        if empty_state(ui, &p, icon, title, hint, btn) {
+            state.create_terminal_tab();
+        }
         return;
     };
     let look = Look { terminal: state.terminal_palette(), opacity: 1.0, corners: CornerRadius::ZERO };
@@ -337,22 +373,40 @@ pub fn show_in_pane(
         });
     let Some(id) = resolved else {
         let tabs = &state.terminal_tabs;
-        let can_create = matches!(state.connection, ConnectionState::Connected(_))
-            && state.selected_directory().is_some()
-            && !tabs.creating;
-        let (title, hint) = match &tabs.error {
-            Some(error) => ("No terminal", error.as_str()),
-            None if tabs.creating => {
-                ("Starting a terminal", "The daemon opens a shell in this folder.")
-            }
+        let connected = matches!(state.connection, ConnectionState::Connected(_));
+        let has_dir = state.selected_directory().is_some();
+        let can_create = connected && has_dir && !tabs.creating;
+        let (icon, title, hint) = match &tabs.error {
+            Some(error) => (Icon::CircleAlert, "Could not start terminal", error.as_str()),
+            None if !connected => (
+                Icon::SquareTerminal,
+                "Not connected",
+                "Terminals are available once the daemon is connected.",
+            ),
+            None if !has_dir => (
+                Icon::SquareTerminal,
+                "No workspace selected",
+                "Select a workspace to open a terminal.",
+            ),
+            None if tabs.creating => (
+                Icon::SquareTerminal,
+                "Starting a terminal",
+                "Starting a shell in this workspace.",
+            ),
             None if terminal_id.is_some() => (
+                Icon::SquareTerminal,
                 "Terminal closed",
                 "This terminal is no longer open in the current workspace.",
             ),
-            None => ("No terminals", "Start a new terminal in this workspace."),
+            None => (
+                Icon::SquareTerminal,
+                "No terminals",
+                "Start a new terminal in this workspace.",
+            ),
         };
-        let btn = can_create.then(|| TextButton::new(ButtonKind::Primary, "New terminal"));
-        if empty_state(ui, &p, Icon::SquareTerminal, title, hint, btn) {
+        let btn_label = if tabs.error.is_some() { "Try again" } else { "New terminal" };
+        let btn = can_create.then(|| TextButton::new(ButtonKind::Primary, btn_label));
+        if empty_state(ui, &p, icon, title, hint, btn) {
             state.create_terminal_in_pane(pane_id);
         }
         return;
@@ -402,10 +456,13 @@ fn show_session_in_slot(
     state: &mut AppState,
     slot: TerminalSlot,
     id: String,
-    look: Look,
+    mut look: Look,
     auto_focus: bool,
 ) {
-    super::terminal_handoff::show(ui, state, &id);
+    if super::terminal_handoff::show_with_corners(ui, state, &id, look.corners) {
+        look.corners.nw = 0;
+        look.corners.ne = 0;
+    }
     let chrome = state.palette;
     let term = look.terminal;
     let metrics = CodeMetrics::new(ui.ctx(), state.config.terminal_font_size);
@@ -418,7 +475,8 @@ fn show_session_in_slot(
         dock.grid.is_some() && dock.shown.as_deref() == Some(id.as_str())
     };
     if !connected && !has_retained_grid {
-        let hint = "The terminal is back once the daemon is connected.";
+        look.fill(ui.painter(), pane, chrome.surface0);
+        let hint = "The terminal will reconnect once the daemon is connected.";
         empty_state(ui, &chrome, Icon::SquareTerminal, "Not connected", hint, None);
         return;
     }
@@ -432,38 +490,25 @@ fn show_session_in_slot(
         .clone()
         .or_else(|| state.selected_directory().map(str::to_owned))
         .map(PathBuf::from);
-    let explorer_files_known: HashSet<PathBuf> = workspace_cwd
-        .as_ref()
-        .map(|cwd| {
-            let mut known = HashSet::new();
-            for (dir, listing) in &state.explorer.file_tree.dirs {
-                for entry in &listing.entries {
-                    if entry.kind == "file" {
-                        let rel = if !entry.path.is_empty() {
-                            entry.path.clone()
-                        } else if dir.is_empty() {
-                            entry.name.clone()
-                        } else {
-                            format!("{dir}/{}", entry.name)
-                        };
-                        known.insert(cwd.join(rel));
-                    }
-                }
-            }
-            known
-        })
-        .unwrap_or_default();
     let anim_time = state.anim_time();
     let next_paste_id = state.next_pasted_image_id;
-    let dock = state.dock_for_slot_mut(slot);
+    let explorer_tree = &state.explorer.file_tree;
+    let dock = match slot {
+        TerminalSlot::Main => &mut state.terminal_dock,
+        TerminalSlot::Quick => &mut state.quick_terminal.dock,
+        TerminalSlot::SplitPane(pane_id) => state.split_terminal_docks.entry(pane_id).or_default(),
+    };
     let reconnecting = !connected || dock.reconnecting;
     if reconnecting {
         dock.pending_input.prune(Instant::now());
     }
     let Some(grid) = &mut dock.grid else {
         look.fill(ui.painter(), pane, chrome.surface0);
-        let error = dock.error.as_deref().unwrap_or("Could not initialize Ghostty");
-        empty_state(ui, &chrome, Icon::SquareTerminal, "No terminal", error, None);
+        let has_error = dock.error.is_some();
+        let icon = if has_error { Icon::CircleAlert } else { Icon::SquareTerminal };
+        let title = if has_error { "Could not start terminal" } else { "Terminal unavailable" };
+        let error = dock.error.as_deref().unwrap_or("Could not initialize the terminal.");
+        empty_state(ui, &chrome, icon, title, error, None);
         return;
     };
     grid.set_colors(theme_colors(&term));
@@ -474,11 +519,29 @@ fn show_session_in_slot(
         Sense::click_and_drag(),
     );
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
-    let pointer_in_find_bar = dock
-        .find
-        .bar_rect
-        .filter(|_| dock.find.open)
-        .is_some_and(|rect| hover_pos.is_some_and(|pos| rect.contains(pos)));
+    let bar_height = ui_row(36.0);
+    let reconnecting_top_offset = if dock.find.open && !dock.find.placement_bottom {
+        FIND_BAR_MARGIN + bar_height + 6.0
+    } else {
+        10.0
+    };
+    let reconnecting_rect = reconnecting.then(|| {
+        reconnecting_banner_rect(
+            ui,
+            pane,
+            reconnecting_top_offset,
+            dock.pending_input.len_bytes(),
+        )
+    });
+    let pointer_in_find_bar = dock.find.open
+        && hover_pos.is_some_and(|pos| {
+            let rect = dock.find.bar_rect.unwrap_or_else(|| {
+                find_bar_rect(pane, FIND_BAR_WIDTH, bar_height, dock.find.placement_bottom)
+            });
+            rect.contains(pos)
+        });
+    let pointer_in_overlay = pointer_in_find_bar
+        || reconnecting_rect.is_some_and(|rect| hover_pos.is_some_and(|pos| rect.contains(pos)));
     let find_input_focused = dock.find.open
         && dock
             .find
@@ -487,9 +550,9 @@ fn show_session_in_slot(
     let dragging_tab = crate::ui::tab_drag::is_active(ui.ctx());
     let first_frame = dock.focus != Some(response.id);
     dock.focus = Some(response.id);
-    let pressed = !dragging_tab && !pointer_in_find_bar && (response.clicked() || response.drag_started());
+    let pressed = !dragging_tab && !pointer_in_overlay && (response.clicked() || response.drag_started());
     let pressed_down = !dragging_tab
-        && !pointer_in_find_bar
+        && !pointer_in_overlay
         && response.is_pointer_button_down_on()
         && ui.input(|i| i.pointer.primary_pressed());
     if matches!(slot, TerminalSlot::SplitPane(_)) {
@@ -501,20 +564,23 @@ fn show_session_in_slot(
         } else {
             let became_active = !dock.was_active;
             dock.was_active = true;
-            if (first_frame || became_active || pressed || pressed_down)
+            let auto = (first_frame || became_active) && !find_input_focused;
+            if (auto || pressed || pressed_down)
                 && !dragging_tab
-                && !find_input_focused
                 && !dock.find.focus_input
                 && !egui::Popup::is_any_open(ui.ctx())
             {
                 response.request_focus();
             }
         }
-    } else if ((first_frame && auto_focus) || pressed || pressed_down)
-        && !find_input_focused
-        && !dock.find.focus_input
-    {
-        response.request_focus();
+    } else {
+        let auto = first_frame && auto_focus && !find_input_focused;
+        if (auto || pressed || pressed_down)
+            && !dock.find.focus_input
+            && !egui::Popup::is_any_open(ui.ctx())
+        {
+            response.request_focus();
+        }
     }
     // The shell takes the size and colours of the device that someone uses last. A window that only
     // lays out again leaves them to a phone with the same terminal.
@@ -584,7 +650,7 @@ fn show_session_in_slot(
             ((offset.y / metrics.row_height) as u16).min(last_row),
         )
     };
-    if response.hovered() && !dragging_tab && !pointer_in_find_bar {
+    if response.hovered() && !dragging_tab && !pointer_in_overlay {
         use egui::MouseWheelUnit::{Line, Page, Point};
         dock.wheel_remainder += ui.input(|input| {
             input
@@ -633,7 +699,7 @@ fn show_session_in_slot(
     let mut pending_link_action: Option<LinkAction> = None;
     let can_hover_links = !dragging_tab
         && !to_program
-        && !pointer_in_find_bar
+        && !pointer_in_overlay
         && dock.mouse_button.is_none()
         && !response.dragged()
         && !egui::Popup::is_any_open(ui.ctx());
@@ -650,7 +716,7 @@ fn show_session_in_slot(
             cell,
             dock.content_revision,
             workspace_cwd.as_deref(),
-            &explorer_files_known,
+            explorer_tree,
         );
     } else if !super::widgets::has_open_menu(ui, &response) {
         dock.link_hover.active_index = None;
@@ -658,7 +724,7 @@ fn show_session_in_slot(
     }
 
     let hovered_link = dock.link_hover.active_link().cloned();
-    if !dragging_tab && !pointer_in_find_bar {
+    if !dragging_tab && !pointer_in_overlay {
         if to_program || dock.mouse_button.is_some() {
             send_mouse(ui, dock, &response, cell_at, mods, &mut output);
         } else if hovered_link.is_some() {
@@ -678,19 +744,19 @@ fn show_session_in_slot(
 
     let mut deferred_pastes: Vec<crate::clipboard::ClipboardTerminalPaste> = Vec::new();
     let Some(grid) = &mut dock.grid else { return };
-    if dragging_tab || to_program || pointer_in_find_bar {
+    if dragging_tab || to_program || pointer_in_overlay {
         dock.anchor = None;
     } else if response.drag_started() {
         dock.anchor = ui.input(|input| input.pointer.press_origin()).map(cell_at);
     }
     let tip = response.interact_pointer_pos().map(cell_at);
     if !dragging_tab
-        && !pointer_in_find_bar
+        && !pointer_in_overlay
         && (response.dragged() || response.drag_stopped())
         && let (Some(anchor), Some(tip)) = (dock.anchor, tip)
     {
         grid.select(anchor, tip);
-    } else if !dragging_tab && !pointer_in_find_bar && response.clicked() {
+    } else if !dragging_tab && !pointer_in_overlay && response.clicked() {
         let had_selection = grid.copy().is_some_and(|text| !text.is_empty());
         grid.clear_selection();
         if !had_selection && let Some(link) = hovered_link.clone() {
@@ -740,7 +806,7 @@ fn show_session_in_slot(
                 TerminalLinkKind::Url(url) => {
                     let open = MenuRow {
                         icon: Some(Icon::Globe),
-                        label: "Open Link",
+                        label: "Open link",
                         ..Default::default()
                     };
                     if menu_row(ui, &chrome, open).clicked() {
@@ -751,7 +817,7 @@ fn show_session_in_slot(
                     }
                     let external = MenuRow {
                         icon: Some(Icon::ExternalLink),
-                        label: "Open Externally",
+                        label: "Open externally",
                         ..Default::default()
                     };
                     if menu_row(ui, &chrome, external).clicked() {
@@ -762,7 +828,7 @@ fn show_session_in_slot(
                     }
                     let copy_link = MenuRow {
                         icon: Some(Icon::Link),
-                        label: "Copy Link",
+                        label: "Copy link",
                         ..Default::default()
                     };
                     if menu_row(ui, &chrome, copy_link).clicked() {
@@ -772,7 +838,7 @@ fn show_session_in_slot(
                 TerminalLinkKind::LocalFile { path, line, .. } => {
                     let open_file = MenuRow {
                         icon: Some(Icon::FileText),
-                        label: "Open File",
+                        label: "Open file",
                         ..Default::default()
                     };
                     if menu_row(ui, &chrome, open_file).clicked() {
@@ -783,7 +849,7 @@ fn show_session_in_slot(
                     }
                     let open_side = MenuRow {
                         icon: Some(Icon::Columns2),
-                        label: "Open in Side Explorer",
+                        label: "Open in side explorer",
                         ..Default::default()
                     };
                     if menu_row(ui, &chrome, open_side).clicked() {
@@ -794,7 +860,7 @@ fn show_session_in_slot(
                     }
                     let copy_path = MenuRow {
                         icon: Some(Icon::Copy),
-                        label: "Copy Path",
+                        label: "Copy path",
                         ..Default::default()
                     };
                     if menu_row(ui, &chrome, copy_path).clicked() {
@@ -837,7 +903,7 @@ fn show_session_in_slot(
         }
         let select_all = MenuRow {
             icon: Some(Icon::ListChecks),
-            label: "Select All",
+            label: "Select all",
             ..Default::default()
         };
         if menu_row(ui, &chrome, select_all).clicked() {
@@ -892,8 +958,7 @@ fn show_session_in_slot(
 
     // Drive incremental terminal search while the inline find bar is open.
     let mut search_spans: Vec<SearchSpan> = Vec::new();
-    let bar_height = ui_row(36.0);
-    let bar_width = FIND_BAR_WIDTH.min((pane.width() - 2.0 * FIND_BAR_MARGIN).max(FIND_BAR_MIN_WIDTH.min(pane.width())));
+    let bar_width = find_bar_rect(pane, FIND_BAR_WIDTH, bar_height, false).width();
     if dock.find.open {
         if dock.find.query != dock.find.applied_query {
             grid.search_set(&dock.find.query);
@@ -942,7 +1007,9 @@ fn show_session_in_slot(
         ui.ctx().request_repaint_after(Duration::from_millis(delay_ms));
     }
     let frame = grid.render();
-    if dock.kitty_storage_gen != frame.kitty_storage_gen {
+    if dock.kitty_storage_gen != frame.kitty_storage_gen
+        || dock.kitty_textures.len() > frame.images.len().saturating_add(32)
+    {
         dock.kitty_storage_gen = frame.kitty_storage_gen;
         let visible: HashSet<(u32, u64)> = frame
             .images
@@ -1050,18 +1117,104 @@ fn show_session_in_slot(
     } else {
         0
     };
-    if reconnecting && paint_reconnecting_banner(ui, pane, slot, &id, buffered_bytes, &chrome) {
+    let banner_top_offset = if dock.find.open && !dock.find.placement_bottom {
+        FIND_BAR_MARGIN + bar_height + 6.0
+    } else {
+        10.0
+    };
+    if reconnecting
+        && paint_reconnecting_banner(
+            ui,
+            pane,
+            banner_top_offset,
+            slot,
+            &id,
+            buffered_bytes,
+            &chrome,
+        )
+    {
         dock.pending_input.clear();
     }
     if let Some(error) = dock.error.as_deref() {
         let painter = ui.painter().with_clip_rect(pane);
         let font = ui_font(Weight::Regular, 12.0);
-        let galley = painter.layout(error.to_owned(), font, chrome.status_danger, area.width() - 20.0);
-        let text = Align2::LEFT_BOTTOM
-            .align_size_within_rect(galley.size(), area.shrink2(Vec2::new(10.0, 6.0)));
-        let back = text.expand2(Vec2::new(10.0, 6.0));
-        painter.rect(back, 6.0, chrome.surface1, Stroke::new(1.0, chrome.border), StrokeKind::Inside);
-        painter.galley(text.min, galley, chrome.status_danger);
+        let ink = chrome.status_text(chrome.status_danger, chrome.surface1);
+        let icon_size = icon_px(14.0);
+        let icon_gap = 6.0;
+        let right_limit = if dock.find.open
+            && dock.find.placement_bottom
+            && let Some(find_rect) = dock.find.bar_rect
+        {
+            (find_rect.left() - 8.0).max(area.left() + 80.0)
+        } else {
+            area.right()
+        };
+        let avail_rect = Rect::from_min_max(area.min, Pos2::new(right_limit, area.bottom()));
+        let wrap_w = (avail_rect.width() - 20.0 - icon_size - icon_gap).max(40.0);
+        let galley = painter.layout(error.to_owned(), font, ink, wrap_w);
+        let content_size = Vec2::new(
+            icon_size + icon_gap + galley.size().x,
+            galley.size().y.max(icon_size),
+        );
+        let content = Align2::LEFT_BOTTOM
+            .align_size_within_rect(content_size, avail_rect.shrink2(Vec2::new(10.0, 6.0)));
+        let back = content
+            .expand2(Vec2::new(10.0, 6.0))
+            .intersect(pane)
+            .round_to_pixels(scale);
+        let err_resp = ui.interact(
+            back,
+            ui.scope_id().with(("terminal_error_banner", slot, &id)),
+            Sense::hover(),
+        );
+        let spoken = error.to_owned();
+        err_resp.widget_info(move || {
+            egui::WidgetInfo::labeled(egui::Role::Label, true, spoken.clone())
+        });
+        let corner = if chrome.win2k || chrome.macos9 || chrome.nextstep {
+            CornerRadius::ZERO
+        } else if chrome.winxp {
+            CornerRadius::same(4)
+        } else {
+            CornerRadius::same(6)
+        };
+        if chrome.win2k {
+            crate::win2k::paint_bevel(&painter, back, chrome.surface1, crate::win2k::Edge::Raised);
+        } else {
+            let stroke = if chrome.high_contrast {
+                Stroke::new(1.5, ink)
+            } else {
+                Stroke::new(1.0, ink.gamma_multiply(0.55))
+            };
+            painter.rect(back, corner, chrome.surface1, stroke, StrokeKind::Inside);
+            if let Some(g) = chrome.glass {
+                super::glass::paint_top_specular_rim(
+                    &painter,
+                    back,
+                    f32::from(corner.nw),
+                    g.rim_top.gamma_multiply(0.75),
+                );
+            }
+        }
+        let icon_center = Pos2::new(
+            content.left() + icon_size * 0.5,
+            content.center().y,
+        )
+        .round_to_pixels(scale);
+        crate::ui::widgets::paint_icon_at(
+            ui.ctx(),
+            &painter,
+            Icon::CircleAlert,
+            icon_center,
+            icon_size,
+            ink,
+        );
+        let text_pos = Pos2::new(
+            content.left() + icon_size + icon_gap,
+            (content.center().y - galley.size().y * 0.5).max(content.top()),
+        )
+        .round_to_pixels(scale);
+        painter.galley(text_pos, galley, ink);
     }
     if resize {
         state.send_cmd(UiCommand::ResizeTerminal {
@@ -1100,6 +1253,48 @@ fn show_session_in_slot(
     }
 }
 
+/// Computes the bounding rect of the "Reconnecting" status pill so pointer hit-testing
+/// and layout stay aligned without overlapping the terminal find bar.
+#[cfg(hexu_ui_ghostty)]
+fn reconnecting_banner_rect(
+    ui: &Ui,
+    pane: Rect,
+    top_offset: f32,
+    buffered_bytes: usize,
+) -> Rect {
+    let ppp = ui.ctx().pixels_per_point();
+    let label = if buffered_bytes > 0 {
+        format!("Reconnecting ({buffered_bytes} B queued)")
+    } else {
+        "Reconnecting".to_owned()
+    };
+    let font = ui_font(Weight::Medium, 11.5);
+    let text_galley = cached_no_wrap_galley(ui.painter(), &label, font.clone(), Color32::PLACEHOLDER);
+    let clear_pad_x = 6.0;
+    let gap = 6.0;
+    let clear_w = if buffered_bytes > 0 {
+        let clear_galley = cached_no_wrap_galley(ui.painter(), "Clear", font, Color32::PLACEHOLDER);
+        (clear_galley.size().x + clear_pad_x * 2.0).ceil() + gap
+    } else {
+        0.0
+    };
+    let pad_x = 10.0;
+    let pad_y = 5.0;
+    let icon_size = icon_px(12.0);
+    let margin = 10.0;
+    let max_w = (pane.width() - 2.0 * margin).max(80.0);
+    let pill_w = (pad_x * 2.0 + icon_size + gap + text_galley.size().x + clear_w)
+        .ceil()
+        .min(max_w);
+    let pill_h = (text_galley.size().y.max(icon_size) + pad_y * 2.0).ceil();
+    let pill_pos = Pos2::new(
+        (pane.right() - margin - pill_w).max(pane.left() + margin),
+        pane.top() + top_offset,
+    )
+    .round_to_pixels(ppp);
+    Rect::from_min_size(pill_pos, Vec2::new(pill_w, pill_h))
+}
+
 /// Paints a non-intrusive, Palette-colored "Reconnecting" status pill in the top-right
 /// of the terminal pane. Returns `true` if the user clicked the Clear button to discard
 /// buffered keystrokes.
@@ -1107,6 +1302,7 @@ fn show_session_in_slot(
 fn paint_reconnecting_banner(
     ui: &mut Ui,
     pane: Rect,
+    top_offset: f32,
     slot: TerminalSlot,
     terminal_id: &str,
     buffered_bytes: usize,
@@ -1120,27 +1316,16 @@ fn paint_reconnecting_banner(
         "Reconnecting".to_owned()
     };
     let font = ui_font(Weight::Medium, 11.5);
-    let text_galley = painter.layout_no_wrap(label.clone(), font.clone(), chrome.foreground);
+    let text_galley = cached_no_wrap_galley(&painter, &label, font.clone(), chrome.foreground);
     let clear_galley = (buffered_bytes > 0)
-        .then(|| painter.layout_no_wrap("Clear".to_owned(), font, Color32::PLACEHOLDER));
+        .then(|| cached_no_wrap_galley(&painter, "Clear", font, Color32::PLACEHOLDER));
 
     let pad_x = 10.0;
-    let pad_y = 5.0;
-    let icon_size = 12.0;
+    let icon_size = icon_px(12.0);
     let gap = 6.0;
     let clear_pad_x = 6.0;
-    let clear_w = clear_galley
-        .as_ref()
-        .map_or(0.0, |g| g.size().x + clear_pad_x * 2.0 + gap);
-    let pill_w = (pad_x * 2.0 + icon_size + gap + text_galley.size().x + clear_w).ceil();
-    let pill_h = (text_galley.size().y.max(icon_size) + pad_y * 2.0).ceil();
-    let margin = 10.0;
-    let pill_pos = Pos2::new(
-        (pane.right() - margin - pill_w).max(pane.left() + margin),
-        pane.top() + margin,
-    )
-    .round_to_pixels(ppp);
-    let pill_rect = Rect::from_min_size(pill_pos, Vec2::new(pill_w, pill_h));
+    let pill_rect = reconnecting_banner_rect(ui, pane, top_offset, buffered_bytes);
+    let pill_h = pill_rect.height();
 
     let pill_resp = ui.interact(
         pill_rect,
@@ -1154,14 +1339,34 @@ fn paint_reconnecting_banner(
     };
     pill_resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Label, true, spoken.clone()));
 
-    let corner = CornerRadius::same((pill_h * 0.5).round() as u8);
-    painter.rect(
-        pill_rect,
-        corner,
-        chrome.surface1,
-        Stroke::new(1.0, chrome.status_warning),
-        egui::StrokeKind::Inside,
-    );
+    let warn = chrome.status_text(chrome.status_warning, chrome.surface1);
+    let corner = if chrome.win2k || chrome.macos9 || chrome.nextstep {
+        CornerRadius::ZERO
+    } else if chrome.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same((pill_h * 0.5).round() as u8)
+    };
+    if chrome.win2k {
+        crate::win2k::paint_bevel(&painter, pill_rect, chrome.surface1, crate::win2k::Edge::Raised);
+    } else {
+        let stroke = Stroke::new(if chrome.high_contrast { 2.0 } else { 1.0 }, warn);
+        painter.rect(
+            pill_rect,
+            corner,
+            chrome.surface1,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        if let Some(g) = chrome.glass {
+            super::glass::paint_top_specular_rim(
+                &painter,
+                pill_rect,
+                f32::from(corner.nw),
+                g.rim_top.gamma_multiply(0.75),
+            );
+        }
+    }
 
     let icon_center = Pos2::new(pill_rect.left() + pad_x + icon_size * 0.5, pill_rect.center().y)
         .round_to_pixels(ppp);
@@ -1171,23 +1376,34 @@ fn paint_reconnecting_banner(
         Icon::RefreshCw,
         icon_center,
         icon_size,
-        chrome.status_warning,
+        warn,
     );
 
+    let mut cleared = false;
+    let clear_reserved = clear_galley
+        .as_ref()
+        .map_or(0.0, |g| (g.size().x + clear_pad_x * 2.0).ceil() + gap);
+    let text_left = pill_rect.left() + pad_x + icon_size + gap;
+    let text_clip_right = (pill_rect.right() - pad_x - clear_reserved).max(text_left);
+    let text_clip = Rect::from_x_y_ranges(text_left..=text_clip_right, pill_rect.y_range())
+        .intersect(painter.clip_rect());
     let text_pos = Pos2::new(
-        pill_rect.left() + pad_x + icon_size + gap,
-        pill_rect.center().y - text_galley.size().y * 0.5,
+        text_left,
+        row_galley_top(&painter, pill_rect.center().y, &text_galley),
     )
     .round_to_pixels(ppp);
-    painter.galley(text_pos, text_galley, chrome.foreground);
+    painter
+        .with_clip_rect(text_clip)
+        .galley(text_pos, text_galley, chrome.foreground);
 
-    let mut cleared = false;
     if let Some(clear_galley) = clear_galley {
-        let btn_w = (clear_galley.size().x + clear_pad_x * 2.0).ceil();
+        let btn_w = (clear_galley.size().x + clear_pad_x * 2.0)
+            .ceil()
+            .min((pill_rect.width() - pad_x * 2.0).max(0.0));
         let btn_h = (pill_h - 6.0).max(14.0).round();
         let btn_rect = Rect::from_min_size(
             Pos2::new(
-                pill_rect.right() - pad_x - btn_w,
+                (pill_rect.right() - pad_x - btn_w).max(pill_rect.left() + pad_x),
                 pill_rect.center().y - btn_h * 0.5,
             )
             .round_to_pixels(ppp),
@@ -1206,24 +1422,82 @@ fn paint_reconnecting_banner(
             )
         });
         let hovered = btn_resp.hovered();
+        let pressed = btn_resp.is_pointer_button_down_on();
         let focused = btn_resp.has_focus();
-        let fill = if hovered { chrome.surface2 } else { chrome.surface0 };
-        let stroke = if focused {
-            Stroke::new(1.5, chrome.border_focus)
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let fill = if pressed {
+            chrome.surface3
+        } else if hovered {
+            chrome.surface2
         } else {
-            Stroke::new(1.0, chrome.border)
+            chrome.surface0
         };
-        painter.rect(
-            btn_rect,
-            CornerRadius::same((btn_h * 0.5).round() as u8),
-            fill,
-            stroke,
-            egui::StrokeKind::Inside,
-        );
-        let clear_pos = (btn_rect.center() - clear_galley.size() * 0.5).round_to_pixels(ppp);
-        let clear_color = if hovered { chrome.foreground } else { chrome.foreground_muted };
+        if chrome.win2k {
+            crate::win2k::paint_bevel(
+                &painter,
+                btn_rect,
+                fill,
+                if pressed {
+                    crate::win2k::Edge::Sunken
+                } else {
+                    crate::win2k::Edge::Raised
+                },
+            );
+        } else if chrome.winxp {
+            crate::winxp::paint_button(
+                &painter,
+                btn_rect,
+                crate::winxp::XpButtonKind::Standard,
+                hovered,
+                pressed,
+                focused,
+                false,
+            );
+        } else {
+            let stroke = if focused {
+                Stroke::new(if chrome.high_contrast { 2.0 } else { 1.5 }, chrome.border_focus)
+            } else if chrome.high_contrast {
+                Stroke::new(1.5, chrome.border_accent)
+            } else {
+                Stroke::new(1.0, chrome.border)
+            };
+            let btn_corner = if chrome.macos9 || chrome.nextstep {
+                CornerRadius::ZERO
+            } else {
+                CornerRadius::same((btn_h * 0.5).round() as u8)
+            };
+            painter.rect(
+                btn_rect,
+                btn_corner,
+                fill,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            if let Some(g) = chrome.glass
+                && (hovered || focused)
+            {
+                super::glass::paint_top_specular_rim(
+                    &painter,
+                    btn_rect,
+                    f32::from(btn_corner.nw),
+                    g.rim_top.gamma_multiply(0.70),
+                );
+            }
+        }
+        let clear_pos = Pos2::new(
+            btn_rect.center().x - clear_galley.size().x * 0.5,
+            row_galley_top(&painter, btn_rect.center().y, &clear_galley),
+        )
+        .round_to_pixels(ppp);
+        let clear_color = if hovered || pressed || chrome.high_contrast {
+            chrome.foreground
+        } else {
+            chrome.foreground_muted
+        };
         painter.galley(clear_pos, clear_galley, clear_color);
-        if btn_resp.clicked() {
+        if tooltip(btn_resp, chrome, "Discard queued input", None).clicked() {
             cleared = true;
         }
     }
@@ -1897,22 +2171,49 @@ fn execute_link_action(
                 state.show_toast(Toast::failed("Could not open the link").detail(err));
             }
         }
-        LinkAction::OpenFileSide { path, line } => {
-            if !state.open_workspace_file_in_explorer(&path, line) {
-                let anchor = line.map(|start| crate::browser::LineAnchor { start, end: None });
-                crate::browser::open_local_file_in_app(ctx, path, anchor);
-            }
-        }
-        LinkAction::OpenFileMain { path, line } => {
-            if line.is_some() && state.open_workspace_file_in_explorer(&path, line) {
-                return;
-            }
+        LinkAction::OpenFileSide { path, line } | LinkAction::OpenFileMain { path, line } => {
             if !state.open_workspace_file_in_explorer(&path, line) {
                 let anchor = line.map(|start| crate::browser::LineAnchor { start, end: None });
                 crate::browser::open_local_file_in_app(ctx, path, anchor);
             }
         }
     }
+}
+
+/// Checks whether `path` is already known as a file inside the explorer's cached directory tree
+/// without building or allocating a per-frame set of all workspace paths.
+#[cfg(hexu_ui_ghostty)]
+fn explorer_knows_file(
+    file_tree: &FileTreeStore,
+    cwd: Option<&Path>,
+    path: &Path,
+) -> bool {
+    let Some(cwd) = cwd else {
+        return false;
+    };
+    let Ok(rel) = path.strip_prefix(cwd) else {
+        return false;
+    };
+    let Some(file_name) = rel.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let parent_raw = rel.parent().and_then(|p| p.to_str()).unwrap_or("");
+    let parent_owned;
+    let parent = if parent_raw.contains('\\') {
+        parent_owned = parent_raw.replace('\\', "/");
+        parent_owned.trim_matches('/')
+    } else {
+        parent_raw.trim_matches('/')
+    };
+    let rel_str = rel.to_str();
+    let Some(listing) = file_tree.get_dir(parent) else {
+        return false;
+    };
+    listing.entries.iter().any(|entry| {
+        entry.kind == "file"
+            && (entry.name == file_name
+                || (!entry.path.is_empty() && rel_str == Some(entry.path.as_str())))
+    })
 }
 
 #[cfg(hexu_ui_ghostty)]
@@ -1972,7 +2273,7 @@ fn update_link_hover(
     cell: (u16, u16),
     content_revision: u64,
     cwd: Option<&Path>,
-    explorer_files_known: &HashSet<PathBuf>,
+    file_tree: &FileTreeStore,
 ) {
     let need_line = hover.hovered_cell != Some(cell) || hover.line_revision != content_revision;
     if need_line {
@@ -1992,7 +2293,7 @@ fn update_link_hover(
                 let now = Instant::now();
                 let mut to_probe: Vec<PathBuf> = Vec::new();
                 let is_known_file = |path: &Path| -> Option<bool> {
-                    if explorer_files_known.contains(path) {
+                    if explorer_knows_file(file_tree, cwd, path) {
                         return Some(true);
                     }
                     if let Some(&(exists, at)) = hover.probe_cache.get(path)
@@ -2146,124 +2447,163 @@ fn show_terminal_find_bar(
     anim_time: f64,
 ) -> (bool, Option<bool>) {
     const PAD: f32 = 8.0;
+    const MIN_INPUT_WIDTH: f32 = 40.0;
+    if bar.width() < 40.0 || bar.height() < 16.0 {
+        return (false, None);
+    }
     let (mut close, mut step) = (false, None);
-    let radius = if p.win2k { 0 } else { 8 };
+    let field = id.with("field");
+    find.input_id = Some(field);
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(10)
+    };
     egui::Area::new(id.with("area"))
         .order(order)
         .fixed_pos(bar.min)
         .constrain(false)
         .fade_in(false)
         .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(bar.size(), Sense::click());
-            if !p.win2k {
-                ui.painter().add(
-                    ui.visuals()
-                        .popup_shadow
-                        .as_shape(rect, CornerRadius::same(radius)),
-                );
+            let (rect, bar_resp) = ui.allocate_exact_size(bar.size(), Sense::click());
+            let focused = ui.memory(|m| m.has_focus(field));
+            let bar_focused = focused
+                || ui.memory(|m| {
+                    [id.with("prev"), id.with("next"), id.with("close")]
+                        .into_iter()
+                        .any(|bid| m.has_focus(bid))
+                });
+            let shadow = p.shadow(ui.visuals().popup_shadow);
+            if shadow != egui::Shadow::NONE {
+                ui.painter().add(shadow.as_shape(rect, radius));
             }
             if p.win2k {
                 crate::win2k::paint_bevel(ui.painter(), rect, p.surface1, crate::win2k::Edge::Raised);
             } else {
-                let stroke = Stroke::new(1.0, p.surface1.blend(p.border_accent));
-                ui.painter().rect(
-                    rect,
-                    CornerRadius::same(radius),
-                    p.surface1,
-                    stroke,
-                    StrokeKind::Inside,
-                );
+                let stroke = if focused {
+                    Stroke::new(
+                        if p.high_contrast { 2.0 } else { 1.0 },
+                        p.surface1.blend(p.border_focus),
+                    )
+                } else if p.classic_controls() {
+                    ui.visuals().window_stroke
+                } else {
+                    Stroke::new(1.0, p.surface1.blend(p.border_accent))
+                };
+                ui.painter().rect(rect, radius, p.surface1, stroke, StrokeKind::Inside);
+                if let Some(g) = p.glass {
+                    super::glass::paint_glass_overlay_chrome(
+                        ui.painter(),
+                        rect,
+                        f32::from(radius.nw),
+                        g,
+                        0.9,
+                    );
+                }
             }
             let cy = rect.center().y;
-            paint_icon(
-                ui,
-                Icon::Search,
-                Pos2::new(rect.left() + 16.0, cy),
-                14.0,
-                p.foreground_muted,
-            );
-
-            let mut button = |icon, tip, keys, right_offset: f32, salt: &str, enabled: bool| {
-                let at = Pos2::new(rect.right() - PAD - 12.0 - right_offset, cy);
-                ui.add_enabled_ui(enabled, |ui| {
-                    IconButton::new(icon, tip)
-                        .shortcut(keys)
-                        .small()
-                        .show_at(ui, p, at, id.with(salt))
-                })
-                .inner
-                .clicked()
-            };
-            let has_matches = find.total > 0;
-            close |= button(Icon::X, "Close", "Esc", 0.0, "close", true);
-            if button(Icon::ChevronDown, "Next match", "Enter", 26.0, "next", has_matches) {
-                step = Some(true);
-            }
-            if button(
-                Icon::ChevronUp,
-                "Previous match",
-                "Shift+Enter",
-                52.0,
-                "prev",
-                has_matches,
-            ) {
-                step = Some(false);
-            }
-
-            let mut right = rect.right() - PAD - 24.0 * 3.0 - 10.0;
-            let mut left = rect.left() + 30.0;
-            if p.win2k {
-                let well = Rect::from_x_y_ranges(left - 2.0..=right + 4.0, cy - 11.0..=cy + 11.0);
-                crate::win2k::paint_bevel(ui.painter(), well, crate::win2k::WINDOW, crate::win2k::Edge::Sunken);
-                left += 4.0;
-                right -= 2.0;
-            }
-            if find.searching && motion::is_on() {
-                paint_spinner(
-                    ui.painter(),
-                    Pos2::new(right - 6.0, cy),
-                    5.0,
+            let show_icon = rect.width() >= 144.0;
+            let mut left = if show_icon {
+                paint_icon(
+                    ui,
+                    Icon::Search,
+                    Pos2::new(rect.left() + 16.0, cy),
+                    icon_px(14.0),
                     p.foreground_muted,
-                    anim_time,
                 );
-                ui.ctx().request_repaint();
-                right -= 18.0;
+                rect.left() + 30.0
+            } else {
+                rect.left() + PAD
+            };
+            let mut right = rect.right() - PAD - 24.0 * 3.0 - 10.0;
+
+            let counter_bg = if p.classic_controls() {
+                let half_well = (ui_row(24.0) * 0.5).min((rect.height() * 0.5 - 4.0).max(0.0));
+                let well = Rect::from_x_y_ranges(left - 2.0..=right + 4.0, cy - half_well..=cy + half_well);
+                if well.width() > 6.0 {
+                    let hovered = ui.rect_contains_pointer(well);
+                    if p.win2k {
+                        crate::win2k::paint_bevel(
+                            ui.painter(),
+                            well,
+                            crate::win2k::WINDOW,
+                            crate::win2k::Edge::Sunken,
+                        );
+                    } else if p.macos9 {
+                        crate::macos9::field(ui.painter(), well, focused, hovered);
+                    } else if p.nextstep {
+                        crate::nextstep::field(ui.painter(), well, focused, hovered);
+                    } else if p.winxp {
+                        crate::winxp::paint_field_frame(ui.painter(), well, focused, hovered);
+                    }
+                    left += 4.0;
+                    right -= 2.0;
+                    field_fill(p)
+                } else {
+                    p.surface1
+                }
+            } else {
+                p.surface1
+            };
+
+            if find.searching {
+                if right - left >= MIN_INPUT_WIDTH + 18.0 {
+                    paint_spinner(
+                        ui.painter(),
+                        Pos2::new(right - 6.0, cy),
+                        5.0,
+                        p.foreground_muted,
+                        anim_time,
+                    );
+                    if motion::effect(motion::Effect::StatusMotion) {
+                        ui.ctx().request_repaint();
+                    }
+                    right -= 18.0;
+                }
             } else {
                 let status = format_find_status(&find.query, find.total, find.current);
                 if !status.is_empty() {
                     let color = if find.total == 0 {
-                        p.status_warning
+                        p.status_text(p.status_warning, counter_bg)
                     } else {
                         p.foreground_muted
                     };
-                    let galley = cached_no_wrap_galley(
-                        ui.painter(),
-                        &status,
-                        ui_font(Weight::Regular, 12.0),
-                        color,
-                    );
-                    right -= galley.size().x;
-                    let at = Pos2::new(right, row_galley_top(ui.painter(), cy, &galley));
-                    ui.painter().galley(at, galley, color);
-                    right -= 8.0;
+                    let counter_room = right - left - MIN_INPUT_WIDTH - 8.0;
+                    if counter_room > 0.0 {
+                        let font = ui_font(Weight::Regular, 12.0);
+                        let full = cached_no_wrap_galley(ui.painter(), &status, font.clone(), color);
+                        let galley = if full.size().x <= counter_room {
+                            Some(full)
+                        } else if find.total == 0 {
+                            let compact = cached_no_wrap_galley(ui.painter(), "0", font, color);
+                            (compact.size().x <= counter_room).then_some(compact)
+                        } else {
+                            None
+                        };
+                        if let Some(galley) = galley {
+                            right -= galley.size().x;
+                            let at = Pos2::new(right, row_galley_top(ui.painter(), cy, &galley));
+                            ui.painter().galley(at, galley, color);
+                            right -= 8.0;
+                        }
+                    }
                 }
             }
 
-            let field = id.with("field");
-            find.input_id = Some(field);
-            let focused = ui.memory(|m| m.has_focus(field));
-            if focused {
+            if bar_focused {
                 ui.input_mut(|i| {
                     if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
                         close = true;
-                    } else if take_enter(&mut i.events, |m| m.shift) {
+                    } else if focused && take_enter(&mut i.events, |m| m.shift) {
                         step = Some(false);
-                    } else if take_enter(&mut i.events, |m| m.is_none()) {
+                    } else if focused && take_enter(&mut i.events, |m| m.is_none()) {
                         step = Some(true);
                     }
                 });
             }
-            let text_rect = Rect::from_x_y_ranges(left..=right.max(left + 40.0), rect.y_range());
+            let text_rect = Rect::from_x_y_ranges(left..=right.max(left), rect.y_range());
             let font = ui_font(Weight::Regular, 13.0);
             let resp = put_line_edit(
                 ui,
@@ -2285,7 +2625,36 @@ fn show_terminal_find_bar(
                 edit.cursor
                     .set_char_range(Some(egui::text::CCursorRange::two(from, to)));
                 edit.store(ui.ctx(), field);
+            } else if bar_resp.clicked() {
+                resp.request_focus();
             }
+
+            let mut button = |icon, tip, keys, right_offset: f32, salt: &str, enabled: bool| {
+                let at = Pos2::new(rect.right() - PAD - 12.0 - right_offset, cy);
+                ui.add_enabled_ui(enabled, |ui| {
+                    IconButton::new(icon, tip)
+                        .shortcut(keys)
+                        .small()
+                        .show_at(ui, p, at, id.with(salt))
+                })
+                .inner
+                .clicked()
+            };
+            let has_matches = find.total > 0;
+            if button(
+                Icon::ChevronUp,
+                "Previous match",
+                "Shift+Enter",
+                52.0,
+                "prev",
+                has_matches,
+            ) {
+                step = Some(false);
+            }
+            if button(Icon::ChevronDown, "Next match", "Enter", 26.0, "next", has_matches) {
+                step = Some(true);
+            }
+            close |= button(Icon::X, "Close", "Esc", 0.0, "close", true);
         });
     (close, step)
 }
@@ -2378,15 +2747,23 @@ fn paint_terminal(
     painter.add(std::mem::take(&mut fills));
 
     // Paint search match fills behind text using Palette tokens only.
+    let is_high_contrast = crate::high_contrast::is_active();
+    let frame_bg = color(frame.background);
     if !search_spans.is_empty() {
+        let match_corner = if chrome.win2k || chrome.macos9 || chrome.nextstep {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(2)
+        };
         let other_fill = chrome
             .status_warning
             .gamma_multiply(if term.dark { 0.24 } else { 0.32 });
-        let other_stroke = chrome.status_warning.gamma_multiply(0.75);
+        let other_stroke = legible(chrome.status_warning, frame_bg, term)
+            .gamma_multiply(if is_high_contrast { 1.0 } else { 0.8 });
         let active_fill = chrome
             .accent
             .gamma_multiply(if term.dark { 0.44 } else { 0.36 });
-        let active_stroke = chrome.accent_bright;
+        let active_stroke = legible(chrome.accent_bright, frame_bg, term);
         for span in search_spans {
             let start = rect_at(span.start_col, span.row);
             let end = rect_at(span.end_col, span.row);
@@ -2394,7 +2771,7 @@ fn paint_terminal(
             if span.selected {
                 painter.rect(
                     rect,
-                    CornerRadius::same(2),
+                    match_corner,
                     active_fill,
                     Stroke::new(1.5, active_stroke),
                     StrokeKind::Inside,
@@ -2402,7 +2779,7 @@ fn paint_terminal(
             } else {
                 painter.rect(
                     rect,
-                    CornerRadius::same(2),
+                    match_corner,
                     other_fill,
                     Stroke::new(1.0, other_stroke),
                     StrokeKind::Inside,
@@ -2416,7 +2793,6 @@ fn paint_terminal(
     if let Some((x, y, _)) = block {
         painter.rect_filled(rect_at(x, y), 0.0, term.cursor);
     }
-    let is_high_contrast = crate::high_contrast::is_active();
     // What the lines and the letters of a cell are painted with, and how much of the letters twice.
     let colors_of = |cell: &crate::terminal::Cell, is_under_cursor: bool| {
         let is_selected = cell.flags & 32 != 0;
@@ -2484,16 +2860,30 @@ fn paint_terminal(
 
     if let Some((x, y, style)) = frame.cursor.filter(|_| block.is_none() && ime_preedit.is_none()) {
         let rect = rect_at(x, y);
-        let stroke = Stroke::new(1.0, if focused { term.cursor } else { term.cursor_unfocused });
+        let cursor_color = if focused { term.cursor } else { term.cursor_unfocused };
+        let thickness = metrics.thickness.max(1.0 / scale);
         match (style, focused) {
             (0, true) => {
-                painter.vline(rect.left(), rect.y_range(), stroke);
+                let bar = Rect::from_min_max(
+                    rect.min,
+                    Pos2::new((rect.left() + thickness).min(rect.right()), rect.bottom()),
+                );
+                painter.rect_filled(bar, 0.0, cursor_color);
             }
             (2, true) => {
-                painter.hline(rect.x_range(), rect.bottom() - 1.0, stroke);
+                let underline = Rect::from_min_max(
+                    Pos2::new(rect.left(), (rect.bottom() - thickness).max(rect.top())),
+                    rect.max,
+                );
+                painter.rect_filled(underline, 0.0, cursor_color);
             }
             _ => {
-                painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Inside);
+                painter.rect_stroke(
+                    rect,
+                    0.0,
+                    Stroke::new(thickness, cursor_color),
+                    StrokeKind::Inside,
+                );
             }
         }
     }
@@ -2542,7 +2932,8 @@ fn paint_terminal(
                     start_x.max(area.left())..=end_x.min(area.right()),
                     active_y..=active_y + thick,
                 );
-                preedit_painter.rect_filled(active_rect, 0.0, chrome.accent_bright);
+                let active_color = legible(chrome.accent_bright, bg, term);
+                preedit_painter.rect_filled(active_rect, 0.0, active_color);
             }
         }
         ime_cursor_rect = Rect::from_min_size(
@@ -3299,5 +3690,209 @@ mod tests {
             "Reconnecting pill must clear once stream resumes, got {texts:?}"
         );
         assert!(state.terminal_dock.pending_input.is_empty());
+    }
+
+    #[cfg(hexu_ui_ghostty)]
+    #[test]
+    fn explorer_knows_file_resolves_root_and_nested_entries_without_allocating_set() {
+        use crate::protocol::FileEntry;
+        use crate::state::FileTreeStore;
+        use std::path::Path;
+
+        let mut tree = FileTreeStore::default();
+        tree.apply_loaded(
+            "",
+            vec![
+                FileEntry {
+                    name: "Cargo.toml".into(),
+                    path: "Cargo.toml".into(),
+                    kind: "file".into(),
+                    size: None,
+                },
+                FileEntry {
+                    name: "src".into(),
+                    path: "src".into(),
+                    kind: "directory".into(),
+                    size: None,
+                },
+            ],
+            None,
+        );
+        tree.apply_loaded(
+            "src/ui",
+            vec![FileEntry {
+                name: "terminal.rs".into(),
+                path: "src/ui/terminal.rs".into(),
+                kind: "file".into(),
+                size: None,
+            }],
+            None,
+        );
+        let cwd = Some(Path::new("/repo"));
+        assert!(super::explorer_knows_file(&tree, cwd, Path::new("/repo/Cargo.toml")));
+        assert!(super::explorer_knows_file(
+            &tree,
+            cwd,
+            Path::new("/repo/src/ui/terminal.rs")
+        ));
+        assert!(!super::explorer_knows_file(&tree, cwd, Path::new("/repo/src")));
+        assert!(!super::explorer_knows_file(&tree, cwd, Path::new("/repo/missing.rs")));
+        assert!(!super::explorer_knows_file(&tree, cwd, Path::new("/other/Cargo.toml")));
+        assert!(!super::explorer_knows_file(&tree, None, Path::new("/repo/Cargo.toml")));
+    }
+
+    #[cfg(hexu_ui_ghostty)]
+    #[test]
+    fn link_probe_cache_hits_and_stays_bounded() {
+        use crate::state::{FileTreeStore, TerminalLinkHover};
+        use crate::terminal::Terminal;
+        use std::path::{Path, PathBuf};
+
+        let ctx = egui::Context::default();
+        let mut hover = TerminalLinkHover::default();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        hover.probe_tx = Some(tx.clone());
+        hover.probe_rx = Some(rx);
+
+        // Fill beyond LINK_PROBE_CACHE_MAX and verify drain enforces the bound.
+        for i in 0..(super::LINK_PROBE_CACHE_MAX + 12) {
+            tx.send((PathBuf::from(format!("/repo/f{i}.rs")), true)).unwrap();
+        }
+        super::drain_link_probes(&mut hover, 1, 10);
+        assert!(
+            hover.probe_cache.len() <= super::LINK_PROBE_CACHE_MAX,
+            "probe_cache exceeded bound: {}",
+            hover.probe_cache.len()
+        );
+
+        // Seed a cached positive hit and verify update_link_hover resolves it without spawning a probe.
+        let cached_path = PathBuf::from("/repo/src/main.rs");
+        hover.probe_cache.insert(cached_path.clone(), (true, crate::time::Instant::now()));
+        let mut grid = Terminal::new(5, 40).unwrap();
+        grid.write(b"see src/main.rs:42");
+        let empty_tree = FileTreeStore::default();
+        super::update_link_hover(
+            &ctx,
+            &mut hover,
+            &grid,
+            (6, 0),
+            2,
+            Some(Path::new("/repo")),
+            &empty_tree,
+        );
+        assert!(
+            hover.probe_in_flight.is_empty(),
+            "cache hit must not queue a background filesystem probe"
+        );
+        assert!(
+            hover.active_link().is_some(),
+            "cached file path should resolve immediately as an active link"
+        );
+    }
+
+    #[cfg(hexu_ui_ghostty)]
+    #[test]
+    fn reconnecting_banner_clears_top_right_find_bar() {
+        let (ctx, _) = crate::ui::tests::test_ctx_and_state();
+        let pane = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(640.0, 400.0));
+        let bar_h = crate::theme::ui_row(36.0);
+        let find_rect = super::find_bar_rect(pane, super::FIND_BAR_WIDTH, bar_h, false);
+        let top_offset = super::FIND_BAR_MARGIN + bar_h + 6.0;
+        let mut pill_rect = egui::Rect::NOTHING;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(pane),
+                ..Default::default()
+            },
+            |ui| {
+                pill_rect = super::reconnecting_banner_rect(ui, pane, top_offset, 12);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!find_rect.intersects(pill_rect), "find={find_rect:?} pill={pill_rect:?}");
+        assert!(pane.contains_rect(pill_rect), "pill={pill_rect:?} outside pane={pane:?}");
+    }
+
+    #[test]
+    fn find_bar_rect_stays_inside_narrow_and_tiny_panes() {
+        for size in [
+            egui::vec2(200.0, 120.0),
+            egui::vec2(120.0, 60.0),
+            egui::vec2(12.0, 12.0),
+        ] {
+            let pane = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), size);
+            for bottom in [false, true] {
+                let rect = super::find_bar_rect(pane, super::FIND_BAR_WIDTH, 36.0, bottom);
+                assert!(
+                    pane.contains_rect(rect),
+                    "find bar {rect:?} overflowed pane {pane:?} (bottom={bottom})"
+                );
+            }
+        }
+    }
+
+    #[cfg(hexu_ui_ghostty)]
+    #[test]
+    fn clicking_terminal_canvas_returns_focus_from_find_input() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_event_tx, event_rx) = crossbeam_channel::unbounded();
+        state.client = Some(crate::client::DaemonClientHandle { cmd_tx, event_rx });
+        state.connection = crate::state::ConnectionState::Connected(Default::default());
+        state.terminal_tabs.entries.push(crate::protocol::TerminalInfo {
+            id: "t-find-focus".into(),
+            name: "shell".into(),
+            ..Default::default()
+        });
+        state.terminal_tabs.selected = Some("t-find-focus".into());
+        state.observe_terminal(false, Some("t-find-focus".into()), 24, 80);
+        state.terminal_dock.ready = true;
+        state.terminal_dock.find.open();
+
+        let pane = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(800.0, 500.0));
+        // Frame 1: find bar opens and focuses its text input.
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(pane),
+                ..Default::default()
+            },
+            |ui| super::show(ui, &mut state),
+        )
+        .textures_delta
+        .clear();
+        let find_id = state.terminal_dock.find.input_id.expect("find input id");
+        assert!(ctx.memory(|m| m.has_focus(find_id)));
+
+        // Frame 2: click the terminal canvas outside the find bar -> focus returns to terminal.
+        let click_pos = egui::pos2(120.0, 260.0);
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(pane),
+                events: vec![
+                    egui::Event::PointerMoved(click_pos),
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: click_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| super::show(ui, &mut state),
+        )
+        .textures_delta
+        .clear();
+        let term_focus = state.terminal_dock.focus.expect("terminal focus id");
+        assert!(
+            ctx.memory(|m| m.has_focus(term_focus)),
+            "clicking terminal canvas must transfer focus back from find input"
+        );
     }
 }

@@ -1,3 +1,27 @@
 <resources>
     <color name="hexu_background">#141518</color>
+    <color name="hexu_navy">#0D1428</color>
+    <color name="hexu_surface">#192035</color>
+    <color name="hexu_surface_elevated">#232A3D</color>
+    <color name="hexu_surface_user">#232E4A</color>
+    <color name="hexu_surface_tool">#131A2E</color>
+    <color name="hexu_border_subtle">#2C3550</color>
+    <color name="hexu_border_divider">#39405B</color>
+    <color name="hexu_border_idle">#475067</color>
+    <color name="hexu_border_user">#55FFBA7A</color>
+    <color name="hexu_border_error">#55FFA69E</color>
+    <color name="hexu_border_warning">#55FFCA76</color>
+    <color name="hexu_peach">#FFBA7A</color>
+    <color name="hexu_text">#FFFFFF</color>
+    <color name="hexu_caption">#B8C2DE</color>
+    <color name="hexu_ripple">#36FFFFFF</color>
+    <color name="hexu_error">#FFA69E</color>
+    <color name="hexu_error_bg">#341C24</color>
+    <color name="hexu_warning_bg">#2B241A</color>
+    <color name="hexu_status_running">#7AB8FF</color>
+    <color name="hexu_status_warning">#FFCA76</color>
+    <color name="hexu_status_danger">#FF8A80</color>
+    <color name="hexu_status_rate_limit">#D0A0FF</color>
+    <color name="hexu_status_success">#7BDBAD</color>
+    <color name="hexu_status_idle">#9AA6C4</color>
 </resources>

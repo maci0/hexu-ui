@@ -1,6 +1,7 @@
 use super::{MARGIN, sub_bar, sub_bar_height, tab_scroll, view_id};
 use crate::clipboard::write_clipboard_text;
 use crate::diff_cache::{TasksFilter, with_explorer_state};
+use crate::diff_highlight::active_diff_surface;
 use crate::display::plural;
 use crate::icons::Icon;
 use crate::pane::Pane;
@@ -9,10 +10,11 @@ use crate::state::{ActiveView, AppState, TaskStatus};
 use crate::theme::{Palette, ui_font, ui_row};
 use crate::toast::Toast;
 use crate::ui::widgets::{
-    ButtonKind, IconButton, TextButton, empty_state, hairline, muted, paint_cached_text,
-    paint_hover, paint_icon, paint_meter, paint_status_indicator, paint_truncated_text,
-    row_galley_top, segmented_control, tooltip,
+    ButtonKind, IconButton, TextButton, cached_no_wrap_galley, empty_state, hairline, muted,
+    paint_cached_text, paint_focus_ring, paint_hover, paint_icon, paint_meter,
+    paint_status_indicator, paint_truncated_text, row_galley_top, segmented_control, tooltip,
 };
+use egui::emath::GuiRounding as _;
 use egui::{
     Align, Align2, Color32, CornerRadius, Key, Layout, Pos2, Rect, ScrollArea, Sense, Stroke,
     StrokeKind, Ui, Vec2, WidgetInfo, text::LayoutJob,
@@ -143,10 +145,10 @@ pub(crate) fn collect_workspace_tasks(state: &AppState) -> WorkspaceTasksSnapsho
     let mut snapshot = WorkspaceTasksSnapshot::default();
     let mut excluded_agent_id: Option<&str> = None;
 
-    if let Some((parent_id, sub_id)) = state.viewing_provider_subagent.as_ref() {
+    if let Some(key @ (parent_id, sub_id)) = state.viewing_provider_subagent.as_ref() {
         let items = state
             .provider_subagent_timelines
-            .get(&(parent_id.clone(), sub_id.clone()))
+            .get(key)
             .map_or(&[][..], crate::state::AgentTimeline::task_items);
         let counts = TaskCounts::from_items(items);
         let desc = state
@@ -156,11 +158,7 @@ pub(crate) fn collect_workspace_tasks(state: &AppState) -> WorkspaceTasksSnapsho
         let title = desc
             .map(|d| d.display_title().to_owned())
             .unwrap_or_else(|| sub_id.clone());
-        let status = match desc.map(|d| d.state_label()) {
-            Some("working" | "running") => AgentStatus::Running,
-            Some("failed") => AgentStatus::Failed,
-            _ => AgentStatus::Idle,
-        };
+        let status = desc.map_or(AgentStatus::Idle, crate::protocol::ProviderSubagentDescriptor::agent_status);
         snapshot.totals.add(counts);
         snapshot.primary = Some(AgentTasksGroup {
             agent_id: parent_id.clone(),
@@ -233,6 +231,7 @@ pub(crate) fn collect_workspace_tasks(state: &AppState) -> WorkspaceTasksSnapsho
 
     // Include loaded provider subagents of the selected agent when not currently inspecting one.
     if state.viewing_provider_subagent.is_none()
+        && !state.provider_subagent_timelines.is_empty()
         && let Some(parent_id) = state.selected_agent_id.as_deref()
     {
         for desc in state.provider_subagents_of(parent_id) {
@@ -245,11 +244,7 @@ pub(crate) fn collect_workspace_tasks(state: &AppState) -> WorkspaceTasksSnapsho
                 continue;
             }
             let counts = TaskCounts::from_items(items);
-            let status = match desc.state_label() {
-                "working" | "running" => AgentStatus::Running,
-                "failed" => AgentStatus::Failed,
-                _ => AgentStatus::Idle,
-            };
+            let status = desc.agent_status();
             snapshot.totals.add(counts);
             snapshot.workspace_groups.push(AgentTasksGroup {
                 agent_id: parent_id.to_owned(),
@@ -293,10 +288,14 @@ pub(crate) fn explorer_task_totals(state: &AppState) -> (usize, usize, usize) {
         if let Some(tl) = state.timelines.get(agent_id) {
             totals.add(TaskCounts::from_items(tl.task_items()));
         }
-        for desc in state.provider_subagents_of(agent_id) {
-            let key = (agent_id.to_owned(), desc.id.clone());
-            if let Some(tl) = state.provider_subagent_timelines.get(&key) {
-                totals.add(TaskCounts::from_items(tl.task_items()));
+        if !state.provider_subagent_timelines.is_empty() {
+            let subs = state.provider_subagents_of(agent_id);
+            if !subs.is_empty() {
+                for ((parent_id, sub_id), tl) in &state.provider_subagent_timelines {
+                    if parent_id == agent_id && subs.iter().any(|d| d.id == *sub_id) {
+                        totals.add(TaskCounts::from_items(tl.task_items()));
+                    }
+                }
             }
         }
     }
@@ -318,6 +317,186 @@ pub(crate) fn explorer_task_totals(state: &AppState) -> (usize, usize, usize) {
     (totals.open(), totals.done(), totals.total)
 }
 
+struct BorrowedTasksGroup<'a> {
+    agent_id: &'a str,
+    provider_subagent: Option<(&'a str, &'a str)>,
+    title: &'a str,
+    status: AgentStatus,
+    items: &'a [TodoItem],
+    counts: TaskCounts,
+    progress: Option<AgentProgress>,
+    background_tasks: usize,
+}
+
+#[derive(Default)]
+struct BorrowedTasksSnapshot<'a> {
+    primary: Option<BorrowedTasksGroup<'a>>,
+    workspace_groups: Vec<BorrowedTasksGroup<'a>>,
+    totals: TaskCounts,
+}
+
+impl BorrowedTasksSnapshot<'_> {
+    fn is_empty(&self) -> bool {
+        let primary_empty = self.primary.as_ref().is_none_or(|p| {
+            p.items.is_empty() && p.progress.is_none() && p.background_tasks == 0
+        });
+        primary_empty && self.workspace_groups.is_empty()
+    }
+}
+
+fn collect_borrowed_tasks<'a>(state: &'a AppState) -> BorrowedTasksSnapshot<'a> {
+    let mut snapshot = BorrowedTasksSnapshot::default();
+    let mut excluded_agent_id: Option<&str> = None;
+
+    if let Some(key @ (parent_id, sub_id)) = state.viewing_provider_subagent.as_ref() {
+        let items = state
+            .provider_subagent_timelines
+            .get(key)
+            .map_or(&[][..], crate::state::AgentTimeline::task_items);
+        let counts = TaskCounts::from_items(items);
+        let desc = state
+            .provider_subagents_of(parent_id)
+            .iter()
+            .find(|d| d.id == *sub_id);
+        let title = desc.map_or(sub_id.as_str(), |d| d.display_title());
+        let status = desc.map_or(AgentStatus::Idle, crate::protocol::ProviderSubagentDescriptor::agent_status);
+        snapshot.totals.add(counts);
+        snapshot.primary = Some(BorrowedTasksGroup {
+            agent_id: parent_id.as_str(),
+            provider_subagent: Some((parent_id.as_str(), sub_id.as_str())),
+            title,
+            status,
+            items,
+            counts,
+            progress: None,
+            background_tasks: 0,
+        });
+    } else if let Some(agent_id) = state.selected_agent_id.as_deref()
+        && let Some(entry) = state.agents.get(agent_id)
+    {
+        excluded_agent_id = Some(agent_id);
+        let items = state
+            .timelines
+            .get(agent_id)
+            .map_or(&[][..], crate::state::AgentTimeline::task_items);
+        let counts = TaskCounts::from_items(items);
+        let progress = entry.snapshot.progress();
+        let background_tasks = entry.snapshot.background_tasks();
+        snapshot.totals.add(counts);
+        snapshot.primary = Some(BorrowedTasksGroup {
+            agent_id,
+            provider_subagent: None,
+            title: entry.snapshot.display_title(),
+            status: state.agent_status(agent_id),
+            items,
+            counts,
+            progress,
+            background_tasks,
+        });
+    }
+
+    if let Some(ws_id) = state.explorer_workspace_id() {
+        for (id, entry) in &state.agents {
+            if excluded_agent_id == Some(id.as_str()) {
+                continue;
+            }
+            if entry.snapshot.archived_at.is_some()
+                || entry.snapshot.workspace_id.as_deref() != Some(ws_id)
+            {
+                continue;
+            }
+            let items = state
+                .timelines
+                .get(id)
+                .map_or(&[][..], crate::state::AgentTimeline::task_items);
+            let progress = entry.snapshot.progress();
+            let background_tasks = entry.snapshot.background_tasks();
+            if items.is_empty() && progress.is_none() && background_tasks == 0 {
+                continue;
+            }
+            let counts = TaskCounts::from_items(items);
+            snapshot.totals.add(counts);
+            snapshot.workspace_groups.push(BorrowedTasksGroup {
+                agent_id: id.as_str(),
+                provider_subagent: None,
+                title: entry.snapshot.display_title(),
+                status: state.agent_status(id),
+                items,
+                counts,
+                progress,
+                background_tasks,
+            });
+        }
+    }
+
+    if state.viewing_provider_subagent.is_none()
+        && !state.provider_subagent_timelines.is_empty()
+        && let Some(parent_id) = state.selected_agent_id.as_deref()
+    {
+        for desc in state.provider_subagents_of(parent_id) {
+            let items = state
+                .provider_subagent_timelines
+                .iter()
+                .find_map(|((p_id, s_id), tl)| {
+                    (p_id == parent_id && s_id == &desc.id).then_some(tl.task_items())
+                })
+                .unwrap_or(&[]);
+            if items.is_empty() {
+                continue;
+            }
+            let counts = TaskCounts::from_items(items);
+            let status = desc.agent_status();
+            snapshot.totals.add(counts);
+            snapshot.workspace_groups.push(BorrowedTasksGroup {
+                agent_id: parent_id,
+                provider_subagent: Some((parent_id, desc.id.as_str())),
+                title: desc.display_title(),
+                status,
+                items,
+                counts,
+                progress: None,
+                background_tasks: 0,
+            });
+        }
+    }
+
+    snapshot.workspace_groups.sort_by(|a, b| {
+        (b.counts.in_progress > 0)
+            .cmp(&(a.counts.in_progress > 0))
+            .then_with(|| (b.status == AgentStatus::Running).cmp(&(a.status == AgentStatus::Running)))
+            .then_with(|| b.counts.open().cmp(&a.counts.open()))
+            .then_with(|| a.title.cmp(b.title))
+            .then_with(|| a.agent_id.cmp(b.agent_id))
+    });
+
+    snapshot
+}
+
+enum InspectedKey<'a> {
+    Primary { agent_id: &'a str, idx: usize },
+    Workspace { agent_id: &'a str, sub_id: &'a str, idx: usize },
+}
+
+fn parse_inspected_key(raw: &str) -> Option<InspectedKey<'_>> {
+    if let Some(rest) = raw.strip_prefix("primary:") {
+        let (agent_id, idx_str) = rest.rsplit_once(':')?;
+        return Some(InspectedKey::Primary {
+            agent_id,
+            idx: idx_str.parse().ok()?,
+        });
+    }
+    if let Some(rest) = raw.strip_prefix("ws:") {
+        let (head, idx_str) = rest.rsplit_once(':')?;
+        let (agent_id, sub_id) = head.rsplit_once(':')?;
+        return Some(InspectedKey::Workspace {
+            agent_id,
+            sub_id,
+            idx: idx_str.parse().ok()?,
+        });
+    }
+    None
+}
+
 enum TasksAction {
     SelectAgent(String),
     OpenProviderSubagent(String, String),
@@ -333,13 +512,16 @@ enum FlatTaskRow<'a> {
         count: usize,
     },
     AgentHeader {
-        group: &'a AgentTasksGroup,
+        group: &'a BorrowedTasksGroup<'a>,
     },
     ProgressNote {
         text: String,
     },
     Task {
-        key: String,
+        is_primary: bool,
+        agent_id: &'a str,
+        sub_id: &'a str,
+        idx: usize,
         text: &'a str,
         status: TaskStatus,
         expanded: bool,
@@ -381,8 +563,10 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         ui.ctx().request_repaint();
     }
 
-    let snapshot = collect_workspace_tasks(state);
+    let snapshot = collect_borrowed_tasks(state);
+    let parsed_inspected = inspected.as_deref().and_then(parse_inspected_key);
     let mut action: Option<TasksAction> = None;
+    let mut filter_changed = false;
 
     sub_bar(ui, p, sub_bar_height(), |ui| {
         if let Some(next) = segmented_control(
@@ -400,8 +584,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                 view.tasks_filter = next;
                 view.tasks_inspected = None;
             });
-            inspected = None;
-            state.changes.pane(Pane::Explorer);
+            filter_changed = true;
             ui.ctx().request_repaint();
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -414,7 +597,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
             }
             if snapshot.totals.total > 0 {
                 let summary = format!("{}/{} done", snapshot.totals.done(), snapshot.totals.total);
-                ui.label(muted(p, summary));
+                ui.add(egui::Label::new(muted(p, summary)).truncate());
             }
         });
     });
@@ -432,6 +615,10 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         ) {
             action = Some(TasksAction::OpenTasksBoard);
         }
+        drop(snapshot);
+        if filter_changed {
+            state.changes.pane(Pane::Explorer);
+        }
         apply_action(state, action, ui.ctx());
         return;
     }
@@ -444,35 +631,39 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
     }
 
     let mut rows: Vec<FlatTaskRow<'_>> = Vec::new();
-    let mut visible_task_count = 0usize;
 
     if let Some(primary) = snapshot.primary.as_ref() {
-        let primary_filtered: Vec<(usize, &TodoItem, TaskStatus)> = primary
+        let primary_count = primary
             .items
             .iter()
-            .enumerate()
-            .filter_map(|(i, item)| {
-                let status = TaskStatus::from_todo(item);
-                status.matches_filter(filter).then_some((i, item, status))
-            })
-            .collect();
-        if !primary_filtered.is_empty() {
+            .filter(|item| TaskStatus::from_todo(item).matches_filter(filter))
+            .count();
+        if primary_count > 0 {
             if !snapshot.workspace_groups.is_empty() {
                 rows.push(FlatTaskRow::SectionHeader {
                     title: "Current agent",
-                    count: primary_filtered.len(),
+                    count: primary_count,
                 });
             }
-            for (idx, item, status) in primary_filtered {
-                let key = format!("primary:{}:{idx}", primary.agent_id);
-                let expanded = inspected.as_deref() == Some(key.as_str());
+            for (idx, item) in primary.items.iter().enumerate() {
+                let status = TaskStatus::from_todo(item);
+                if !status.matches_filter(filter) {
+                    continue;
+                }
+                let expanded = matches!(
+                    parsed_inspected,
+                    Some(InspectedKey::Primary { agent_id, idx: i })
+                        if agent_id == primary.agent_id && i == idx
+                );
                 rows.push(FlatTaskRow::Task {
-                    key,
+                    is_primary: true,
+                    agent_id: primary.agent_id,
+                    sub_id: "",
+                    idx,
                     text: &item.text,
                     status,
                     expanded,
                 });
-                visible_task_count += 1;
             }
         }
     }
@@ -481,19 +672,15 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         let mut ws_rows: Vec<FlatTaskRow<'_>> = Vec::new();
         let mut ws_task_count = 0usize;
         for group in &snapshot.workspace_groups {
-            let group_filtered: Vec<(usize, &TodoItem, TaskStatus)> = group
+            let group_count = group
                 .items
                 .iter()
-                .enumerate()
-                .filter_map(|(i, item)| {
-                    let status = TaskStatus::from_todo(item);
-                    status.matches_filter(filter).then_some((i, item, status))
-                })
-                .collect();
+                .filter(|item| TaskStatus::from_todo(item).matches_filter(filter))
+                .count();
             let show_progress_only = group.items.is_empty()
                 && filter != TasksFilter::Done
                 && (group.progress.is_some() || group.background_tasks > 0);
-            if group_filtered.is_empty() && !show_progress_only {
+            if group_count == 0 && !show_progress_only {
                 continue;
             }
             ws_rows.push(FlatTaskRow::AgentHeader { group });
@@ -510,22 +697,27 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                     });
                 }
             }
-            for (idx, item, status) in group_filtered {
-                let sub_tag = group
-                    .provider_subagent
-                    .as_ref()
-                    .map(|(_, s)| s.as_str())
-                    .unwrap_or("");
-                let key = format!("ws:{}:{sub_tag}:{idx}", group.agent_id);
-                let expanded = inspected.as_deref() == Some(key.as_str());
+            let sub_tag = group.provider_subagent.map_or("", |(_, s)| s);
+            for (idx, item) in group.items.iter().enumerate() {
+                let status = TaskStatus::from_todo(item);
+                if !status.matches_filter(filter) {
+                    continue;
+                }
+                let expanded = matches!(
+                    parsed_inspected,
+                    Some(InspectedKey::Workspace { agent_id, sub_id, idx: i })
+                        if agent_id == group.agent_id && sub_id == sub_tag && i == idx
+                );
                 ws_rows.push(FlatTaskRow::Task {
-                    key,
+                    is_primary: false,
+                    agent_id: group.agent_id,
+                    sub_id: sub_tag,
+                    idx,
                     text: &item.text,
                     status,
                     expanded,
                 });
                 ws_task_count += 1;
-                visible_task_count += 1;
             }
         }
         if !ws_rows.is_empty() {
@@ -557,11 +749,14 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         if empty_state(ui, p, Icon::ListChecks, title, detail, reset) {
             action = Some(TasksAction::ClearFilter);
         }
+        drop(snapshot);
+        if filter_changed {
+            state.changes.pane(Pane::Explorer);
+        }
         apply_action(state, action, ui.ctx());
         return;
     }
 
-    let _ = visible_task_count;
     let scroll_key = match state.selected_agent_id.as_deref() {
         Some(id) => format!("explorer_tasks/{id}"),
         None => "explorer_tasks/workspace".to_owned(),
@@ -596,7 +791,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                     LayoutJob::simple((*text).to_owned(), ui_font(Weight::Regular, 12.5), p.foreground, detail_w);
                 job.wrap.break_anywhere = true;
                 let galley = ui.painter().layout_job(job);
-                let detail_h = (galley.size().y + 38.0).ceil();
+                let detail_h = (galley.size().y + ui_row(38.0)).ceil();
                 expanded_detail_galley = Some(galley);
                 task_h + detail_h
             }
@@ -645,7 +840,10 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                         paint_progress_note(&mut child, p, rect, text);
                     }
                     FlatTaskRow::Task {
-                        key,
+                        is_primary,
+                        agent_id,
+                        sub_id,
+                        idx: item_idx,
                         text,
                         status,
                         expanded,
@@ -660,7 +858,10 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                             p,
                             rect,
                             task_h,
-                            key,
+                            *is_primary,
+                            agent_id,
+                            sub_id,
+                            *item_idx,
                             text,
                             *status,
                             detail,
@@ -673,6 +874,10 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         })
     });
 
+    drop(snapshot);
+    if filter_changed {
+        state.changes.pane(Pane::Explorer);
+    }
     apply_action(state, action, ui.ctx());
 }
 
@@ -716,9 +921,19 @@ fn apply_action(state: &mut AppState, action: Option<TasksAction>, ctx: &egui::C
     }
 }
 
-fn show_primary_summary(ui: &mut Ui, p: &Palette, group: &AgentTasksGroup) {
+fn row_radius(p: &Palette) -> CornerRadius {
+    if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(6)
+    }
+}
+
+fn show_primary_summary(ui: &mut Ui, p: &Palette, group: &BorrowedTasksGroup<'_>) {
     egui::Frame::new()
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .inner_margin(egui::Margin::symmetric(16, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -727,16 +942,20 @@ fn show_primary_summary(ui: &mut Ui, p: &Palette, group: &AgentTasksGroup) {
                 let done = group.counts.done();
                 let total = group.counts.total;
                 let pct = ((done as f32 / total as f32) * 100.0).round() as u32;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(&group.title)
-                            .font(ui_font(Weight::Medium, 12.5))
-                            .color(p.foreground),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), ui_row(20.0)),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(muted(p, format!("{done}/{total} · {pct}%")));
-                    });
-                });
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let title = egui::RichText::new(group.title)
+                                .font(ui_font(Weight::Medium, 12.5))
+                                .color(p.foreground);
+                            ui.add(egui::Label::new(title).truncate());
+                        });
+                    },
+                );
 
                 let share = done as f32 / total as f32;
                 let bar_color = if done == total {
@@ -755,16 +974,20 @@ fn show_primary_summary(ui: &mut Ui, p: &Palette, group: &AgentTasksGroup) {
                     ui.label(muted(p, breakdown));
                 }
             } else if let Some(progress) = &group.progress {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(&group.title)
-                            .font(ui_font(Weight::Medium, 12.5))
-                            .color(p.foreground),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), ui_row(20.0)),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(muted(p, format!("{}%", progress.percent)));
-                    });
-                });
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let title = egui::RichText::new(group.title)
+                                .font(ui_font(Weight::Medium, 12.5))
+                                .color(p.foreground);
+                            ui.add(egui::Label::new(title).truncate());
+                        });
+                    },
+                );
                 let bar_color = if progress.percent >= 100 {
                     p.status_success
                 } else {
@@ -820,9 +1043,9 @@ fn paint_section_header(ui: &mut Ui, p: &Palette, rect: Rect, title: &str, count
     let cy = rect.center().y;
     paint_truncated_text(
         ui.painter(),
-        rect.left() + 6.0,
+        rect.left() + 8.0,
         cy,
-        (rect.width() - 42.0).max(0.0),
+        (rect.width() - 44.0).max(0.0),
         title,
         ui_font(Weight::Medium, 11.5),
         p.foreground_muted,
@@ -830,7 +1053,7 @@ fn paint_section_header(ui: &mut Ui, p: &Palette, rect: Rect, title: &str, count
     if count > 0 {
         paint_cached_text(
             ui.painter(),
-            Pos2::new(rect.right() - 6.0, cy),
+            Pos2::new(rect.right() - 8.0, cy),
             Align2::RIGHT_CENTER,
             &count.to_string(),
             ui_font(Weight::Regular, 11.5),
@@ -843,23 +1066,16 @@ fn paint_agent_header(
     ui: &mut Ui,
     p: &Palette,
     rect: Rect,
-    group: &AgentTasksGroup,
+    group: &BorrowedTasksGroup<'_>,
     anim_time: f64,
 ) -> Option<TasksAction> {
-    let id = ui.scope_id().with(("tasks_agent", &group.agent_id, &group.provider_subagent));
+    let id = ui.scope_id().with(("tasks_agent", group.agent_id, group.provider_subagent));
     let resp = ui.interact(rect, id, Sense::click());
     let hovered = resp.hovered() || resp.has_focus();
-    paint_hover(ui, p, resp.id, rect, CornerRadius::same(6), hovered);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0, p.border_focus),
-            StrokeKind::Inside,
-        );
-    }
+    paint_hover(ui, p, resp.id, rect, row_radius(p), hovered);
+    paint_focus_ring(ui, p, rect, &resp);
     let cy = rect.center().y;
-    paint_status_indicator(ui.painter(), Pos2::new(rect.left() + 12.0, cy), group.status, p, anim_time);
+    paint_status_indicator(ui.painter(), Pos2::new(rect.left() + 14.0, cy), group.status, p, anim_time);
 
     let right_label = if group.counts.total > 0 {
         format!("{}/{}", group.counts.done(), group.counts.total)
@@ -871,8 +1087,9 @@ fn paint_agent_header(
     let right_w = if right_label.is_empty() {
         0.0
     } else {
-        let g = ui.painter().layout_no_wrap(
-            right_label.clone(),
+        let g = cached_no_wrap_galley(
+            ui.painter(),
+            &right_label,
             ui_font(Weight::Regular, 11.5),
             p.foreground_extra_muted,
         );
@@ -881,35 +1098,42 @@ fn paint_agent_header(
         ui.painter().galley(at, g, p.foreground_extra_muted);
         w + 12.0
     };
-    let title_x = rect.left() + 24.0;
+    let title_x = rect.left() + 28.0;
     paint_truncated_text(
         ui.painter(),
         title_x,
         cy,
         (rect.right() - 8.0 - right_w - title_x).max(0.0),
-        &group.title,
+        group.title,
         ui_font(Weight::Medium, 12.5),
         if hovered { p.foreground } else { p.foreground_muted },
     );
 
-    let spoken = if group.counts.total > 0 {
-        format!(
-            "Open agent {}, {} of {} tasks done",
-            group.title,
-            group.counts.done(),
-            group.counts.total
-        )
+    resp.widget_info(|| {
+        let spoken = if group.counts.total > 0 {
+            format!(
+                "Open agent {}, {} of {} tasks done",
+                group.title,
+                group.counts.done(),
+                group.counts.total
+            )
+        } else {
+            format!("Open agent {}", group.title)
+        };
+        WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), spoken)
+    });
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = if resp.hovered() || resp.contains_pointer() {
+        tooltip(resp, p, &format!("Switch to {}", group.title), None)
     } else {
-        format!("Open agent {}", group.title)
+        resp
     };
-    resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), spoken.clone()));
-    if tooltip(resp, p, &format!("Switch to {}", group.title), None)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-    {
-        return Some(match &group.provider_subagent {
-            Some((parent, sub)) => TasksAction::OpenProviderSubagent(parent.clone(), sub.clone()),
-            None => TasksAction::SelectAgent(group.agent_id.clone()),
+    if resp.clicked() {
+        return Some(match group.provider_subagent {
+            Some((parent, sub)) => {
+                TasksAction::OpenProviderSubagent(parent.to_owned(), sub.to_owned())
+            }
+            None => TasksAction::SelectAgent(group.agent_id.to_owned()),
         });
     }
     None
@@ -918,9 +1142,9 @@ fn paint_agent_header(
 fn paint_progress_note(ui: &mut Ui, p: &Palette, rect: Rect, text: &str) {
     paint_truncated_text(
         ui.painter(),
-        rect.left() + 24.0,
+        rect.left() + 28.0,
         rect.center().y,
-        (rect.width() - 32.0).max(0.0),
+        (rect.width() - 36.0).max(0.0),
         text,
         ui_font(Weight::Regular, 12.0),
         p.foreground_muted,
@@ -933,39 +1157,37 @@ fn paint_task_row(
     p: &Palette,
     rect: Rect,
     header_h: f32,
-    key: &str,
+    is_primary: bool,
+    agent_id: &str,
+    sub_id: &str,
+    idx: usize,
     text: &str,
     status: TaskStatus,
     expanded_galley: Option<&std::sync::Arc<egui::Galley>>,
 ) -> Option<TasksAction> {
     let header_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), header_h));
-    let id = ui.scope_id().with(("task_row", key));
+    let id = ui.scope_id().with(("task_row", is_primary, agent_id, sub_id, idx));
     let resp = ui.interact(header_rect, id, Sense::click());
     let hovered = resp.hovered() || resp.has_focus();
     let expanded = expanded_galley.is_some();
 
+    let radius = row_radius(p);
     if expanded {
         ui.painter().rect(
             rect,
-            CornerRadius::same(6),
+            radius,
             p.surface1,
             Stroke::new(1.0, p.border),
             StrokeKind::Inside,
         );
     }
-    paint_hover(ui, p, resp.id, header_rect, CornerRadius::same(6), hovered);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(
-            header_rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0, p.border_focus),
-            StrokeKind::Inside,
-        );
-    }
+    paint_hover(ui, p, resp.id, header_rect, radius, hovered);
+    paint_focus_ring(ui, p, header_rect, &resp);
 
+    let bg = if expanded { p.surface1 } else { active_diff_surface(ui, p) };
     let cy = header_rect.center().y;
     let icon_x = header_rect.left() + 14.0;
-    paint_icon(ui, status.icon(), Pos2::new(icon_x, cy), 14.0, status.tint(p));
+    paint_icon(ui, status.icon(), Pos2::new(icon_x, cy), 14.0, p.status_text(status.tint(p), bg));
 
     let badge = match status {
         TaskStatus::InProgress | TaskStatus::Failed | TaskStatus::Skipped => Some(status.label()),
@@ -973,12 +1195,13 @@ fn paint_task_row(
     };
     let badge_w = if let Some(badge_text) = badge {
         let color = match status {
-            TaskStatus::InProgress => p.dot_running,
-            TaskStatus::Failed => p.dot_danger,
+            TaskStatus::InProgress => p.status_text(p.dot_running, bg),
+            TaskStatus::Failed => p.status_text(p.dot_danger, bg),
             _ => p.foreground_extra_muted,
         };
-        let g = ui.painter().layout_no_wrap(
-            badge_text.to_owned(),
+        let g = cached_no_wrap_galley(
+            ui.painter(),
+            badge_text,
             ui_font(Weight::Medium, 11.0),
             color,
         );
@@ -1004,35 +1227,48 @@ fn paint_task_row(
         },
         13.0,
     );
-    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, text_color);
-    if status == TaskStatus::Completed {
-        if let Some(sec) = job.sections.first_mut() {
-            sec.format.strikethrough = Stroke::new(1.0, p.foreground_extra_muted);
-        }
+    let text_w = paint_truncated_text(ui.painter(), text_x, cy, max_text_w, text, font, text_color);
+    if status == TaskStatus::Completed && text_w > 0.0 {
+        ui.painter().hline(
+            text_x..=(text_x + text_w),
+            cy.round_to_pixels(ui.pixels_per_point()),
+            Stroke::new(1.0, p.foreground_extra_muted),
+        );
     }
-    job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
-    let galley = ui.painter().layout_job(job);
-    let at = Pos2::new(text_x, row_galley_top(ui.painter(), cy, &galley));
-    ui.painter().galley(at, galley, text_color);
 
-    let spoken = format!("{text}, {}", status.label());
-    resp.widget_info(|| WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), expanded, spoken.clone()));
-    let tip = format!("{} ({})", text, status.label());
-    if tooltip(resp, p, &tip, None)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-    {
-        return Some(TasksAction::ToggleInspect(key.to_owned()));
+    resp.widget_info(|| {
+        let spoken = format!("{text}, {}", status.label());
+        WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), expanded, spoken)
+    });
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = if !expanded && (resp.hovered() || resp.contains_pointer()) {
+        let tip = format!("{text} ({})", status.label());
+        tooltip(resp, p, &tip, None)
+    } else {
+        resp
+    };
+    if resp.clicked() {
+        let key = if is_primary {
+            format!("primary:{agent_id}:{idx}")
+        } else {
+            format!("ws:{agent_id}:{sub_id}:{idx}")
+        };
+        return Some(TasksAction::ToggleInspect(key));
     }
 
     if let Some(detail_galley) = expanded_galley {
-        let detail_top = header_rect.bottom() + 4.0;
+        ui.painter().hline(
+            (rect.left() + 10.0)..=(rect.right() - 10.0),
+            header_rect.bottom(),
+            Stroke::new(1.0, p.border),
+        );
+        let detail_top = header_rect.bottom() + 6.0;
         ui.painter().galley(
             Pos2::new(rect.left() + 14.0, detail_top),
             detail_galley.clone(),
             p.foreground,
         );
-        let footer_y = detail_top + detail_galley.size().y + 14.0;
+        let footer_y = detail_top + detail_galley.size().y + ui_row(14.0);
         paint_cached_text(
             ui.painter(),
             Pos2::new(rect.left() + 14.0, footer_y),
@@ -1041,7 +1277,7 @@ fn paint_task_row(
             ui_font(Weight::Regular, 11.5),
             p.foreground_muted,
         );
-        let copy_pos = Pos2::new(rect.right() - 16.0, footer_y);
+        let copy_pos = Pos2::new(rect.right() - 18.0, footer_y);
         if IconButton::new(Icon::Copy, "Copy task")
             .small()
             .show_at(ui, p, copy_pos, id.with("copy"))

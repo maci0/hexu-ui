@@ -3,8 +3,9 @@
 
 use crate::motion;
 use crate::pane;
-use crate::theme::{Palette, ui_font};
-use egui::{Align, CornerRadius, Id, LayerId, Order, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
+use crate::theme::{Palette, ui_font, ui_px, ui_row};
+use crate::ui::widgets::{row_galley_top, truncated_galley};
+use egui::{Align, Color32, CornerRadius, Id, LayerId, Order, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
 use fastframe_fonts::Weight;
 use std::time::Duration;
 
@@ -129,7 +130,7 @@ pub fn begin_frame(ctx: &egui::Context, now_time: f64) {
 ///   inside both `ui.clip_rect()` and the viewport (`ctx.content_rect()`).
 pub fn mark(ui: &mut Ui, target_id: &str, rect: Rect) {
     if let Some(scroll_rect) = record_mark(ui, target_id, rect) {
-        ui.scroll_to_rect(scroll_rect.expand(24.0), Some(Align::Center));
+        ui.scroll_to_rect(scroll_rect.expand(ui_row(28.0)), Some(Align::Center));
     }
 }
 
@@ -253,6 +254,9 @@ fn paint_radar_ping_styled(
     animate: bool,
     subtle: bool,
 ) {
+    if elapsed >= duration {
+        return;
+    }
     let fade_out = ((duration - elapsed) / 0.40).clamp(0.0, 1.0);
     let fade_in = (elapsed / 0.12).clamp(0.0, 1.0);
     let envelope = if animate { fade_in * fade_out } else { 1.0 };
@@ -260,18 +264,37 @@ fn paint_radar_ping_styled(
         return;
     }
 
-    let accent = p.accent_bright;
-    let base_radius = CornerRadius::same(if subtle { 6 } else { 8 });
+    let square_chrome = p.win2k || p.macos9 || p.nextstep;
+    let accent = p.accent_text();
+    let base_radius = if square_chrome {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(if subtle { 3 } else { 4 })
+    } else {
+        CornerRadius::same(if subtle { 6 } else { 8 })
+    };
     let pad = if subtle { 1.0 } else { 2.0 };
     let intensity = if subtle { 0.72 } else { 1.0 };
+    let base_stroke_w = if p.high_contrast {
+        if subtle { 2.0 } else { crate::high_contrast::FOCUS_WIDTH }
+    } else if subtle {
+        1.5
+    } else {
+        2.0
+    };
 
     // Highlighted wash and crisp beacon outline around the target control.
     let wash_alpha = (if animate { 0.11 * envelope } else { 0.10 }) * intensity;
+    let stroke_alpha = if p.high_contrast {
+        envelope
+    } else {
+        0.90 * envelope * intensity
+    };
     painter.rect_filled(rect.expand(pad), base_radius, accent.gamma_multiply(wash_alpha));
     painter.rect_stroke(
         rect.expand(pad),
         base_radius,
-        Stroke::new(if subtle { 1.5 } else { 2.0 }, accent.gamma_multiply(0.90 * envelope * intensity)),
+        Stroke::new(base_stroke_w, accent.gamma_multiply(stroke_alpha)),
         StrokeKind::Outside,
     );
 
@@ -302,9 +325,16 @@ fn paint_radar_ping_styled(
             let spread = eased * max_expand * 0.42;
             let pulse_rect = rect.expand(pad + spread);
             let stroke_w = (if subtle { 1.6 } else { 2.2 }) - 0.8 * eased;
+            let pulse_radius = if square_chrome {
+                CornerRadius::ZERO
+            } else if p.winxp {
+                CornerRadius::same(4)
+            } else {
+                CornerRadius::same((6.0 + spread * 0.35).round().min(18.0) as u8)
+            };
             painter.rect_stroke(
                 pulse_rect,
-                CornerRadius::same((6.0 + spread * 0.35).round().min(18.0) as u8),
+                pulse_radius,
                 Stroke::new(stroke_w.max(1.0), accent.gamma_multiply(alpha)),
                 StrokeKind::Outside,
             );
@@ -316,48 +346,90 @@ fn paint_radar_ping_styled(
                 Stroke::new(if subtle { 1.2 } else { 1.5 }, accent.gamma_multiply(alpha * 0.72)),
             );
         }
+    }
 
-        if !subtle {
-            // Corner targeting ticks for unmistakable RTS beacon read.
-            let tick = 6.0;
-            let b = rect.expand(4.0);
-            let tick_stroke = Stroke::new(2.0, accent.gamma_multiply(0.95 * envelope));
-            for (corner, dx, dy) in [
-                (b.left_top(), 1.0, 1.0),
-                (b.right_top(), -1.0, 1.0),
-                (b.left_bottom(), 1.0, -1.0),
-                (b.right_bottom(), -1.0, -1.0),
-            ] {
-                painter.line_segment([corner, corner + Vec2::new(dx * tick, 0.0)], tick_stroke);
-                painter.line_segment([corner, corner + Vec2::new(0.0, dy * tick)], tick_stroke);
-            }
+    if !subtle {
+        // Corner targeting ticks for unmistakable RTS beacon read (both animated and static).
+        let tick = 6.0;
+        let b = rect.expand(4.0);
+        let tick_alpha = if p.high_contrast { envelope } else { 0.95 * envelope };
+        let tick_stroke = Stroke::new(2.0, accent.gamma_multiply(tick_alpha));
+        for (corner, dx, dy) in [
+            (b.left_top(), 1.0, 1.0),
+            (b.right_top(), -1.0, 1.0),
+            (b.left_bottom(), 1.0, -1.0),
+            (b.right_bottom(), -1.0, -1.0),
+        ] {
+            painter.line_segment([corner, corner + Vec2::new(dx * tick, 0.0)], tick_stroke);
+            painter.line_segment([corner, corner + Vec2::new(0.0, dy * tick)], tick_stroke);
         }
     }
 
     if let Some(text) = label.filter(|s| !s.is_empty() && !subtle) {
         let font = ui_font(Weight::SemiBold, 11.5);
-        let fg = p.on_accent(p.accent);
-        let galley = painter.layout_no_wrap(text.to_owned(), font, fg);
-        let pill_w = galley.size().x + 16.0;
-        let pill_h = (galley.size().y + 8.0).max(20.0);
-        let pill_y = (rect.top() - pill_h - 8.0).max(8.0);
-        let pill_x = rect.right().min(painter.clip_rect().right() - 8.0) - pill_w;
-        let pill_rect = Rect::from_min_size(
-            Pos2::new(pill_x.max(8.0).round(), pill_y.round()),
-            Vec2::new(pill_w.round(), pill_h.round()),
-        );
+        let fill_color = p.accent;
+        let fg = p.on_accent(fill_color).gamma_multiply(envelope);
+        let clip = painter.clip_rect();
+        let pad_x = ui_px(8.0);
+        let margin = 8.0;
+        let galley = if clip.is_finite() {
+            let max_text_w = (clip.width() - (margin + pad_x) * 2.0).max(40.0);
+            truncated_galley(painter, text, font, Color32::PLACEHOLDER, max_text_w)
+        } else {
+            painter.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+        };
+        let pill_w = (galley.size().x + pad_x * 2.0).ceil();
+        let pill_h = (galley.size().y + ui_row(8.0)).max(ui_row(20.0)).ceil();
+        let min_x = if clip.is_finite() { clip.left() + margin } else { margin };
+        let min_y = if clip.is_finite() { clip.top() + margin } else { margin };
+        let above_y = rect.top() - pill_h - margin;
+        let pill_y = if above_y >= min_y {
+            above_y
+        } else {
+            let below_y = rect.bottom() + margin;
+            if clip.is_finite() {
+                below_y.min((clip.bottom() - pill_h - margin).max(min_y))
+            } else {
+                below_y
+            }
+        };
+        let max_x = if clip.is_finite() {
+            (clip.right() - margin - pill_w).max(min_x)
+        } else {
+            f32::INFINITY
+        };
+        let pill_x = (rect.right() - pill_w).clamp(min_x, max_x).floor().max(min_x);
+        let pill_y = pill_y.floor().max(min_y);
+        let pill_rect = Rect::from_min_size(Pos2::new(pill_x, pill_y), Vec2::new(pill_w, pill_h));
+        let pill_radius = if square_chrome {
+            CornerRadius::ZERO
+        } else if p.winxp {
+            CornerRadius::same(4)
+        } else {
+            CornerRadius::same((pill_h * 0.5).round().min(255.0) as u8)
+        };
+        let fill_alpha = if p.high_contrast || p.eink { envelope } else { 0.95 * envelope };
         painter.rect_filled(
             pill_rect,
-            CornerRadius::same(10),
-            p.accent.gamma_multiply(0.95 * envelope),
+            pill_radius,
+            fill_color.gamma_multiply(fill_alpha),
         );
+        if p.high_contrast || p.eink {
+            let border_color = if p.high_contrast { p.border_accent } else { p.border };
+            painter.rect_stroke(
+                pill_rect,
+                pill_radius,
+                Stroke::new(1.0, border_color.gamma_multiply(envelope)),
+                StrokeKind::Outside,
+            );
+        }
         painter.galley(
             Pos2::new(
-                pill_rect.left() + 8.0,
-                pill_rect.center().y - galley.size().y * 0.5,
+                (pill_rect.left() + pad_x).round(),
+                row_galley_top(painter, pill_rect.center().y, &galley).round(),
             ),
             galley,
-            fg.gamma_multiply(envelope),
+            fg,
         );
     }
 }
@@ -452,5 +524,84 @@ mod tests {
             has_visible_rect(&ctx),
             "subtle ping must record rect when target is inside the current viewport"
         );
+    }
+
+    #[test]
+    fn label_pill_truncates_and_stays_inside_narrow_viewport_across_themes() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(220.0, 180.0));
+        let target = Rect::from_min_size(Pos2::new(24.0, 28.0), Vec2::new(180.0, 28.0));
+        let long_label = "A very long settings label that would otherwise overflow a narrow viewport";
+
+        for kind in [
+            ThemeKind::PaseoDark,
+            ThemeKind::Light,
+            ThemeKind::HighContrastDark,
+            ThemeKind::HighContrastLight,
+            ThemeKind::EInk,
+            ThemeKind::Windows2000,
+            ThemeKind::WinXp,
+        ] {
+            let p = Palette::for_theme(kind);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(clip),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_clip_rect(clip);
+                    paint_radar_ping(ui.painter(), &p, target, 0.5, Some(long_label), true);
+                },
+            );
+            let pill_rects: Vec<Rect> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill != Color32::TRANSPARENT && r.rect.width() > 40.0 => {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            out.textures_delta.clear();
+            assert!(!pill_rects.is_empty(), "{kind:?} should draw beacon and pill");
+            for r in pill_rects {
+                if r != target.expand(2.0) {
+                    assert!(
+                        r.left() >= clip.left() && r.right() <= clip.right(),
+                        "{kind:?} pill {r:?} overflowed clip {clip:?}"
+                    );
+                    assert!(
+                        r.top() >= clip.top() && r.bottom() <= clip.bottom(),
+                        "{kind:?} pill {r:?} overflowed clip vertically {clip:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn static_locate_ping_draws_corner_ticks_and_respects_expiry() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::HighContrastDark);
+        let target = Rect::from_min_size(Pos2::new(40.0, 60.0), Vec2::new(180.0, 28.0));
+
+        let mut active = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_radar_ping(ui.painter(), &p, target, 0.2, None, false);
+        });
+        let lines = active
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::LineSegment { .. }))
+            .count();
+        active.textures_delta.clear();
+        assert_eq!(lines, 8, "static locate ping should paint 4x2 corner targeting ticks");
+
+        let mut expired = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_radar_ping(ui.painter(), &p, target, PING_DURATION_SECS as f32, None, false);
+        });
+        let shape_count = expired.shapes.len();
+        expired.textures_delta.clear();
+        assert_eq!(shape_count, 0, "expired static ping must not paint");
     }
 }

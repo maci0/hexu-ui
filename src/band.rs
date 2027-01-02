@@ -62,10 +62,11 @@ pub enum SoundStyle {
     #[serde(alias = "Guqin")]
     Erhu,
     Classic,
+    Epic,
 }
 
 impl SoundStyle {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Orbit,
         Self::Focus,
         Self::Drive,
@@ -75,6 +76,7 @@ impl SoundStyle {
         Self::Marimba,
         Self::Erhu,
         Self::Classic,
+        Self::Epic,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -88,6 +90,7 @@ impl SoundStyle {
             Self::Marimba => "Marimba",
             Self::Erhu => "Erhu",
             Self::Classic => "Classic",
+            Self::Epic => "Epic",
         }
     }
 
@@ -102,6 +105,7 @@ impl SoundStyle {
             Self::Marimba => "Wooden mallets and hand drums",
             Self::Erhu => "Chinese dizi flute, guzheng and pipa",
             Self::Classic => "Original bells, plucks and drums",
+            Self::Epic => "Sweeping brass, glass chimes and thunder drums",
         }
     }
 }
@@ -180,6 +184,9 @@ impl Mood {
         key.bpm = (key.bpm * pace).round();
         // Keep the mood's tonal centre while changing chord voicings and agent notes together.
         let (chords, scale) = match style {
+            SoundStyle::Epic => {
+                ([[38, 57, 65, 76], [34, 53, 62, 69], [43, 50, 59, 69], [38, 57, 66, 76]], [62, 64, 67, 69, 72])
+            }
             SoundStyle::Drive => {
                 ([[38, 45, 50, 53], [34, 41, 46, 50], [36, 43, 48, 52], [41, 48, 53, 57]], [50, 53, 55, 57, 60])
             }

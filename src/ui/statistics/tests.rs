@@ -241,3 +241,106 @@ fn numbers_are_short_and_do_not_round_to_a_thousand_of_a_unit() {
     }
     assert_eq!([0.0, 0.7, 1.0, 21.0, 26.0].map(nice_ceiling), [1.0, 0.8, 1.0, 30.0, 30.0]);
 }
+
+#[test]
+fn only_visible_breakdown_rows_are_built() {
+    let now = jiff::Timestamp::now().as_second();
+    let request = Amount { input: 1000, output: 100, requests: 1, ..Amount::default() };
+    let mut contexts = Vec::with_capacity(500);
+    let mut rows = Vec::with_capacity(500);
+    let mut agents = HashMap::with_capacity(500);
+    for i in 0..500 {
+        let session = format!("sess-{i:04}");
+        contexts.push(context("claude", "claude-opus-5-5", "high", &session));
+        rows.push(Row { slot: now / SLOT_SECS, context: i as u32, size_class: 0, amount: request });
+        agents.insert(session, (format!("agent-{i}"), format!("SessionRow {i:04}")));
+    }
+    let data = Data { contexts, projects: vec!["/w/app".into(); 500], rows, prompts: Prompts::default(), agents };
+    let mut app = App::new(data);
+    app.size = Vec2::new(1280.0, 900.0);
+    app.state.statistics_page.part = Part::Session;
+    app.state.statistics_page.show_all = true;
+    let texts = app.settle();
+    let rendered = texts.iter().filter(|(text, _)| text.starts_with("SessionRow ")).count();
+    assert!(rendered <= 30, "expected only visible rows to be painted, got {rendered}");
+}
+
+#[test]
+fn shown_report_cache_hits_and_invalidates() {
+    let mut app = App::new(sample());
+    app.settle();
+    let ptr_before = app.state.statistics_page.shown.as_ref().unwrap().report.lines.as_ptr();
+    app.settle();
+    let ptr_after = app.state.statistics_page.shown.as_ref().unwrap().report.lines.as_ptr();
+    assert_eq!(ptr_before, ptr_after, "unchanged frame must hit StatisticsPage::shown cache");
+
+    app.state.workspaces_version = app.state.workspaces_version.wrapping_add(1);
+    app.settle();
+    let key = &app.state.statistics_page.shown.as_ref().unwrap().key;
+    assert_eq!(key.workspaces_version, app.state.workspaces_version);
+}
+
+#[test]
+fn narrow_window_stacks_activity_streak_and_chart_legend() {
+    let mut app = App::new(sample());
+    app.state.show_left_sidebar = false;
+    app.size = Vec2::new(420.0, 2400.0);
+    let texts = app.settle();
+    let activity = find(&texts, "Activity").expect("Activity heading");
+    let streak = texts
+        .iter()
+        .rev()
+        .find(|(text, _)| text.contains("current streak"))
+        .expect("streak summary")
+        .1;
+    assert!(activity.bottom() <= streak.top() + 1.0, "Activity {activity:?} overlaps streak {streak:?}");
+    let chart = texts
+        .iter()
+        .rev()
+        .find(|(text, _)| text.starts_with("Cost per "))
+        .expect("chart heading")
+        .1;
+    let claude = texts
+        .iter()
+        .find(|(text, rect)| text == "Claude" && rect.top() >= chart.top() && rect.top() < chart.bottom() + 40.0)
+        .expect("Claude legend")
+        .1;
+    assert!(chart.bottom() <= claude.top() + 1.0, "Chart heading {chart:?} overlaps legend {claude:?}");
+}
+
+#[test]
+fn large_cost_axis_and_long_filter_chip_stay_within_narrow_page() {
+    let now = jiff::Timestamp::now().as_second();
+    let huge = Amount { input: 500_000_000, output: 100_000_000, requests: 20, ..Amount::default() };
+    let long_model = "claude-opus-very-long-experimental-model-identifier-for-narrow-chip-test";
+    let data = Data {
+        contexts: vec![context("claude", long_model, "high", "s1")],
+        projects: vec!["/w/app".into()],
+        rows: vec![Row { slot: now / SLOT_SECS, context: 0, size_class: 0, amount: huge }],
+        prompts: Prompts::default(),
+        agents: HashMap::new(),
+    };
+    let mut app = App::new(data);
+    app.state.show_left_sidebar = false;
+    app.size = Vec2::new(360.0, 2400.0);
+    app.state.statistics_page.filter.only = vec![(Part::Model, long_model.into())];
+    for (text, rect) in app.settle() {
+        assert!(rect.left() >= -0.5, "{text} clips past left edge at {}", rect.left());
+        assert!(rect.right() <= app.size.x + 1.0, "{text} clips past right edge at {}", rect.right());
+    }
+}
+
+#[test]
+fn classic_and_eink_themes_render_tiles_and_charts_cleanly() {
+    for theme in [ThemeKind::Windows2000, ThemeKind::EInk, ThemeKind::HighContrastDark] {
+        let mut app = App::new(sample());
+        app.state.theme = theme;
+        app.state.palette = Palette::for_theme(theme);
+        let texts = app.settle();
+        assert!(find(&texts, "Statistics").is_some(), "{theme:?}");
+        assert!(find(&texts, "Activity").is_some(), "{theme:?}");
+    }
+    let eink = Palette::for_theme(ThemeKind::EInk);
+    let c = level_color(&eink, 4);
+    assert_eq!((c.r(), c.g()), (c.g(), c.b()), "E-ink heatmap must stay grayscale");
+}

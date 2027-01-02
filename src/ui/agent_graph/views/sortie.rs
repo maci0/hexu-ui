@@ -9,7 +9,7 @@ const PITCH: f32 = WIDTH + 144.0;
 const SLOT: f32 = 74.0;
 const HEADER: f32 = 46.0;
 const SAMPLES: usize = 14;
-const SPEEDS: [(f64, &str); 5] = [(1.0, "1×"), (2.0, "2×"), (4.0, "4×"), (0.25, "¼×"), (0.5, "½×")];
+const SPEEDS: [(f64, &str); 5] = art::SPEEDS_FRAC;
 
 #[derive(Default)]
 pub(super) struct Deck {
@@ -17,6 +17,22 @@ pub(super) struct Deck {
     camera: Option<Camera2>,
     scope: Option<(Option<usize>, bool)>,
     speed: usize,
+    floor: Option<FloorCache>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FloorKey {
+    field: [u32; 4],
+    offset: [u32; 2],
+    zoom: u32,
+    bg: Color32,
+    ice: Color32,
+    faint: Color32,
+}
+
+struct FloorCache {
+    key: FloorKey,
+    mesh: Arc<Mesh>,
 }
 
 #[derive(Default)]
@@ -58,14 +74,8 @@ impl Plant {
         let mut index = HashMap::new();
         for &i in &roster.order {
             let b = &g.bodies[i];
-            let owner = b.provider_parent.as_ref().unwrap_or(&b.id);
-            let snap = scene.graph.entry(&scene.state.agents, owner).map(|e| &e.snapshot);
-            if b.archived {
-                self.slots[i].archive = snap
-                    .and_then(|s| s.archived_at.as_deref())
-                    .and_then(|s| s.parse::<jiff::Timestamp>().ok())
-                    .map(|stamp| stamp.as_second().max(b.created));
-            }
+            let snap = art::body_snapshot(scene, b);
+            self.slots[i].archive = art::archived_at(b, snap);
             let workspace = snap.and_then(|s| s.workspace_id.as_deref());
             let zone = index.entry((b.system, workspace)).or_insert_with(|| {
                 zones.push((b.system, workspace, Vec::new()));
@@ -74,12 +84,7 @@ impl Plant {
             zones[*zone].2.push(i);
         }
         for (system, workspace, members) in zones {
-            let project = &g.systems[system].name;
-            let name = workspace
-                .and_then(|id| scene.state.workspaces.get(id))
-                .map(|w| w.title.as_deref().unwrap_or(&w.name))
-                .filter(|s| !s.is_empty() && *s != project)
-                .map_or_else(|| project.clone(), |s| format!("{project} / {s}"));
+            let name = art::project_workspace_label(scene, system, workspace);
             let size = members.len().div_ceil(members.len().div_ceil(BAYS));
             self.tallest = self.tallest.max(size);
             for ids in members.chunks(size) {
@@ -116,11 +121,10 @@ struct Clock {
 
 impl Clock {
     fn new(graph: &AgentGraph) -> Self {
-        let (start, end) = graph.galaxy.span;
         let time = graph.view.time;
         Self {
             now: time.unwrap_or_else(|| jiff::Timestamp::now().as_millisecond() as f64 / 1000.0),
-            unit: time.map_or(1.0, |_| ((end - start) as f64 / REPLAY_SECS).max(1.0)),
+            unit: time.map_or(1.0, |_| art::replay_unit(graph.galaxy.span)),
             live: time.is_none(),
             motion: motion::effect(motion::Effect::GraphAndArena),
         }
@@ -301,34 +305,28 @@ impl Deck {
     fn frame(&mut self, scene: &mut Scene<'_>, ui: &mut Ui, roster: &mut Roster) -> Option<String> {
         let area = scene.view;
         let p = scene.state.palette;
-        let now = ui.input(|i| i.time);
-        let view = &mut scene.graph.view;
-        view.rect = area;
-        view.card = Rect::NOTHING;
-        let dt = (now - view.drawn).clamp(0.0, 0.1);
-        view.drawn = now;
-        let free = !egui::Popup::is_any_open(ui.ctx()) && ui.memory(|m| m.focused().is_none());
-        let key = |ui: &Ui, k| free && ui.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+        let tick = art::begin_frame(scene, ui, false, true);
         let populated = !scene.graph.galaxy.bodies.is_empty();
         ui.painter().rect_filled(area, 0, p.surface0);
+        let show_timeline = populated && area.width() > 200.0 && area.height() > 136.0;
         if populated {
-            scene.play(dt * SPEEDS[self.speed].0);
-            if key(ui, Key::Space) {
+            scene.play(tick.dt * SPEEDS[self.speed].0);
+            if tick.key(ui, Key::Space) {
                 scene.start_replay();
             }
             // Resolve seeks before projection so no future blade survives a rewind.
-            if area.width() > 200.0 && area.height() > 136.0 {
+            if show_timeline {
                 scene.show_time_line(ui);
             }
             // The sky queue uses wall-time flight progress. Sortie samples the same
             // links by playhead instead, so paused and reverse seeks are exact.
             scene.graph.galaxy.flights.clear();
         }
-        scene.p = p;
-        ui.visuals_mut().override_text_color = None;
-        let bar = area.with_max_y(area.top() + ui_row(52.0));
-        let heading = self.toolbar(scene, ui, bar, now);
-        if key(ui, Key::F) {
+        let bar = area.with_max_y(area.top() + ui_row(48.0));
+        ui.painter().rect_filled(bar, 0, p.surface1);
+        let heading = self.toolbar(scene, ui, bar, tick.now);
+        ui.painter().hline(bar.x_range(), bar.bottom(), Stroke::new(1.0, p.border));
+        if tick.key(ui, Key::F) {
             self.camera = None;
         }
         scene.graph.galaxy.hide_archived = !scene.graph.view.archived;
@@ -344,8 +342,8 @@ impl Deck {
         } else if clock.live {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
-        let bottom = if populated { scene.time_line_rect().top() - 6.0 } else { area.bottom() };
-        let info = area.with_max_y(bottom).with_min_y(bottom - ui_row(52.0));
+        let bottom = if show_timeline { scene.time_line_rect().top() - 6.0 } else { area.bottom() };
+        let info = area.with_max_y(bottom).with_min_y(bottom - ui_row(50.0));
         let field = area.with_min_y(bar.bottom()).with_max_y(info.top());
         if !field.is_positive() {
             return None;
@@ -358,8 +356,10 @@ impl Deck {
             .as_deref()
             .and_then(|id| g.find(id))
             .filter(|&i| roster.nodes[i].position.is_some() && g.bodies[i].created <= clock.second());
-        let mut open = key(ui, Key::Enter);
-        if let Some(i) = navigate(ui, roster, g, clock, chosen, free) {
+        let mut open = tick.key(ui, Key::Enter);
+        if let Some(i) =
+            art::step_selection(ui, &roster.order, |i| g.bodies[i].created <= clock.second(), chosen, BAYS, tick.free)
+        {
             chosen = Some(i);
             view.selected = Some(g.bodies[i].id.clone());
             view.follows = false;
@@ -379,7 +379,7 @@ impl Deck {
         if let Some(at) = ui.input(|i| i.pointer.hover_pos()).filter(|at| field.contains(*at))
             && !egui::Popup::is_any_open(ui.ctx())
         {
-            let factor = ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta.y * 0.003).exp());
+            let factor = art::zoom_input(ui, 0.003);
             if factor != 1.0 {
                 self.camera.get_or_insert(fit).zoom_at(field, at, factor);
             }
@@ -396,14 +396,17 @@ impl Deck {
             pen: ui.painter().with_clip_rect(field.intersect(ui.clip_rect())),
             chosen,
         };
-        map.floor();
+        map.floor(&mut self.floor);
         let mut hit = Hit::default();
         if !self.plant.racks.is_empty() {
-            map.paint(ui, &mut hit);
+            map.paint(ui, &mut hit, canvas.dragged());
+            if !clock.live && !self.plant.racks.iter().any(|rack| rack.first <= clock.second()) {
+                art::empty_state(&map.pen, field, p, "Waiting for the first agent", None);
+            }
             if heading.width() > ui_row(520.0) {
-                let mut counts = format!("{}   /   {}", plural(hit.racks, "rack"), plural(hit.agents, "agent"));
+                let mut counts = format!("{} · {}", plural(hit.racks, "rack"), plural(hit.agents, "agent"));
                 if hit.alerts != 0 {
-                    counts.push_str(&format!("   /   {}", plural(hit.alerts, "alert")));
+                    counts.push_str(&format!(" · {}", plural(hit.alerts, "alert")));
                 }
                 paint_cached_text(
                     ui.painter(),
@@ -415,7 +418,8 @@ impl Deck {
                 );
             }
         } else {
-            center(&map.pen, field, "No agents in view", 14.0, p.foreground_muted);
+            let note = g.only().is_some().then_some("Clear the project filter to show all agents");
+            art::empty_state(&map.pen, field, p, "No agents in view", note);
         }
         if let Some(at) = hit.clicked {
             view.selected = Some(g.bodies[at].id.clone());
@@ -428,10 +432,18 @@ impl Deck {
             view.follows = false;
             chosen = None;
         }
+        ui.painter().rect_filled(info, 0, p.surface1);
+        ui.painter().hline(info.x_range(), info.top(), Stroke::new(1.0, p.border));
         if let Some(at) = chosen.or(hit.preview) {
-            let (enter, close) = map.inspector(ui, info, at, chosen.is_some());
+            let (enter, close, parent_jump) = map.inspector(ui, info, at, chosen.is_some());
             open |= enter;
-            if close {
+            if let Some(parent) = parent_jump {
+                view.selected = Some(g.bodies[parent].id.clone());
+                view.follows = false;
+                let camera = self.camera.get_or_insert(fit);
+                camera.offset = -grid.blade(&self.plant, parent).center().to_vec2() * camera.zoom;
+                ui.ctx().request_repaint();
+            } else if close {
                 view.selected = None;
                 view.follows = false;
                 ui.ctx().request_repaint();
@@ -447,85 +459,32 @@ impl Deck {
 
     fn toolbar(&mut self, scene: &mut Scene<'_>, ui: &mut Ui, bar: Rect, now: f64) -> Rect {
         let p = scene.p;
-        let controls = egui::UiBuilder::new()
-            .max_rect(bar.shrink2(vec2(10.0, 0.0)))
-            .layout(egui::Layout::right_to_left(egui::Align::Center));
-        ui.scope_builder(controls, |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+        art::rtl_bar(ui, bar, 10.0, 4.0, |ui| {
             scene.mode_menu(ui);
-            let view = &mut scene.graph.view;
-            let label = if view.archived { "Hide archived agents" } else { "Show archived agents" };
-            if IconButton::new(Icon::Archive, label).active(view.archived).show(ui, &p).clicked() {
-                view.archived = !view.archived;
-                let g = &scene.graph.galaxy;
-                if !view.archived
-                    && view.selected.take_if(|id| g.find(id).is_some_and(|i| g.bodies[i].archived)).is_some()
-                {
-                    view.follows = false;
-                }
-            }
+            art::archive_toggle(scene, ui, &p, true);
             scene.show_project_filter(ui, now);
             if IconButton::new(Icon::Maximize2, "Fit cluster").shortcut("F").show(ui, &p).clicked() {
                 self.camera = None;
             }
             let speed = TextButton::new(ButtonKind::Ghost, SPEEDS[self.speed].1).icon(Icon::Gauge).show(ui, &p);
-            let speed = widgets::tooltip(speed, &p, "Replay speed", None);
-            egui::Popup::menu(&speed).align(egui::RectAlign::BOTTOM_END).show(|ui| {
-                ui.set_width(ui_row(145.0));
-                menu_caption(ui, &p, "Replay speed");
-                for i in [3, 4, 0, 1, 2] {
-                    let row = MenuRow { label: SPEEDS[i].1, selected: self.speed == i, ..Default::default() };
-                    if menu_row(ui, &p, row).clicked() {
-                        self.speed = i;
-                        ui.close();
-                    }
-                }
-            });
+            art::speed_menu(&p, speed, &SPEEDS, &mut self.speed, 145.0, Some(4.0));
             let room = ui.available_rect_before_wrap();
             if room.width() > 82.0 {
                 paint_icon(ui, Icon::Server, room.left_center() + vec2(14.0, 0.0), 18.0, p.dot_running);
                 let name = scene.graph.galaxy.only().map_or_else(
                     || "Sortie".to_owned(),
-                    |s| format!("Sortie  /  {}", scene.graph.galaxy.systems[s].name),
+                    |s| format!("Sortie · {}", scene.graph.galaxy.systems[s].name),
                 );
-                let end = if room.width() > ui_row(520.0) { room.right() - ui_row(300.0) } else { room.right() };
+                let end = if room.width() > ui_row(520.0) {
+                    room.right() - ui_row(300.0)
+                } else {
+                    (room.right() - 8.0).max(room.left() + 33.0)
+                };
                 text(ui.painter(), room.with_min_x(room.left() + 33.0).with_max_x(end), &name, 17.0, p.foreground);
             }
             room
         })
-        .inner
     }
-}
-
-fn navigate(ui: &Ui, roster: &Roster, g: &Galaxy, clock: Clock, selected: Option<usize>, free: bool) -> Option<usize> {
-    if egui::Popup::is_any_open(ui.ctx()) {
-        return None;
-    }
-    let delta = if let Some(key) = ScrollKey::pending(ui.ctx()) {
-        ScrollKey::clear(ui.ctx());
-        match key {
-            ScrollKey::Page(by) => BAYS as isize * by as isize,
-            ScrollKey::Line(by) => by as isize,
-            ScrollKey::End(by) => roster.order.len() as isize * by as isize,
-        }
-    } else if free {
-        let pressed = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-        if pressed(Key::ArrowRight) {
-            1
-        } else if pressed(Key::ArrowLeft) {
-            -1
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-    if delta == 0 {
-        return None;
-    }
-    let shown: Vec<_> = roster.order.iter().copied().filter(|&i| g.bodies[i].created <= clock.second()).collect();
-    let at = shown.iter().position(|&i| Some(i) == selected).unwrap_or(0);
-    shown.get(at.saturating_add_signed(delta).min(shown.len().saturating_sub(1))).copied()
 }
 
 #[derive(Default)]
@@ -553,15 +512,7 @@ struct Map<'a> {
 
 // Soft falloff in one triangle fan. Shared by the radar and the optical transceivers.
 fn halo(mesh: &mut Mesh, at: Pos2, radius: f32, tint: Color32) {
-    let base = mesh.vertices.len() as u32;
-    mesh.colored_vertex(at, tint);
-    let steps = if radius > 40.0 { 48 } else { 12 };
-    for i in 0..=steps {
-        mesh.colored_vertex(at + Vec2::angled(TAU * i as f32 / steps as f32) * radius, tint.gamma_multiply(0.0));
-        if i > 0 {
-            mesh.add_triangle(base, base + i, base + i + 1);
-        }
-    }
+    art::add_radial_glow(mesh, at, Vec2::splat(radius), tint, if radius > 40.0 { 48 } else { 12 });
 }
 
 fn wire(p: Palette, kind: LinkKind) -> Color32 {
@@ -572,76 +523,112 @@ fn wire(p: Palette, kind: LinkKind) -> Color32 {
 }
 
 impl Map<'_> {
-    fn floor(&self) {
+    fn floor(&self, cache: &mut Option<FloorCache>) {
         let (pen, r, p) = (&self.pen, self.field, self.p);
         let c = r.center() + self.camera.offset;
         let ice = wire(p, LinkKind::Wrote);
-        let mut mesh = Mesh::default();
-        let bg = if p.dark { p.surface_sidebar } else { p.surface2 };
-        mesh.add_colored_rect(r, bg.lerp_to_gamma(p.dot_running, 0.035));
-        let radius = r.width().hypot(r.height()) * 0.5;
-        halo(&mut mesh, r.center(), radius, ice.gamma_multiply(0.13));
-        let step = 32.0 * self.camera.zoom * 2.0_f32.powf(-self.camera.zoom.log2().floor());
-        let start = r.min + vec2((c.x - r.left()).rem_euclid(step), (c.y - r.top()).rem_euclid(step));
+        let bg = (if p.dark { p.surface_sidebar } else { p.surface2 }).lerp_to_gamma(p.dot_running, 0.035);
         let faint = p.foreground.gamma_multiply(0.045);
-        for x in 0..=(r.width() / step) as u32 {
-            let x = start.x + x as f32 * step;
-            mesh.add_colored_rect(Rect::from_min_size(pos2(x, r.top()), vec2(1.0, r.height())), faint);
-            for y in 0..=(r.height() / step) as u32 {
-                let y = start.y + y as f32 * step;
-                if x == start.x {
-                    mesh.add_colored_rect(Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), 1.0)), faint);
+        let radius = r.width().hypot(r.height()) * 0.5;
+        let key = FloorKey {
+            field: [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()],
+            offset: [self.camera.offset.x.to_bits(), self.camera.offset.y.to_bits()],
+            zoom: self.camera.zoom.to_bits(),
+            bg,
+            ice,
+            faint,
+        };
+        let static_mesh = if let Some(cached) = cache.as_ref().filter(|entry| entry.key == key) {
+            Arc::clone(&cached.mesh)
+        } else {
+            let mut mesh = Mesh::default();
+            mesh.add_colored_rect(r, bg);
+            halo(&mut mesh, r.center(), radius, ice.gamma_multiply(0.13));
+            let step = 32.0 * self.camera.zoom * 2.0_f32.powf(-self.camera.zoom.log2().floor());
+            let start = r.min + vec2((c.x - r.left()).rem_euclid(step), (c.y - r.top()).rem_euclid(step));
+            for x in 0..=(r.width() / step) as u32 {
+                let x = start.x + x as f32 * step;
+                mesh.add_colored_rect(Rect::from_min_size(pos2(x, r.top()), vec2(1.0, r.height())), faint);
+                for y in 0..=(r.height() / step) as u32 {
+                    let y = start.y + y as f32 * step;
+                    if x == start.x {
+                        mesh.add_colored_rect(Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), 1.0)), faint);
+                    }
+                    mesh.add_colored_rect(
+                        Rect::from_center_size(pos2(x, y), Vec2::splat(2.0)),
+                        ice.gamma_multiply(0.23),
+                    );
                 }
-                mesh.add_colored_rect(Rect::from_center_size(pos2(x, y), Vec2::splat(2.0)), ice.gamma_multiply(0.23));
             }
-        }
+            let tick_color = ice.gamma_multiply(0.38);
+            for side in [-1.0, 1.0] {
+                let x = r.center().x + side * (r.width() * 0.5 - 12.0);
+                for i in 0..(r.height() / 13.0) as i32 {
+                    let y = r.top() + 8.0 + i as f32 * 13.0;
+                    let width = if i % 5 == 0 { 8.0 } else { 3.0 };
+                    let x2 = x - side * width;
+                    mesh.add_colored_rect(
+                        Rect::from_min_max(pos2(x.min(x2), y - 0.5), pos2(x.max(x2), y + 0.5)),
+                        tick_color,
+                    );
+                }
+            }
+            let ring_color = ice.gamma_multiply(0.13);
+            for scale in [0.33_f32, 0.61, 0.9] {
+                let rr = radius * scale;
+                let steps = 72;
+                let mut prev = c + Vec2::angled(0.0) * rr;
+                for i in 1..=steps {
+                    let next = c + Vec2::angled(TAU * i as f32 / steps as f32) * rr;
+                    art::push_segment(&mut mesh, prev, next, 1.0, ring_color);
+                    prev = next;
+                }
+            }
+            // Paired traces on the perimeter corners of the backplane.
+            let trace_color = ice.gamma_multiply(0.21);
+            for side in [-1.0, 1.0] {
+                let x = r.center().x + side * (r.width() * 0.5 - 12.0);
+                for edge in [-1.0, 1.0] {
+                    let start = pos2(x, r.center().y + edge * (r.height() * 0.5 - 8.0));
+                    let d = vec2(-side, -edge);
+                    for i in 0..4 {
+                        let n = i as f32 * 7.0;
+                        let at = start + d * vec2(30.0 + n, 126.0 - n);
+                        let p1 = start + d * vec2(30.0 + n, 51.0 + n);
+                        let p2 = start + d * vec2(73.0 + n, 8.0 + n);
+                        let end = start + d * vec2(126.0 + 23.0 * i as f32, 8.0 + n);
+                        art::push_segment(&mut mesh, at, p1, 1.0, trace_color);
+                        art::push_segment(&mut mesh, p1, p2, 1.0, trace_color);
+                        art::push_segment(&mut mesh, p2, end, 1.0, trace_color);
+                        mesh.add_colored_rect(Rect::from_center_size(at, Vec2::splat(5.0)), trace_color);
+                        mesh.add_colored_rect(Rect::from_center_size(at, Vec2::splat(3.0)), bg);
+                        mesh.add_colored_rect(Rect::from_center_size(end, Vec2::splat(4.0)), trace_color);
+                    }
+                }
+            }
+            let mesh = Arc::new(mesh);
+            *cache = Some(FloorCache { key, mesh: Arc::clone(&mesh) });
+            mesh
+        };
+        pen.add(Shape::Mesh(static_mesh));
         let sweep = self.clock.phase(0.48);
         if self.clock.motion {
-            let base = mesh.vertices.len() as u32;
-            mesh.colored_vertex(c, ice.gamma_multiply(0.045));
+            let mut wedge = Mesh::default();
+            wedge.colored_vertex(c, ice.gamma_multiply(0.045));
             for i in 0..=24 {
                 let a = i as f32 / 24.0;
                 let at = c + Vec2::angled(sweep - 0.8 * (1.0 - a)) * radius;
-                mesh.colored_vertex(at, ice.gamma_multiply(a * a * 0.12));
+                wedge.colored_vertex(at, ice.gamma_multiply(a * a * 0.12));
                 if i > 0 {
-                    mesh.add_triangle(base, base + i, base + i + 1);
+                    wedge.add_triangle(0, i, i + 1);
                 }
             }
-        }
-        pen.add(Shape::mesh(mesh));
-        for scale in [0.33, 0.61, 0.9] {
-            pen.circle_stroke(c, radius * scale, Stroke::new(1.0, ice.gamma_multiply(0.13)));
-        }
-        if self.clock.motion {
+            pen.add(Shape::mesh(wedge));
             pen.line_segment([c, c + Vec2::angled(sweep) * radius], Stroke::new(1.0, ice.gamma_multiply(0.25)));
-        }
-        // Clock ticks and paired traces on the perimeter of the backplane.
-        for side in [-1.0, 1.0] {
-            let x = r.center().x + side * (r.width() * 0.5 - 12.0);
-            for i in 0..(r.height() / 13.0) as i32 {
-                let at = pos2(x, r.top() + 8.0 + i as f32 * 13.0);
-                let width = if i % 5 == 0 { 8.0 } else { 3.0 };
-                pen.line_segment([at, at - vec2(side * width, 0.0)], Stroke::new(1.0, ice.gamma_multiply(0.38)));
-            }
-            for edge in [-1.0, 1.0] {
-                let start = pos2(x, r.center().y + edge * (r.height() * 0.5 - 8.0));
-                let d = vec2(-side, -edge);
-                for i in 0..4 {
-                    let n = i as f32 * 7.0;
-                    let at = start + d * vec2(30.0 + n, 126.0 - n);
-                    let end = start + d * vec2(126.0 + 23.0 * i as f32, 8.0 + n);
-                    let points =
-                        vec![at, start + d * vec2(30.0 + n, 51.0 + n), start + d * vec2(73.0 + n, 8.0 + n), end];
-                    let line = Stroke::new(1.0, ice.gamma_multiply(0.21));
-                    pen.add(Shape::line(points, line));
-                    pen.circle_stroke(at, 2.5, line);
-                    pen.circle_filled(end, 2.0, line.color);
-                }
-            }
         }
     }
 
-    fn paint(&self, ui: &Ui, hit: &mut Hit) {
+    fn paint(&self, ui: &Ui, hit: &mut Hit, dragging: bool) {
         let racks = &self.plant.racks;
         let visible = || self.grid.visible(self.field, self.camera, racks.len());
         let in_view = |r: usize| {
@@ -669,7 +656,7 @@ impl Map<'_> {
         }
         for rack in visible() {
             if racks[rack].first <= self.clock.second() {
-                self.rack(ui, hit, rack);
+                self.rack(ui, hit, rack, dragging);
             }
         }
     }
@@ -799,20 +786,11 @@ impl Map<'_> {
 
 /// Constant distance per tick, including on the short chamfers.
 fn point_along(path: &[Pos2], way: f32) -> Pos2 {
-    let length: f32 = path.windows(2).map(|s| s[0].distance(s[1])).sum();
-    let mut left = way * length;
-    for s in path.windows(2) {
-        let leg = s[0].distance(s[1]);
-        if left <= leg && leg > 0.0 {
-            return s[0].lerp(s[1], left / leg);
-        }
-        left -= leg;
-    }
-    path[path.len() - 1]
+    art::point_along(path, way)
 }
 
 impl Map<'_> {
-    fn rack(&self, ui: &Ui, hit: &mut Hit, id: usize) {
+    fn rack(&self, ui: &Ui, hit: &mut Hit, id: usize, dragging: bool) {
         let (pen, p, z) = (&self.pen, self.p, self.camera.zoom);
         let rack = &self.plant.racks[id];
         let face = self.camera.rect(self.field, self.grid.face(id, rack.members.len()));
@@ -888,9 +866,10 @@ impl Map<'_> {
             hit.agents += 1;
             hit.alerts += usize::from(self.warning(b, &signal));
             let active = self.chosen == Some(i);
-            let response =
-                ui.interact(r.intersect(self.field), ui.scope_id().with(("sortie-blade", &b.id)), Sense::click());
+            let blade_hit = r.intersect(self.field);
+            let response = ui.interact(blade_hit, ui.scope_id().with(("sortie-blade", &b.id)), Sense::click());
             let hot = response.hovered() || response.has_focus();
+            paint_focus_ring(ui, &p, blade_hit, &response);
             response.widget_info(|| {
                 WidgetInfo::selected(
                     egui::Role::Button,
@@ -905,7 +884,9 @@ impl Map<'_> {
             }
             if hot {
                 hit.preview = Some(i);
-                response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if !dragging {
+                    response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
             }
             if overview {
                 // A whole bank of status LEDs fits into the rack mesh at this scale.
@@ -1051,7 +1032,7 @@ impl Map<'_> {
         } else if let Some(i) = parent {
             format!("From {}", self.g.bodies[i].title)
         } else if let Some(context) = signal.context {
-            format!("{status}  ·  {:.0}% context", context * 100.0)
+            format!("{status} · {:.0}% context", context * 100.0)
         } else if b.entries.is_some() {
             format!("{} entries", format_compact_count(b.entries_at(self.clock.second()) as usize))
         } else {
@@ -1068,7 +1049,7 @@ impl Map<'_> {
         );
     }
 
-    fn inspector(&self, ui: &mut Ui, info: Rect, i: usize, selected: bool) -> (bool, bool) {
+    fn inspector(&self, ui: &mut Ui, info: Rect, i: usize, selected: bool) -> (bool, bool, Option<usize>) {
         let (p, g) = (self.p, self.g);
         let b = &g.bodies[i];
         let slot = &self.plant.slots[i];
@@ -1087,25 +1068,45 @@ impl Map<'_> {
             |_| format!("{} entries", grouped(b.entries_at(now) as usize)),
         );
         let mut summary =
-            format!("{}  ·  {history}  ·  {}", self.plant.racks[slot.rack].name, plural(messages, "message"));
+            format!("{} · {history} · {}", self.plant.racks[slot.rack].name, plural(messages, "message"));
         if let Some(context) = signal.context {
-            summary.push_str(&format!("  ·  {:.0}% context", context * 100.0));
+            summary.push_str(&format!(" · {:.0}% context", context * 100.0));
         }
-        let controls = egui::UiBuilder::new()
-            .max_rect(info.shrink2(vec2(12.0, 0.0)))
-            .layout(egui::Layout::right_to_left(egui::Align::Center));
-        ui.scope_builder(controls, |ui| {
-            let close = selected && IconButton::new(Icon::X, "Close inspector").show(ui, &p).clicked();
-            let enter = selected
-                && TextButton::new(ButtonKind::Primary, "Open agent").enabled(!b.archived).show(ui, &p).clicked();
+        let parent = self.roster.nodes[i]
+            .parent
+            .filter(|&j| self.roster.nodes[j].position.is_some() && g.bodies[j].created <= now);
+        art::rtl_bar(ui, info, 12.0, 6.0, |ui| {
+            let close =
+                selected && IconButton::new(Icon::X, "Close inspector").shortcut("Esc").show(ui, &p).clicked();
+            let enter = if selected {
+                let open_btn = TextButton::new(ButtonKind::Primary, "Open agent").enabled(!b.archived).show(ui, &p);
+                let clicked = open_btn.clicked();
+                if b.archived {
+                    open_btn.on_disabled_hover_ui(|ui| {
+                        widgets::tooltip_text(ui, &p, "Archived agents cannot be opened", None);
+                    });
+                }
+                clicked
+            } else {
+                false
+            };
+            let parent_jump = if selected
+                && let Some(j) = parent
+                && IconButton::new(Icon::ChevronUp, "Go to parent").show(ui, &p).clicked()
+            {
+                Some(j)
+            } else {
+                None
+            };
             let r = ui.available_rect_before_wrap();
-            ui.painter().circle_filled(r.left_center() + vec2(6.0, 0.0), 4.0, color);
-            let label = r.with_min_x(r.left() + 20.0);
-            text(ui.painter(), half(label, false), &format!("{}   /   {status}", b.title), 13.0, p.foreground);
-            detail(ui.painter(), half(label, true), &summary, p.foreground_muted);
-            (enter, close)
+            if r.width() > 24.0 {
+                ui.painter().circle_filled(r.left_center() + vec2(6.0, 0.0), 4.0, color);
+                let label = r.with_min_x(r.left() + 20.0);
+                text(ui.painter(), half(label, false), &format!("{} · {status}", b.title), 13.0, p.foreground);
+                detail(ui.painter(), half(label, true), &summary, p.foreground_muted);
+            }
+            (enter, close, parent_jump)
         })
-        .inner
     }
 
     fn legend(&self, ui: &Ui, r: Rect) {
@@ -1130,7 +1131,7 @@ impl Map<'_> {
                 &pen,
                 r.right_center() - vec2(16.0, 0.0),
                 Align2::RIGHT_CENTER,
-                "Drag to pan   ·   Scroll to zoom   ·   Double-click to open",
+                "Drag to pan · Scroll to zoom · Double-click to open",
                 ui_font(Weight::Regular, 12.0),
                 self.p.foreground_muted,
             );
@@ -1142,35 +1143,35 @@ impl Map<'_> {
 mod tests {
     use super::*;
     use crate::agent_graph::{HistoryRead, Speaker, Talk};
-    use crate::config::AppConfig;
     use crate::protocol::{AgentSnapshot, AgentUsage};
     use crate::state::{ActiveView, AgentEntry};
     use crate::ui::shader::offscreen;
-    use egui::{Event, FullOutput};
+    use art::{ViewHarness, primary_button as button, text_at as label};
+    use egui::Event;
 
     struct Lab {
-        ctx: egui::Context,
-        state: AppState,
+        harness: ViewHarness,
         first: i64,
-        tick: f64,
-        size: Vec2,
+    }
+
+    impl std::ops::Deref for Lab {
+        type Target = ViewHarness;
+        fn deref(&self) -> &Self::Target {
+            &self.harness
+        }
+    }
+
+    impl std::ops::DerefMut for Lab {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.harness
+        }
     }
 
     impl Lab {
         fn new(theme: ThemeKind) -> Self {
-            let ctx = egui::Context::default();
-            fastframe_icons::install::<Icon>(&ctx);
-            egui_extras::install_image_loaders(&ctx);
-            let text = fastframe_text::detect();
-            let mut fonts = fastframe_fonts::FontSetup::default()
-                .primary(fastframe_fonts::Primary::Inter)
-                .system_fallbacks(false)
-                .definitions();
-            text.apply_to(&mut fonts);
-            ctx.set_fonts(fonts);
-            crate::theme::apply_theme(&ctx, theme, &text);
-            let config = AppConfig { agent_graph_mode: GraphMode::Sortie, ..Default::default() };
-            let mut state = AppState::new("ws://127.0.0.1:1/ws".to_owned(), None, theme, text, None, config);
+            let mut harness =
+                ViewHarness::new(theme, GraphMode::Sortie, "ws://127.0.0.1:1/ws", vec2(1360.0, 800.0), 1.0 / 60.0);
+            let state = &mut harness.state;
             let first = jiff::Timestamp::now().as_second() - 120;
             let stamp = |s| jiff::Timestamp::from_second(first + s).unwrap().to_string();
             for (i, (project, title, parent)) in [
@@ -1232,43 +1233,8 @@ mod tests {
             }
             state.rebuild_sorted_agents();
             state.open_view(ActiveView::AgentGraph);
-            Self { ctx, state, first, tick: 0.0, size: vec2(1360.0, 800.0) }
+            Self { harness, first }
         }
-
-        fn frame(&mut self, events: Vec<Event>) -> FullOutput {
-            let mut out = self.render(events);
-            out.textures_delta.clear();
-            out
-        }
-
-        fn render(&mut self, events: Vec<Event>) -> FullOutput {
-            self.tick += 1.0 / 60.0;
-            motion::tick(self.tick, true);
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
-                time: Some(self.tick),
-                events,
-                ..Default::default()
-            };
-            self.ctx.run_ui(input, |ui| show_agent_graph(ui, &mut self.state))
-        }
-
-        fn click(&mut self, at: Pos2) -> FullOutput {
-            self.frame(vec![Event::PointerMoved(at)]);
-            self.frame(vec![button(at, true)]);
-            self.frame(vec![button(at, false)])
-        }
-    }
-
-    fn button(pos: Pos2, pressed: bool) -> Event {
-        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
-    }
-
-    fn label(frame: &FullOutput, value: &str) -> Option<Pos2> {
-        frame.shapes.iter().find_map(|s| match &s.shape {
-            Shape::Text(t) if t.galley.text() == value => Some(t.pos + t.galley.size() * 0.5),
-            _ => None,
-        })
     }
 
     #[test]
@@ -1293,24 +1259,25 @@ mod tests {
     fn rewind_filters_creation_traffic_archive_and_live_only_telemetry() {
         let mut lab = Lab::new(ThemeKind::PaseoDark);
         lab.frame(vec![]);
+        let first = lab.first as f64;
         let graph = &mut lab.state.graph;
         let g = &graph.galaxy;
         let child = g.find("2").unwrap();
         let expired = g.find("10").unwrap();
         let plant = &graph.view.roster.sortie.plant;
-        let clock = Clock { now: lab.first as f64 + 62.0, unit: 4.0, live: false, motion: true };
+        let clock = Clock { now: first + 62.0, unit: 4.0, live: false, motion: true };
         let read = |i: usize, clock| Signal::read(g, i, &plant.slots[i], clock, false);
-        let now = Clock { now: lab.first as f64 + 120.0, live: true, ..clock };
+        let now = Clock { now: first + 120.0, live: true, ..clock };
         assert_eq!(read(child, now).context, Some(0.29));
         assert_eq!(read(child, clock).context, None);
         assert_eq!(read(child, clock).samples[SAMPLES - 1], 0.0);
         assert!(read(child, clock).load < 0.01);
         assert!(read(child, now).load > 0.0);
         assert!(!read(expired, clock).archived);
-        assert!(read(expired, Clock { now: lab.first as f64 + 100.0, ..clock }).archived);
+        assert!(read(expired, Clock { now: first + 100.0, ..clock }).archived);
         assert_eq!(read(expired, now).load, 0.0);
         graph.view.selected = Some("2".into());
-        graph.view.time = Some(lab.first as f64 + 13.0);
+        graph.view.time = Some(first + 13.0);
         let after = lab.frame(vec![]);
         assert!(label(&after, "Rendezvous").is_some());
         assert!(label(&after, "Open agent").is_some());
@@ -1432,8 +1399,27 @@ mod tests {
     }
 
     #[test]
+    fn floor_cache_reuses_mesh_until_viewport_camera_or_theme_changes() {
+        let mut lab = Lab::new(ThemeKind::PaseoDark);
+        lab.frame(vec![]);
+        let first = Arc::clone(&lab.state.graph.view.roster.sortie.floor.as_ref().unwrap().mesh);
+        lab.frame(vec![]);
+        assert!(Arc::ptr_eq(&first, &lab.state.graph.view.roster.sortie.floor.as_ref().unwrap().mesh));
+        lab.state.graph.view.roster.sortie.camera = Some(Camera2 { zoom: 1.5, offset: vec2(20.0, -10.0) });
+        lab.frame(vec![]);
+        let moved = Arc::clone(&lab.state.graph.view.roster.sortie.floor.as_ref().unwrap().mesh);
+        assert!(!Arc::ptr_eq(&first, &moved));
+        lab.state.palette = Palette::for_theme(ThemeKind::Light);
+        lab.frame(vec![]);
+        let themed = Arc::clone(&lab.state.graph.view.roster.sortie.floor.as_ref().unwrap().mesh);
+        assert!(!Arc::ptr_eq(&moved, &themed));
+    }
+
+    #[test]
     fn dark_and_light_cluster_frames_reach_the_renderer() {
-        let Some(render) = offscreen::render_state() else { return };
+        let Some(render) = offscreen::render_state() else {
+            return;
+        };
         // Switch themes on the same window so retained galleys keep their font atlas.
         let mut lab = Lab::new(ThemeKind::PaseoDark);
         let size = lab.size;

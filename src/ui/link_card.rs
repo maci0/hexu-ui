@@ -5,12 +5,13 @@ use crate::diff_cache::language_of;
 use crate::display::{home_relative, plural, relative_time};
 use crate::icons::{FileIcon, Icon};
 use crate::markdown::highlighted_source;
-use crate::theme::{Palette, ui_font, ui_mono, ui_px};
+use crate::theme::{Palette, icon_px, ui_font, ui_mono, ui_px, ui_row};
 use crate::ui::processes::format_memory;
 use crate::ui::widgets::{
-    TOOLTIP_PAD, first_baseline, paint_file_icon, paint_icon, paint_truncated_text, tooltip_text, wrapped_galley,
+    TOOLTIP_PAD, cached_no_wrap_galley, first_baseline, paint_file_icon, paint_icon,
+    paint_truncated_text, wrapped_galley,
 };
-use egui::{CornerRadius, Id, Rect, Response, Sense, Ui, pos2, vec2};
+use egui::{Color32, CornerRadius, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use fastframe_fonts::Weight;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -44,7 +45,7 @@ enum Content {
 struct Excerpt {
     text: String,
     first: usize,
-    marked: Option<usize>,
+    marked: Option<std::ops::RangeInclusive<usize>>,
 }
 
 struct Target {
@@ -66,7 +67,18 @@ pub(super) fn set_local(local: bool) {
 struct Preview {
     link: String,
     cwd: String,
-    ready: OnceLock<(Instant, Option<Target>)>,
+    ready: OnceLock<(Instant, Option<Arc<Target>>)>,
+    /// Previous read for the exact same `(link, cwd)` kept visible while a refresh runs.
+    stale: Option<Arc<Target>>,
+}
+
+impl Preview {
+    fn target(&self) -> Option<&Target> {
+        match self.ready.get() {
+            Some((_, target)) => target.as_deref(),
+            None => self.stale.as_deref(),
+        }
+    }
 }
 
 type Job = (egui::Context, Weak<Preview>);
@@ -82,7 +94,7 @@ fn worker() -> Option<&'static crossbeam_channel::Sender<Job>> {
                     crate::perf::lower_worker_thread_priority();
                     while let Ok((ctx, pending)) = rx.recv() {
                         let Some(request) = pending.upgrade() else { continue };
-                        let target = Target::read(&ctx, &request.link, Path::new(&request.cwd));
+                        let target = Target::read(&ctx, &request.link, Path::new(&request.cwd)).map(Arc::new);
                         let _ = request.ready.set((Instant::now(), target));
                         drop(request);
                         if pending.strong_count() > 0 {
@@ -98,15 +110,32 @@ fn worker() -> Option<&'static crossbeam_channel::Sender<Job>> {
 
 fn preview(ctx: &egui::Context, link: &str, cwd: &str) -> Option<Arc<Preview>> {
     let id = Id::unique("message_link_preview");
-    if let Some(entry) = ctx.data(|d| d.get_temp::<Arc<Preview>>(id))
-        && entry.link == link
-        && entry.cwd == cwd
+    let existing = ctx.data(|d| d.get_temp::<Arc<Preview>>(id));
+    let same = existing.filter(|entry| entry.link == link && entry.cwd == cwd);
+    if let Some(entry) = &same
         && entry.ready.get().is_none_or(|(at, _)| at.elapsed() < FRESH)
     {
-        return Some(entry);
+        return Some(Arc::clone(entry));
     }
-    let entry = Arc::new(Preview { link: link.into(), cwd: cwd.into(), ready: OnceLock::new() });
-    worker()?.try_send((ctx.clone(), Arc::downgrade(&entry))).ok()?;
+    let stale = same.as_ref().and_then(|entry| {
+        entry
+            .ready
+            .get()
+            .and_then(|(_, target)| target.clone())
+            .or_else(|| entry.stale.clone())
+    });
+    let entry = Arc::new(Preview {
+        link: link.into(),
+        cwd: cwd.into(),
+        ready: OnceLock::new(),
+        stale,
+    });
+    let Some(tx) = worker() else {
+        return same;
+    };
+    if tx.try_send((ctx.clone(), Arc::downgrade(&entry))).is_err() {
+        return same;
+    }
     ctx.data_mut(|d| d.insert_temp(id, entry.clone()));
     Some(entry)
 }
@@ -120,8 +149,13 @@ pub(crate) fn file_link_hover_hint() -> &'static str {
     }
 }
 
+fn tooltip_max_width(ctx: &egui::Context) -> f32 {
+    WIDTH.min(ctx.content_rect().width() - 24.0).max(1.0)
+}
+
 pub(crate) fn link_tooltip(resp: Response, p: &Palette, link: &str, cwd: Option<&str>) {
-    if link.is_empty() {
+    let trimmed = link.trim();
+    if trimmed.is_empty() {
         return;
     }
     crate::render_cache::record_tooltip_rect(resp.interact_rect);
@@ -129,24 +163,40 @@ pub(crate) fn link_tooltip(resp: Response, p: &Palette, link: &str, cwd: Option<
         return;
     }
     resp.on_hover_ui(|ui| {
-        let entry = cwd.filter(|_| LOCAL.get() && can_preview(link)).and_then(|cwd| preview(ui.ctx(), link, cwd));
-        if let Some((_, Some(target))) = entry.as_ref().and_then(|e| e.ready.get()) {
-            ui.set_max_width(WIDTH.min(ui.ctx().content_rect().width() - 24.0).max(1.0));
+        let entry = cwd
+            .filter(|_| LOCAL.get() && can_preview(trimmed))
+            .and_then(|cwd| preview(ui.ctx(), trimmed, cwd));
+        if let Some(target) = entry.as_deref().and_then(Preview::target) {
+            ui.set_max_width(tooltip_max_width(ui.ctx()));
             egui::Frame::new().inner_margin(TOOLTIP_PAD).show(ui, |ui| show_card(ui, p, target));
-        } else if crate::browser::is_file_url(link) {
-            show_file_url_tooltip(ui, p, link);
+        } else if crate::browser::is_file_url(trimmed) {
+            show_file_url_tooltip(ui, p, trimmed);
         } else {
-            tooltip_text(ui, p, link, None);
+            show_url_tooltip(ui, p, trimmed);
         }
+    });
+}
+
+fn show_url_tooltip(ui: &mut Ui, p: &Palette, link: &str) {
+    let p = &p.on_own_surface();
+    ui.set_max_width(tooltip_max_width(ui.ctx()));
+    egui::Frame::new().inner_margin(TOOLTIP_PAD).show(ui, |ui| {
+        ui.label(wrapped_galley(
+            ui,
+            link,
+            ui_font(Weight::Regular, 12.0),
+            p.foreground,
+            ui.available_width().max(1.0),
+        ));
     });
 }
 
 fn show_file_url_tooltip(ui: &mut Ui, p: &Palette, link: &str) {
     let p = &p.on_own_surface();
-    let max_width = WIDTH.min(ui.ctx().content_rect().width() - 24.0).max(1.0);
-    ui.set_max_width(max_width);
-    let display = if let Some(path) = crate::browser::parse_file_url(link) {
-        let base = home_relative(&path);
+    ui.set_max_width(tooltip_max_width(ui.ctx()));
+    let parsed = crate::browser::parse_file_url(link);
+    let display = if let Some(path) = &parsed {
+        let base = home_relative(path);
         match crate::browser::parse_line_anchor(link) {
             Some(crate::browser::LineAnchor {
                 start,
@@ -160,22 +210,26 @@ fn show_file_url_tooltip(ui: &mut Ui, p: &Palette, link: &str) {
     } else {
         link.trim().to_owned()
     };
-    let hint = if crate::browser::is_remote_host(ui.ctx()) {
-        "Remote host file"
-    } else {
-        file_link_hover_hint()
-    };
+    let hint = parsed.is_some().then(|| {
+        if crate::browser::is_remote_host(ui.ctx()) {
+            "Remote host file"
+        } else {
+            file_link_hover_hint()
+        }
+    });
     egui::Frame::new().inner_margin(TOOLTIP_PAD).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
-        let width = ui.available_width();
+        let width = ui.available_width().max(1.0);
         ui.label(wrapped_galley(ui, &display, ui_mono(11.5), p.foreground, width));
-        ui.label(wrapped_galley(
-            ui,
-            hint,
-            ui_font(Weight::Regular, 11.0),
-            p.foreground_extra_muted,
-            width,
-        ));
+        if let Some(hint) = hint {
+            ui.label(wrapped_galley(
+                ui,
+                hint,
+                ui_font(Weight::Regular, 11.0),
+                p.foreground_extra_muted,
+                width,
+            ));
+        }
     });
 }
 
@@ -257,7 +311,7 @@ impl Target {
             read_bytes(cwd, &path, MAX_TEXT_BYTES)
                 .and_then(|data| String::from_utf8(data).ok())
                 .filter(|s| !s.contains('\0'))
-                .map_or(Content::Other, |text| excerpt(&text, line_in(link)))
+                .map_or(Content::Other, |text| excerpt(&text, line_range_in(link)))
         };
         Some(Self { path, content, bytes: meta.len(), modified: modified.map(|at| at.as_secs() as i64) })
     }
@@ -288,6 +342,7 @@ impl Target {
     fn problem(&self) -> Option<String> {
         match self.content {
             Content::Missing => Some("Not found on this computer".to_owned()),
+            Content::PastEnd(0) => Some("The file is empty".to_owned()),
             Content::PastEnd(lines) => Some(format!("The file has only {}", plural(lines, "line"))),
             _ => None,
         }
@@ -383,27 +438,28 @@ fn thumbnail(cwd: &Path, path: &Path) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], &small.to_rgba8()))
 }
 
-/// Line number from suffixes such as `main.rs:12:3`, `main.rs#L12` or `main.rs#L12-L20`.
-fn line_in(link: &str) -> Option<usize> {
-    let number = |text: &str| text.parse().ok().filter(|line| *line > 0);
-    if let Some((_, fragment)) = link.rsplit_once('#') {
-        let digits = fragment.strip_prefix('L')?;
-        return number(digits.split(|c: char| !c.is_ascii_digit()).next()?);
-    }
-    let (rest, last) = link.rsplit_once(':')?;
-    let last = number(last)?;
-    // With two numbers the second is a column.
-    Some(rest.rsplit_once(':').and_then(|(_, line)| number(line)).unwrap_or(last))
+/// Line range from suffixes such as `main.rs:12:3`, `main.rs#L12`, or `main.rs#L12-L20`.
+fn line_range_in(link: &str) -> Option<std::ops::RangeInclusive<usize>> {
+    let anchor = crate::browser::parse_line_anchor(link)?;
+    let start = anchor.start as usize;
+    let end = anchor.end.map_or(start, |line| line as usize);
+    Some(start..=end)
 }
 
-/// The lines around `line`, or the first ones, without the indent they share.
-fn excerpt(text: &str, line: Option<usize>) -> Content {
+#[cfg(test)]
+fn line_in(link: &str) -> Option<usize> {
+    line_range_in(link).map(|range| *range.start())
+}
+
+/// The lines around `lines`, or the first ones, without the indent they share.
+fn excerpt(text: &str, lines_range: Option<std::ops::RangeInclusive<usize>>) -> Content {
     let count = text.lines().count();
-    if line.is_some_and(|line| line > count) {
+    let start = lines_range.as_ref().map(|range| *range.start());
+    if start.is_some_and(|line| line > count) {
         return Content::PastEnd(count);
     }
-    let first = line.map_or(1, |line| line.saturating_sub(AROUND).max(1));
-    let last = line.map_or(2 * AROUND + 1, |line| line + AROUND);
+    let first = start.map_or(1, |line| line.saturating_sub(AROUND).max(1));
+    let last = start.map_or(2 * AROUND + 1, |line| line + AROUND);
     let lines: Vec<&str> = text.lines().skip(first - 1).take(last + 1 - first).collect();
     if lines.iter().all(|line| line.trim().is_empty()) {
         return Content::Other;
@@ -415,33 +471,99 @@ fn excerpt(text: &str, line: Option<usize>) -> Content {
         line.chars().skip(indent).take(MAX_LINE_CHARS).collect::<String>().replace('\t', "    ")
     };
     let text = lines.iter().map(short).collect::<Vec<_>>().join("\n");
-    Content::Text(Excerpt { text, first, marked: line })
+    Content::Text(Excerpt { text, first, marked: lines_range })
+}
+
+fn preview_radius(p: &Palette) -> CornerRadius {
+    if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(6)
+    }
 }
 
 fn show_card(ui: &mut Ui, p: &Palette, target: &Target) {
+    let p = &p.on_own_surface();
     ui.spacing_mut().item_spacing.y = 6.0;
-    let width = ui.available_width();
+    let max_width = ui.available_width().max(1.0);
     let name = target.path.file_name().unwrap_or(target.path.as_os_str()).to_string_lossy();
+    let now = UNIX_EPOCH.elapsed().map_or(0, |now| now.as_secs() as i64);
+    let facts = target.facts(now);
+    let problem = target.problem();
+    let path = home_relative(&target.path);
+    let show_hint = !crate::browser::is_remote_host(ui.ctx()) && !matches!(target.content, Content::Missing);
+    let icon_size = icon_px(16.0);
+    let text_offset = icon_size + 8.0;
+    let danger = p.status_text(p.status_danger, p.surface1);
 
-    let (row, _) = ui.allocate_exact_size(vec2(width, ui_px(20.0)), Sense::hover());
-    let icon_at = pos2(row.left() + 8.0, row.center().y);
+    let width = if matches!(target.content, Content::Text(_)) {
+        max_width
+    } else {
+        let mut needed = text_offset
+            + cached_no_wrap_galley(ui.painter(), &name, ui_font(Weight::SemiBold, 13.0), Color32::PLACEHOLDER)
+                .size()
+                .x;
+        if !facts.is_empty() {
+            needed = needed.max(
+                cached_no_wrap_galley(ui.painter(), &facts, ui_font(Weight::Regular, 12.0), Color32::PLACEHOLDER)
+                    .size()
+                    .x,
+            );
+        }
+        if let Some(ref problem) = problem {
+            needed = needed.max(
+                cached_no_wrap_galley(ui.painter(), problem, ui_font(Weight::Regular, 12.0), Color32::PLACEHOLDER)
+                    .size()
+                    .x,
+            );
+        }
+        if let Content::Image(texture) = &target.content {
+            let size = texture.resolution_vec2();
+            if size.x > 0.0 && size.y > 0.0 {
+                let scale = (max_width / size.x).min(THUMBNAIL_HEIGHT / size.y).min(1.0);
+                needed = needed.max(size.x * scale);
+            }
+        }
+        needed = needed.max(
+            cached_no_wrap_galley(ui.painter(), &path, ui_mono(11.0), Color32::PLACEHOLDER)
+                .size()
+                .x,
+        );
+        if show_hint {
+            needed = needed.max(
+                cached_no_wrap_galley(
+                    ui.painter(),
+                    file_link_hover_hint(),
+                    ui_font(Weight::Regular, 11.0),
+                    Color32::PLACEHOLDER,
+                )
+                .size()
+                .x,
+            );
+        }
+        needed.ceil().clamp(1.0, max_width)
+    };
+
+    let (row, _) = ui.allocate_exact_size(vec2(width, ui_row(20.0)), Sense::hover());
+    let icon_at = pos2(row.left() + icon_size * 0.5, row.center().y);
     match target.content {
-        Content::Missing => paint_icon(ui, Icon::CircleAlert, icon_at, 16.0, p.status_danger),
+        Content::Missing => paint_icon(ui, Icon::CircleAlert, icon_at, 16.0, danger),
         Content::Folder(_) => paint_icon(ui, Icon::Folder, icon_at, 16.0, p.foreground_muted),
         _ => paint_file_icon(ui, FileIcon::for_name(&name), icon_at, 16.0),
     }
     paint_truncated_text(
         ui.painter(),
-        row.left() + 24.0,
+        row.left() + text_offset,
         row.center().y,
-        row.width() - 24.0,
+        (row.width() - text_offset).max(0.0),
         &name,
         ui_font(Weight::SemiBold, 13.0),
         p.foreground,
     );
 
-    let now = UNIX_EPOCH.elapsed().map_or(0, |now| now.as_secs() as i64);
-    let lines = [(Some(target.facts(now)), p.foreground_muted), (target.problem(), p.status_danger)];
+    let lines = [(Some(facts), p.foreground_muted), (problem, danger)];
     for (text, color) in lines {
         if let Some(text) = text.filter(|text| !text.is_empty()) {
             ui.label(wrapped_galley(ui, &text, ui_font(Weight::Regular, 12.0), color, width));
@@ -451,16 +573,28 @@ fn show_card(ui: &mut Ui, p: &Palette, target: &Target) {
     match &target.content {
         Content::Image(texture) => {
             let size = texture.resolution_vec2();
-            let scale = (width / size.x).min(1.0);
-            let radius = if p.win2k { 0 } else { 6 };
-            ui.add(egui::Image::new(texture).fit_to_exact_size(size * scale).corner_radius(radius));
+            if size.x > 0.0 && size.y > 0.0 {
+                let scale = (width / size.x).min(THUMBNAIL_HEIGHT / size.y).min(1.0);
+                let draw_size = vec2((size.x * scale).max(1.0), (size.y * scale).max(1.0));
+                let radius = preview_radius(p);
+                let resp = ui.add(
+                    egui::Image::new(texture)
+                        .fit_to_exact_size(draw_size)
+                        .corner_radius(radius),
+                );
+                ui.painter().rect_stroke(
+                    resp.rect,
+                    radius,
+                    Stroke::new(1.0, p.border),
+                    StrokeKind::Inside,
+                );
+            }
         }
         Content::Text(excerpt) => show_excerpt(ui, p, excerpt, &name, width),
         _ => {}
     }
-    let path = home_relative(&target.path);
     ui.label(wrapped_galley(ui, &path, ui_mono(11.0), p.foreground_muted, width));
-    if !crate::browser::is_remote_host(ui.ctx()) {
+    if show_hint {
         ui.label(wrapped_galley(
             ui,
             file_link_hover_hint(),
@@ -473,47 +607,58 @@ fn show_card(ui: &mut Ui, p: &Palette, target: &Target) {
 
 /// A line that is too long ends with a mark, like other text that was cut.
 fn cut_line(line: &str, columns: usize) -> Cow<'_, str> {
+    if columns == 0 {
+        return Cow::Borrowed("");
+    }
     if line.chars().nth(columns).is_none() {
         return line.into();
     }
-    line.chars().take(columns - 1).chain(['…']).collect::<String>().into()
+    line.chars().take(columns.saturating_sub(1)).chain(['…']).collect::<String>().into()
 }
 
 fn show_excerpt(ui: &mut Ui, p: &Palette, excerpt: &Excerpt, name: &str, width: f32) {
     const PAD: f32 = 8.0;
     let size = ui_px(11.5);
-    let font = egui::FontId::monospace(size);
-    let column = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
-    let digits = (excerpt.first + excerpt.text.lines().count()).to_string().len();
+    let font = ui_mono(11.5);
+    let column = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0')).max(1.0);
+    let last_line = excerpt.first + excerpt.text.lines().count().saturating_sub(1);
+    let digits = last_line.to_string().len();
     let gutter = (digits as f32 * column).ceil();
     let columns = ((width - gutter - 3.0 * PAD) / column).max(1.0) as usize;
     let source: Vec<_> = excerpt.text.lines().map(|line| cut_line(line, columns)).collect();
-    let mut job = (*highlighted_source(ui, p, &source.join("\n"), language_of(name), size)).clone();
+    let card = p.on_card();
+    let mut job = (*highlighted_source(ui, &card, &source.join("\n"), language_of(name), size)).clone();
     job.wrap.max_width = f32::INFINITY;
     let galley = ui.painter().layout_job(job);
     let (area, _) = ui.allocate_exact_size(vec2(width, galley.size().y + 2.0 * PAD), Sense::hover());
     let painter = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
-    painter.rect_filled(area, CornerRadius::same(6), p.surface1);
+    let radius = preview_radius(p);
+    let fill = card.surface2;
+    painter.rect_filled(area, radius, fill);
 
     let at = pos2(area.left() + PAD + gutter + PAD, area.top() + PAD);
     // The first line may be blank.
     let baseline = galley.rows.iter().find_map(|row| Some(row.glyphs.first()?.pos.y)).unwrap_or_default();
+    let inner_x = area.x_range().shrink(1.0);
     for (number, row) in (excerpt.first..).zip(&galley.rows) {
         let row = row.rect().translate(at.to_vec2());
-        let marked = excerpt.marked == Some(number);
+        let marked = excerpt.marked.as_ref().is_some_and(|range| range.contains(&number));
         if marked {
-            let band = Rect::from_x_y_ranges(area.x_range(), row.y_range());
+            let band = Rect::from_x_y_ranges(inner_x, row.y_range());
             painter.rect_filled(band, 0.0, p.accent_tint(0.18));
-            let edge = band.with_max_x(band.left() + 2.0);
+            let edge = band.with_max_x((band.left() + 2.0).min(band.right()));
             painter.rect_filled(edge, 0.0, p.accent_text());
         }
         let color = if marked { p.foreground } else { p.foreground_extra_muted };
-        let number = painter.layout_no_wrap(number.to_string(), font.clone(), color);
+        let label = number.to_string();
+        let number = cached_no_wrap_galley(ui.painter(), &label, font.clone(), color);
         // On the baseline of the code, whose lines are higher.
         let top = row.top() + baseline - first_baseline(&number);
         painter.galley(pos2(at.x - PAD - number.size().x, top), number, color);
     }
-    painter.galley(at, galley, p.foreground);
+    let code_clip = area.with_max_x((area.right() - PAD).max(area.left())).intersect(ui.clip_rect());
+    ui.painter().with_clip_rect(code_clip).galley(at, galley, p.foreground);
+    painter.rect_stroke(area, radius, Stroke::new(1.0, p.border), StrokeKind::Inside);
 }
 
 #[cfg(test)]
@@ -526,26 +671,32 @@ mod tests {
             ("src/main.rs:12", Some(12)),
             ("src/main.rs:12:3", Some(12)),
             ("src/main.rs#L12", Some(12)),
+            ("src/main.rs#l12", Some(12)),
             ("src/main.rs#L12-L20", Some(12)),
+            ("src/main.rs#l12-l20", Some(12)),
+            ("dir:5/main.rs", None),
             ("src/main.rs", None),
             ("src/main.rs:0", None),
             ("README.md#usage", None),
         ] {
             assert_eq!(line_in(link), line, "{link}");
         }
+        assert_eq!(line_range_in("src/main.rs#L10-L14"), Some(10..=14));
+        assert_eq!(line_range_in("src/main.rs#l10-l12"), Some(10..=12));
+        assert_eq!(line_range_in("src/main.rs:12:3"), Some(12..=12));
     }
 
     #[test]
     fn an_excerpt_surrounds_the_line_without_the_shared_indent() {
         let text = (1..=20).map(|n| format!("    line {n}\n")).collect::<String>();
-        let Content::Text(found) = excerpt(&text, Some(10)) else { panic!("no excerpt") };
-        assert_eq!((found.first, found.marked), (7, Some(10)));
+        let Content::Text(found) = excerpt(&text, Some(10..=10)) else { panic!("no excerpt") };
+        assert_eq!((found.first, found.marked), (7, Some(10..=10)));
         assert!(found.text.starts_with("line 7\n") && found.text.ends_with("line 13"));
-        let Content::Text(found) = excerpt(&text, Some(1)) else { panic!("no excerpt") };
+        let Content::Text(found) = excerpt(&text, Some(1..=1)) else { panic!("no excerpt") };
         assert_eq!((found.first, found.text.lines().count()), (1, 4));
         let Content::Text(found) = excerpt(&text, None) else { panic!("no excerpt") };
         assert_eq!((found.first, found.text.lines().count()), (1, 7));
-        assert!(matches!(excerpt(&text, Some(21)), Content::PastEnd(20)));
+        assert!(matches!(excerpt(&text, Some(21..=21)), Content::PastEnd(20)));
         assert!(matches!(excerpt("", None), Content::Other));
     }
 
@@ -555,6 +706,7 @@ mod tests {
         assert_eq!(cut_line("let x = 12;", 10), "let x = 1…");
         assert_eq!(cut_line("ü漢字ab", 4), "ü漢字…");
         assert_eq!(cut_line("ab", 1), "…");
+        assert_eq!(cut_line("ab", 0), "");
     }
 
     #[test]
@@ -588,7 +740,7 @@ mod tests {
             let file = Target::read(&ctx, link, &cwd).unwrap();
             assert_eq!(file.path, source);
             let Content::Text(lines) = file.content else { panic!("expected source") };
-            assert_eq!((lines.marked, lines.text.as_str()), (Some(2), "first\nsecond"));
+            assert_eq!((lines.marked, lines.text.as_str()), (Some(2..=2), "first\nsecond"));
         }
         let url = url::Url::from_file_path(&source).unwrap();
         assert_eq!(Target::read(&ctx, url.as_str(), &cwd).unwrap().path, source);
@@ -659,6 +811,119 @@ mod tests {
             })
             .drop_without_applying_deltas();
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn empty_file_line_and_missing_card_states_stay_clear_and_bounded() {
+        let root = std::env::temp_dir().join(format!("hexu-ui-card-states-{}", crate::browser::new_uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("empty.rs"), "").unwrap();
+        let ctx = egui::Context::default();
+
+        let empty = Target::read(&ctx, "empty.rs:3", &root).unwrap();
+        assert_eq!(empty.problem().as_deref(), Some("The file is empty"));
+
+        let missing = Target::read(&ctx, "./missing.rs", &root).unwrap();
+        let out = ctx.run_ui(Default::default(), |ui| {
+            ui.set_max_width(240.0);
+            show_card(ui, &Palette::for_theme(crate::theme::ThemeKind::Windows2000).on_selection(), &missing);
+            assert!(ui.min_size().x <= 240.0);
+        });
+        let has_hint = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("Click to view"),
+            _ => false,
+        });
+        assert!(!has_hint, "missing file card should not advertise clicking to view");
+        out.drop_without_applying_deltas();
+
+        // Long web URLs wrap neatly within max width.
+        let long_url = format!("https://example.com/{}", "segment/".repeat(40));
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                show_url_tooltip(ui, &Palette::for_theme(crate::theme::ThemeKind::Light), &long_url);
+                assert!(ui.min_size().x <= 300.0);
+            },
+        );
+        out.drop_without_applying_deltas();
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn preview_keeps_stale_target_until_refresh_finishes() {
+        let root = std::env::temp_dir().join(format!("hexu-ui-refresh-{}", crate::browser::new_uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("sample.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let ctx = egui::Context::default();
+        let initial = Arc::new(Target::read(&ctx, "sample.rs:1", &root).unwrap());
+
+        let pending = Preview {
+            link: "sample.rs:1".into(),
+            cwd: root.to_string_lossy().into_owned(),
+            ready: OnceLock::new(),
+            stale: Some(Arc::clone(&initial)),
+        };
+        assert_eq!(pending.target().map(|t| t.path.as_path()), Some(file.as_path()));
+
+        // Once the refresh resolves to None (e.g. file became restricted), stale is no longer shown.
+        let _ = pending.ready.set((Instant::now(), None));
+        assert!(pending.target().is_none());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_file_url_omits_open_hint_and_narrow_cards_stay_bounded() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(crate::theme::ThemeKind::Light);
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                show_file_url_tooltip(ui, &p, "file://remote-host/share/file.txt");
+            },
+        );
+        let has_hint = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Text(t) => t.galley.text().contains("Click to view"),
+            _ => false,
+        });
+        assert!(!has_hint, "unparseable file:// URL should not advertise click-to-view hint");
+        out.drop_without_applying_deltas();
+
+        // Ultra-narrow viewport stays bounded across URL tooltips, file tooltips, and CJK excerpts.
+        let root = std::env::temp_dir().join(format!("hexu-ui-narrow-card-{}", crate::browser::new_uuid_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("wide.rs"),
+            "let title = \"漢字漢字漢字漢字漢字漢字漢字漢字\";\nlet second = 2;\n",
+        )
+        .unwrap();
+        let target = Target::read(&ctx, "wide.rs#L1-L2", &root).unwrap();
+        let Content::Text(ref excerpt_data) = target.content else {
+            panic!("expected text excerpt");
+        };
+        assert_eq!(excerpt_data.marked, Some(1..=2));
+
+        let narrow_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(20.0, 400.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(narrow_input.clone(), |ui| {
+            show_url_tooltip(ui, &p, "https://example.com/very/long/path");
+            show_file_url_tooltip(ui, &p, "file:///tmp/example.rs#L1-L2");
+            ui.set_max_width(80.0);
+            show_card(ui, &Palette::for_theme(crate::theme::ThemeKind::Windows2000), &target);
+            assert!(ui.min_size().x <= 80.0);
+        })
+        .drop_without_applying_deltas();
         std::fs::remove_dir_all(root).unwrap();
     }
 }

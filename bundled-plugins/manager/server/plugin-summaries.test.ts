@@ -10,13 +10,13 @@ import { UiBridge } from "./actions";
 import { buildManagerAgentTools } from "./agent-tools";
 import type { PaseoApi } from "./context";
 import {
+  BUILTIN_PLUGIN_SUMMARIES,
   redactUntrustedText,
   resolvePaseoHome,
   runPluginSummariesAction,
   sanitizeUntrustedValue,
   type PluginRpcCaller,
 } from "./plugin-summaries";
-import type { CommandRunner } from "./sortie-bridge";
 import { ManagerStore } from "./store";
 
 const tempDirs: string[] = [];
@@ -68,7 +68,7 @@ function makeFakePaseo(overrides: {
 const FIXED_NOW = () => new Date("2026-12-30T12:00:00.000Z");
 
 describe("plugin summary contract discovery and listing", () => {
-  test("lists all 7 built-in plugins and manifest-declared custom plugins", async () => {
+  test("lists built-in plugins and manifest-declared custom plugins", async () => {
     const home = makeTempDir();
     const customDir = path.join(home, "custom-plugin");
     const badDir = path.join(home, "bad-plugin");
@@ -111,7 +111,6 @@ describe("plugin summary contract discovery and listing", () => {
       "cleanup",
       "cua-driver",
       "daybreak",
-      "sortie",
       "subscriptions",
       "yolo",
     ]);
@@ -128,7 +127,30 @@ describe("plugin summary contract discovery and listing", () => {
     });
     expect(result.declarations!.find((d) => d.id === "cleanup")!.enabled).toBe(false);
     expect(result.declarations!.find((d) => d.id === "yolo")!.enabled).toBe(true);
-    expect(result.declarations!.find((d) => d.id === "sortie")!.enabled).toBeNull();
+    expect(ids).not.toContain("sortie");
+  });
+
+  test("standalone Sortie is discovered through its manifest and read via RPC", async () => {
+    const home = makeTempDir();
+    const dir = path.join(home, "shop", "sortie");
+    writeJson(path.join(dir, "paseo-plugin.json"), {
+      id: "sortie", name: "Sortie", managerSummary: { id: "sortie", description: "Session counts" },
+    });
+    const options = {
+      paseoHome: home,
+      paseo: makeFakePaseo({ plugins: { sortie: { enabled: true, path: dir } } }),
+      rpcCaller: async (id: string, method: string) => {
+        expect([id, method]).toEqual(["sortie", "manager.summary"]);
+        return { version: 1, id, description: "Session counts", status: "ok",
+          dataAt: FIXED_NOW().toISOString(), summary: { sessionCount: 2 } };
+      },
+    };
+    const list = await runPluginSummariesAction({ action: "list" }, options);
+    expect(list.declarations!.find((d) => d.id === "sortie")).toMatchObject({
+      source: "manifest", installed: true, hasAdapter: false,
+    });
+    const read = await runPluginSummariesAction({ action: "read", pluginId: "sortie" }, options);
+    expect(read.summaries![0]).toMatchObject({ source: "plugin_rpc", summary: { sessionCount: 2 } });
   });
 
   test("derives paseoHome from plugin dataDir when paseoHome is omitted", () => {
@@ -311,7 +333,7 @@ describe("standard manager.summary RPC precedence and isolation", () => {
       { paseo: makeFakePaseo({ pluginsEnabled: false }), paseoHome: home, now: FIXED_NOW },
     );
     expect(disabledAll.availableCount).toBe(0);
-    expect(disabledAll.unavailableCount).toBe(7);
+    expect(disabledAll.unavailableCount).toBe(BUILTIN_PLUGIN_SUMMARIES.length);
     for (const s of disabledAll.summaries!) {
       expect(s.status).toBe("unavailable");
       expect(s.summary).toBeUndefined();
@@ -368,7 +390,7 @@ describe("standard manager.summary RPC precedence and isolation", () => {
 describe("secret redaction and untrusted sanitization", () => {
   test("strips sensitive keys, prompt texts, credentials, emails, control chars, and prototype keys", () => {
     const dirty = JSON.parse(
-      '{"ok":true,"__proto__":{"polluted":true},"password":"pw","apiKey":"sk-1234567890abcdef1234","token":"t","prompt":"do secret stuff","systemPrompt":"hidden","email":"alice@example.com","proxy":"http://u:p@proxy:8080","command":"curl https://x","nested":{"client_secret":"s","cookie":"c","note":"hello \\u001b[31mBearer abc.def.ghi\\u001b[0m bob@example.org https://user:pass@host.test/path sk-ant-1234567890 ghp_12345678901234567890 AKIAIOSFODNN7EXAMPLE password=mysecret eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig"}}',
+      '{"ok":true,"__proto__":{"polluted":true},"password":"pw","apiKey":"sk-FIXTURE29920","token":"t","prompt":"do secret stuff","systemPrompt":"hidden","email":"alice@example.com","proxy":"http://u:p@proxy:8080","command":"curl https://x","nested":{"client_secret":"s","cookie":"c","note":"hello \\u001b[31mBearer abc.def.ghi\\u001b[0m bob@example.org https://user:pass@host.test/path sk-ant-1234567890 ghp_FIXTUREBA5 AKIAFIXTURE1A5D4 password=mysecret eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig"}}',
     );
     const cleaned = sanitizeUntrustedValue(dirty) as Record<string, unknown>;
     expect(cleaned.ok).toBe(true);
@@ -388,7 +410,7 @@ describe("secret redaction and untrusted sanitization", () => {
     const serialized = JSON.stringify(cleaned);
     for (const secret of [
       "pw",
-      "sk-1234567890abcdef1234",
+      "sk-FIXTURE29920",
       "do secret stuff",
       "hidden",
       "alice@example.com",
@@ -396,8 +418,8 @@ describe("secret redaction and untrusted sanitization", () => {
       "user:pass@",
       "abc.def.ghi",
       "sk-ant-1234567890",
-      "ghp_12345678901234567890",
-      "AKIAIOSFODNN7EXAMPLE",
+      "ghp_FIXTUREBA5",
+      "AKIAFIXTURE1A5D4",
       "mysecret",
       "eyJhbGciOiJIUzI1NiJ9",
       "\u001b[31m",
@@ -412,7 +434,7 @@ describe("secret redaction and untrusted sanitization", () => {
   });
 });
 
-describe("built-in read-only adapters for all 7 plugins", () => {
+describe("built-in read-only adapters", () => {
   test("YOLO uses yolo.status RPC with sanitized history and falls back to state.json without fabricating approvedCount", async () => {
     const home = makeTempDir();
     const rpcCaller: PluginRpcCaller = async (pluginId, method) => {
@@ -646,47 +668,6 @@ describe("built-in read-only adapters for all 7 plugins", () => {
     expect(JSON.stringify(res)).not.toContain("/private/run/cua.sock");
   });
 
-  test("Sortie summarizes sessions via sortieRunner and reports unavailable when CLI is missing", async () => {
-    const okRunner: CommandRunner = async () => ({
-      stdout: JSON.stringify({
-        items: [
-          { id: "20261230-120000", name: "bench", machine: "running", backend: "ssh", profile: "shell", branch: "main", created: "2026-12-30T12:00:00Z" },
-          { id: "20261230-130000", name: "test", machine: "stopped", backend: "grok", profile: "shell", branch: "dev", created: "2026-12-30T13:00:00Z" },
-        ],
-      }),
-      stderr: "",
-    });
-    const ok = await runPluginSummariesAction(
-      { action: "read", pluginId: "sortie" },
-      { paseo: makeFakePaseo(), sortieRunner: okRunner, now: FIXED_NOW },
-    );
-    expect(ok.summaries![0]).toMatchObject({
-      status: "ok",
-      source: "read_only_state",
-      summary: {
-        available: true,
-        sessionCount: 2,
-        machines: { running: 1, stopped: 1 },
-        backends: { grok: 1, ssh: 1 },
-        profiles: { shell: 2 },
-      },
-    });
-
-    const missingRunner: CommandRunner = async () => {
-      const err = new Error("spawn sortie ENOENT") as NodeJS.ErrnoException;
-      err.code = "ENOENT";
-      throw err;
-    };
-    const missing = await runPluginSummariesAction(
-      { action: "read", pluginId: "sortie" },
-      { paseo: makeFakePaseo(), sortieRunner: missingRunner, now: FIXED_NOW },
-    );
-    expect(missing.summaries![0]).toMatchObject({
-      status: "unavailable",
-      untrusted: true,
-    });
-  });
-
   test("Subscriptions summarizes via subscriptions.state RPC and state.json fallback with zero secrets or emails", async () => {
     const home = makeTempDir();
     const rpcCaller: PluginRpcCaller = async (_pluginId, method) => {
@@ -814,9 +795,61 @@ describe("Manager RPC and agent tool wiring", () => {
       )) as { ok: boolean; count: number; untrusted: boolean };
       expect(result.ok).toBe(true);
       expect(result.untrusted).toBe(true);
-      expect(result.count).toBe(7);
+      expect(result.count).toBe(BUILTIN_PLUGIN_SUMMARIES.length);
     } finally {
       dispose();
     }
   });
+});
+
+test("every registered summary returns host data through the Manager tool without a window", async () => {
+  const home = makeTempDir();
+  const custom = path.join(home, "metrics");
+  writeJson(path.join(custom, "paseo-plugin.json"), {
+    id: "metrics", name: "Metrics", managerSummary: { id: "metrics", description: "Jobs" },
+  });
+  writeJson(path.join(home, "plugin-settings/alias/aliases.json"), {
+    values: { aliases: { review: "private-fixture" } },
+  });
+  writeJson(path.join(home, "plugin-data/cua-driver/cua-state.json"), {
+    config: { defaultTarget: "private-desktop" },
+  });
+  const paseo = makeFakePaseo({
+    plugins: { metrics: { enabled: true, path: custom } },
+    agents: [{ id: "agent", sessionId: "session", provider: "codex", title: "Agent", cwd: "/repo", status: "idle" }],
+  });
+  const bridge = new UiBridge();
+  const requests: string[] = [];
+  bridge.request = async (domain) => {
+    requests.push(domain);
+    throw new Error("Unexpected UI request: " + domain);
+  };
+  const tool = buildManagerAgentTools({
+    host: { id: "test", label: "Test" }, store: new ManagerStore(home), bridge, paseoHome: home,
+    pluginRpcCaller: async (id, method) => {
+      if (id === "metrics" && method === "manager.summary") return {
+        version: 1, id, description: "Jobs", status: "ok", dataAt: FIXED_NOW().toISOString(),
+        summary: { jobs: 17, token: "private-fixture" },
+      };
+      if (method === "yolo.status") return { enabled: true, approvedCount: 23, recent: [] };
+      if (method === "stuck.list") return { unresolved: 7, agents: [] };
+      if (method === "subscriptions.state") return {
+        accounts: [{ id: "one", family: "codex", usage: [{ windows: [{ label: "Week", usedPercent: 43 }] }] }],
+      };
+      throw new Error("unsupported");
+    },
+  }).find((t) => t.name === "manager_plugin_summaries")!;
+  const expected: Record<string, unknown> = {
+    yolo: { approvedCount: 23 }, cleanup: { unresolvedCount: 7 }, alias: { names: ["review"] },
+    daybreak: { codexAgentCount: 1 }, "cua-driver": { defaultTarget: "private-desktop" },
+    metrics: { jobs: 17 },
+    subscriptions: { accounts: [{ windows: [{ usedPercent: 43 }] }] },
+  };
+  expect(Object.keys(expected).sort()).toEqual([...BUILTIN_PLUGIN_SUMMARIES.map((s) => s.id), "metrics"].sort());
+  const reply = await tool.execute(tool.input.parse({ action: "read" }), { paseo } as never);
+  expect(requests).toEqual([]);
+  expect(reply.text).not.toContain("private-fixture");
+  const rows = JSON.parse(reply.text!).summaries;
+  expect(rows.map((row: { id: string }) => row.id).sort()).toEqual(Object.keys(expected).sort());
+  for (const row of rows) expect(row, row.id).toMatchObject({ status: "ok", summary: expected[row.id] });
 });

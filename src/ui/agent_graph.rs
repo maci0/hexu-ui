@@ -21,8 +21,9 @@ use crate::theme::{Palette, ThemeKind, ui_font, ui_row};
 use crate::ui::frame_stats::STRIP;
 use crate::ui::widgets::{
     ButtonKind, IconButton, TextButton, cached_no_wrap_galley, elided_galley, hover_fill, menu_separator,
-    paint_cached_text, paint_icon, paint_meter, paint_meter_mark, paint_truncated_text, segmented_control,
-    tessellated, truncated_galley, MenuRow, menu_caption, menu_note, menu_row,
+    paint_cached_text, paint_focus_ring, paint_icon, paint_icon_at, paint_meter, paint_meter_mark, paint_provider,
+    paint_spinner, paint_truncated_text, segmented_control, tessellated, truncated_galley, MenuRow, menu_caption,
+    menu_note, menu_row,
 };
 use atlas::{BALL, CIRCLE, Canvas, NEBULAE, Planet, RAYS, Wrap, light, surface_of};
 use egui::{
@@ -37,13 +38,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 const SKY: Color32 = Color32::from_rgb(6, 7, 12);
-const INK: Color32 = Color32::from_rgb(232, 235, 244);
-const SOFT_INK: Color32 = Color32::from_rgb(164, 170, 190);
 /// The light of the user.
 const WARM: Color32 = Color32::from_rgb(255, 226, 178);
 /// Size of the icon before the name of an agent that calls.
 const STATUS_ICON: f32 = 14.0;
-const PLATE: Color32 = Color32::from_rgba_premultiplied(12, 14, 22, 226);
 
 const MARGIN: f32 = 14.0;
 const CARD_WIDTH: f32 = 296.0;
@@ -254,19 +252,28 @@ static ROUND: LazyLock<Vec<(f32, f32)>> = LazyLock::new(|| WHOLE.points().collec
 /// The bars of the time line, kept while they look the same.
 #[derive(Default)]
 struct Bars {
-    /// Where they are, how many are past, the scale, and how shapes become triangles.
-    of: Option<(Rect, usize, f32, egui::epaint::TessellationOptions)>,
+    /// Where they are, how many are past, the scale, colors, and how shapes become triangles.
+    of: Option<(Rect, usize, f32, [Color32; 2], egui::epaint::TessellationOptions)>,
     activity: Vec<f32>,
     mesh: Arc<Mesh>,
 }
 
 impl Bars {
-    fn mesh(&mut self, ctx: &egui::Context, rect: Rect, head: f32, activity: &[f32]) -> Arc<Mesh> {
+    fn mesh(
+        &mut self,
+        ctx: &egui::Context,
+        rect: Rect,
+        head: f32,
+        activity: &[f32],
+        past_color: Color32,
+        future_color: Color32,
+    ) -> Arc<Mesh> {
         let columns = ((rect.width() / 3.5) as usize).clamp(1, BUCKETS);
         let step = rect.width() / columns as f32;
         let left = |i: usize| rect.left() + i as f32 * step;
         let past = (0..columns).take_while(|i| left(*i) < head).count();
-        let of = Some((rect, past, ctx.pixels_per_point(), ctx.tessellation_options(|options| *options)));
+        let colors = [past_color, future_color];
+        let of = Some((rect, past, ctx.pixels_per_point(), colors, ctx.tessellation_options(|options| *options)));
         if self.of != of || self.activity != activity {
             let bars = (0..columns).map(|i| {
                 // Keep short activity spikes visible when several buckets share a column.
@@ -275,9 +282,9 @@ impl Bars {
                 let tall = 2.0 + (rect.height() - 2.0) * peak;
                 let size = Vec2::new((step - 1.0).max(1.0), tall);
                 let color = if i < past {
-                    WARM.gamma_multiply(0.32 + peak * 0.64)
+                    past_color.gamma_multiply(0.32 + peak * 0.64)
                 } else {
-                    INK.gamma_multiply(0.16 + peak * 0.18)
+                    future_color.gamma_multiply(0.20 + peak * 0.24)
                 };
                 Shape::rect_filled(Rect::from_min_size(Pos2::new(left(i), rect.bottom() - tall), size), 1.0, color)
             });
@@ -329,8 +336,10 @@ struct FrameScratch {
     system_named: Vec<bool>,
     body_sides: Vec<Option<NameSide>>,
     row_height: Option<(u32, u32, f32)>,
+    title_rect: Option<Rect>,
     title_cache: Option<(TitleCacheKey, String, String)>,
     axis_cache: Option<((i64, i64, u32), String, [String; 3])>,
+    clock_cache: Option<(i64, String, String)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -464,7 +473,7 @@ impl View {
             return true;
         }
         self.follows = false;
-        self.selected.take().is_some()
+        self.selected.take().is_some() || self.unix3d.clear_plaza()
     }
 
     /// Prepare the graph atlas and skybox off the UI thread on first open.
@@ -643,15 +652,20 @@ pub fn show_agent_graph(ui: &mut Ui, state: &mut AppState) {
             ui.ctx().request_repaint_after(delay);
         }
     }
-    let dark = Palette::for_theme(ThemeKind::PaseoDark);
-    let p = if state.palette.dark { state.palette } else { dark };
     let mut open = None;
     let mut mode = state.config.agent_graph_mode;
+    let p = if mode == GraphMode::Classic && !state.palette.dark {
+        Palette::for_theme(ThemeKind::PaseoDark)
+    } else {
+        state.palette
+    };
     ui.scope_builder(egui::UiBuilder::new().max_rect(view), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(view));
-        if !state.palette.dark {
-            // The sky stays dark, so what lies on it needs light text on every theme.
-            ui.visuals_mut().override_text_color = Some(INK);
+        if mode == GraphMode::Classic && !state.palette.dark {
+            // The sky stays dark, so what lies on it needs light text and dark-mode brand icons on every theme.
+            let visuals = ui.visuals_mut();
+            visuals.dark_mode = true;
+            visuals.override_text_color = Some(p.foreground);
         }
         let lens = graph.view.now.lens(view);
         let mut scene = Scene { state, graph: &mut graph, p, view, lens, mode: &mut mode };
@@ -668,21 +682,7 @@ pub fn show_agent_graph(ui: &mut Ui, state: &mut AppState) {
         };
     });
     if mode != state.config.agent_graph_mode {
-        let replay = |mode| {
-            matches!(
-                mode,
-                GraphMode::Classic | GraphMode::Platinum | GraphMode::Sortie | GraphMode::Spydr | GraphMode::Unix3d
-            )
-        };
-        if !replay(mode) || !replay(state.config.agent_graph_mode) {
-            match (state.config.agent_graph_mode, mode) {
-                (GraphMode::Guild, other) | (other, GraphMode::Guild) if replay(other) => {}
-                _ => {
-                    graph.view.playing = false;
-                    graph.view.time = None;
-                }
-            }
-        }
+        // Every graph view shares the replay playhead, so switching views keeps playback state.
         state.config.agent_graph_mode = mode;
         state.config.save();
         state.changes.pane(crate::pane::Pane::Page);
@@ -825,6 +825,18 @@ impl Scene<'_> {
                 self.graph.view.mesh = Arc::new(canvas.mesh);
                 painter.add(Shape::Mesh(self.graph.view.mesh.clone()));
             }
+        } else {
+            let center = self.view.center();
+            let muted = self.p.foreground_muted;
+            paint_spinner(&painter, center - Vec2::new(0.0, 12.0), 10.0, muted, now);
+            paint_cached_text(
+                &painter,
+                center + Vec2::new(0.0, 14.0),
+                Align2::CENTER_CENTER,
+                "Preparing galaxy…",
+                ui_font(Weight::Regular, 12.5),
+                muted,
+            );
         }
         let mut scratch = std::mem::take(&mut self.graph.view.scratch);
         scratch.discs.clear();
@@ -884,15 +896,15 @@ impl Scene<'_> {
         let count: usize = self.graph.galaxy.systems.iter().map(|s| s.members).sum();
         sky.widget_info(|| WidgetInfo::labeled(egui::Role::Image, true, format!("Agent graph, {count} agents")));
 
-        self.show_title(&painter);
-        self.show_controls(ui, now);
+        let controls_rect = self.show_controls(ui, now);
+        self.show_title(&painter, controls_rect.left());
         self.show_time_line(ui);
         if self.graph.view.legend {
             self.show_legend(ui);
         }
         self.graph.view.card = Rect::NOTHING;
         if let Some(at) = selected {
-            open = self.show_card(ui, at).or(open);
+            open = self.show_card(ui, at, controls_rect.bottom()).or(open);
         }
         let view = &self.graph.view;
         let is_busy = view.texture.is_none()
@@ -938,7 +950,9 @@ impl Scene<'_> {
         };
         // Quiet stretches pass faster than busy ones.
         let busy = self.graph.galaxy.activity[self.graph.galaxy.bucket(time as i64)].sqrt();
-        let pace = (last - first) as f64 / REPLAY_SECS / f64::from(0.35 + 1.3 * busy);
+        let span = last - first;
+        let rate = if span > 0 { span as f64 / REPLAY_SECS } else { 1.0 };
+        let pace = rate / f64::from(0.35 + 1.3 * busy);
         let next = time + dt * pace;
         // These views position dispatches from the playhead, including on rewind.
         if !matches!(*self.mode, GraphMode::Platinum | GraphMode::Guild | GraphMode::Unix3d) {
@@ -972,6 +986,7 @@ impl Scene<'_> {
                 look.goal.yaw = look.now.yaw - by.x * 0.006;
                 look.goal.pitch = (look.now.pitch + by.y * 0.005).clamp(-0.25, 1.5);
                 (look.now.yaw, look.now.pitch) = (look.goal.yaw, look.goal.pitch);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
             look.touched = now;
         }
@@ -1195,7 +1210,7 @@ impl Scene<'_> {
             }
             let color = |at: Option<usize>| at.map_or(WARM, |at| galaxy.systems[galaxy.bodies[at].system].color);
             let (start, end) = match link.kind {
-                LinkKind::Started => (SOFT_INK, SOFT_INK),
+                LinkKind::Started => (self.p.foreground_muted, self.p.foreground_muted),
                 LinkKind::Wrote => (color(link.from), color(Some(link.to))),
             };
             let sight = clear[link.to].max(link.from.map_or(0.0, |at| clear[at])).max(0.25);
@@ -1322,7 +1337,7 @@ impl Scene<'_> {
                 canvas.sprite(cell, at, if from == 0.0 { half } else { -half }, 0.0, light(tint, ring_clear));
                 if let Some(mark) = body.compacts.filter(|mark| (from..from + 0.5).contains(mark)) {
                     let (y, x) = (mark * TAU).sin_cos();
-                    canvas.glow(at + Vec2::new(-x, y * self.lens.pitch.0) * reach, 3.0, light(INK, ring_clear));
+                    canvas.glow(at + Vec2::new(-x, y * self.lens.pitch.0) * reach, 3.0, light(self.p.foreground, ring_clear));
                 }
                 return;
             }
@@ -1358,7 +1373,7 @@ impl Scene<'_> {
                 presence: clear,
             }, wrap);
             let half = Vec2::splat(radius * (127.0 / 108.0));
-            let ice = color.lerp_to_gamma(INK, 0.74);
+            let ice = color.lerp_to_gamma(self.p.foreground, 0.74);
             canvas.sprite(atlas::AIR, at, half, 0.0, light(ice, clear * 0.86));
             let power = 0.38 + 0.39 * body.lit + 0.23 * body.shock;
             canvas.sprite(atlas::AURORA, at, half, tilt, light(ice.lerp_to_gamma(self.p.dot_success, 0.52), clear * power));
@@ -1381,8 +1396,8 @@ impl Scene<'_> {
             if let Some(tip) = self.lens.see(body.at + Vec3::new(x, 0.0, y) * ring_radius)
                 && (used <= 0.5 || tip.at.distance_sq(at) > (radius + 2.4).powi(2))
             {
-                canvas.glow(tip.at, 8.0, light(INK, ring_clear));
-                canvas.sprite(BALL, tip.at, Vec2::splat(2.4), 0.0, INK.gamma_multiply(ring_clear));
+                canvas.glow(tip.at, 8.0, light(self.p.foreground, ring_clear));
+                canvas.sprite(BALL, tip.at, Vec2::splat(2.4), 0.0, self.p.foreground.gamma_multiply(ring_clear));
             }
         }
 
@@ -1395,7 +1410,7 @@ impl Scene<'_> {
             if let Some(seen) = self.lens.see(spot) {
                 let size = (radius * 0.16).clamp(1.8, 5.0);
                 canvas.glow(seen.at, size * 3.0, light(color, clear * 0.7));
-                canvas.sprite(BALL, seen.at, Vec2::splat(size), 0.0, INK.gamma_multiply(clear));
+                canvas.sprite(BALL, seen.at, Vec2::splat(size), 0.0, self.p.foreground.gamma_multiply(clear));
             }
         }
 
@@ -1424,7 +1439,7 @@ impl Scene<'_> {
         }
         if is_selected {
             let reach = radius * 1.3 + 9.0;
-            let tint = own.lerp_to_gamma(INK, 0.45);
+            let tint = own.lerp_to_gamma(self.p.foreground, 0.45);
             for quarter in 0..4_u16 {
                 let turn = f32::from(quarter) * FRAC_PI_2 + PI * 0.25;
                 let unit = Vec2::angled(turn);
@@ -1452,13 +1467,20 @@ impl Scene<'_> {
         scratch: &mut FrameScratch,
     ) -> (bool, Names) {
         let view = self.view;
+        let title_rect = scratch
+            .title_rect
+            .unwrap_or_else(|| Rect::from_min_size(view.min, Vec2::new(300.0, ui_row(58.0))));
         let taken = &mut scratch.taken;
         taken.clear();
         taken.extend_from_slice(&[
-            Rect::from_min_size(view.min, Vec2::new(300.0, 58.0)),
+            title_rect,
+            self.controls_room().expand(4.0),
             self.time_line_rect(),
             self.graph.view.card,
         ]);
+        if self.graph.view.legend {
+            taken.push(self.legend_rect().0);
+        }
         let mut labels = Names { user: self.your_name(painter), systems: Vec::new() };
         if let Some((rect, _)) = &labels.user {
             taken.push(rect.expand(3.0));
@@ -1586,9 +1608,22 @@ impl Scene<'_> {
         calls && self.graph.view.time.is_none()
     }
 
+    fn plate_bg(&self) -> Color32 {
+        let base = self.p.surface1.to_opaque();
+        if *self.mode == GraphMode::Classic {
+            Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 230)
+        } else {
+            base
+        }
+    }
+
+    fn plate_overlay(&self, painter: &Painter, rect: Rect) {
+        painter.add(plate_shape(rect, self.plate_bg(), self.p.border_accent));
+    }
+
     fn your_name(&self, painter: &Painter) -> Option<(Rect, Arc<Galley>)> {
         let seen = self.lens.see(Vec3::default()).filter(|seen| self.view.contains(seen.at))?;
-        let galley = cached_no_wrap_galley(painter, "You", ui_font(Weight::SemiBold, 13.0), INK);
+        let galley = cached_no_wrap_galley(painter, "You", ui_font(Weight::SemiBold, 13.0), self.p.foreground);
         let at = seen.at + Vec2::new(-galley.size().x * 0.5, 15.0 * seen.scale + 6.0);
         Some((keep_name_in_view(Rect::from_min_size(at, galley.size()), self.view)?, galley))
     }
@@ -1597,7 +1632,7 @@ impl Scene<'_> {
         // The point of the circle nearest to the viewer.
         let edge = system.at + Vec3::new(-self.lens.yaw.0, 0.0, -self.lens.yaw.1) * system.radius;
         let edge = self.lens.see(edge).filter(|edge| self.view.contains(edge.at))?;
-        let galley = truncated_galley(painter, &system.name, ui_font(Weight::SemiBold, 13.0), INK, 180.0);
+        let galley = truncated_galley(painter, &system.name, ui_font(Weight::SemiBold, 13.0), self.p.foreground, 180.0);
         let size = galley.size() + Vec2::new(14.0, 0.0);
         let rect = Rect::from_min_size(Pos2::new(edge.at.x - size.x * 0.5, edge.at.y + 5.0), size);
         let rect = keep_name_in_view(rect, self.view)?;
@@ -1634,7 +1669,7 @@ impl Scene<'_> {
         }
         let body = &self.graph.galaxy.bodies[shown.body];
         let weight = if is_selected || self.calls(body) { Weight::SemiBold } else { Weight::Medium };
-        let galley = truncated_galley(painter, &body.title, ui_font(weight, NAME_SIZE), INK, 170.0);
+        let galley = truncated_galley(painter, &body.title, ui_font(weight, NAME_SIZE), self.p.foreground, 170.0);
         Some((self.name_spots(shown, is_selected, galley.size()), galley))
     }
 
@@ -1660,8 +1695,10 @@ impl Scene<'_> {
     ) -> Option<usize> {
         let galaxy = &self.graph.galaxy;
         let dim = self.graph.view.dim;
+        let ink = self.p.foreground;
+        let plate_bg = self.plate_bg();
         if let Some((rect, galley)) = names.user {
-            write(painter, rect.min, galley, egui::lerp(1.0..=0.45, dim));
+            write(painter, rect.min, galley, ink, egui::lerp(1.0..=0.45, dim));
         }
         let mut found = None;
         for (at, (rect, galley)) in names.systems {
@@ -1670,12 +1707,12 @@ impl Scene<'_> {
             let is_hot = pointer.is_some_and(|at| rect.expand(4.0).contains(at)) && system.named > 0.5;
             if is_hot {
                 found = Some(at);
-                painter.rect_filled(rect.expand2(Vec2::new(6.0, 3.0)), CornerRadius::same(6), PLATE);
+                painter.rect_filled(rect.expand2(Vec2::new(6.0, 3.0)), CornerRadius::same(6), plate_bg);
             }
             let clear = if is_hot { 0.95 } else { egui::lerp(0.95..=0.45, dim) * system.named };
             let dot = Pos2::new(rect.left() + 4.0, rect.center().y);
             painter.circle_filled(dot, 3.5, system.color.gamma_multiply(clear));
-            write(painter, rect.min + Vec2::new(14.0, 0.0), galley, clear);
+            write(painter, rect.min + Vec2::new(14.0, 0.0), galley, ink, clear);
         }
         for shown in shown {
             let body = &galaxy.bodies[shown.body];
@@ -1692,11 +1729,11 @@ impl Scene<'_> {
             let mut left = rect.left();
             if let Some((icon, color)) = self.badge(body) {
                 let at = Pos2::new(left + STATUS_ICON * 0.5, rect.center().y);
-                painter.circle_filled(at, STATUS_ICON * 0.65, PLATE.gamma_multiply(body.named));
+                painter.circle_filled(at, STATUS_ICON * 0.65, plate_bg.gamma_multiply(body.named));
                 paint_icon(ui, icon, at, STATUS_ICON, color.gamma_multiply(body.named));
                 left += STATUS_ICON + 5.0;
             }
-            write(painter, Pos2::new(left, rect.top()), galley, (shown.clear + 0.2).min(0.92) * body.named);
+            write(painter, Pos2::new(left, rect.top()), galley, ink, (shown.clear + 0.2).min(0.92) * body.named);
         }
         found
     }
@@ -1706,11 +1743,11 @@ impl Scene<'_> {
             let (icon, color, _) = self.status(body);
             return Some((icon, color));
         }
-        (body.depth > 0).then_some((Icon::GitFork, SOFT_INK))
+        (body.depth > 0).then_some((Icon::GitFork, self.p.foreground_muted))
     }
 
     fn status(&self, body: &Body) -> (Icon, Color32, &'static str) {
-        body_status(self.p, body, SOFT_INK)
+        body_status(self.p, body, self.p.foreground_muted)
     }
 
     /// Who the body under the pointer is.
@@ -1725,8 +1762,8 @@ impl Scene<'_> {
             format!("{project} · {status} · {size}")
         };
         let rows = [
-            truncated_galley(painter, &body.title, ui_font(Weight::SemiBold, 13.0), INK, 300.0),
-            truncated_galley(painter, &about, ui_font(Weight::Regular, 12.0), SOFT_INK, 300.0),
+            truncated_galley(painter, &body.title, ui_font(Weight::SemiBold, 13.0), self.p.foreground, 300.0),
+            truncated_galley(painter, &about, ui_font(Weight::Regular, 12.0), self.p.foreground_muted, 300.0),
         ];
         let wide = rows[0].size().x.max(rows[1].size().x) + 20.0;
         let tall = rows[0].size().y + rows[1].size().y + 16.0;
@@ -1736,11 +1773,12 @@ impl Scene<'_> {
         if min.y < room.top() {
             min.y = shown.seen.at.y + shown.radius + 14.0;
         }
-        plate(painter, Rect::from_min_size(min, Vec2::new(wide, tall)));
+        min.y = min.y.min(room.bottom() - tall).max(room.top());
+        self.plate_overlay(painter, Rect::from_min_size(min, Vec2::new(wide, tall)));
         let mut y = min.y + 7.0;
         for row in rows {
             let next = y + row.size().y + 2.0;
-            painter.galley(Pos2::new(min.x + 10.0, y), row, INK);
+            painter.galley(Pos2::new(min.x + 10.0, y), row, self.p.foreground);
             y = next;
         }
     }
@@ -1750,10 +1788,10 @@ impl Scene<'_> {
         self.graph.view.time.map_or(i64::MAX, |time| time as i64)
     }
 
-    fn show_title(&mut self, painter: &Painter) {
+    fn show_title(&mut self, painter: &Painter, controls_left: f32) {
         let at = self.view.min + Vec2::new(MARGIN + 4.0, MARGIN);
         // The controls are to the right of it.
-        let room = (self.view.width() - 316.0).max(0.0);
+        let room = (controls_left - 12.0 - at.x).max(0.0);
         if room < 12.0 {
             return;
         }
@@ -1803,19 +1841,34 @@ impl Scene<'_> {
             self.graph.view.scratch.title_cache = Some((key, title, text));
         }
         let (_, title_str, text_str) = self.graph.view.scratch.title_cache.as_ref().unwrap();
-        let title = truncated_galley(painter, title_str, ui_font(Weight::SemiBold, 17.0), INK, room);
+        let title = truncated_galley(painter, title_str, ui_font(Weight::SemiBold, 17.0), self.p.foreground, room);
         let below = at.y + title.size().y + 3.0;
-        write(painter, at, title, 1.0);
-        let line = truncated_galley(painter, text_str, ui_font(Weight::Regular, 12.5), SOFT_INK, room);
-        write(painter, Pos2::new(at.x, below), line, 1.0);
+        let title_w = title.size().x;
+        write(painter, at, title, self.p.foreground, 1.0);
+        let line = truncated_galley(painter, text_str, ui_font(Weight::Regular, 12.5), self.p.foreground_muted, room);
+        let width = title_w.max(line.size().x);
+        let bottom = below + line.size().y;
+        write(painter, Pos2::new(at.x, below), line, self.p.foreground_muted, 1.0);
+        self.graph.view.scratch.title_rect = Some(Rect::from_min_max(
+            self.view.min,
+            Pos2::new((at.x + width + 8.0).min(controls_left - 4.0), bottom + 8.0),
+        ));
     }
 
-    fn show_controls(&mut self, ui: &mut Ui, now: f64) {
+    fn controls_room(&self) -> Rect {
+        Rect::from_min_max(
+            Pos2::new((self.view.right() - ui_row(304.0)).max(self.view.left() + MARGIN), self.view.top() + MARGIN),
+            Pos2::new(self.view.right() - MARGIN, self.view.top() + MARGIN + ui_row(32.0)),
+        )
+    }
+
+    fn show_controls(&mut self, ui: &mut Ui, now: f64) -> Rect {
         let (p, tips) = (self.p, &self.state.palette);
-        let room = Rect::from_min_max(
-            Pos2::new(self.view.right() - 304.0, self.view.top() + MARGIN),
-            Pos2::new(self.view.right() - MARGIN, self.view.top() + MARGIN + 32.0),
-        );
+        let room = self.controls_room();
+        let catch = ui.scope_id().with("controls_plate");
+        let last = ui.data(|d| d.get_temp::<Rect>(catch)).unwrap_or_else(|| room.expand(4.0));
+        // Absorb clicks in the padding and gaps between buttons so they do not fall through to the sky.
+        ui.interact(last.intersect(room.expand(4.0)), catch.with("plate"), Sense::click_and_drag());
         let background = ui.painter().add(Shape::Noop);
         let controls = ui.scope_builder(egui::UiBuilder::new().max_rect(room), |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1842,7 +1895,7 @@ impl Scene<'_> {
                 }
                 self.show_project_filter(ui, now);
                 let look = &mut self.graph.view;
-                let tip = if look.legend { "Hide the legend" } else { "Show the legend" };
+                let tip = if look.legend { "Hide legend" } else { "Show legend" };
                 if IconButton::new(Icon::Info, tip).tooltip_palette(tips).active(look.legend).show(ui, &p).clicked() {
                     look.legend = !look.legend;
                 }
@@ -1852,7 +1905,10 @@ impl Scene<'_> {
             .response
             .rect
         }).inner;
-        ui.painter().set(background, plate_shape(controls.expand(4.0), INK.gamma_multiply(0.15)));
+        let plate_rect = controls.expand(4.0);
+        ui.data_mut(|d| d.insert_temp(catch, plate_rect));
+        ui.painter().set(background, plate_shape(plate_rect, self.plate_bg(), p.border_accent));
+        plate_rect
     }
 
     fn focus_system(&mut self, index: usize, now: f64) {
@@ -1893,7 +1949,7 @@ impl Scene<'_> {
         let mut choice = None;
         egui::Popup::menu(&response).align(egui::RectAlign::BOTTOM_END).gap(4.0).show(|ui| {
             let p = &self.state.palette;
-            ui.set_width(250.0);
+            ui.set_width(ui_row(250.0).min(ui.ctx().content_rect().width() - 24.0));
             ui.spacing_mut().item_spacing.y = 0.0;
             menu_caption(ui, p, "Filter by project");
             // A replay does not change what there is to choose from.
@@ -1909,24 +1965,30 @@ impl Scene<'_> {
             };
             if menu_row(ui, p, row).clicked() {
                 choice = Some(None);
+                ui.close();
             }
-            menu_separator(ui, p);
-            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                for (at, count) in projects {
-                    let system = &self.graph.galaxy.systems[at];
-                    let detail = plural(count, "agent");
-                    let row = MenuRow {
-                        label: &system.name,
-                        detail: &detail,
-                        swatch: Some([system.color; 2]),
-                        selected: only == Some(at),
-                        ..Default::default()
-                    };
-                    if menu_row(ui, p, row).clicked() {
-                        choice = Some(Some(at));
+            if projects.is_empty() {
+                menu_note(ui, p, "No projects yet");
+            } else {
+                menu_separator(ui, p);
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    for (at, count) in projects {
+                        let system = &self.graph.galaxy.systems[at];
+                        let detail = plural(count, "agent");
+                        let row = MenuRow {
+                            label: &system.name,
+                            detail: &detail,
+                            swatch: Some([system.color; 2]),
+                            selected: only == Some(at),
+                            ..Default::default()
+                        };
+                        if menu_row(ui, p, row).clicked() {
+                            choice = Some(Some(at));
+                            ui.close();
+                        }
                     }
-                }
-            });
+                });
+            }
         });
         if let Some(only) = choice {
             self.show_only(only, now);
@@ -1940,7 +2002,7 @@ impl Scene<'_> {
         let mut target = None;
         egui::Popup::menu(&response).align(egui::RectAlign::BOTTOM_END).gap(4.0).show(|ui| {
             let p = &self.state.palette;
-            ui.set_width(230.0);
+            ui.set_width(ui_row(230.0).min(ui.ctx().content_rect().width() - 24.0));
             ui.spacing_mut().item_spacing.y = 0.0;
             menu_caption(ui, p, "Project atlas");
             let galaxy = &self.graph.galaxy;
@@ -1948,105 +2010,146 @@ impl Scene<'_> {
             projects.retain(|(at, count)| *count != 0 && galaxy.only().is_none_or(|only| only == *at));
             if projects.is_empty() {
                 menu_note(ui, p, "No visible projects");
-            }
-            egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                for (index, count) in projects {
-                    let system = &galaxy.systems[index];
-                    let detail = plural(count, "agent");
-                    let row = MenuRow {
-                        label: &system.name,
-                        detail: &detail,
-                        detail_at_edge: true,
-                        swatch: Some([system.color; 2]),
-                        ..Default::default()
-                    };
-                    if menu_row(ui, p, row).clicked() {
-                        target = Some(index);
-                        ui.close();
+            } else {
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    for (index, count) in projects {
+                        let system = &galaxy.systems[index];
+                        let detail = plural(count, "agent");
+                        let row = MenuRow {
+                            label: &system.name,
+                            detail: &detail,
+                            detail_at_edge: true,
+                            swatch: Some([system.color; 2]),
+                            ..Default::default()
+                        };
+                        if menu_row(ui, p, row).clicked() {
+                            target = Some(index);
+                            ui.close();
+                        }
                     }
-                }
-            });
+                });
+            }
         });
         if let Some(index) = target {
             self.focus_system(index, now);
         }
     }
 
-    fn show_legend(&self, ui: &Ui) {
-        let lines = [
-            (Icon::Circle, "Size: length of the history"),
-            (Icon::Zap, "Shines while it works"),
-            (waiting_icon(), "Halo: waits for you, or is done"),
-            (Icon::Gauge, "Ring: context window in use"),
-            (Icon::CircleDot, "Moons: background tasks"),
-            (Icon::MessageSquare, "Moving lights: messages"),
-            (Icon::GitFork, "Pale line: started that agent"),
-        ];
+    fn legend_rect(&self) -> (Rect, f32) {
         let row = ui_row(20.0);
-        let tall = lines.len() as f32 * row + 14.0;
+        let tall = 7.0 * row + 14.0;
         let timeline = self.time_line_rect();
+        let width = ui_row(232.0).min((self.view.width() - 2.0 * MARGIN).max(0.0));
         // Beside the time line if space permits, otherwise above.
-        let is_beside = timeline.left() - self.view.left() > 236.0;
+        let is_beside = timeline.left() - self.view.left() > width + MARGIN + 10.0;
         let bottom = if is_beside || self.graph.galaxy.bodies.is_empty() {
             self.view.bottom() - MARGIN
         } else {
             timeline.top() - 10.0
         };
-        let width = 212.0_f32.min(self.view.width() - 2.0 * MARGIN);
-        let rect = Rect::from_min_size(Pos2::new(self.view.left() + MARGIN, bottom - tall), Vec2::new(width, tall));
-        let clip = self.view.with_min_y(self.view.top() + MARGIN + 42.0);
+        (Rect::from_min_size(Pos2::new(self.view.left() + MARGIN, bottom - tall), Vec2::new(width, tall)), row)
+    }
+
+    fn show_legend(&self, ui: &Ui) {
+        let p = self.p;
+        let lines = [
+            (Icon::Circle, p.foreground_muted, "Size: history length"),
+            (Icon::Zap, p.dot_running, "Glow: working"),
+            (waiting_icon(), p.dot_warning, "Halo: needs input or finished"),
+            (Icon::Gauge, p.accent_bright, "Ring: context window usage"),
+            (Icon::CircleDot, p.foreground, "Moons: background tasks"),
+            (Icon::MessageSquare, p.dot_success, "Moving lights: messages"),
+            (Icon::GitFork, p.foreground_muted, "Pale line: spawned subagent"),
+        ];
+        let (rect, row) = self.legend_rect();
+        let clip = ui.clip_rect().intersect(self.view.with_min_y(self.view.top() + MARGIN + ui_row(46.0)));
+        let visible = rect.intersect(clip);
+        if !visible.is_positive() {
+            return;
+        }
         let painter = ui.painter().with_clip_rect(clip);
-        ui.interact(rect.intersect(clip), ui.scope_id().with("legend"), Sense::click_and_drag());
-        plate(&painter, rect);
-        for (at, (icon, text)) in lines.into_iter().enumerate() {
+        ui.interact(visible, ui.scope_id().with("legend"), Sense::click_and_drag());
+        self.plate_overlay(&painter, visible);
+        for (at, (icon, tint, text)) in lines.into_iter().enumerate() {
             let y = rect.top() + 7.0 + (at as f32 + 0.5) * row;
             if y >= clip.top() + row * 0.5 {
-                paint_icon(ui, icon, Pos2::new(rect.left() + 16.0, y), 12.0, WARM);
+                paint_icon_at(ui.ctx(), &painter, icon, Pos2::new(rect.left() + 16.0, y), 12.0, tint);
                 let font = ui_font(Weight::Regular, 12.0);
-                paint_truncated_text(&painter, rect.left() + 30.0, y, rect.width() - 38.0, text, font, INK);
+                paint_truncated_text(&painter, rect.left() + 30.0, y, (rect.width() - 38.0).max(0.0), text, font, p.foreground);
             }
         }
     }
 
     fn time_line_rect(&self) -> Rect {
         let wide = (self.view.width() - 2.0 * MARGIN).min(720.0);
+        let height = ui_row(BAR_HEIGHT);
         let left = self.view.center().x - wide * 0.5;
         // The frame counter is in the corner.
         let is_wide = self.view.right() - left - wide > 170.0;
         let below = if self.state.frame_stats.show_hud && !is_wide { STRIP } else { MARGIN };
-        Rect::from_min_size(Pos2::new(left, self.view.bottom() - below - BAR_HEIGHT), Vec2::new(wide, BAR_HEIGHT))
+        Rect::from_min_size(Pos2::new(left, self.view.bottom() - below - height), Vec2::new(wide, height))
     }
 
     /// The history of everyone, to drag through or to play.
     fn show_time_line(&mut self, ui: &Ui) {
         let (p, rect) = (self.p, self.time_line_rect());
-        if self.graph.galaxy.bodies.is_empty() {
+        if self.graph.galaxy.bodies.is_empty() || rect.width() < 160.0 {
             return;
         }
         let painter = ui.painter();
-        plate(painter, rect);
+        let plate_bg = self.plate_bg();
+        let replay_accent = if p.dark { p.dot_warning } else { p.status_warning };
+        let replay_text = p.status_text(replay_accent, plate_bg);
+        self.plate_overlay(painter, rect);
         ui.interact(rect, ui.scope_id().with("time_plate"), Sense::click_and_drag());
         let playing = self.graph.view.playing;
-        let (icon, tip) = if playing { (Icon::Pause, "Pause") } else { (Icon::Play, "Replay the history") };
+        let (icon, tip) = if playing { (Icon::Pause, "Pause") } else { (Icon::Play, "Replay history") };
         let button = IconButton::new(icon, tip).shortcut("Space").tooltip_palette(&self.state.palette);
         let at = Pos2::new(rect.left() + 24.0, rect.center().y);
-        painter.circle_filled(at, 16.0, WARM.gamma_multiply(if playing { 0.22 } else { 0.09 }));
+        painter.circle_filled(at, 16.0, replay_accent.gamma_multiply(if playing { 0.22 } else { 0.09 }));
         if button.show_at(ui, &p, at, ui.scope_id().with("play")).clicked() {
             self.start_replay();
         }
 
         let (first, last) = self.graph.galaxy.span;
         let bars = Rect::from_min_max(
-            Pos2::new(rect.left() + 48.0, rect.top() + 8.0),
-            Pos2::new(rect.right() - 104.0, rect.bottom() - 20.0),
+            Pos2::new(rect.left() + ui_row(48.0), rect.top() + 8.0),
+            Pos2::new(rect.right() - ui_row(104.0), rect.bottom() - ui_row(20.0)),
         );
+        let bar_width = bars.width().max(1.0);
         let part_of = |time: f64| ((time - first as f64) / (last - first).max(1) as f64).clamp(0.0, 1.0) as f32;
         let time_at = |x: f32| {
-            let part = f64::from(((x - bars.left()) / bars.width()).clamp(0.0, 1.0));
+            let part = f64::from(((x - bars.left()) / bar_width).clamp(0.0, 1.0));
             first as f64 + part * (last - first) as f64
         };
         let id = ui.scope_id().with("time_line");
         let resp = ui.interact(bars.expand2(Vec2::new(4.0, 8.0)), id, Sense::click_and_drag());
+        paint_focus_ring(ui, &p, bars.expand2(Vec2::new(4.0, 4.0)), &resp);
+        if resp.has_focus() {
+            let step = ((last - first).max(1) as f64 * 0.05).max(1.0);
+            let space = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
+            let left = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft));
+            let right = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight));
+            let home = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home));
+            let end = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::End));
+            if space {
+                self.start_replay();
+            } else if home {
+                self.graph.view.time = Some(first as f64);
+                self.graph.view.playing = false;
+                self.graph.view.touched = ui.input(|i| i.time);
+            } else if end {
+                self.graph.view.time = None;
+                self.graph.view.playing = false;
+                self.graph.view.touched = ui.input(|i| i.time);
+            } else if left || right {
+                let current = self.graph.view.time.unwrap_or(last as f64);
+                let next = (current + if right { step } else { -step }).clamp(first as f64, last as f64);
+                self.graph.view.time = (next < last as f64 - 0.5).then_some(next);
+                self.graph.view.playing = false;
+                self.graph.view.touched = ui.input(|i| i.time);
+            }
+        }
         if let Some(at) = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()) {
             // The right end is now.
             let time = (at.x < bars.right() - 2.0).then(|| time_at(at.x));
@@ -2062,23 +2165,33 @@ impl Scene<'_> {
         }
         let time = self.graph.view.time;
         let head = bars.left() + bars.width() * time.map_or(1.0, part_of);
-        let accent = if time.is_some() { WARM } else { self.p.dot_success };
-        let mesh = self.graph.view.bars.mesh(ui.ctx(), bars, head, &self.graph.galaxy.activity);
+        let accent = if time.is_some() { replay_accent } else { p.dot_success };
+        let mesh = self.graph.view.bars.mesh(
+            ui.ctx(),
+            bars,
+            head,
+            &self.graph.galaxy.activity,
+            replay_accent,
+            p.foreground_muted,
+        );
         painter.add(Shape::Mesh(mesh));
         let knob = Pos2::new(head, bars.top() + 1.0);
         painter.vline(head, knob.y..=bars.bottom() + 3.0, Stroke::new(5.0, accent.gamma_multiply(0.14)));
         painter.vline(head, knob.y..=bars.bottom() + 3.0, Stroke::new(1.5, accent));
-        painter.circle_filled(knob, if resp.dragged() { 7.0 } else { 6.0 }, accent.gamma_multiply(0.22));
+        painter.circle_filled(knob, if resp.dragged() || resp.hovered() { 7.0 } else { 6.0 }, accent.gamma_multiply(0.22));
         painter.circle_filled(knob, 3.5, accent);
 
         let font = ui_font(Weight::Regular, 11.0);
-        let below = rect.bottom() - 10.0;
+        let below = rect.bottom() - ui_row(10.0);
         let mark = |x: f32, align: Align2, text: &str| {
-            paint_cached_text(painter, Pos2::new(x, below), align, text, font.clone(), SOFT_INK);
+            paint_cached_text(painter, Pos2::new(x, below), align, text, font.clone(), p.foreground_muted);
         };
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
         if let Some(at) = resp.hover_pos() {
             let x = at.x.clamp(bars.left(), bars.right());
-            painter.vline(x, bars.y_range(), Stroke::new(1.0, INK.gamma_multiply(0.5)));
+            painter.vline(x, bars.y_range(), Stroke::new(1.0, p.foreground.gamma_multiply(0.45)));
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             let half = 44.0_f32.min(bars.width() * 0.5);
             let label = moment(time_at(x) as i64);
@@ -2113,42 +2226,63 @@ impl Scene<'_> {
             }
             mark(bars.right(), Align2::RIGHT_CENTER, "Now");
         }
-        resp.widget_info(|| WidgetInfo::labeled(egui::Role::Slider, true, "Time line"));
+        resp.widget_info(|| WidgetInfo::labeled(egui::Role::Slider, true, "Timeline"));
 
         let side = Rect::from_min_max(Pos2::new(bars.right() + 8.0, rect.top()), rect.right_bottom()).shrink(6.0);
         let Some(time) = time else {
-            let badge = Rect::from_center_size(side.center(), Vec2::new(66.0, 26.0));
-            painter.rect_filled(badge, 13.0, accent.gamma_multiply(0.11));
-            let at = side.center() - Vec2::new(18.0, 0.0);
+            let live_font = ui_font(Weight::Medium, 13.0);
+            let live_w = cached_no_wrap_galley(painter, "Live", live_font.clone(), p.foreground).size().x;
+            let content_w = 7.0 + 7.5 + live_w;
+            let pill_size = Vec2::new((content_w + 22.0).max(ui_row(66.0)).min(side.width()), ui_row(26.0).min(side.height()));
+            let badge = Rect::from_center_size(side.center(), pill_size);
+            painter.rect_filled(badge, pill_size.y * 0.5, accent.gamma_multiply(0.12));
+            let at = Pos2::new(badge.center().x - content_w * 0.5 + 3.5, badge.center().y);
             painter.circle_filled(at, 6.5, accent.gamma_multiply(0.19));
-            painter.circle_filled(at, 3.5, self.p.dot_success);
-            paint_cached_text(painter, at + Vec2::new(11.0, 0.0), Align2::LEFT_CENTER, "Live", ui_font(Weight::Medium, 13.0), INK);
+            painter.circle_filled(at, 3.5, p.dot_success);
+            paint_cached_text(
+                painter,
+                at + Vec2::new(11.0, 0.0),
+                Align2::LEFT_CENTER,
+                "Live",
+                live_font,
+                p.foreground,
+            );
             return;
         };
         let resp = ui.interact(side, ui.scope_id().with("live"), Sense::click());
         let hot = resp.hovered() || resp.has_focus();
-        painter.rect_filled(side, 6.0, WARM.gamma_multiply(if hot { 0.16 } else { 0.07 }));
-        if hot {
+        painter.rect_filled(side, 6.0, replay_accent.gamma_multiply(if hot { 0.18 } else { 0.08 }));
+        paint_focus_ring(ui, &p, side, &resp);
+        if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let (day, clock) = day_and_clock(time as i64);
-        let label = if hot { "Go live".to_owned() } else { day };
-        for (y, text, color) in [(-8.0, label, WARM), (8.0, clock, INK)] {
+        let secs = time as i64;
+        let minute = secs.div_euclid(60);
+        let rebuild_clock = self.graph.view.scratch.clock_cache.as_ref().is_none_or(|(m, ..)| *m != minute);
+        if rebuild_clock {
+            let (day, clock) = day_and_clock(secs);
+            self.graph.view.scratch.clock_cache = Some((minute, day, clock));
+        }
+        let (_, day, clock) = self.graph.view.scratch.clock_cache.as_ref().unwrap();
+        let label = if hot { "Go live" } else { day.as_str() };
+        let dy = ui_row(8.0).min(side.height() * 0.28);
+        for (y, text, color) in [(-dy, label, replay_text), (dy, clock.as_str(), p.foreground)] {
             let at = Pos2::new(side.center().x, side.center().y + y);
             paint_cached_text(painter, at, Align2::CENTER_CENTER, text, ui_font(Weight::Medium, 12.0), color);
         }
-        resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, "Back to now"));
-        if crate::ui::widgets::tooltip(resp, &self.state.palette, "Back to now", Some("Esc")).clicked() {
+        resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, "Return to live"));
+        if crate::ui::widgets::tooltip(resp, &self.state.palette, "Return to live", Some("Esc")).clicked() {
             (self.graph.view.time, self.graph.view.playing) = (None, false);
         }
     }
 
     /// Everything about the chosen agent. Returns the agent to open.
-    fn show_card(&mut self, ui: &mut Ui, at: usize) -> Option<String> {
-        let wide = CARD_WIDTH.min(self.view.width() - 2.0 * MARGIN);
-        let min = Pos2::new(self.view.right() - MARGIN - wide, self.view.top() + MARGIN + 42.0);
+    fn show_card(&mut self, ui: &mut Ui, at: usize, controls_bottom: f32) -> Option<String> {
+        let wide = ui_row(CARD_WIDTH).min(self.view.width() - 2.0 * MARGIN);
+        let top = (controls_bottom + 8.0).max(self.view.top() + MARGIN + ui_row(42.0));
+        let min = Pos2::new(self.view.right() - MARGIN - wide, top);
         let most = self.time_line_rect().top() - 12.0 - min.y;
-        if most < 140.0 {
+        if wide < 160.0 || most < 140.0 {
             return None;
         }
         let mut open = None;
@@ -2175,7 +2309,7 @@ impl Scene<'_> {
         ui.data_mut(|d| d.insert_temp(catch, card));
         let body = &self.graph.galaxy.bodies[at];
         let tint = self.graph.galaxy.systems[body.system].color;
-        ui.painter().set(shape, plate_shape(card, tint.gamma_multiply(0.5)));
+        ui.painter().set(shape, plate_shape(card, self.plate_bg(), tint.gamma_multiply(0.5)));
         self.graph.view.card = card;
         if let Some(at) = next {
             self.graph.view.select(&self.graph.galaxy.bodies[at]);
@@ -2191,13 +2325,13 @@ impl Scene<'_> {
         let body = &galaxy.bodies[at];
         let wide = ui.available_width();
         let font = ui_font(Weight::SemiBold, 14.0);
-        let mut job = egui::text::LayoutJob::simple(body.title.clone(), font, INK, wide - 30.0);
+        let mut job = egui::text::LayoutJob::simple(body.title.clone(), font, p.foreground, (wide - ui_row(30.0)).max(0.0));
         job.wrap.max_rows = 2;
         let title = elided_galley(ui.painter(), job);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(wide, title.size().y + 4.0), Sense::hover());
-        ui.painter().galley(rect.min, title, INK);
-        let button = IconButton::new(Icon::X, "Close").tooltip_palette(&self.state.palette).small();
-        let corner = Pos2::new(rect.right() - 8.0, rect.top() + 9.0);
+        ui.painter().galley(rect.min, title, p.foreground);
+        let button = IconButton::new(Icon::X, "Close").shortcut("Esc").tooltip_palette(&self.state.palette).small();
+        let corner = Pos2::new(rect.right() - ui_row(12.0), rect.top() + ui_row(10.0));
         *close = button.show_at(ui, &p, corner, ui.scope_id().with("close")).clicked();
 
         let entry = self.graph.entry(&self.state.agents, &body.id);
@@ -2207,46 +2341,52 @@ impl Scene<'_> {
         };
         let small = ui_font(Weight::Regular, 12.5);
         let words = |ui: &Ui, x: f32, y: f32, text: &str, color: Color32| {
-            let room = rect.right() - x;
+            let room = (rect.right() - x).max(0.0);
             paint_truncated_text(ui.painter(), x, y, room, text, small.clone(), color);
         };
         line(ui, &|ui, x, y| {
             ui.painter().circle_filled(Pos2::new(x + 6.0, y), 4.0, galaxy.systems[body.system].color);
-            words(ui, x + 20.0, y, &galaxy.systems[body.system].name, SOFT_INK);
+            words(ui, x + 20.0, y, &galaxy.systems[body.system].name, p.foreground_muted);
         });
         line(ui, &|ui, x, y| {
-            paint_icon(ui, Icon::for_provider(&body.provider), Pos2::new(x + 6.0, y), 13.0, SOFT_INK);
+            paint_provider(ui, &p, &body.provider, Pos2::new(x + 6.0, y), 14.0);
             let model = entry.and_then(|entry| entry.snapshot.model.as_deref()).unwrap_or(&body.provider);
-            words(ui, x + 20.0, y, model, SOFT_INK);
+            words(ui, x + 20.0, y, model, p.foreground_muted);
         });
         let (time, is_past) = (self.time(), self.graph.view.time.is_some());
         line(ui, &|ui, x, y| {
             if is_past {
-                paint_icon(ui, Icon::Clock, Pos2::new(x + 6.0, y), 13.0, SOFT_INK);
-                words(ui, x + 20.0, y, &format!("As of {}", moment(time)), INK);
+                paint_icon(ui, Icon::Clock, Pos2::new(x + 6.0, y), 13.0, p.foreground_muted);
+                words(ui, x + 20.0, y, &format!("As of {}", moment(time)), p.foreground);
                 return;
             }
             let (icon, color, label) = self.status(body);
             paint_icon(ui, icon, Pos2::new(x + 6.0, y), 13.0, color);
             let active = relative_time(body.updated, self.state.frame_now_secs);
             let since = if active == "now" { "active now".to_owned() } else { format!("active {active} ago") };
-            words(ui, x + 20.0, y, &format!("{label}, {since}"), INK);
+            words(ui, x + 20.0, y, &format!("{label}, {since}"), p.foreground);
         });
         ui.add_space(6.0);
         // Above the figures, so that a low window cuts those off and not the button.
-        if !body.archived {
-            if TextButton::new(ButtonKind::Primary, "Open chat").show(ui, &p).clicked() {
-                *open = Some(body.id.clone());
-            }
-            ui.add_space(8.0);
+        let open_btn = TextButton::new(ButtonKind::Primary, "Open chat").enabled(!body.archived).show(ui, &p);
+        if open_btn.clicked() {
+            *open = Some(body.id.clone());
         }
+        if body.archived {
+            open_btn.on_disabled_hover_ui(|ui| {
+                crate::ui::widgets::tooltip_text(ui, &self.state.palette, "Archived agents cannot be opened", None);
+            });
+        }
+        ui.add_space(8.0);
 
         let figure = |ui: &mut Ui, label: &str, value: String| {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(wide, ui_row(21.0)), Sense::hover());
             let y = rect.center().y;
-            paint_cached_text(ui.painter(), Pos2::new(rect.left(), y), Align2::LEFT_CENTER, label, small.clone(), SOFT_INK);
             let font = ui_font(Weight::Medium, 12.5);
-            paint_cached_text(ui.painter(), Pos2::new(rect.right(), y), Align2::RIGHT_CENTER, value, font, INK);
+            let value_w = cached_no_wrap_galley(ui.painter(), &value, font.clone(), p.foreground).size().x;
+            paint_cached_text(ui.painter(), Pos2::new(rect.right(), y), Align2::RIGHT_CENTER, value, font, p.foreground);
+            let label_room = (rect.width() - value_w - 8.0).max(0.0);
+            paint_truncated_text(ui.painter(), rect.left(), y, label_room, label, small.clone(), p.foreground_muted);
         };
         let entries = body.entries.map_or("Reading".to_owned(), |all| {
             let count = if is_past { body.entries_at(time) as usize } else { all as usize };
@@ -2254,15 +2394,28 @@ impl Scene<'_> {
         });
         figure(ui, "History", entries);
         figure(ui, "Started", moment(body.created));
-        let sum = |of: &dyn Fn(&&Link) -> bool| {
-            let all = galaxy.links.iter().filter(|link| link.kind == LinkKind::Wrote).filter(of);
-            all.map(|link| link.count_at(time)).sum::<usize>()
-        };
+        let (mut from_you, mut from_agents, mut to_agents) = (0_usize, 0_usize, 0_usize);
+        for link in &galaxy.links {
+            if link.kind != LinkKind::Wrote {
+                continue;
+            }
+            if link.to == at {
+                let n = link.count_at(time);
+                if link.from.is_none() {
+                    from_you += n;
+                } else {
+                    from_agents += n;
+                }
+            }
+            if link.from == Some(at) {
+                to_agents += link.count_at(time);
+            }
+        }
         // Histories are read from their end, so older messages may be missing.
         let least = |count: usize| grouped(count) + if body.partial { "+" } else { "" };
-        figure(ui, "Messages from you", least(sum(&|link| link.to == at && link.from.is_none())));
-        figure(ui, "Messages from agents", least(sum(&|link| link.to == at && link.from.is_some())));
-        figure(ui, "Messages to agents", grouped(sum(&|link| link.from == Some(at))));
+        figure(ui, "Messages from you", least(from_you));
+        figure(ui, "Messages from agents", least(from_agents));
+        figure(ui, "Messages to agents", grouped(to_agents));
         if body.tasks > 0 && !is_past {
             figure(ui, "Background tasks", grouped(body.tasks));
         }
@@ -2301,7 +2454,7 @@ impl Scene<'_> {
             };
             let (icon, note) = match (link.kind, is_out) {
                 (LinkKind::Started, true) => (Icon::GitFork, "started".to_owned()),
-                (LinkKind::Started, false) => (Icon::GitFork, "its starter".to_owned()),
+                (LinkKind::Started, false) => (Icon::GitFork, "parent".to_owned()),
                 (LinkKind::Wrote, true) => (Icon::ArrowRight, grouped(count)),
                 (LinkKind::Wrote, false) => (Icon::ArrowLeft, grouped(count)),
             };
@@ -2321,18 +2474,24 @@ impl Scene<'_> {
             listed += 1;
             let other_body = &galaxy.bodies[*other];
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row), Sense::click());
+            let row_rect = rect.expand2(Vec2::new(6.0, 0.0));
             if resp.hovered() || resp.has_focus() {
-                ui.painter().rect_filled(rect.expand2(Vec2::new(6.0, 0.0)), CornerRadius::same(5), hover_fill(&p));
+                ui.painter().rect_filled(row_rect, CornerRadius::same(5), hover_fill(&p));
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
             }
+            paint_focus_ring(ui, &p, row_rect, &resp);
             let y = rect.center().y;
-            paint_icon(ui, *icon, Pos2::new(rect.left() + 6.0, y), 12.0, SOFT_INK);
+            paint_icon(ui, *icon, Pos2::new(rect.left() + 6.0, y), 12.0, p.foreground_muted);
             let font = ui_font(Weight::Regular, 12.0);
             let end = Pos2::new(rect.right(), y);
-            let taken = cached_no_wrap_galley(ui.painter(), note, font.clone(), SOFT_INK).size().x;
-            paint_cached_text(ui.painter(), end, Align2::RIGHT_CENTER, note.as_str(), font, SOFT_INK);
+            let taken = cached_no_wrap_galley(ui.painter(), note, font.clone(), p.foreground_muted).size().x;
+            paint_cached_text(ui.painter(), end, Align2::RIGHT_CENTER, note.as_str(), font, p.foreground_muted);
             let left = rect.left() + 20.0;
             let font = ui_font(Weight::Regular, 12.5);
-            paint_truncated_text(ui.painter(), left, y, rect.right() - taken - 8.0 - left, &other_body.title, font, INK);
+            let room = (rect.right() - taken - 8.0 - left).max(0.0);
+            paint_truncated_text(ui.painter(), left, y, room, &other_body.title, font, p.foreground);
             resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, &other_body.title));
             let resp = if text.is_empty() { resp } else { crate::ui::widgets::tooltip(resp, &self.state.palette, text, None) };
             if resp.clicked() {
@@ -2343,7 +2502,7 @@ impl Scene<'_> {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(20.0)), Sense::hover());
             let text = format!("{} more", rows.len() - listed);
             let at = Pos2::new(rect.left() + 20.0, rect.center().y);
-            paint_cached_text(ui.painter(), at, Align2::LEFT_CENTER, text, ui_font(Weight::Regular, 12.0), SOFT_INK);
+            paint_cached_text(ui.painter(), at, Align2::LEFT_CENTER, text, ui_font(Weight::Regular, 12.0), p.foreground_muted);
         }
         picked
     }
@@ -2484,20 +2643,16 @@ fn clear_project_name(rect: Rect, discs: &NameDiscs) -> Rect {
 }
 
 /// A single text pass over a compact dark backing keeps the strokes sharp over bright stars.
-fn write(painter: &Painter, at: Pos2, galley: Arc<Galley>, clear: f32) {
+fn write(painter: &Painter, at: Pos2, galley: Arc<Galley>, color: Color32, clear: f32) {
     let back = Rect::from_min_size(at, galley.size()).expand2(Vec2::new(4.0, 1.0));
     painter.rect_filled(back, CornerRadius::same(3), SKY.gamma_multiply(0.78 * clear));
-    painter.galley_with_override_text_color(at, galley, INK.gamma_multiply(clear));
+    painter.galley_with_override_text_color(at, galley, color.gamma_multiply(clear));
 }
 
-fn plate_shape(rect: Rect, border: Color32) -> Shape {
+fn plate_shape(rect: Rect, fill: Color32, border: Color32) -> Shape {
     let stroke = Stroke::new(1.0, border);
     let radius = CornerRadius::same(10);
-    Shape::Rect(egui::epaint::RectShape::new(rect, radius, PLATE, stroke, egui::StrokeKind::Inside))
-}
-
-fn plate(painter: &Painter, rect: Rect) {
-    painter.add(plate_shape(rect, INK.gamma_multiply(0.1)));
+    Shape::Rect(egui::epaint::RectShape::new(rect, radius, fill, stroke, egui::StrokeKind::Inside))
 }
 
 /// A number with a comma between each three digits.
@@ -2654,16 +2809,21 @@ mod tests {
 
     #[test]
     fn kept_bars_are_the_same_as_new_ones() {
-        type Change = fn(&egui::Context, &mut Rect, &mut f32, &mut Vec<f32>);
+        type Change = fn(&egui::Context, &mut Rect, &mut f32, &mut Vec<f32>, &mut [Color32; 2]);
+        let dark = Palette::for_theme(ThemeKind::PaseoDark);
         // Each differs from the one before in one thing.
-        let changes: [Change; 7] = [
-            |_, _, _, _| {},
-            |_, rect, _, _| *rect = rect.translate(Vec2::new(0.0, 7.3)),
-            |_, rect, _, _| rect.max.x -= 90.0,
-            |_, _, head, _| *head -= 120.0,
-            |_, _, _, activity| activity[40] = 1.0,
-            |ctx, _, _, _| ctx.tessellation_options_mut(|options| options.feathering = false),
-            |ctx, _, _, _| {
+        let changes: [Change; 8] = [
+            |_, _, _, _, _| {},
+            |_, rect, _, _, _| *rect = rect.translate(Vec2::new(0.0, 7.3)),
+            |_, rect, _, _, _| rect.max.x -= 90.0,
+            |_, _, head, _, _| *head -= 120.0,
+            |_, _, _, activity, _| activity[40] = 1.0,
+            |_, _, _, _, colors| {
+                let light = Palette::for_theme(ThemeKind::Light);
+                *colors = [light.status_warning, light.foreground_muted];
+            },
+            |ctx, _, _, _, _| ctx.tessellation_options_mut(|options| options.feathering = false),
+            |ctx, _, _, _, _| {
                 ctx.set_pixels_per_point(1.5);
                 ctx.begin_pass(egui::RawInput::default());
                 ctx.end_pass().textures_delta.clear();
@@ -2672,16 +2832,17 @@ mod tests {
         let ctx = egui::Context::default();
         let mut rect = Rect::from_min_size(Pos2::new(48.2, 700.0), Vec2::new(560.0, 30.0));
         let (mut head, mut activity) = (500.0, vec![0.2; BUCKETS]);
+        let mut colors = [dark.dot_warning, dark.foreground_muted];
         let (mut kept, mut before) = (Bars::default(), Vec::new());
         for (i, change) in changes.iter().enumerate() {
-            change(&ctx, &mut rect, &mut head, &mut activity);
-            let mesh = kept.mesh(&ctx, rect, head, &activity);
-            let anew = Bars::default().mesh(&ctx, rect, head, &activity);
+            change(&ctx, &mut rect, &mut head, &mut activity, &mut colors);
+            let mesh = kept.mesh(&ctx, rect, head, &activity, colors[0], colors[1]);
+            let anew = Bars::default().mesh(&ctx, rect, head, &activity, colors[0], colors[1]);
             assert_eq!(mesh.vertices, anew.vertices, "change {i}");
             assert_eq!(mesh.indices, anew.indices, "change {i}");
             assert_ne!(mesh.vertices, before, "change {i} is to be seen");
             before = mesh.vertices.clone();
-            let again = kept.mesh(&ctx, rect, head - 0.01, &activity);
+            let again = kept.mesh(&ctx, rect, head - 0.01, &activity, colors[0], colors[1]);
             assert!(Arc::ptr_eq(&mesh, &again), "nothing changed after {i}");
         }
     }
@@ -2797,7 +2958,7 @@ mod tests {
         let font = ui_font(Weight::Regular, NAME_SIZE);
         let row = app.ctx.fonts_mut(|fonts| fonts.row_height(&font));
         for title in ["", "a", "Ж 漢 🦀", "x\ny"] {
-            let galley = truncated_galley(&app.ctx.debug_painter(), title, font.clone(), INK, 170.0);
+            let galley = truncated_galley(&app.ctx.debug_painter(), title, font.clone(), app.state.palette.foreground, 170.0);
             assert!(galley.size().y > row - 1.0, "{title:?}");
         }
     }
@@ -2835,6 +2996,35 @@ mod tests {
     fn large_numbers_get_commas() {
         let texts = [0, 12, 999, 1_000, 45_678, 1_234_567].map(grouped);
         assert_eq!(texts, ["0", "12", "999", "1,000", "45,678", "1,234,567"]);
+    }
+
+    #[test]
+    fn frame_scratch_caches_hit_and_invalidate() {
+        let mut app = App::new();
+        app.state.open_view(ActiveView::AgentGraph);
+        app.settle();
+        let title_ptr = app.state.graph.view.scratch.title_cache.as_ref().unwrap().1.as_ptr();
+        let axis_ptr = app.state.graph.view.scratch.axis_cache.as_ref().unwrap().1.as_ptr();
+        app.frame(Vec::new());
+        assert_eq!(app.state.graph.view.scratch.title_cache.as_ref().unwrap().1.as_ptr(), title_ptr);
+        assert_eq!(app.state.graph.view.scratch.axis_cache.as_ref().unwrap().1.as_ptr(), axis_ptr);
+
+        // Changing project filter invalidates title_cache.
+        app.state.graph.galaxy.show_only(Some(0));
+        app.frame(Vec::new());
+        assert_ne!(app.state.graph.view.scratch.title_cache.as_ref().unwrap().1.as_ptr(), title_ptr);
+
+        // Entering replay populates clock_cache and hits within the same minute, then invalidates on minute change.
+        let start = app.state.graph.galaxy.span.0;
+        app.state.graph.view.time = Some(start as f64);
+        app.frame(Vec::new());
+        let clock_ptr = app.state.graph.view.scratch.clock_cache.as_ref().unwrap().1.as_ptr();
+        app.state.graph.view.time = Some((start + 5) as f64);
+        app.frame(Vec::new());
+        assert_eq!(app.state.graph.view.scratch.clock_cache.as_ref().unwrap().1.as_ptr(), clock_ptr);
+        app.state.graph.view.time = Some((start + 120) as f64);
+        app.frame(Vec::new());
+        assert_ne!(app.state.graph.view.scratch.clock_cache.as_ref().unwrap().1.as_ptr(), clock_ptr);
     }
 
     struct App {
@@ -3226,6 +3416,21 @@ mod tests {
         assert!(app.state.graph.view.time.expect("still on its way") > start);
         for _ in 0..4 {
             app.settle();
+        }
+        assert!(app.state.graph.view.time.is_none() && !app.state.graph.view.playing);
+    }
+
+    #[test]
+    fn replay_finishes_when_all_agents_share_one_timestamp() {
+        let mut app = App::new();
+        app.state.open_view(ActiveView::AgentGraph);
+        app.frame(Vec::new());
+        let moment = app.state.graph.galaxy.span.0;
+        app.state.graph.galaxy.span = (moment, moment);
+        app.key(Key::Space);
+        assert!(app.state.graph.view.playing);
+        for _ in 0..20 {
+            app.frame(Vec::new());
         }
         assert!(app.state.graph.view.time.is_none() && !app.state.graph.view.playing);
     }

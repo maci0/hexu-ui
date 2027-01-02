@@ -4,6 +4,11 @@
 
 Every prompt, skill, system instruction, and tool/schema description shipped to an LLM MUST use the absolute fewest words possible without degrading meaning, accuracy, constraints, or edge-case safety.
 
+## GitHub Issues
+
+- When you find a bug, missing feature, or mismatch in another `hexuai/*` component, open a GitHub issue in that repository (`gh issue create -R hexuai/<repo>`) with repro steps and expected vs actual behavior (check existing open issues first to avoid duplicates).
+- Regularly check this repository's open GitHub issues (`gh issue list`) and fix issues in scope.
+
 ## Tooling, performance, and safety
 
 - Build and test `--locked` (`gust cargo test --locked -j 64`). After editing `src/protocol.rs` or `src/turbopaseo.rs`, also run `cargo test --locked` in `mobile/`.

@@ -688,3 +688,13 @@ async fn only_focus_a_reconnect_or_a_closed_window_cut_the_wait_short() {
     };
     tokio::time::timeout(Duration::from_secs(30), test).await.expect("each of them ends the wait");
 }
+
+#[test]
+fn busy_local_daemon_gets_time_to_reply_without_weakening_remote_detection() {
+    let start = crate::time::Instant::now();
+    let slow = start + crate::time::Duration::from_secs(89);
+    assert!(super::detect_connection_stall(true, start, None, slow).is_some());
+    assert!(super::local_stall(start, slow).is_none());
+    assert!(super::local_stall(start, start + super::LOCAL_RESPONSE_GRACE).is_some());
+    assert!(super::local_stall(slow, start + super::LOCAL_RESPONSE_GRACE).is_none());
+}

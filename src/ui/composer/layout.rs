@@ -87,8 +87,8 @@ pub fn composer_frame(p: &Palette, focused: bool, pad_v: i8) -> egui::Frame {
     } else {
         p.foreground.gamma_multiply(0.035)
     };
-    let fill = if p.glass.is_some() {
-        Color32::from_rgba_unmultiplied(p.surface1.r(), p.surface1.g(), p.surface1.b(), 224)
+    let fill = if let Some(g) = p.glass {
+        Color32::from_rgba_unmultiplied(p.surface1.r(), p.surface1.g(), p.surface1.b(), g.card_alpha)
     } else {
         p.surface1
     };
@@ -117,7 +117,7 @@ pub fn composer_text_well<R>(ui: &mut Ui, p: &Palette, content: impl FnOnce(&mut
         return content(ui);
     }
     let frame = egui::Frame::new()
-        .fill(win2k::WINDOW)
+        .fill(if p.nextstep { crate::nextstep::PAPER } else { win2k::WINDOW })
         .stroke(Stroke::new(1.0, p.border))
         .inner_margin(egui::Margin { left: 5, right: 3, top: 5, bottom: 3 });
     frame.show(ui, content).inner

@@ -30,10 +30,10 @@ Open `http://127.0.0.1:4173/` in a browser. The default WebSocket URL comes from
 
 Query parameters:
 
-- `?url=wss://host:port/ws` overrides the initial daemon WebSocket URL.
+- `?url=wss://host:port/ws` overrides the initial Hexu server WebSocket URL.
 - `?renderer=webgpu` requires WebGPU without falling back to WebGL2.
 - `?renderer=webgl2` skips WebGPU fallback and runs on WebGL2 only.
-- `?theme=<name>` sets the initial theme using any desktop theme name (`light`, `dark`, `midnight`, `liquid-glass`, `vista-aero`, `win2k`, `winxp`, `macos9`, etc.; defaults to Light).
+- `?theme=<name>` sets the initial theme using any desktop theme name (`light`, `dark`, `auto`, `midnight`, `liquid-glass`, `vista-aero`, `win2k`, `winxp`, `macos9`, etc.; defaults to Light).
 - `?demo` starts the [demo](#demo) and ignores `?url`.
 
 ## Demo
@@ -48,7 +48,7 @@ If the static file handler omits the `application/wasm` MIME type, the generated
 
 ## Verification
 
-Run host unit tests for the browser module (`url_util`, demo backend):
+Run host unit tests for the browser module (`url_util`, `transport`, demo backend):
 
 ```sh
 make web-check
@@ -64,4 +64,4 @@ cargo test --locked web::
 
 - The browser uses the Paseo adapter's JSON WebSocket protocol through the gateway. Negotiated binary framing and relay tunnels are native-only.
 - Desktop OS subsystems (local SQLite caches, PTY/Ghostty terminals, embedded Chromium CDP browser, local MicroVMs, native dictation/audio, compiled AOT plugins, and self-updates) are stubbed in the browser build.
-- Daemon passwords entered in the browser stay in memory for the current tab only and are never persisted or logged.
+- Server passwords entered in the browser stay in memory for the current tab only and are never persisted or logged.

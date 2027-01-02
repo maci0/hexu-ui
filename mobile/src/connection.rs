@@ -111,7 +111,7 @@ impl Connection {
                 .map(|(socket, _)| socket)
         })
         .await
-        .map_err(|_| "Connection timed out")?
+        .map_err(|_| "Connection timed out. Check the address and that the host is reachable.")?
         .map_err(|error| error.to_string())
     }
 

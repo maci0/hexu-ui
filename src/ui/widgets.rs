@@ -68,6 +68,7 @@ pub(super) fn nav_category_with_response(
     let hot = resp.hovered() || resp.has_focus() || has_open_menu(ui, &resp);
     let row_rect = rect.shrink2(Vec2::new(inset, 0.0));
     paint_hover(ui, p, resp.id, row_rect, CONTROL_RADIUS, hot);
+    paint_focus_ring(ui, p, row_rect, &resp);
     super::ping::mark(ui, &format!("sidebar.section.{key}"), row_rect);
     let tint = if hot { p.foreground } else { p.foreground_muted };
     let cy = rect.center().y;
@@ -503,6 +504,7 @@ pub fn paint_status_badge(
         let dot = match status {
             AgentStatus::NeedsInput => p.dot_warning,
             AgentStatus::Failed => p.dot_danger,
+            AgentStatus::RateLimited => p.dot_rate_limit,
             AgentStatus::Unread => p.dot_success,
             _ => p.dot_idle,
         };
@@ -571,24 +573,30 @@ pub fn paint_waiting_ring(painter: &egui::Painter, center: Pos2, radius: f32, co
 /// The arc of a spinner at `anim_time` around the origin. Spinners that look the same share the work
 /// in a frame.
 pub fn spinner_arc(ctx: &egui::Context, radius: f32, color: Color32, anim_time: f64) -> Arc<egui::Mesh> {
-    type Look = (f32, Color32, f32);
+    const MAX_ARCS: usize = 64;
+    type Look = (u32, Color32, u32, bool, u32);
     thread_local! {
         static ARCS: std::cell::RefCell<(f64, Vec<(Look, Arc<egui::Mesh>)>)> = const { std::cell::RefCell::new((0.0, Vec::new())) };
     }
-    let scale = ctx.pixels_per_point();
+    let scale = ctx.pixels_per_point().to_bits();
+    let (feathering, feathering_size) =
+        ctx.tessellation_options(|o| (o.feathering, o.feathering_size_in_pixels.to_bits()));
     ARCS.with_borrow_mut(|(time, arcs)| {
         // Kept parts add how far their clock is ahead of the frame, which rounds differently.
         if (*time - anim_time).abs() > 1e-6 {
             *time = anim_time;
             arcs.clear();
         }
-        let look = (radius, color, scale);
+        let look = (radius.to_bits(), color, scale, feathering, feathering_size);
         if let Some((_, arc)) = arcs.iter().find(|(of, _)| *of == look) {
             return Arc::clone(arc);
         }
         #[cfg(test)]
         SPINNER_ARCS_MADE.set(SPINNER_ARCS_MADE.get() + 1);
         let arc = Arc::new(tessellated(ctx, spinner_line(radius, color, *time)));
+        if arcs.len() >= MAX_ARCS {
+            arcs.remove(0);
+        }
         arcs.push((look, Arc::clone(&arc)));
         arc
     })
@@ -744,7 +752,7 @@ impl<'a> IconButton<'a> {
         }
         let hot = resp.hovered() || resp.has_focus();
         if p.win2k {
-            let held = resp.is_pointer_button_down_on();
+            let held = resp.is_pointer_button_down_on() && resp.hovered();
             let latched = self.active || self.accent || self.warning;
             paint_tool_button(ui, rect, hot, held, latched);
             let shift = if held || latched { win2k::line(ui.pixels_per_point()) } else { 0.0 };
@@ -755,7 +763,7 @@ impl<'a> IconButton<'a> {
                 win2k::paint_focus(ui.painter(), rect.shrink(2.0), Color32::BLACK);
             }
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), self.tooltip));
-            return tooltip(resp, p, self.tooltip, self.shortcut);
+            return tooltip(resp, self.tooltip_palette.unwrap_or(p), self.tooltip, self.shortcut);
         }
         if p.macos9 {
             let latched = self.active || self.accent || self.warning;
@@ -776,7 +784,7 @@ impl<'a> IconButton<'a> {
             return tooltip(resp, self.tooltip_palette.unwrap_or(p), self.tooltip, self.shortcut);
         }
         if p.winxp {
-            let held = resp.is_pointer_button_down_on();
+            let held = resp.is_pointer_button_down_on() && resp.hovered();
             let latched = self.active || self.accent || self.warning;
             winxp::paint_button(
                 ui.painter(),
@@ -853,7 +861,7 @@ impl<'a> IconButton<'a> {
                 return;
             }
             let dim = p.status_warning.gamma_multiply(0.5);
-            let bright = if p.dark { p.dot_warning.lerp_to_gamma(Color32::WHITE, 0.3) } else { p.dot_warning };
+            let bright = if p.dark { p.dot_warning.lerp_to_gamma(p.foreground, 0.3) } else { p.dot_warning };
             let (icon, size) = (self.icon, self.icon_size);
             pane::moving(ui.painter(), rect, time, move |painter, time| {
                 let tint = dim.lerp_to_gamma(bright, pulse_phase(time));
@@ -900,13 +908,14 @@ pub fn tool_chip(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str, on: 
     let font = ui_font(Weight::Medium, 12.0);
     let galley = cached_no_wrap_galley(ui.painter(), label, font, Color32::PLACEHOLDER);
     let mark = if icon.is_some() { 19.0 } else { 0.0 };
-    let size = Vec2::new((galley.size().x + mark + 16.0).ceil(), 24.0);
+    let size = Vec2::new((galley.size().x + mark + 16.0).ceil(), ui_row(24.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    crate::render_cache::record_widget(&resp);
     let hot = resp.hovered() || resp.has_focus();
     let mut color = if on || hot { p.foreground } else { p.foreground_muted };
     let mut inside = rect;
     if p.win2k {
-        let held = resp.is_pointer_button_down_on();
+        let held = resp.is_pointer_button_down_on() && resp.hovered();
         paint_tool_button(ui, rect, hot, held, on);
         if hot || held || on {
             color = p.on_own_surface().foreground;
@@ -926,7 +935,7 @@ pub fn tool_chip(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str, on: 
             nextstep::button(ui.painter(), rect, &resp, false, on);
         }
     } else if p.winxp {
-        let held = resp.is_pointer_button_down_on();
+        let held = resp.is_pointer_button_down_on() && resp.hovered();
         winxp::paint_button(
             ui.painter(),
             rect,
@@ -949,6 +958,9 @@ pub fn tool_chip(ui: &mut Ui, p: &Palette, icon: Option<Icon>, label: &str, on: 
             paint_hover(ui, p, resp.id, rect, CornerRadius::same(6), hot);
         }
         paint_focus_ring(ui, p, rect, &resp);
+        if p.high_contrast && !ui.is_enabled() {
+            high_contrast::paint_unavailable(ui.painter(), p, rect);
+        }
     }
     if let Some(icon) = icon {
         paint_icon(ui, icon, Pos2::new(inside.left() + 15.0, inside.center().y), 14.0, color);
@@ -969,9 +981,18 @@ pub fn clicked_alone(resp: &Response) -> bool {
 /// Escape keeps it, see [`open_question`].
 pub fn confirm_removal(ui: &mut Ui, p: &Palette, remove: &str) -> Option<bool> {
     ui.spacing_mut().item_spacing.x = 6.0;
-    let remove = TextButton::new(ButtonKind::Danger, remove).show(ui, p);
+    let remove_resp = TextButton::new(ButtonKind::Danger, remove).show(ui, p);
     let keep = TextButton::new(ButtonKind::Secondary, "Keep").show(ui, p);
-    let remove = clicked_alone(&remove);
+    let seen_key = keep.id.with("confirm_removal_seen_pass");
+    let pass = ui.ctx().cumulative_pass_nr();
+    let just_opened = ui
+        .data(|d| d.get_temp::<u64>(seen_key))
+        .is_none_or(|prev| pass.saturating_sub(prev) > 2);
+    if just_opened {
+        keep.request_focus();
+        ui.ctx().request_repaint();
+    }
+    let remove = clicked_alone(&remove_resp);
     let is_kept = ui.data_mut(|d| {
         d.insert_temp(egui::Id::unique("open_question"), keep.id);
         let kept = egui::Id::unique("kept_question");
@@ -981,7 +1002,16 @@ pub fn confirm_removal(ui: &mut Ui, p: &Palette, remove: &str) -> Option<bool> {
         }
         is_kept
     });
-    (remove || keep.clicked() || is_kept).then_some(remove)
+    let escaped = (keep.has_focus() || remove_resp.has_focus())
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let answer = (remove || keep.clicked() || is_kept || escaped).then_some(remove);
+    if answer.is_some() {
+        ui.data_mut(|d| d.remove::<u64>(seen_key));
+    } else {
+        ui.data_mut(|d| d.insert_temp(seen_key, pass));
+    }
+    answer
 }
 
 /// The last question of [`confirm_removal`] while it is on the screen.
@@ -1126,9 +1156,16 @@ pub fn neutral_fill(p: &Palette) -> Color32 {
 
 pub fn paint_focus_ring(ui: &Ui, p: &Palette, rect: Rect, resp: &Response) {
     if resp.has_focus() {
+        let radius = if p.macos9 {
+            CornerRadius::same(macos9::RADIUS)
+        } else if p.winxp {
+            CornerRadius::same(3)
+        } else {
+            CONTROL_RADIUS
+        };
         ui.painter().rect_stroke(
             rect,
-            CONTROL_RADIUS,
+            radius,
             Stroke::new(1.0, p.border_focus),
             StrokeKind::Inside,
         );
@@ -1199,6 +1236,9 @@ pub fn tooltip_text(ui: &mut Ui, p: &Palette, text: &str, shortcut: Option<&str>
 
 /// Shows a longer text on hover, wrapped.
 pub fn text_tooltip(resp: Response, p: &Palette, text: &str, font: FontId) -> Response {
+    if !text.is_empty() {
+        crate::render_cache::record_tooltip_rect(resp.interact_rect);
+    }
     if text.is_empty() || !resp.contains_pointer() {
         return resp;
     }
@@ -1215,6 +1255,9 @@ fn tooltip_paragraphs(ui: &mut Ui, p: &Palette, text: &str, font: FontId) {
 
 /// A tooltip of prose lines and lines of code.
 pub fn lines_tooltip(resp: Response, p: &Palette, lines: &[(String, bool)]) -> Response {
+    if !lines.is_empty() {
+        crate::render_cache::record_tooltip_rect(resp.interact_rect);
+    }
     if lines.is_empty() || !resp.contains_pointer() {
         return resp;
     }
@@ -1643,24 +1686,28 @@ impl Tone {
 
 /// The box of a checkbox, 14 px wide.
 pub fn paint_checkbox(ui: &Ui, p: &Palette, center: Pos2, checked: bool) {
-    if p.macos9 {
-        let rect = Rect::from_center_size(center, Vec2::splat(14.0));
+    let rect = Rect::from_center_size(center, Vec2::splat(if p.winxp { 13.0 } else { 14.0 }));
+    if p.macos9 || p.nextstep {
         pane::zone(rect);
-        return macos9::choice(ui.painter(), center, checked, false, ui.rect_contains_pointer(rect), false);
+    }
+    let hovered = ui.rect_contains_pointer(rect);
+    paint_checkbox_state(ui, p, center, checked, hovered, false);
+}
+
+fn paint_checkbox_state(ui: &Ui, p: &Palette, center: Pos2, checked: bool, hot: bool, down: bool) {
+    if p.macos9 {
+        return macos9::choice(ui.painter(), center, checked, false, hot, down);
     }
     if p.nextstep {
-        let rect = Rect::from_center_size(center, Vec2::splat(14.0));
-        pane::zone(rect);
-        return nextstep::choice(ui.painter(), center, checked, false, ui.rect_contains_pointer(rect), false);
+        return nextstep::choice(ui.painter(), center, checked, false, hot, down);
     }
     if p.win2k {
-        paint_classic_box(ui, center, win2k::WINDOW, checked);
+        let fill = if down { win2k::FACE } else { win2k::WINDOW };
+        paint_classic_box(ui, center, fill, checked);
         return;
     }
     if p.winxp {
-        let rect = Rect::from_center_size(center, Vec2::splat(13.0));
-        let hovered = ui.rect_contains_pointer(rect);
-        winxp::paint_checkbox(ui.painter(), center, checked, hovered, false);
+        winxp::paint_checkbox(ui.painter(), center, checked, hot, down);
         return;
     }
     let rect = Rect::from_center_size(center, Vec2::splat(14.0));
@@ -1719,21 +1766,25 @@ pub fn paint_radio(ui: &Ui, p: &Palette, center: Pos2, picked: bool) {
 pub fn radio_row(ui: &mut Ui, p: &Palette, picked: bool, provider: Option<&str>, title: &str, detail: &str) -> Response {
     let left = if provider.is_some() { 52.0 } else { 26.0 };
     let width = ui.available_width();
-    let text = wrapped_galley(ui, detail, ui_font(Weight::Regular, 12.0), p.foreground_muted, width - left);
+    let text = wrapped_galley(ui, detail, ui_font(Weight::Regular, 12.0), p.foreground_muted, (width - left).max(0.0));
     let line = text.rows.first().map_or(0.0, |row| row.height());
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ui_row(36.0) + text.size().y - line), Sense::hover());
     let around = rect.expand2(Vec2::new(8.0, 6.0));
     let resp = ui.interact(around, ui.scope_id().with(("radio", title)), Sense::click());
     crate::render_cache::record_widget(&resp);
-    paint_hover(ui, p, resp.id, around, CornerRadius::same(6), resp.hovered());
+    let hot = resp.hovered() || resp.has_focus();
+    paint_hover(ui, p, resp.id, around, CornerRadius::same(6), hot);
     paint_focus_ring(ui, p, around, &resp);
+    if p.high_contrast && !ui.is_enabled() {
+        high_contrast::paint_unavailable(ui.painter(), p, around);
+    }
     let cy = rect.top() + ui_row(9.0);
     paint_radio(ui, p, Pos2::new(rect.left() + 7.0, cy), picked);
     if let Some(provider) = provider {
         paint_provider(ui, p, provider, Pos2::new(rect.left() + 35.0, cy), 16.0);
     }
     let font = ui_font(Weight::Medium, 13.0);
-    paint_truncated_text(ui.painter(), rect.left() + left, cy, width - left, title, font, p.foreground);
+    paint_truncated_text(ui.painter(), rect.left() + left, cy, (width - left).max(0.0), title, font, p.foreground);
     let top = row_galley_top(ui.painter(), rect.top() + ui_row(27.0), &text);
     ui.painter().galley(Pos2::new(rect.left() + left, top), text, p.foreground_muted);
     resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), picked, format!("{title}: {detail}")));
@@ -1772,14 +1823,28 @@ pub fn loading_mark(ui: &mut Ui, p: &Palette) {
 
 /// A box to tick with its text, both to be clicked.
 pub fn checkbox(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) {
-    let galley = wrapped_galley(ui, label, ui_font(Weight::Regular, 13.0), p.foreground, ui.available_width() - 24.0);
-    let size = Vec2::new(galley.size().x + 26.0, ui_row(24.0));
+    let galley = wrapped_galley(ui, label, ui_font(Weight::Regular, 13.0), p.foreground, (ui.available_width() - 24.0).max(0.0));
+    let size = Vec2::new(galley.size().x + 26.0, ui_row(24.0).max(galley.size().y + 4.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    crate::render_cache::record_widget(&resp);
     if resp.clicked() {
         *value = !*value;
     }
-    paint_hover(ui, p, resp.id, rect.expand2(Vec2::new(4.0, 0.0)), CornerRadius::same(5), resp.hovered() || resp.has_focus());
-    paint_checkbox(ui, p, Pos2::new(rect.left() + 7.0, rect.center().y), *value);
+    let hot = resp.hovered() || resp.has_focus();
+    let hover_rect = rect.expand2(Vec2::new(4.0, 0.0));
+    paint_hover(ui, p, resp.id, hover_rect, CornerRadius::same(5), hot);
+    if p.win2k {
+        if resp.has_focus() {
+            win2k::paint_focus(ui.painter(), hover_rect, Color32::BLACK);
+        }
+    } else if !p.classic_controls() || p.winxp {
+        paint_focus_ring(ui, p, hover_rect, &resp);
+    }
+    if p.high_contrast && !ui.is_enabled() {
+        high_contrast::paint_unavailable(ui.painter(), p, hover_rect);
+    }
+    let held = resp.is_pointer_button_down_on() && resp.hovered();
+    paint_checkbox_state(ui, p, Pos2::new(rect.left() + 7.0, rect.center().y), *value, hot, held);
     ui.painter().galley(Pos2::new(rect.left() + 24.0, rect.center().y - galley.size().y * 0.5), galley, p.foreground);
     let checked = *value;
     resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), checked, label));
@@ -1879,7 +1944,7 @@ pub fn paint_meter(ui: &Ui, p: &Palette, rect: Rect, fraction: f32, color: Color
     ui.painter().rect_filled(rect, radius, neutral_fill(p));
     if fraction > 0.0 {
         let filled = Vec2::new(
-            (rect.width() * fraction).max(rect.height()),
+            (rect.width() * fraction).max(rect.height()).min(rect.width()),
             rect.height(),
         );
         ui.painter()
@@ -1989,7 +2054,8 @@ pub fn text_field(
         ui_font(Weight::Regular, 13.0)
     };
     let left = rect.left() + FIELD_PADDING + style.inset;
-    let inner = Rect::from_x_y_ranges(left..=rect.right() - FIELD_PADDING, rect.y_range());
+    let right = (rect.right() - FIELD_PADDING).max(left);
+    let inner = Rect::from_x_y_ranges(left..=right, rect.y_range());
     put_line_edit(ui, p, inner, id, text, hint, font, style.password)
 }
 
@@ -2021,18 +2087,18 @@ pub fn growing_field_with_id(ui: &mut Ui, p: &Palette, id: Id, text: &mut String
     let shown = egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(PAD_X as i8, 0))
         .show(ui, |ui| {
-            ui.set_width(width - 2.0 * PAD_X);
+            ui.set_width((width - 2.0 * PAD_X).max(0.0));
             // Minimum control height, taller than a line.
             ui.spacing_mut().interact_size.y = 0.0;
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(pad_top);
+            ui.add_space(pad_top.max(0.0));
             let field = egui::ScrollArea::vertical()
                 .id_salt(id)
                 .max_height(line * 8.0)
                 .min_scrolled_height(line * 8.0)
                 .show(ui, |ui| message_editor(ui, p, text, id, font, hint, 1))
                 .inner;
-            ui.add_space(pad_y - pad_top);
+            ui.add_space((pad_y - pad_top).max(0.0));
             field
         });
     paint_under(ui, under, || paint_field_frame(ui, p, shown.response.rect, id));
@@ -2089,8 +2155,25 @@ pub fn search_field_with_key(
         14.0,
         p.foreground_extra_muted,
     );
-    let right = if text.is_empty() { 9.0 } else { 28.0 };
-    let inner = Rect::from_x_y_ranges(rect.left() + 28.0..=rect.right() - right, rect.y_range());
+    let show_key = text.is_empty() && key.is_some() && !ui.memory(|m| m.has_focus(id));
+    let right = if !text.is_empty() {
+        28.0
+    } else if let Some(key) = key.filter(|_| show_key) {
+        let cap_w = (cached_no_wrap_galley(
+            ui.painter(),
+            key,
+            ui_font(Weight::Medium, 11.0),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x + 10.0)
+            .ceil();
+        cap_w + 12.0
+    } else {
+        9.0
+    };
+    let left = rect.left() + 28.0;
+    let inner = Rect::from_x_y_ranges(left..=(rect.right() - right).max(left), rect.y_range());
     let font = ui_font(Weight::Regular, 13.0);
     let mut resp = put_line_edit(ui, p, inner, id, text, hint, font, false);
     if !text.is_empty() {
@@ -2731,6 +2814,7 @@ pub fn select(
     });
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(width, ui_row(CONTROL_HEIGHT)), Sense::click());
+    crate::render_cache::record_widget(&resp);
     let popup_id = ui.make_persistent_id(id_salt);
     let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
     let hot = resp.hovered() || resp.has_focus() || open;
@@ -2739,6 +2823,13 @@ pub fn select(
     } else if p.nextstep {
         nextstep::button(ui.painter(), rect, &resp, false, open);
     } else if framed {
+        let border_color = if resp.has_focus() {
+            p.border_focus
+        } else if hot {
+            p.border_accent
+        } else {
+            p.border
+        };
         if let Some(g) = p.glass {
             let r = super::glass::effective_radius(
                 rect,
@@ -2759,7 +2850,7 @@ pub fn select(
             ui.painter().rect_stroke(
                 rect,
                 CornerRadius::same(r.round() as u8),
-                Stroke::new(1.0, if hot { p.border_accent } else { p.border }),
+                Stroke::new(1.0, border_color),
                 StrokeKind::Inside,
             );
         } else {
@@ -2767,7 +2858,7 @@ pub fn select(
                 rect,
                 CONTROL_RADIUS,
                 field_fill(p),
-                Stroke::new(1.0, if hot { p.border_accent } else { p.border }),
+                Stroke::new(1.0, border_color),
                 StrokeKind::Inside,
             );
         }
@@ -2775,6 +2866,9 @@ pub fn select(
             let button = drop_button(ui, rect);
             let edge = if open { Edge::SunkenThin } else { Edge::Window };
             win2k::paint_bevel(ui.painter(), button, win2k::FACE, edge);
+            if resp.has_focus() {
+                win2k::paint_focus(ui.painter(), rect.shrink(3.0), Color32::BLACK);
+            }
         } else if p.winxp {
             let button = drop_button(ui, rect);
             let stops: [(f32, Color32); 3] = if open {
@@ -2794,11 +2888,25 @@ pub fn select(
         }
     } else if p.win2k {
         paint_tool_button(ui, rect, hot, open, false);
+        if resp.has_focus() {
+            win2k::paint_focus(ui.painter(), rect.shrink(2.0), Color32::BLACK);
+        }
     } else if p.winxp {
         winxp::paint_button(ui.painter(), rect, XpButtonKind::Toolbar, resp.hovered(), open, resp.has_focus(), open);
     } else {
         let radius = CornerRadius::same((rect.height() * 0.5) as u8);
         paint_hover(ui, p, resp.id, rect, radius, hot);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, p.border_focus),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    if p.high_contrast && !ui.is_enabled() {
+        high_contrast::paint_unavailable(ui.painter(), p, rect);
     }
     let color = if p.macos9 && resp.is_pointer_button_down_on() && resp.hovered() {
         macos9::PAPER
@@ -2851,7 +2959,7 @@ pub fn select(
     resp.widget_info(|| WidgetInfo::labeled(Role::ComboBox, ui.is_enabled(), name));
 
     let screen = ui.ctx().viewport_rect();
-    let menu_width = style.menu_width.max(width).min(screen.width() - 16.0);
+    let menu_width = style.menu_width.max(width).min((screen.width() - 16.0).max(0.0));
     let above = rect.top() - screen.top();
     let below = screen.bottom() - rect.bottom();
     let opens_up = style.opens_up || (style.inner_scroll && below < 430.0 && above > below);
@@ -2866,11 +2974,11 @@ pub fn select(
         // A row closes the menu when it is picked, and a filter in it stays open.
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_width(menu_width - egui::Frame::menu(ui.style()).total_margin().sum().x);
+            ui.set_width((menu_width - egui::Frame::menu(ui.style()).total_margin().sum().x).max(0.0));
             ui.spacing_mut().item_spacing.y = 0.0;
             let menu_style = ui.style().clone();
             // Less the gap, the frame and some space at the edge of the window.
-            let (above, below) = (above - 22.0, below - 22.0);
+            let (above, below) = ((above - 22.0).max(0.0), (below - 22.0).max(0.0));
             // Without a height of its own the menu would keep the one that it opened with.
             if style.inner_scroll {
                 ui.set_max_height(above.max(below).min(408.0));
@@ -2912,16 +3020,27 @@ pub fn toggle_pill(
     let width = if text.is_empty() { 2.0 * PAD + 14.0 } else { (2.0 * PAD + 20.0 + galley.size().x).ceil() };
     let sense = if clickable { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ui_row(CONTROL_HEIGHT)), sense);
+    if clickable {
+        crate::render_cache::record_widget(&resp);
+    }
     let hot = clickable && (resp.hovered() || resp.has_focus());
     let radius = CornerRadius::same((rect.height() * 0.5) as u8);
+    let mut macos9_ink = None;
     if p.macos9 {
-        macos9::button(ui.painter(), rect, &resp, false, on);
+        if clickable || on {
+            macos9_ink = Some(macos9::button(ui.painter(), rect, &resp, false, on));
+        }
     } else if p.nextstep {
-        nextstep::button(ui.painter(), rect, &resp, false, on);
+        if clickable || on {
+            nextstep::button(ui.painter(), rect, &resp, false, on);
+        }
     } else if p.win2k {
         paint_tool_button(ui, rect, hot, on, false);
+        if clickable && resp.has_focus() {
+            win2k::paint_focus(ui.painter(), rect.shrink(2.0), Color32::BLACK);
+        }
     } else if p.winxp {
-        winxp::paint_button(ui.painter(), rect, XpButtonKind::Toolbar, hot, on, resp.has_focus(), on);
+        winxp::paint_button(ui.painter(), rect, XpButtonKind::Toolbar, hot, on, clickable && resp.has_focus(), on);
     } else {
         if on {
             ui.painter().rect(
@@ -2933,8 +3052,21 @@ pub fn toggle_pill(
             );
         }
         paint_hover(ui, p, resp.id, rect, radius, hot);
+        if clickable && resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, p.border_focus),
+                StrokeKind::Inside,
+            );
+        }
     }
-    let color = if on || hot || p.win2k || p.nextstep {
+    if p.high_contrast && clickable && !ui.is_enabled() {
+        high_contrast::paint_unavailable(ui.painter(), p, rect);
+    }
+    let color = if let Some(ink) = macos9_ink {
+        ink
+    } else if on || hot || p.win2k || p.nextstep {
         p.foreground
     } else if clickable {
         p.foreground_muted
@@ -3113,11 +3245,14 @@ pub fn submenu_row(ui: &mut Ui, p: &Palette, icon: Icon, label: &str, rows: impl
 
 /// A small heading above the rows of a menu.
 pub fn menu_caption(ui: &mut Ui, p: &Palette, text: &str) {
+    let p = &p.on_own_surface();
     let size = Vec2::new(ui.available_width(), ui_row(24.0));
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().text(
-        Pos2::new(rect.left() + 8.0, rect.center().y),
-        Align2::LEFT_CENTER,
+    paint_truncated_text(
+        ui.painter(),
+        rect.left() + 8.0,
+        rect.center().y,
+        (rect.width() - 16.0).max(0.0),
         text,
         ui_font(Weight::Medium, 11.0),
         p.foreground_extra_muted,
@@ -3154,11 +3289,14 @@ pub fn paint_disclosure(ui: &Ui, p: &Palette, center: Pos2, open: bool, tint: Co
 pub fn fold_row(ui: &mut Ui, p: &Palette, title: &str, open: &mut bool, end: impl FnOnce(&mut Ui)) {
     let size = Vec2::new(ui.available_width(), ui_row(CONTROL_HEIGHT));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    crate::render_cache::record_widget(&resp);
     if resp.clicked() {
         *open = !*open;
     }
     let hot = resp.hovered() || resp.has_focus();
-    paint_hover(ui, p, resp.id, rect.expand2(Vec2::new(8.0, 0.0)), CONTROL_RADIUS, hot);
+    let hover_rect = rect.expand2(Vec2::new(8.0, 0.0));
+    paint_hover(ui, p, resp.id, hover_rect, CONTROL_RADIUS, hot);
+    paint_focus_ring(ui, p, hover_rect, &resp);
     let mut slot = ui.new_child(
         egui::UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)),
     );
@@ -3202,6 +3340,14 @@ fn menu_row_with_note(
         ui.painter().rect_filled(rect, radius, p.surface_selected);
     } else {
         paint_hover(ui, p, resp.id, rect, CornerRadius::same(5), hot);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(5),
+                Stroke::new(1.0, p.border_focus),
+                StrokeKind::Inside,
+            );
+        }
     }
     if p.high_contrast && !ui.is_enabled() {
         high_contrast::paint_unavailable(ui.painter(), p, rect.shrink(2.0));
@@ -3302,7 +3448,7 @@ fn menu_row_with_note(
         .size()
         .x;
         // The label is what the row is picked by, so it is cut after the detail.
-        let max_detail = avail - label_w.min(avail * 0.65) - 10.0;
+        let max_detail = (avail - label_w.min(avail * 0.65) - 10.0).max(0.0);
         let galley = truncated_galley(
             ui.painter(),
             row.detail,
@@ -3357,6 +3503,17 @@ fn menu_row_with_note(
     }
     if !resp.contains_pointer() {
         return resp;
+    }
+    if !cut_off {
+        let label_w = cached_no_wrap_galley(
+            ui.painter(),
+            row.label,
+            ui_font(Weight::Regular, 13.0),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x;
+        cut_off = label_w > (right - left).max(0.0) + 0.5;
     }
     let extra_note = extra_note();
     if !cut_off && row.usage_note.is_empty() && extra_note.is_none() {
@@ -3870,14 +4027,17 @@ pub fn model_menu(
                         picked = Some(model.id.clone());
                     }
                 } else {
+                    let own = p.on_own_surface();
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
-                    ui.painter().hline(rect.x_range(), rect.top() + 3.0, Stroke::new(1.0, p.border));
-                    ui.painter().text(
-                        Pos2::new(rect.left() + 8.0, rect.center().y + 2.0),
-                        Align2::LEFT_CENTER,
+                    ui.painter().hline(rect.x_range(), rect.top() + 3.0, Stroke::new(1.0, own.border));
+                    paint_truncated_text(
+                        ui.painter(),
+                        rect.left() + 8.0,
+                        rect.center().y + 2.0,
+                        (rect.width() - 16.0).max(0.0),
                         "Older and other models",
                         ui_font(Weight::Medium, 11.0),
-                        p.foreground_extra_muted,
+                        own.foreground_extra_muted,
                     );
                 }
             }
@@ -3933,16 +4093,18 @@ pub fn menu_filter(ui: &mut Ui, p: &Palette, hint: &str) -> MenuFilter {
 
 /// A line in place of the rows of a menu.
 pub fn menu_message(ui: &mut Ui, p: &Palette, text: &str) {
+    let p = &p.on_own_surface();
     let size = Vec2::new(ui.available_width(), menu_row_height());
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let font = ui_font(Weight::Regular, 13.0);
-    let (left, width) = (rect.left() + 8.0, rect.width() - 16.0);
+    let (left, width) = (rect.left() + 8.0, (rect.width() - 16.0).max(0.0));
     let color = p.foreground_muted;
     paint_truncated_text(ui.painter(), left, rect.center().y, width, text, font, color);
 }
 
 /// A rule between groups of menu rows.
 pub fn menu_separator(ui: &mut Ui, p: &Palette) {
+    let p = &p.on_own_surface();
     let width = if ui.is_sizing_pass() { 0.0 } else { ui.available_width() };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, MENU_SEPARATOR_HEIGHT), Sense::hover());
     ui.painter()
@@ -3978,22 +4140,23 @@ fn segmented_control_inner<T: Copy + PartialEq>(
     current: T,
     focus_current: bool,
 ) -> Option<T> {
+    if choices.is_empty() {
+        return None;
+    }
     const PAD_X: f32 = 10.0;
     const TIGHT_PAD_X: f32 = 5.0;
     // Classic segmented controls have no track around them.
     let inset = if p.classic_controls() { 0.0 } else { 2.0 };
     let galleys = |font: &FontId| -> Vec<_> {
-        let galley = |(value, label): &(T, &str)| {
-            let strong = *value == current || p.classic_controls();
-            let color = if strong { p.foreground } else { p.foreground_muted };
-            ui.painter().layout_no_wrap((*label).to_owned(), font.clone(), color)
-        };
-        choices.iter().map(galley).collect()
+        choices
+            .iter()
+            .map(|(_, label)| cached_no_wrap_galley(ui.painter(), label, font.clone(), Color32::PLACEHOLDER))
+            .collect()
     };
     let widths = |galleys: &[Arc<egui::Galley>], pad: f32| -> Vec<f32> {
         galleys.iter().map(|g| (g.size().x + 2.0 * pad).ceil()).collect()
     };
-    let room = ui.available_width() - 2.0 * inset;
+    let room = (ui.available_width() - 2.0 * inset).max(0.0);
     let mut font = ui_font(Weight::Medium, 12.0);
     let mut texts = galleys(&font);
     let mut cells = widths(&texts, PAD_X);
@@ -4003,7 +4166,7 @@ fn segmented_control_inner<T: Copy + PartialEq>(
         // Every cell may lose up to a point to rounding.
         let cell_room = room / cells.len() as f32 - 1.0;
         let pad = (cell_room - text_w / cells.len() as f32) * 0.5;
-        if pad < TIGHT_PAD_X {
+        if pad < TIGHT_PAD_X && text_w > 0.0 {
             font.size *= ((cell_room - 2.0 * TIGHT_PAD_X) * cells.len() as f32 / text_w).max(0.6);
             texts = galleys(&font);
         }
@@ -4028,6 +4191,9 @@ fn segmented_control_inner<T: Copy + PartialEq>(
             StrokeKind::Inside,
         );
     }
+    if p.high_contrast && !ui.is_enabled() {
+        high_contrast::paint_unavailable(ui.painter(), p, rect);
+    }
     let mut picked = None;
     let pill = motion::Pill::new(ui, slot.id.with("pill"));
     let mut x = rect.left() + inset;
@@ -4038,18 +4204,19 @@ fn segmented_control_inner<T: Copy + PartialEq>(
         );
         x += width;
         let resp = ui.interact(cell, slot.id.with(*label), Sense::click());
+        crate::render_cache::record_widget(&resp);
         let selected = *value == current;
         if focus_current && selected {
             resp.request_focus();
             ui.scroll_to_rect(rect.expand(12.0), Some(Align::Center));
         }
+        let held = resp.is_pointer_button_down_on() && resp.hovered();
         if p.macos9 {
             macos9::button(ui.painter(), cell, &resp, false, selected);
         } else if p.nextstep {
             nextstep::button(ui.painter(), cell, &resp, false, selected);
         } else if p.win2k {
             // Toggle buttons side by side, of which one is latched.
-            let held = resp.is_pointer_button_down_on();
             let edge = if selected || held { Edge::Pressed } else { Edge::Raised };
             win2k::paint_bevel(ui.painter(), cell, win2k::FACE, edge);
             if selected {
@@ -4060,7 +4227,6 @@ fn segmented_control_inner<T: Copy + PartialEq>(
                 win2k::paint_focus(ui.painter(), cell.shrink(4.0), Color32::BLACK);
             }
         } else if p.winxp {
-            let held = resp.is_pointer_button_down_on();
             winxp::paint_button(
                 ui.painter(),
                 cell,
@@ -4090,12 +4256,18 @@ fn segmented_control_inner<T: Copy + PartialEq>(
                 );
             }
         }
-        let pos = cell.center() - galley.size() * 0.5;
-        if p.macos9 && resp.is_pointer_button_down_on() && resp.hovered() {
-            ui.painter().galley_with_override_text_color(pos, galley, macos9::PAPER);
+        let pos = Pos2::new(
+            cell.center().x - galley.size().x * 0.5,
+            row_galley_top(ui.painter(), cell.center().y, &galley),
+        );
+        let text_color = if p.macos9 && held {
+            macos9::PAPER
+        } else if selected || resp.hovered() || resp.has_focus() || p.classic_controls() {
+            p.foreground
         } else {
-            ui.painter().galley(pos, galley, p.foreground);
-        }
+            p.foreground_muted
+        };
+        ui.painter().galley_with_override_text_color(pos, galley, text_color);
         resp.widget_info(|| {
             WidgetInfo::selected(Role::RadioButton, ui.is_enabled(), selected, *label)
         });
@@ -4119,10 +4291,12 @@ pub fn toggle_switch(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) ->
     // The classic themes draw a check box, which is narrower.
     let width = if p.classic_controls() { 16.0 } else { 34.0 };
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click());
+    crate::render_cache::record_widget(&resp);
     if resp.clicked() {
         *value = !*value;
         resp.mark_changed();
     }
+    let held = resp.is_pointer_button_down_on() && resp.hovered();
     if p.win2k {
         paint_check_box(ui, p, rect, &resp, *value);
         resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *value, label));
@@ -4130,14 +4304,14 @@ pub fn toggle_switch(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) ->
     }
     if p.macos9 {
         let center = Pos2::new(rect.right() - 8.0, rect.center().y);
-        macos9::choice(ui.painter(), center, *value, false, resp.hovered() || resp.has_focus(), resp.is_pointer_button_down_on());
+        macos9::choice(ui.painter(), center, *value, false, resp.hovered() || resp.has_focus(), held);
         resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *value, label));
         return resp.changed();
     }
     if p.nextstep {
         let center = Pos2::new(rect.right() - 8.0, rect.center().y);
         let hot = resp.hovered() || resp.has_focus();
-        nextstep::choice(ui.painter(), center, *value, false, hot, resp.is_pointer_button_down_on());
+        nextstep::choice(ui.painter(), center, *value, false, hot, held);
         resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *value, label));
         return resp.changed();
     }
@@ -4148,16 +4322,22 @@ pub fn toggle_switch(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) ->
             center,
             *value,
             resp.hovered() || resp.has_focus(),
-            resp.is_pointer_button_down_on(),
+            held,
         );
+        if resp.has_focus() {
+            paint_focus_ring(ui, p, rect, &resp);
+        }
         resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, ui.is_enabled(), *value, label));
         return resp.changed();
     }
     let on = flow::presence(resp.id.with("on"), *value);
-    let (off_fill, off_knob) = if p.high_contrast {
+    let (off_fill, off_knob) = if p.high_contrast || p.eink {
         (p.surface0, p.foreground)
     } else {
-        (if p.dark { p.surface3 } else { p.surface4 }, Color32::WHITE)
+        (
+            if p.dark { p.surface3 } else { p.surface4 },
+            if p.dark { p.foreground } else { p.surface0 },
+        )
     };
     let fill = off_fill.lerp_to_gamma(p.accent, on);
     if let Some(g) = p.glass {
@@ -4183,19 +4363,26 @@ pub fn toggle_switch(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) ->
         ui.painter()
             .rect_filled(rect, CornerRadius::same(10), fill);
     }
-    if p.high_contrast {
+    if p.high_contrast || p.eink {
         if ui.is_enabled() {
             let edge = Stroke::new(1.0, p.border_accent);
             ui.painter().rect_stroke(rect, CornerRadius::same(10), edge, StrokeKind::Inside);
-        } else {
+        } else if p.high_contrast {
             high_contrast::paint_unavailable(ui.painter(), p, rect);
         }
     }
-    if resp.hovered() || resp.has_focus() {
+    if resp.has_focus() {
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(10),
             Stroke::new(1.0, p.border_focus),
+            StrokeKind::Inside,
+        );
+    } else if resp.hovered() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, p.hover_border()),
             StrokeKind::Inside,
         );
     }
@@ -4215,7 +4402,7 @@ pub fn toggle_switch(ui: &mut Ui, p: &Palette, value: &mut bool, label: &str) ->
 /// A check box at the right end of `rect`.
 fn paint_check_box(ui: &Ui, p: &Palette, rect: Rect, resp: &Response, on: bool) {
     let center = Pos2::new(rect.right() - CLASSIC_BOX * 0.5 - 1.0, rect.center().y);
-    let fill = if resp.is_pointer_button_down_on() { win2k::FACE } else { win2k::WINDOW };
+    let fill = if resp.is_pointer_button_down_on() && resp.hovered() { win2k::FACE } else { win2k::WINDOW };
     let square = paint_classic_box(ui, center, fill, on);
     if resp.has_focus() {
         win2k::paint_focus(ui.painter(), square.expand(2.0), Color32::BLACK);
@@ -4249,7 +4436,7 @@ pub fn card<R>(ui: &mut Ui, p: &Palette, content: impl FnOnce(&mut Ui) -> R) -> 
     let shown = egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(if p.winxp { 4 } else { 8 }))
         .inner_margin(egui::Margin::symmetric(16, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -4324,7 +4511,7 @@ pub fn titled_block(
 /// A command to run in a terminal, with a button that copies it.
 pub fn command_box(ui: &mut Ui, p: &Palette, text: &str) {
     let width = ui.available_width();
-    let galley = wrapped_galley(ui, text, ui_mono(12.0), p.foreground, (width - 52.0).max(80.0));
+    let galley = wrapped_galley(ui, text, ui_mono(12.0), p.foreground, (width - 52.0).max(0.0));
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, (galley.size().y + 16.0).round()), Sense::hover());
     ui.painter().rect(rect, 6, field_fill(p), Stroke::new(1.0, p.border), StrokeKind::Inside);
     let first_row = galley.rows.first().map_or(galley.size().y, |row| row.height());
@@ -4616,6 +4803,7 @@ struct UiGalleyKey {
     max_width_q: u32,
     ppp_bits: u32,
     atlas_resets: u32,
+    ctx_uid: u64,
 }
 
 fn fnv1a_str(s: &str) -> u64 {
@@ -4680,6 +4868,7 @@ fn cached_galley(
     build: impl FnOnce(FontId) -> Arc<egui::Galley>,
 ) -> Arc<egui::Galley> {
     let (ppp_bits, atlas_resets) = frame_render_metrics(painter.ctx());
+    let ctx_uid = frame_ctx_uid();
     let key = UiGalleyKey {
         kind,
         text_hash: fnv1a_str(text),
@@ -4694,6 +4883,7 @@ fn cached_galley(
         },
         ppp_bits,
         atlas_resets,
+        ctx_uid,
     };
     if let Some(hit) = UI_GALLEY_CACHE.with_borrow_mut(|cache| cache.get(&key, text)) {
         return hit;
@@ -4912,6 +5102,7 @@ fn message_editor_inner(
     let under_caret = ui.painter().add(egui::Shape::Noop);
     let color = p.foreground;
     let (ppp_bits, atlas_resets) = frame_render_metrics(ui.ctx());
+    let ctx_uid = frame_ctx_uid();
     // On edited frames TextEdit lays out the previous draft before processing input.
     // Reuse its galley. Masked layouts keep the exact source for the cache comparison.
     let reveal_id = id.with("reveal_secrets");
@@ -4928,6 +5119,7 @@ fn message_editor_inner(
         width: u32,
         ppp: u32,
         atlas: u32,
+        ctx_uid: u64,
     }
     thread_local! {
         static LAST_EDITOR_GALLEY: std::cell::RefCell<Option<(GalleyKey, Arc<egui::Galley>, Option<String>)>> =
@@ -4946,6 +5138,7 @@ fn message_editor_inner(
             width: width.to_bits(),
             ppp: ppp_bits,
             atlas: atlas_resets,
+            ctx_uid,
         };
         if let Some(hit) = LAST_EDITOR_GALLEY.with(|cell| {
             let guard = cell.borrow();
@@ -4960,12 +5153,15 @@ fn message_editor_inner(
         has_secret = masked.is_some();
         let display = if revealed { s } else { masked.as_deref().unwrap_or(s) };
         let mut job = wrapped_job(display, font.clone(), color, width);
-        if let Some(markdown) = markdown {
+        let ready = markdown.is_none_or(|markdown| {
             #[cfg(test)]
             COMPOSER_MARKDOWN_LAYOUTS.with(|count| count.set(count.get() + 1));
-            style_editor_markdown(&mut job, markdown);
-        }
+            style_editor_markdown(&mut job, markdown, ui.ctx())
+        });
         let galley = ui.painter().layout_job(job);
+        if !ready {
+            return galley;
+        }
         LAST_EDITOR_GALLEY.with(|cell| {
             *cell.borrow_mut() = Some((key, Arc::clone(&galley), has_secret.then(|| s.to_owned())));
         });
@@ -5057,12 +5253,27 @@ pub fn confirm_dialog(
     content: impl FnOnce(&mut Ui),
     confirm: TextButton,
 ) -> Option<bool> {
-    dialog_with_actions(ctx, p, id, width, title, content, |ui| {
+    let seen_key = Id::unique(id).with("confirm_dialog_seen_pass");
+    let pass = ctx.cumulative_pass_nr();
+    let just_opened = ctx
+        .data(|d| d.get_temp::<u64>(seen_key))
+        .is_none_or(|prev| pass.saturating_sub(prev) > 2);
+    let answer = dialog_with_actions(ctx, p, id, width, title, content, |ui| {
         let response = confirm.show(ui, p);
-        let cancel = TextButton::new(ButtonKind::Secondary, "Cancel").show(ui, p).clicked();
+        let cancel_resp = TextButton::new(ButtonKind::Secondary, "Cancel").show(ui, p);
+        if just_opened && ui.ctx().memory(|m| m.focused()).is_none() {
+            cancel_resp.request_focus();
+            ui.ctx().request_repaint();
+        }
         let accepted = clicked_alone(&response);
-        (accepted || cancel).then_some(accepted)
-    })
+        (accepted || cancel_resp.clicked()).then_some(accepted)
+    });
+    if answer.is_some() {
+        ctx.data_mut(|d| d.remove::<u64>(seen_key));
+    } else {
+        ctx.data_mut(|d| d.insert_temp(seen_key, pass));
+    }
+    answer
 }
 
 pub fn dialog_with_actions(
@@ -5075,13 +5286,24 @@ pub fn dialog_with_actions(
     actions: impl FnOnce(&mut Ui) -> Option<bool>,
 ) -> Option<bool> {
     const PAD: f32 = 20.0;
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    let panel = Id::unique(id);
+    let seen_key = panel.with("dialog_seen_pass");
+    if !egui::Popup::is_any_open(ctx)
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        ctx.data_mut(|d| d.remove::<u64>(seen_key));
         return Some(false);
     }
-    let panel = Id::unique(id);
+    let pass = ctx.cumulative_pass_nr();
+    let just_opened = ctx
+        .data(|d| d.get_temp::<u64>(seen_key))
+        .is_none_or(|prev| pass.saturating_sub(prev) > 2);
+    if just_opened && let Some(old) = ctx.memory(|m| m.focused()) {
+        ctx.memory_mut(|m| m.surrender_focus(old));
+    }
     let mut cancel = dialog_backdrop(ctx, p, panel);
     let mut confirmed = false;
-    let width = (ctx.viewport_rect().width() - 32.0).min(width).floor() - 2.0 * PAD;
+    let width = ((ctx.viewport_rect().width() - 32.0).min(width).floor() - 2.0 * PAD).max(0.0);
     let dialog = |ui: &mut Ui| {
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 4.0;
@@ -5108,7 +5330,13 @@ pub fn dialog_with_actions(
             let shown = egui::Frame::new()
                 .fill(p.surface1)
                 .stroke(Stroke::new(1.0, p.surface1.blend(p.border_accent)))
-                .corner_radius(if p.macos9 { CornerRadius::ZERO } else { CornerRadius::same(12) })
+                .corner_radius(if p.macos9 || p.win2k || p.nextstep {
+                    CornerRadius::ZERO
+                } else if p.winxp {
+                    CornerRadius::same(4)
+                } else {
+                    CornerRadius::same(12)
+                })
                 .shadow(ui.visuals().window_shadow)
                 .inner_margin(egui::Margin::same(PAD as i8))
                 .show(ui, dialog);
@@ -5116,7 +5344,13 @@ pub fn dialog_with_actions(
                 super::glass::paint_glass_overlay_chrome(ui.painter(), shown.response.rect, 12.0, g, 0.92);
             }
         });
-    (confirmed || cancel).then_some(confirmed)
+    let answer = (confirmed || cancel).then_some(confirmed);
+    if answer.is_some() {
+        ctx.data_mut(|d| d.remove::<u64>(seen_key));
+    } else {
+        ctx.data_mut(|d| d.insert_temp(seen_key, pass));
+    }
+    answer
 }
 
 /// Scrolls the content of a dialog that is taller than `most`. The bar lies in the padding of the
@@ -5216,30 +5450,40 @@ pub fn fact_row(ui: &mut Ui, p: &Palette, name: &str, value: &str) {
         return;
     }
     let column = ui_row(160.0);
-    let galley = wrapped_galley(ui, value, font.clone(), p.foreground, width - column);
+    let galley = wrapped_galley(ui, value, font.clone(), p.foreground, (width - column).max(0.0));
     let line = galley.rows.first().map_or(0.0, |row| row.height());
     let size = Vec2::new(width, ui_row(24.0) + galley.size().y - line);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let center = rect.top() + ui_row(12.0);
-    paint_cached_text(ui.painter(), Pos2::new(rect.left(), center), Align2::LEFT_CENTER, name, font, p.foreground_muted);
+    paint_truncated_text(
+        ui.painter(),
+        rect.left(),
+        center,
+        (column - 12.0).max(0.0),
+        name,
+        font,
+        p.foreground_muted,
+    );
     let top = row_galley_top(ui.painter(), center, &galley);
     label_at(ui, Pos2::new(rect.left() + column, top), galley);
 }
 
 /// A tinted message with an icon.
 pub fn notice(ui: &mut Ui, p: &Palette, icon: Icon, tone: Tone, message: &str) {
-    let tint = tone.color(p);
     let (fill, border) = if p.win2k {
         (win2k::INFO, Color32::BLACK)
     } else if p.winxp {
         (winxp::INFO, winxp::BORDER)
+    } else if p.high_contrast {
+        (high_contrast::neutral(p), tone.color(p))
     } else {
         (tone.fill(p).gamma_multiply(0.1), tone.fill(p).gamma_multiply(0.25))
     };
+    let tint = p.status_text(tone.color(p), p.surface1.blend(fill));
     egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(if p.winxp { 4 } else { 8 }))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| icon_line(ui, p, icon, tint, message));
 }
@@ -5248,7 +5492,7 @@ pub fn notice(ui: &mut Ui, p: &Palette, icon: Icon, tone: Tone, message: &str) {
 pub fn icon_line(ui: &mut Ui, p: &Palette, icon: Icon, tint: Color32, text: &str) {
     let width = ui.available_width();
     let font = ui_font(Weight::Regular, 13.0);
-    let galley = wrapped_galley(ui, text, font, p.foreground, width - 24.0);
+    let galley = wrapped_galley(ui, text, font, p.foreground, (width - 24.0).max(0.0));
     let first_row = galley.rows.first().map_or(18.0, |row| row.size.y);
     let size = Vec2::new(width, galley.size().y);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -5275,7 +5519,7 @@ pub fn empty_state(
         + 12.0
         + ui_row(20.0)
         + if detail.is_empty() { 0.0 } else { ui_row(22.0) }
-        + if action.is_some() { 44.0 } else { 0.0 };
+        + if action.is_some() { 16.0 + ui_row(CONTROL_HEIGHT) } else { 0.0 };
     ui.add_space(((ui.available_height() - block) * 0.46).max(24.0));
     let mut clicked = false;
     ui.vertical_centered(|ui| {
@@ -5302,7 +5546,7 @@ pub fn empty_state(
         if !detail.is_empty() {
             ui.add_space(4.0);
             ui.scope(|ui| {
-                ui.set_max_width((ui.available_width() - 2.0 * EMPTY_STATE_MARGIN).min(EMPTY_STATE_WIDTH));
+                ui.set_max_width((ui.available_width() - 2.0 * EMPTY_STATE_MARGIN).max(0.0).min(EMPTY_STATE_WIDTH));
                 ui.add(egui::Label::new(muted(p, detail)).selectable(true));
             });
         }
@@ -6875,7 +7119,7 @@ mod tests {
         let p = Palette::for_theme(ThemeKind::Light);
         let id = Id::unique("composer_secret_mask_test");
         let mut time = 0.0;
-        let secret = "ghp_012345678901234567890123456789012345";
+        let secret = "ghp_FIXTURE848";
         let pasted = format!("Example: {secret}");
         let masked = format!("Example: {}", "•".repeat(secret.len()));
         {
@@ -6920,6 +7164,55 @@ mod tests {
         assert!(std::iter::from_fn(|| commands.try_recv().ok()).any(
             |command| matches!(command, crate::client::UiCommand::SendMessage { text, .. } if text == pasted)
         ));
+    }
+
+    #[test]
+    fn fenced_sql_is_colored_in_the_composer_and_chat() {
+        use crate::highlight::{Token, is_ready};
+        use crate::markdown::{CachedMarkdown, MdStyle};
+
+        let ctx = egui::Context::default();
+        let id = Id::unique("composer_sql_test");
+        let code = "SELECT seq_start, item_type, row FROM timeline_rows WHERE rowid IN ( \
+                    SELECT rowid FROM timeline_rows WHERE scope_id = ?1 AND retired_by IS NULL \
+                    ORDER BY seq_start DESC LIMIT ?2 ) ORDER BY rowid ASC";
+        let source = format!("```sql\n{code}\n```");
+        let mut draft = source.clone();
+        let mut chat = CachedMarkdown::from_text(source.clone());
+        let mut time = 0.0;
+        let mut draw = |p: &Palette| {
+            run_step(&ctx, &mut time, vec![], |ui| {
+                let style = MdStyle { font_size: 14.0, code_font_size: 13.0, muted: false };
+                chat.render(ui, p, style, None);
+                message_editor_for_chat(ui, p, &mut draft, id, FontId::proportional(14.0), "", 1, 1);
+            })
+        };
+        let light = Palette::for_theme(ThemeKind::Light);
+        draw(&light);
+        let start = std::time::Instant::now();
+        while !is_ready("sql", code, &ctx) {
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let dark = Palette::for_theme(ThemeKind::PaseoDark);
+        for p in [light, dark, Palette { tokyo_night: true, ..dark }] {
+            let out = draw(&p);
+            for text in [source.as_str(), code] {
+                let galley = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => Some(&t.galley),
+                    _ => None,
+                }).expect("SQL in composer and chat");
+                let keyword = Token::Keyword.color(&p);
+                let colors: std::collections::HashSet<_> = galley.rows.iter()
+                    .flat_map(|row| row.visuals.mesh.vertices.iter().map(|v| v.color))
+                    .collect();
+                assert!(colors.contains(&keyword), "expected {keyword:?} in {text:?}, got {colors:?}");
+            }
+            let layouts = COMPOSER_MARKDOWN_LAYOUTS.get();
+            draw(&p);
+            assert_eq!(COMPOSER_MARKDOWN_LAYOUTS.get(), layouts);
+        }
+        assert_eq!(draft, source);
     }
 
     #[test]
@@ -7191,5 +7484,275 @@ mod tests {
                 Some(palette.status_text(palette.dot_running, palette.surface1))
             );
         }
+    }
+
+    #[test]
+    fn toggle_switch_hover_does_not_use_focus_color_in_high_contrast() {
+        for kind in [ThemeKind::HighContrastDark, ThemeKind::HighContrastLight] {
+            let p = Palette::for_theme(kind);
+            let ctx = egui::Context::default();
+            let mut value = false;
+            let mut time = 0.0;
+            let rect = std::cell::Cell::new(Rect::NOTHING);
+            let mut draw = |events| {
+                run_step(&ctx, &mut time, events, |ui| {
+                    let start = ui.cursor().min;
+                    toggle_switch(ui, &p, &mut value, "Enable");
+                    rect.set(Rect::from_min_size(start, Vec2::new(34.0, 20.0)));
+                })
+            };
+            draw(vec![]);
+            let out = draw(vec![egui::Event::PointerMoved(rect.get().center())]);
+            let strokes: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.stroke.color),
+                    _ => None,
+                })
+                .collect();
+            assert!(!strokes.contains(&p.border_focus), "{kind:?}: hover must not draw focus color");
+            assert!(strokes.contains(&p.hover_border()), "{kind:?}: hover should draw hover_border");
+        }
+    }
+
+    #[test]
+    fn checkbox_grows_for_wrapped_label_and_draws_focus_ring() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let mut value = false;
+        let mut time = 0.0;
+        let mut rect = Rect::NOTHING;
+        let label = "A checkbox label long enough to wrap onto multiple lines inside a narrow column";
+        let out = run_step(&ctx, &mut time, vec![], |ui| {
+            ui.set_max_width(140.0);
+            let start = ui.cursor().min;
+            checkbox(ui, &p, &mut value, label);
+            rect = Rect::from_min_max(start, ui.min_rect().max);
+        });
+        assert!(rect.height() > ui_row(24.0), "wrapped checkbox must grow beyond single row height: {rect:?}");
+        assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn notice_uses_high_contrast_border_in_high_contrast_themes() {
+        for kind in [ThemeKind::HighContrastDark, ThemeKind::HighContrastLight] {
+            let p = Palette::for_theme(kind);
+            let ctx = egui::Context::default();
+            let mut time = 0.0;
+            let out = run_step(&ctx, &mut time, vec![], |ui| {
+                notice(ui, &p, Icon::Info, Tone::Warning, "Check settings");
+            });
+            let border = out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.stroke.color),
+                _ => None,
+            });
+            assert_eq!(border, Some(Tone::Warning.color(&p)), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn confirm_dialog_defaults_focus_to_cancel_and_enter_never_confirms_destructive_action() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let mut time = 0.0;
+        let bg_id = std::cell::Cell::new(Id::NULL);
+        let mut answer = None;
+
+        // First focus a background button before opening the dialog.
+        run_step(&ctx, &mut time, vec![], |ui| {
+            let resp = ui.button("Background");
+            bg_id.set(resp.id);
+            resp.request_focus();
+        });
+        assert!(ctx.memory(|m| m.has_focus(bg_id.get())));
+
+        let show = |ui: &mut Ui, answer: &mut Option<bool>| {
+            let _ = ui.button("Background");
+            *answer = confirm_dialog(
+                ui.ctx(),
+                &p,
+                "destructive_test_dialog",
+                420.0,
+                "Delete everything?",
+                |ui| {
+                    ui.label(muted(&p, "This cannot be undone."));
+                },
+                TextButton::new(ButtonKind::Danger, "Delete"),
+            );
+        };
+
+        // Frame 1: dialog opens -> background focus surrendered, Cancel receives focus.
+        let out = run_step(&ctx, &mut time, vec![], |ui| show(ui, &mut answer));
+        assert_eq!(answer, None);
+        assert!(!ctx.memory(|m| m.has_focus(bg_id.get())), "modal must surrender background focus");
+        assert!(ctx.memory(|m| m.focused()).is_some(), "Cancel should receive default focus");
+
+        // Frame 2: pressing Enter immediately activates Cancel (Some(false)), never Delete.
+        run_step(&ctx, &mut time, press(egui::Key::Enter), |ui| show(ui, &mut answer));
+        assert_eq!(answer, Some(false), "Enter on freshly opened confirm_dialog must cancel");
+
+        // Re-opening immediately on the next frame still focuses Cancel and Escape cancels.
+        answer = None;
+        run_step(&ctx, &mut time, vec![], |ui| show(ui, &mut answer));
+        assert_eq!(answer, None);
+        assert!(ctx.memory(|m| m.focused()).is_some());
+        run_step(&ctx, &mut time, press(egui::Key::Escape), |ui| show(ui, &mut answer));
+        assert_eq!(answer, Some(false), "Escape must cancel confirm_dialog");
+
+        // Re-opening and single-clicking Delete confirms.
+        answer = None;
+        let out = run_step(&ctx, &mut time, vec![], |ui| show(ui, &mut answer));
+        let delete_pos = find_menu_label(&out, "Delete").expect("Delete button should be visible");
+        left_click(&ctx, &mut time, delete_pos, |ui| show(ui, &mut answer));
+        assert_eq!(answer, Some(true), "explicit single click on Delete must confirm");
+    }
+
+    #[test]
+    fn confirm_dialog_preserves_content_input_focus_when_requested() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::Light);
+        let mut time = 0.0;
+        let mut draft = String::new();
+        let field_id = std::cell::Cell::new(Id::NULL);
+        let mut is_new = true;
+
+        run_step(&ctx, &mut time, vec![], |ui| {
+            let _ = confirm_dialog(
+                ui.ctx(),
+                &p,
+                "prompt_focus_test_dialog",
+                420.0,
+                "Enter a name",
+                |ui| {
+                    let resp = text_field(ui, &p, "prompt_field", &mut draft, "Name", 240.0, FieldStyle::default());
+                    field_id.set(resp.id);
+                    if std::mem::take(&mut is_new) {
+                        resp.request_focus();
+                    }
+                },
+                TextButton::new(ButtonKind::Primary, "Save"),
+            );
+        });
+        assert!(
+            ctx.memory(|m| m.has_focus(field_id.get())),
+            "Cancel default focus must not steal focus explicitly requested by dialog content"
+        );
+    }
+
+    #[test]
+    fn confirm_removal_defaults_focus_to_keep_and_handles_enter_and_escape() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::Light);
+        let mut time = 0.0;
+        let mut answer = None;
+
+        // Opening confirm_removal focuses Keep, so pressing Enter chooses Keep (Some(false)).
+        run_step(&ctx, &mut time, vec![], |ui| {
+            answer = confirm_removal(ui, &p, "Remove");
+        });
+        assert_eq!(answer, None);
+        run_step(&ctx, &mut time, press(egui::Key::Enter), |ui| {
+            answer = confirm_removal(ui, &p, "Remove");
+        });
+        assert_eq!(answer, Some(false), "Enter on freshly opened confirm_removal must keep");
+
+        // Re-opening and pressing Escape also chooses Keep (Some(false)).
+        answer = None;
+        run_step(&ctx, &mut time, vec![], |ui| {
+            answer = confirm_removal(ui, &p, "Remove");
+        });
+        assert_eq!(answer, None);
+        run_step(&ctx, &mut time, press(egui::Key::Escape), |ui| {
+            answer = confirm_removal(ui, &p, "Remove");
+        });
+        assert_eq!(answer, Some(false), "Escape on focused confirm_removal must keep");
+    }
+
+    #[test]
+    fn spinner_arc_cache_invalidates_on_tessellation_options_and_is_bounded() {
+        let ctx = egui::Context::default();
+        let a = spinner_arc(&ctx, 5.0, Color32::RED, 42.0);
+        let b = spinner_arc(&ctx, 5.0, Color32::RED, 42.0);
+        assert!(Arc::ptr_eq(&a, &b), "identical spinner arc inputs must hit cache");
+
+        ctx.tessellation_options_mut(|o| o.feathering = !o.feathering);
+        let c = spinner_arc(&ctx, 5.0, Color32::RED, 42.0);
+        assert!(!Arc::ptr_eq(&a, &c), "tessellation option change must invalidate spinner arc cache");
+
+        // Filling beyond the cache bound evicts cleanly and still hits for recent entries.
+        for i in 0..80u8 {
+            let _ = spinner_arc(&ctx, 5.0, Color32::from_rgb(i, 10, 20), 42.0);
+        }
+        let recent_a = spinner_arc(&ctx, 5.0, Color32::from_rgb(79, 10, 20), 42.0);
+        let recent_b = spinner_arc(&ctx, 5.0, Color32::from_rgb(79, 10, 20), 42.0);
+        assert!(Arc::ptr_eq(&recent_a, &recent_b));
+    }
+
+    #[test]
+    fn segmented_control_handles_empty_choices_and_reuses_cached_galleys() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let mut time = 0.0;
+        let empty: [(u8, &str); 0] = [];
+        run_step(&ctx, &mut time, vec![], |ui| {
+            assert_eq!(segmented_control(ui, &p, &empty, 0), None);
+        });
+
+        let choices = [(0u8, "seg_cache_alpha"), (1u8, "seg_cache_beta")];
+        run_step(&ctx, &mut time, vec![], |ui| {
+            let _ = segmented_control(ui, &p, &choices, 0);
+        });
+        let count_after_first = laid_out("seg_cache_");
+        assert_eq!(count_after_first, 2);
+        run_step(&ctx, &mut time, vec![], |ui| {
+            let _ = segmented_control(ui, &p, &choices, 0);
+        });
+        assert_eq!(laid_out("seg_cache_"), count_after_first, "segmented control must reuse cached galleys");
+    }
+
+    #[test]
+    fn toggle_switch_in_eink_uses_high_contrast_paper_and_ink() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::EInk);
+        let mut value = false;
+        let mut time = 0.0;
+        let out = run_step(&ctx, &mut time, vec![], |ui| {
+            toggle_switch(ui, &p, &mut value, "Flat paper switch");
+        });
+        let knob = out.shapes.iter().find_map(|cs| match &cs.shape {
+            egui::Shape::Circle(c) => Some(c.fill),
+            _ => None,
+        });
+        assert_eq!(knob, Some(p.foreground), "E-ink off toggle knob must use ink foreground");
+        let border = out.shapes.iter().find_map(|cs| match &cs.shape {
+            egui::Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.stroke.color),
+            _ => None,
+        });
+        assert_eq!(border, Some(p.border_accent), "E-ink off toggle track must have border_accent outline");
+    }
+
+    #[test]
+    fn search_field_with_key_reserves_space_for_shortcut_cap() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let mut text = String::new();
+        let mut time = 0.0;
+        let hint = "Filter all workspaces and recent agents";
+        let out = run_step(&ctx, &mut time, vec![], |ui| {
+            let _ = search_field_with_key(ui, &p, "search_cap_overlap", &mut text, hint, 160.0, Some("Ctrl+K"));
+        });
+        let find_rect = |needle: &str| {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(needle) => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        let hint_rect = find_rect("Filter").expect("hint text should be visible");
+        let cap_rect = find_rect("Ctrl+K").expect("shortcut key cap should be visible");
+        assert!(
+            hint_rect.right() < cap_rect.left(),
+            "hint {hint_rect:?} must not overlap key cap {cap_rect:?}"
+        );
     }
 }

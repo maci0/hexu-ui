@@ -143,3 +143,43 @@ fn settings_tell_a_plugin_theme_from_a_built_in_one_of_the_same_name() {
         assert!(texts.iter().any(beside), "{shown}: {texts:?}");
     }
 }
+
+#[test]
+fn theme_menu_handles_empty_groups_and_scaled_typography_without_clipping() {
+    let (ctx, state) = test_ctx_and_state();
+    crate::theme::set_ui_font_size(16.0);
+    let p = Palette::for_theme(ThemeKind::Light);
+    let mut out = ctx.run_ui(raw_input(Vec::new()), |ui| {
+        ui.set_width(244.0);
+        ui.set_max_height(320.0);
+        let find = |_query: &str| {
+            vec![
+                (Some(crate::theme_list::ThemeGroup::Light), Vec::new()),
+                (
+                    Some(crate::theme_list::ThemeGroup::Dark),
+                    vec![(crate::theme_list::ThemeRef::Builtin(ThemeKind::PaseoDark), 0)],
+                ),
+            ]
+        };
+        crate::ui::theme_rows::theme_menu(
+            ui,
+            &p,
+            find,
+            |theme| theme == crate::theme_list::ThemeRef::Builtin(ThemeKind::PaseoDark),
+            || state.auto_palettes(),
+        );
+    });
+    crate::theme::set_ui_font_size(crate::config::DEFAULT_UI_FONT_SIZE);
+    out.textures_delta.clear();
+    let texts: Vec<_> = out
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t == "Dark"), "should render non-empty group after empty leading group: {texts:?}");
+    assert!(!texts.iter().any(|t| t == "Light"), "should skip empty group caption: {texts:?}");
+    assert!(!texts.iter().any(|t| t == "No theme matches"), "should not show empty message: {texts:?}");
+}

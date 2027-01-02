@@ -6,7 +6,8 @@ use crate::keybindings::{KeybindingsConfig, ShortcutAction};
 use crate::protocol::AgentStatus;
 use crate::theme::{Palette, ui_font, ui_mono, ui_row};
 use crate::ui::widgets::{
-    paint_icon_at, paint_selection, paint_spinner, paint_status_indicator, paint_win2k_icon, truncated_galley,
+    cached_no_wrap_galley, paint_icon_at, paint_selection, paint_spinner, paint_status_indicator,
+    paint_win2k_icon, truncated_galley,
 };
 use crate::ui::{composer_light, glass, home};
 use crate::macos9;
@@ -125,7 +126,7 @@ impl Feature {
         match self {
             Self::Themes => "Glass, classic Windows, light and dark",
             Self::SplitPanes => "Agents, terminals and web pages side by side",
-            Self::Orchestration => "Agent graph, Hive, arena and board",
+            Self::Orchestration => "Agent graph, Hive, Agent Arena and board",
             Self::ComputerUse => "A desktop or a cloud VM for your agents",
             Self::VoiceVibe => "Speak your prompts and watch agents play",
             Self::Observability => "What agents use and what they cost",
@@ -194,7 +195,7 @@ impl Feature {
             ],
             Self::Manager => vec![
                 "Ask for a setting, a past conversation or a plugin, and it goes there".into(),
-                "Press Ctrl+Space anywhere to speak to it".into(),
+                format!("Press {} anywhere to speak to it", crate::ui::manager_dictation::shortcut_label()).into(),
                 "Shift-click it to open it beside your conversation".into(),
             ],
         }
@@ -323,7 +324,13 @@ pub(super) fn show(ui: &mut Ui, outer: &Palette, p: &Palette, d: &AppConfig, sce
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let radius = if p.win2k || p.macos9 { 0 } else { RADIUS };
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        RADIUS
+    };
     let shadow = egui::Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(if outer.dark { 90 } else { 34 }) };
     ui.painter().add(shadow.as_shape(rect, CornerRadius::same(radius)));
     if let Some(material) = p.glass {
@@ -499,7 +506,7 @@ fn wrapped(painter: &Painter, at: Pos2, width: f32, text: &str, color: Color32) 
 }
 
 fn text_right(painter: &Painter, right: f32, cy: f32, text: &str, color: Color32) -> f32 {
-    let galley = painter.layout_no_wrap(text.to_owned(), ui_font(Weight::Regular, TEXT), color);
+    let galley = cached_no_wrap_galley(painter, text, ui_font(Weight::Regular, TEXT), color);
     let size = galley.size();
     painter.galley(top_left(painter, right - size.x, cy, size.y), galley, color);
     right - size.x
@@ -616,7 +623,7 @@ fn paint_row(painter: &Painter, p: &Palette, row: &Row, space: Rect, two_lines: 
     }
     let mut right = text_right(painter, space.right() - 5.0, name_y, row.age, p.foreground_extra_muted);
     if let Some(percent) = row.cpu.filter(|_| cpu > 0.0) {
-        let color = p.status_warning.gamma_multiply(cpu);
+        let color = p.status_text(p.status_warning, p.surface_sidebar).gamma_multiply(cpu);
         right = text_right(painter, right - 5.0, name_y, percent, color) - half_icon(p) * 2.0 - 2.0;
         icon(painter, Icon::Cpu, Pos2::new(right + half_icon(p), name_y), 9.0, color);
     }
@@ -636,7 +643,7 @@ fn paint_conversation(painter: &Painter, p: &Palette, d: &AppConfig, parts: &Par
     let gap = scaled("message", d.density.message_gap());
     let width = area.width();
     let sent = "Add a dark theme";
-    let galley = painter.layout_no_wrap(sent.to_owned(), ui_font(Weight::Regular, TEXT), p.foreground);
+    let galley = cached_no_wrap_galley(painter, sent, ui_font(Weight::Regular, TEXT), p.foreground);
     let bubble = Vec2::new((galley.size().x + 16.0).min(width).ceil(), line + 7.0);
     let bubble = Rect::from_min_size(Pos2::new(area.right() - bubble.x, area.top()), bubble);
     painter.rect_filled(bubble, 6, p.surface3);
@@ -847,8 +854,9 @@ fn paint_presets(ui: &mut Ui, p: &Palette, d: &AppConfig, rect: Rect) {
             Pos2::new(badge_right - badge_w * 0.5, header_cy),
             Vec2::new(badge_w, ui_row(14.0)),
         );
+        let warn = p.status_text(p.status_warning, p.surface2);
         painter.rect(badge, 3, p.surface2, Stroke::new(1.0, p.border_accent), StrokeKind::Inside);
-        text(painter, badge.left() + 5.0, badge.center().y, badge.width() - 6.0, "CPU", Weight::Medium, p.status_warning);
+        text(painter, badge.left() + 5.0, badge.center().y, badge.width() - 6.0, "CPU", Weight::Medium, warn);
         badge_right -= badge_w + 4.0;
     }
     if d.onboarding_preset.enables_experimental() {
@@ -857,8 +865,9 @@ fn paint_presets(ui: &mut Ui, p: &Palette, d: &AppConfig, rect: Rect) {
             Pos2::new(badge_right - badge_w * 0.5, header_cy),
             Vec2::new(badge_w, ui_row(14.0)),
         );
-        painter.rect(badge, 3, p.surface2, Stroke::new(1.0, p.status_warning), StrokeKind::Inside);
-        text(painter, badge.left() + 5.0, badge.center().y, badge.width() - 6.0, "EXP", Weight::Medium, p.status_warning);
+        let warn = p.status_text(p.status_warning, p.surface2);
+        painter.rect(badge, 3, p.surface2, Stroke::new(1.0, warn), StrokeKind::Inside);
+        text(painter, badge.left() + 5.0, badge.center().y, badge.width() - 6.0, "EXP", Weight::Medium, warn);
     }
 
     let mut cy = paint_sent(painter, p, body.right(), body.top() + 8.0, "Clean up the sidebar") + 10.0;
@@ -936,13 +945,13 @@ fn paint_titled_panel(painter: &Painter, p: &Palette, rect: Rect, mark: Icon, ti
 
 /// A sent message that ends at `right`. Returns where it ends below.
 fn paint_sent(painter: &Painter, p: &Palette, right: f32, top: f32, message: &str) -> f32 {
-    let galley = painter.layout_no_wrap(message.to_owned(), ui_font(Weight::Regular, TEXT), p.foreground);
+    let galley = cached_no_wrap_galley(painter, message, ui_font(Weight::Regular, TEXT), p.foreground);
     let size = Vec2::new((galley.size().x + 16.0).ceil(), ui_row(21.0));
     let bubble = Rect::from_min_size(Pos2::new(right - size.x, top), size);
     if p.macos9 {
         painter.rect(bubble, 0, p.surface3, Stroke::new(1.0, p.border), StrokeKind::Inside);
     } else {
-        painter.rect_filled(bubble, if p.win2k { 0 } else { 6 }, p.surface3);
+        painter.rect_filled(bubble, if p.win2k || p.nextstep { 0 } else { 6 }, p.surface3);
     }
     painter.galley(top_left(painter, bubble.left() + 8.0, bubble.center().y, galley.size().y), galley, p.foreground);
     bubble.bottom()
@@ -950,8 +959,8 @@ fn paint_sent(painter: &Painter, p: &Palette, right: f32, top: f32, message: &st
 
 /// A button as wide as its label that ends at `right`, or starts at `left`.
 fn paint_small_button(painter: &Painter, p: &Palette, left: Option<f32>, right: f32, cy: f32, label: &str) -> Rect {
-    let ink = if p.win2k || p.macos9 { Color32::BLACK } else { p.on_accent(p.accent) };
-    let galley = painter.layout_no_wrap(label.to_owned(), ui_font(Weight::Medium, TEXT), ink);
+    let ink = if p.win2k || p.macos9 { p.on_own_surface().foreground } else { p.on_accent(p.accent) };
+    let galley = cached_no_wrap_galley(painter, label, ui_font(Weight::Medium, TEXT), ink);
     let size = Vec2::new((galley.size().x + 18.0).ceil(), ui_row(19.0));
     let top = (cy - size.y * 0.5).round();
     let rect = Rect::from_min_size(Pos2::new(left.unwrap_or(right - size.x), top), size);
@@ -994,11 +1003,12 @@ fn paint_split_panes(painter: &Painter, p: &Palette, area: Rect) {
     paint_field(painter, p, field, "Message the agent");
 
     let body = paint_titled_panel(painter, p, above, Icon::SquareTerminal, "zsh");
+    let ok = p.status_text(p.status_success, p.surface0);
     let lines = [
         ("$ bun test", p.foreground),
         ("routes.test.ts", p.foreground_muted),
-        ("✓ opens /signin", p.status_success),
-        ("✓ sends /login there", p.status_success),
+        ("✓ opens /signin", ok),
+        ("✓ sends /login there", ok),
         ("2 pass, 0 fail", p.foreground_muted),
     ];
     let top = body.top() + 6.0 + line * 0.5;
@@ -1081,7 +1091,7 @@ fn paint_agents(painter: &Painter, p: &Palette, area: Rect, time: Option<f64>) {
 /// An agent of the graph with the dot of its state, or the middle of the graph without one.
 fn paint_node(painter: &Painter, p: &Palette, center: Pos2, name: &str, state: Option<Color32>) {
     let ink = if state.is_some() { p.foreground } else { p.on_accent(p.accent) };
-    let galley = painter.layout_no_wrap(name.to_owned(), ui_font(Weight::Medium, TEXT), ink);
+    let galley = cached_no_wrap_galley(painter, name, ui_font(Weight::Medium, TEXT), ink);
     let mark = if state.is_some() { 11.0 } else { 0.0 };
     let size = Vec2::new((galley.size().x + mark + 18.0).ceil(), ui_row(20.0));
     let rect = Rect::from_center_size(center, size).round_to_pixels(painter.pixels_per_point());
@@ -1165,7 +1175,7 @@ fn paint_dictation(painter: &Painter, p: &Palette, keys: &KeybindingsConfig, are
 
 /// The cap of a key or of keys pressed together. Returns its width.
 fn paint_key(painter: &Painter, p: &Palette, x: f32, cy: f32, key: &str) -> f32 {
-    let galley = painter.layout_no_wrap(key.to_owned(), ui_font(Weight::Medium, 9.5), p.foreground_muted);
+    let galley = cached_no_wrap_galley(painter, key, ui_font(Weight::Medium, 9.5), p.foreground_muted);
     let size = Vec2::new((galley.size().x + 10.0).ceil(), ui_row(16.0));
     let rect = Rect::from_min_size(Pos2::new(x, (cy - size.y * 0.5).round()), size);
     if p.win2k {

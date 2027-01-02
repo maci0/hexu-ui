@@ -6,9 +6,10 @@ use crate::protocol::{ToolCallDetail, AgentPermissionRequest, PermissionAnswer, 
 use crate::state::tool_label;
 use crate::theme::{Palette, ui_font, ui_px, ui_row};
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, FieldStyle, TextButton, cached_no_wrap_galley, key_hints, paint_cached_text,
-    paint_checkbox, paint_hover, paint_icon, paint_meter, paint_radio, row_galley_top, selected_fill, text_field,
-    wrapped_galley,
+    ButtonKind, CONTROL_HEIGHT, FieldStyle, TextButton, cached_no_wrap_galley, key_hints,
+    paint_cached_text, paint_checkbox, paint_focus_ring, paint_hover, paint_icon, paint_meter,
+    paint_radio, paint_selection, paint_truncated_text, row_galley_top, selected_fill, text_field,
+    tooltip, wrapped_galley,
 };
 use egui::{
     Align2, Color32, CornerRadius, FontId, Id, Key, Margin, Modifiers, Pos2, Rect, Response, Sense,
@@ -165,6 +166,36 @@ pub fn subject(request: &AgentPermissionRequest) -> Option<&str> {
     detail.or_else(input).or_else(|| host(request)).map(str::trim).filter(|subject| !subject.is_empty())
 }
 
+fn card_radius(p: &Palette) -> CornerRadius {
+    if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(8)
+    }
+}
+
+fn control_radius(p: &Palette) -> CornerRadius {
+    if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(3)
+    } else {
+        CornerRadius::same(6)
+    }
+}
+
+fn cap_radius(p: &Palette) -> CornerRadius {
+    if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(3)
+    } else {
+        CornerRadius::same(4)
+    }
+}
+
 /// Shows the form when `request` holds questions this version can read. The outer `None` means it
 /// does not; the inner one that there is no answer yet.
 pub fn show_question(
@@ -187,7 +218,7 @@ pub fn show_question(
     let answer = egui::Frame::new()
         .fill(p.surface1)
         .stroke(Stroke::new(1.0, p.border_accent))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(card_radius(p))
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -239,51 +270,67 @@ fn show_form(
     if count > 1 {
         if !ui.ctx().egui_wants_keyboard_input() {
             ui.input_mut(|i| {
-                if i.consume_key(Modifiers::ALT, Key::ArrowRight) && form.active + 1 < count {
+                if form.active + 1 < count && i.consume_key(Modifiers::ALT, Key::ArrowRight) {
                     form.active += 1;
-                } else if i.consume_key(Modifiers::ALT, Key::ArrowLeft) && form.active > 0 {
+                } else if form.active > 0 && i.consume_key(Modifiers::ALT, Key::ArrowLeft) {
                     form.active -= 1;
                 }
             });
         }
         let answered = form.entries.iter().filter(|e| e.is_filled()).count();
+        let max_tab_w = ui.available_width().max(ui_row(60.0));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(4.0);
             for (i, entry) in form.entries.iter().enumerate() {
                 let header = Some(entry.question.header.as_str()).filter(|text| !text.is_empty());
                 let number = format!("Question {}", i + 1);
                 let label = header.unwrap_or(&number);
-                if show_tab(ui, p, label, entry.is_filled(), i == form.active).clicked() {
+                if show_tab(ui, p, label, entry.is_filled(), i == form.active, max_tab_w).clicked() {
                     form.active = i;
                 }
             }
         });
         ui.add_space(6.0);
-        let (bar_row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 14.0), Sense::hover());
+        let (bar_row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(14.0)), Sense::hover());
         let label = format!("{answered}/{count} answered");
         let label_w = cached_no_wrap_galley(
             ui.painter(),
             &label,
             ui_font(Weight::Regular, 11.0),
-            p.foreground_extra_muted,
+            p.foreground_muted,
         )
         .size()
         .x;
-        let bar_rect = Rect::from_min_size(
-            Pos2::new(bar_row.left(), bar_row.center().y - 2.0),
-            Vec2::new((bar_row.width() - label_w - 10.0).max(24.0), 4.0),
-        );
-        let share = answered as f32 / count as f32;
-        let fill = if answered == count { p.status_success } else { p.accent_bright };
-        paint_meter(ui, p, bar_rect, share, fill);
-        paint_cached_text(
-            ui.painter(),
-            Pos2::new(bar_row.right(), bar_row.center().y),
-            Align2::RIGHT_CENTER,
-            &label,
-            ui_font(Weight::Regular, 11.0),
-            p.foreground_extra_muted,
-        );
+        let bar_w = bar_row.width() - label_w - 10.0;
+        if bar_w >= 16.0 {
+            let bar_rect = Rect::from_min_size(
+                Pos2::new(bar_row.left(), bar_row.center().y - 2.0),
+                Vec2::new(bar_w, 4.0),
+            );
+            let share = answered as f32 / count as f32;
+            let fill = if answered == count { p.status_success } else { p.accent_bright };
+            paint_meter(ui, p, bar_rect, share, fill);
+        }
+        if bar_row.width() >= label_w {
+            paint_cached_text(
+                ui.painter(),
+                Pos2::new(bar_row.right(), bar_row.center().y),
+                Align2::RIGHT_CENTER,
+                &label,
+                ui_font(Weight::Regular, 11.0),
+                p.foreground_muted,
+            );
+        } else {
+            paint_truncated_text(
+                ui.painter(),
+                bar_row.left(),
+                bar_row.center().y,
+                bar_row.width(),
+                &label,
+                ui_font(Weight::Regular, 11.0),
+                p.foreground_muted,
+            );
+        }
         ui.add_space(8.0);
     }
 
@@ -295,9 +342,26 @@ fn show_form(
     }
     let row = ui.available_rect_before_wrap();
     let icon_at = row.min + Vec2::new(8.0, line_height(style.font_size, 1.4) * 0.5);
-    paint_icon(ui, Icon::MessageCircleQuestionMark, icon_at, 16.0, p.status_warning);
-    let text = UiBuilder::new().max_rect(row.with_min_x(row.left() + TEXT_X));
-    ui.scope_builder(text, |ui| entry.text.render(ui, &p.on_card(), style, None));
+    paint_icon(
+        ui,
+        Icon::MessageCircleQuestionMark,
+        icon_at,
+        16.0,
+        p.status_text(p.status_warning, p.surface1),
+    );
+    let text_min_x = (row.left() + TEXT_X).min((row.right() - 1.0).max(row.left()));
+    let text = UiBuilder::new().max_rect(row.with_min_x(text_min_x));
+    ui.scope_builder(text, |ui| {
+        entry.text.render(ui, &p.on_card(), style, None);
+        if entry.question.multi_select && option_count > 0 {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new("Select all that apply")
+                    .font(ui_font(Weight::Regular, 11.5))
+                    .color(p.foreground_muted),
+            );
+        }
+    });
     ui.add_space(8.0);
     for i in 0..option_count {
         if show_option(ui, p, entry, i, style) {
@@ -306,31 +370,66 @@ fn show_form(
         ui.add_space(2.0);
     }
     let mut entered = false;
+    let mut field_has_focus = false;
     if entry.takes_text() {
         ui.add_space(4.0);
-        let hint = entry.question.placeholder.as_deref().unwrap_or(
-            if entry.question.options.is_empty() { "Type your answer" } else { "Other" },
-        );
+        let hint = entry
+            .question
+            .placeholder
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(if entry.question.options.is_empty() {
+                if entry.question.allow_empty {
+                    "Type your answer (optional)…"
+                } else {
+                    "Type your answer…"
+                }
+            } else {
+                "Other…"
+            });
         let width = ui.available_width();
         let salt = ("answer", active);
         let field = text_field(ui, p, salt, &mut entry.other, hint, width, FieldStyle::default());
         if field.changed() {
             entry.typed();
         }
+        field_has_focus = field.has_focus();
         entered = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
     }
-    let quick_submit = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
 
     ui.add_space(12.0);
     let last = active + 1 == count;
     let ready = if last { form.answers().is_some() } else { form.entries[active].answer().is_some() };
+    let allow_quick_submit = field_has_focus || !ui.ctx().egui_wants_keyboard_input();
+    let quick_submit = ready
+        && allow_quick_submit
+        && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+    let first_unanswered = if last && !ready && count > 1 {
+        form.entries.iter().position(|e| e.answer().is_none())
+    } else {
+        None
+    };
+    let unanswered_count = if first_unanswered.is_some() {
+        form.entries.iter().filter(|e| e.answer().is_none()).count()
+    } else {
+        0
+    };
     let mut answer = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(8.0);
+        if count > 1 && active > 0 {
+            if TextButton::new(ButtonKind::Ghost, "Back")
+                .icon(Icon::ChevronLeft)
+                .show(ui, p)
+                .clicked()
+            {
+                form.active -= 1;
+            }
+        }
         let label = if last { "Submit" } else { "Next" };
-        let next = ui
-            .add_enabled_ui(ready, |ui| TextButton::new(ButtonKind::Primary, label).show(ui, p))
-            .inner;
+        let next = TextButton::new(ButtonKind::Primary, label)
+            .enabled(ready)
+            .show(ui, p);
         if ready && (next.clicked() || entered || quick_submit) {
             if last {
                 answer = form.submit(input);
@@ -338,62 +437,126 @@ fn show_form(
                 form.active += 1;
             }
         }
-        let dismiss = form.entries.iter().find_map(|entry| entry.question.dismiss_label.as_deref());
+        if let Some(unanswered_idx) = first_unanswered {
+            let note = if unanswered_count == 1 {
+                "1 unanswered".to_owned()
+            } else {
+                format!("{unanswered_count} unanswered")
+            };
+            let jump = tooltip(
+                TextButton::new(ButtonKind::Ghost, &note)
+                    .icon(Icon::ArrowRight)
+                    .show(ui, p),
+                p,
+                "Jump to first unanswered question",
+                None,
+            );
+            if jump.clicked() {
+                form.active = unanswered_idx;
+            }
+        }
+        let dismiss = form
+            .entries
+            .iter()
+            .find_map(|entry| entry.question.dismiss_label.as_deref())
+            .filter(|s| !s.trim().is_empty());
         let dismiss = TextButton::new(ButtonKind::Secondary, dismiss.unwrap_or("Dismiss"));
         if dismiss.show(ui, p).clicked() {
             answer = Some(form.dismiss(input));
         }
-        if option_count > 0 {
-            let digits = match option_count.min(9) {
-                1 => "1".to_owned(),
-                last => format!("1–{last}"),
-            };
-            ui.add_space(4.0);
-            key_hints(ui, p, &[(&digits, "pick"), ("Ctrl+Enter", if last { "submit" } else { "next" })]);
+        ui.add_space(4.0);
+        let digits = match option_count.min(9) {
+            0 => None,
+            1 => Some("1".to_owned()),
+            max => Some(format!("1–{max}")),
+        };
+        let mut hints: Vec<(&str, &str)> = Vec::new();
+        if let Some(d) = digits.as_deref() {
+            hints.push((d, "pick"));
         }
+        if count > 1 {
+            hints.push(("Alt+←/→", "switch"));
+        }
+        let submit_key = if cfg!(target_os = "macos") { "⌘Enter" } else { "Ctrl+Enter" };
+        hints.push((submit_key, if last { "submit" } else { "next" }));
+        key_hints(ui, p, &hints);
     });
     answer
 }
 
-/// Question tab (fixed width regardless of answered/active state).
-fn show_tab(ui: &mut Ui, p: &Palette, label: &str, filled: bool, active: bool) -> Response {
+/// Question tab (fixed width regardless of answered/active state, capped to `max_tab_w`).
+fn show_tab(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    filled: bool,
+    active: bool,
+    max_tab_w: f32,
+) -> Response {
     let font = ui_font(Weight::Medium, 13.0);
-    let galley = cached_no_wrap_galley(ui.painter(), label, font, Color32::PLACEHOLDER);
-    let size = Vec2::new((galley.size().x + 38.0).ceil(), ui_row(CONTROL_HEIGHT));
+    let full = cached_no_wrap_galley(ui.painter(), label, font.clone(), Color32::PLACEHOLDER);
+    let full_w = (full.size().x + 38.0).ceil();
+    let truncated = full_w > max_tab_w;
+    let tab_w = full_w.min(max_tab_w);
+    let galley = if truncated {
+        crate::ui::widgets::truncated_galley(
+            ui.painter(),
+            label,
+            font,
+            Color32::PLACEHOLDER,
+            (tab_w - 38.0).max(16.0),
+        )
+    } else {
+        full
+    };
+    let size = Vec2::new(tab_w, ui_row(CONTROL_HEIGHT));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hot = resp.hovered() || resp.has_focus();
-    let radius = CornerRadius::same(6);
+    let radius = control_radius(p);
     if active {
-        ui.painter().rect_filled(rect, radius, selected_fill(p));
+        paint_selection(ui.painter(), p, rect, radius.nw, selected_fill(p));
     }
     paint_hover(ui, p, resp.id, rect, radius, hot && !active);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.border_focus), StrokeKind::Inside);
+    if resp.is_pointer_button_down_on() {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, p.accent_bright.gamma_multiply(0.6)),
+            StrokeKind::Inside,
+        );
     }
-    let p = &p.when_selected(active);
+    paint_focus_ring(ui, p, rect, &resp);
+    let p_sel = &p.when_selected(active);
     let cy = rect.center().y;
     let (icon, tint) = if filled {
-        (Icon::CircleCheck, p.accent_bright)
+        (Icon::CircleCheck, p_sel.accent_bright)
     } else {
-        (Icon::Circle, p.foreground_extra_muted)
+        (Icon::Circle, p_sel.foreground_extra_muted)
     };
     paint_icon(ui, icon, Pos2::new(rect.left() + 15.0, cy), 14.0, tint);
     let at = Pos2::new(rect.left() + 28.0, row_galley_top(ui.painter(), cy, &galley));
-    let color = if active || hot { p.foreground } else { p.foreground_muted };
+    let color = if active || hot { p_sel.foreground } else { p_sel.foreground_muted };
     ui.painter().galley_with_override_text_color(at, galley, color);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, active, label));
-    resp
+    if truncated {
+        tooltip(resp, p, label, None)
+    } else {
+        resp
+    }
 }
 
 /// One option with its description and preview. Returns whether it was clicked.
-fn show_option(ui: &mut Ui, p: &Palette, entry: &Entry, index: usize, style: MdStyle) -> bool {
+fn show_option(ui: &mut Ui, base_p: &Palette, entry: &Entry, index: usize, style: MdStyle) -> bool {
     let option = &entry.question.options[index];
     let picked = entry.picked.contains(&index);
     let multi = entry.question.multi_select;
     let width = ui.available_width();
-    let badge_w = if index < DIGIT_KEYS.len() { 26.0 } else { 0.0 };
-    let text_w = (width - TEXT_X - badge_w).max(40.0);
-    let p = &p.when_selected(picked);
+    let cap_size = ui_row(18.0);
+    let show_cap = index < DIGIT_KEYS.len() && width >= ui_row(160.0);
+    let badge_w = if show_cap { cap_size + 8.0 } else { 0.0 };
+    let text_w = (width - TEXT_X - badge_w).max(16.0);
+    let p = &base_p.when_selected(picked);
     let on_row = if picked && p.win2k { Palette { surface2: p.surface1, ..*p } } else { p.on_card() };
     let galley = |spans: &[InlineSpan], weight, color| {
         inline_galley(ui, spans, &on_row, (weight, ui_px(13.0)), color, text_w)
@@ -404,8 +567,10 @@ fn show_option(ui: &mut Ui, p: &Palette, entry: &Entry, index: usize, style: MdS
     let description = has_text(&option.description).then(|| galley(about, Weight::Regular, p.foreground_muted));
     let mono = FontId::monospace(style.code_font_size);
     let preview = option.preview.as_ref().filter(|text| !text.is_empty());
-    let preview =
-        preview.map(|text| wrapped_galley(ui, text, mono, p.foreground, text_w - 2.0 * PREVIEW_PAD.x));
+    // Preview sits on its own `surface0` box, so its ink uses `base_p` rather than selection ink.
+    let preview = preview.map(|text| {
+        wrapped_galley(ui, text, mono, base_p.foreground, (text_w - 2.0 * PREVIEW_PAD.x).max(16.0))
+    });
 
     let mut height = 2.0 * OPTION_PAD.y + label.size().y;
     if let Some(text) = &description {
@@ -417,7 +582,7 @@ fn show_option(ui: &mut Ui, p: &Palette, entry: &Entry, index: usize, style: MdS
     let (row, _) = ui.allocate_exact_size(Vec2::new(width, height.ceil()), Sense::hover());
     let rect = row.expand2(Vec2::new(OPTION_PAD.x, 0.0));
     let id = ui.scope_id().with((&entry.question.question, index));
-    let resp = ui.interact(rect, id, Sense::click());
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let role = if multi { egui::Role::CheckBox } else { egui::Role::RadioButton };
     let name = || name.iter().map(InlineSpan::text).collect::<String>();
     resp.widget_info(|| egui::WidgetInfo::selected(role, true, picked, name()));
@@ -425,30 +590,37 @@ fn show_option(ui: &mut Ui, p: &Palette, entry: &Entry, index: usize, style: MdS
         return resp.clicked();
     }
 
-    let radius = CornerRadius::same(6);
+    let radius = control_radius(base_p);
     let hot = resp.hovered() || resp.has_focus();
+    let classic = base_p.win2k || base_p.winxp || base_p.macos9 || base_p.nextstep;
     if picked {
-        ui.painter().rect_filled(rect, radius, selected_fill(p));
-        if !p.win2k {
+        paint_selection(ui.painter(), base_p, rect, radius.nw, selected_fill(base_p));
+        if !classic {
             let bar = Rect::from_min_max(
                 Pos2::new(rect.left() + 1.0, rect.top() + 5.0),
                 Pos2::new(rect.left() + 3.5, rect.bottom() - 5.0),
             );
-            ui.painter().rect_filled(bar, CornerRadius::same(2), p.accent_bright);
+            ui.painter().rect_filled(bar, CornerRadius::same(2), base_p.accent_bright);
         }
     }
-    paint_hover(ui, p, resp.id, rect, radius, !picked && hot);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.border_focus), StrokeKind::Inside);
+    paint_hover(ui, base_p, resp.id, rect, radius, !picked && hot);
+    if resp.is_pointer_button_down_on() {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, base_p.accent_bright.gamma_multiply(0.6)),
+            StrokeKind::Inside,
+        );
     }
+    paint_focus_ring(ui, base_p, rect, &resp);
     let row_h = label.rows.first().map_or(18.0, |row| row.size.y);
     let mark_y = rect.top() + OPTION_PAD.y + row_h * 0.5;
     let mark = Pos2::new(row.left() + 8.0, mark_y);
     paint_mark(ui, p, mark, picked, multi);
-    if index < DIGIT_KEYS.len() {
+    if show_cap {
         let cap_rect = Rect::from_center_size(
-            Pos2::new(row.right() - 9.0, mark_y),
-            Vec2::new(18.0, 18.0),
+            Pos2::new(row.right() - cap_size * 0.5, mark_y),
+            Vec2::splat(cap_size),
         );
         let cap_fill = if picked {
             p.accent_bright.gamma_multiply(0.18)
@@ -464,11 +636,11 @@ fn show_option(ui: &mut Ui, p: &Palette, entry: &Entry, index: usize, style: MdS
             },
         );
         ui.painter()
-            .rect(cap_rect, CornerRadius::same(4), cap_fill, cap_stroke, StrokeKind::Inside);
+            .rect(cap_rect, cap_radius(base_p), cap_fill, cap_stroke, StrokeKind::Inside);
         let digit = (b'1' + index as u8) as char;
         let mut buf = [0u8; 4];
         let cap_color = if picked {
-            p.accent_text()
+            if classic { p.foreground } else { p.accent_text() }
         } else if hot {
             p.foreground
         } else {
@@ -498,9 +670,9 @@ fn show_option(ui: &mut Ui, p: &Palette, entry: &Entry, index: usize, style: MdS
         at.y += 6.0;
         let size = Vec2::new(text_w, text.size().y + 2.0 * PREVIEW_PAD.y);
         let area = Rect::from_min_size(at, size);
-        let stroke = Stroke::new(1.0, p.border);
-        ui.painter().rect(area, radius, p.surface0, stroke, StrokeKind::Inside);
-        ui.painter().galley(at + PREVIEW_PAD, text, p.foreground);
+        let stroke = Stroke::new(1.0, base_p.border);
+        ui.painter().rect(area, radius, base_p.surface0, stroke, StrokeKind::Inside);
+        ui.painter().galley(at + PREVIEW_PAD, text, base_p.foreground);
     }
     resp.clicked()
 }
@@ -773,5 +945,145 @@ mod tests {
         out.textures_delta.clear();
         let submitted = ans.expect("Ctrl+Enter should submit ready form");
         assert_eq!(sent(submitted)["updatedInput"]["answers"]["Choice"], "Beta");
+    }
+
+    #[test]
+    fn ctrl_enter_is_not_consumed_when_unready_or_external_field_is_focused() {
+        let req = request(json!([
+            {
+                "question": "Pick one",
+                "header": "Choice",
+                "options": [
+                    { "label": "Alpha" },
+                    { "label": "Beta" },
+                ],
+                "allowOther": false,
+            },
+        ]));
+        let mut f = form(&req);
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let style = MdStyle { font_size: 14.0, code_font_size: 13.0, muted: false };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0));
+        let cmd_enter = || egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+
+        // Unanswered form must not consume Cmd+Enter.
+        let mut still_present = false;
+        let mut out = ctx.run_ui(cmd_enter(), |ui| {
+            let ans = show_form(ui, &p, &mut f, req.input.as_ref(), style);
+            assert!(ans.is_none());
+            still_present = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+        });
+        out.textures_delta.clear();
+        assert!(still_present, "unready question must not swallow Cmd+Enter");
+
+        // Answered form must not steal Cmd+Enter while an external text field holds focus.
+        f.entries[0].toggle(0);
+        let mut other_text = String::new();
+        let other_id = Id::new("external_composer");
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut other_text).id(other_id));
+                r.request_focus();
+            },
+        );
+        out.textures_delta.clear();
+
+        let mut ans = None;
+        let mut out = ctx.run_ui(cmd_enter(), |ui| {
+            let _ = ui.add(egui::TextEdit::singleline(&mut other_text).id(other_id));
+            ans = show_form(ui, &p, &mut f, req.input.as_ref(), style);
+        });
+        out.textures_delta.clear();
+        assert!(ans.is_none(), "external text focus must block question quick-submit");
+    }
+
+    #[test]
+    fn chosen_option_preview_is_readable_in_every_theme() {
+        let req = request(json!([{
+            "question": "Pick a plan",
+            "header": "Plan",
+            "options": [{ "label": "Fast", "preview": "cargo test --locked" }],
+        }]));
+        let mut f = form(&req);
+        f.entries[0].toggle(0);
+        let style = MdStyle { font_size: 14.0, code_font_size: 12.0, muted: false };
+        for kind in crate::theme::ThemeKind::ALL {
+            let p = Palette::for_theme(kind);
+            if p.glass.is_some() {
+                continue;
+            }
+            let output = egui::Context::default().run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 320.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    show_form(ui, &p, &mut f, None, style);
+                },
+            );
+            let color = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "cargo test --locked" => {
+                        t.galley.job.sections.first().map(|sec| sec.format.color)
+                    }
+                    _ => None,
+                })
+                .expect("preview text should render");
+            let ratio = crate::theme::contrast(color, p.surface0);
+            output.drop_without_applying_deltas();
+            assert!(ratio >= 4.5, "{kind:?}: preview contrast {ratio:.1} too low");
+        }
+    }
+
+    #[test]
+    fn tabs_wrap_cleanly_instead_of_truncating_on_narrow_cards() {
+        let req = request(json!([
+            { "question": "Q1?", "header": "Environment", "options": [{ "label": "A" }] },
+            { "question": "Q2?", "header": "Authentication", "options": [{ "label": "B" }] },
+            { "question": "Q3?", "header": "Deployment", "options": [{ "label": "C" }] },
+        ]));
+        let mut f = form(&req);
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(crate::theme::ThemeKind::Light);
+        let style = MdStyle { font_size: 14.0, code_font_size: 12.0, muted: false };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(240.0);
+                show_form(ui, &p, &mut f, None, style);
+            },
+        );
+        out.textures_delta.clear();
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        for header in ["Environment", "Authentication", "Deployment"] {
+            assert!(
+                texts.iter().any(|t| t == header),
+                "tab {header:?} should wrap at full text instead of truncating: {texts:?}"
+            );
+        }
     }
 }

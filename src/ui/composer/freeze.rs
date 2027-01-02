@@ -3,9 +3,14 @@ use crate::client::{PluginNews, UiCommand};
 use crate::icons::Icon;
 use crate::pane::Pane;
 use crate::state::{AppState, ConnectionState};
+use crate::theme::{Palette, ui_font, ui_row};
 use crate::toast::Toast;
-use crate::ui::widgets::{MenuRow, hover_fill, menu_row, paint_focus_ring, paint_icon, tooltip};
-use egui::{Pos2, Rect, Sense, Ui, Vec2};
+use crate::ui::widgets::{
+    has_open_menu, hover_fill, paint_focus_ring, paint_hover, paint_icon, paint_spinner, tooltip,
+    wrapped_galley,
+};
+use egui::{CornerRadius, Pos2, Rect, Sense, Ui, Vec2};
+use fastframe_fonts::Weight;
 use serde_json::{Value, json};
 
 pub(crate) const PLUGIN: &str = "agent-freeze";
@@ -34,7 +39,7 @@ impl State {
 
 #[derive(Debug, PartialEq)]
 enum Control {
-    Live { driver: String, disk: Option<String>, reason: String, can_pause: bool },
+    Live { driver: String, disk: Option<String>, can_pause: bool },
     Resume { driver: String, kind: String, disk: bool },
 }
 
@@ -61,7 +66,6 @@ fn control(data: &Value, agent: &str) -> Option<Control> {
         can_pause,
         driver: a["driver"].as_str()?.into(),
         disk: a["disk"].as_str().map(str::to_owned),
-        reason: data["criu"].as_str().unwrap_or_default().into(),
     })
 }
 
@@ -118,13 +122,90 @@ pub(crate) fn answered(state: &mut AppState, result: Result<Value, String>) {
     state.changes.pane(Pane::Composer);
 }
 
-fn disk_label(kind: &str) -> &'static str {
+fn disk_detail(kind: &str) -> &'static str {
     match kind {
-        "criu-image" => "Suspend to disk (CRIU)",
-        "microvm-snapshot" => "Suspend to disk (VM snapshot)",
-        "microvm-guest-criu" => "Suspend to disk (guest CRIU)",
-        _ => "Suspend to disk (session)",
+        "criu-image" => "Save a CRIU image. It may contain secrets.",
+        "microvm-snapshot" => "Save a VM snapshot. Stop external writes first.",
+        "microvm-guest-criu" => "Save a guest CRIU image. It may contain secrets.",
+        _ => "Save the session. Running commands end.",
     }
+}
+
+fn choice(ui: &mut Ui, p: &Palette, icon: Icon, label: &str, detail: &str, enabled: bool) -> bool {
+    let width = ui.available_width();
+    let inset = 58.0;
+    let room = (width - inset - 12.0).max(1.0);
+    let title = wrapped_galley(ui, label, ui_font(Weight::SemiBold, 14.0), egui::Color32::PLACEHOLDER, room);
+    let note = wrapped_galley(ui, detail, ui_font(Weight::Regular, 12.0), egui::Color32::PLACEHOLDER, room);
+    let height = title.size().y + 3.0 + note.size().y;
+    let size = Vec2::new(width, height.max(36.0) + 22.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    if enabled {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, format!("{label}. {detail}")));
+    let hot = enabled && (resp.hovered() || resp.has_focus());
+    let (row_radius, tile_radius) = if p.win2k || p.macos9 || p.nextstep {
+        (CornerRadius::ZERO, CornerRadius::ZERO)
+    } else if p.winxp {
+        (CornerRadius::same(4), CornerRadius::same(4))
+    } else {
+        (CornerRadius::same(9), CornerRadius::same(10))
+    };
+    paint_hover(ui, p, resp.id, rect, row_radius, hot);
+    paint_focus_ring(ui, p, rect, &resp);
+    let p = p.in_row_on(hot, ui.stack().bg_color().blend(hover_fill(p)));
+    let start = Pos2::new(rect.left() + inset, (rect.center().y - height * 0.5).round());
+    let center = Pos2::new(rect.left() + 28.0, rect.center().y.round());
+    let tone = if !enabled {
+        p.foreground_muted
+    } else {
+        let name = if icon == Icon::HardDrive { "violet" } else { "sky" };
+        p.profile_color(name).unwrap_or(p.accent_text())
+    };
+    let tile = Rect::from_center_size(center, Vec2::splat(36.0));
+    let fill = if enabled { 0.14 } else { 0.08 };
+    ui.painter().rect_filled(tile, tile_radius, tone.gamma_multiply(fill));
+    paint_icon(ui, icon, center, 20.0, tone);
+    let below = start + Vec2::new(0.0, title.size().y + 3.0);
+    ui.painter().galley(start, title, if enabled { p.foreground } else { p.foreground_muted });
+    ui.painter().galley(below, note, p.foreground_muted);
+    let picked = enabled && resp.clicked();
+    if picked {
+        ui.close();
+    }
+    picked
+}
+
+#[derive(Debug, PartialEq)]
+enum Choice<'a> {
+    Memory,
+    Disk(&'a str),
+}
+
+fn freeze_menu<'a>(
+    ui: &mut Ui,
+    p: &Palette,
+    machine: bool,
+    can_pause: bool,
+    disk: Option<&'a str>,
+) -> Option<Choice<'a>> {
+    let p = &p.on_own_surface();
+    let max_w = (ui.ctx().viewport_rect().width() - 24.0).max(160.0);
+    ui.set_width(ui_row(336.0).min(max_w));
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let mut picked = None;
+    if can_pause {
+        let label = if machine { "Pause machine" } else { "Freeze in memory" };
+        if choice(ui, p, Icon::Snowflake, label, "Pause work. Connections may time out.", true) {
+            picked = Some(Choice::Memory);
+        }
+    }
+    let detail = disk.map(disk_detail).unwrap_or("This agent has no resumable session.");
+    if choice(ui, p, Icon::HardDrive, "Suspend to disk", detail, disk.is_some()) {
+        picked = disk.map(Choice::Disk);
+    }
+    picked
 }
 
 pub(super) fn show(ui: &Ui, state: &mut AppState, agent: &str, composer: egui::Id, edge: Pos2) -> f32 {
@@ -134,10 +215,10 @@ pub(super) fn show(ui: &Ui, state: &mut AppState, agent: &str, composer: egui::I
     let Some(control) = &state.freeze.control else { return 0.0 };
     let p = &state.palette;
     let (icon, label, tip) = match control {
-        Control::Live { driver, disk, reason, can_pause } => (
-            if *can_pause { Icon::CirclePause } else { Icon::HardDrive }, "Freeze agent",
-            format!("Freeze agent (Experimental) · {driver}\n{}\nCRIU: {reason}",
-                disk.as_deref().map(disk_label).unwrap_or("Disk unavailable without a resumable session")),
+        Control::Live { can_pause, .. } => (
+            if *can_pause { Icon::Snowflake } else { Icon::HardDrive },
+            "Freeze agent",
+            "Freeze agent (Experimental)".to_owned(),
         ),
         Control::Resume { driver, kind, disk } => {
             let label = if *disk { "Resume from disk" } else { "Resume" };
@@ -147,38 +228,50 @@ pub(super) fn show(ui: &Ui, state: &mut AppState, agent: &str, composer: egui::I
     };
     let rect = Rect::from_center_size(edge - Vec2::new(DISC / 2.0, 0.0), Vec2::splat(DISC));
     let ready = state.freeze.call.is_none();
-    let resp = ui.interact(rect, composer.with(("freeze", agent)), if ready { Sense::click() } else { Sense::hover() });
+    let mut resp = ui.interact(rect, composer.with(("freeze", agent)), if ready { Sense::click() } else { Sense::hover() });
+    if ready {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ready, label));
     let active = matches!(control, Control::Resume { .. });
-    let hot = resp.hovered() || resp.has_focus();
+    let hot = ready && (resp.hovered() || resp.has_focus() || has_open_menu(ui, &resp));
+    let btn_radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(6)
+    };
     if active || hot {
-        ui.painter().rect_filled(rect, 6, if active { p.accent_tint(0.2) } else { hover_fill(p) });
+        let fill = if active {
+            p.accent_tint(if hot { 0.28 } else { 0.2 })
+        } else {
+            hover_fill(p)
+        };
+        ui.painter().rect_filled(rect, btn_radius, fill);
     }
-    paint_icon(ui, icon, rect.center(), 16.0, if active { p.accent_text() } else if hot { p.foreground } else { p.foreground_muted });
+    if !ready {
+        paint_spinner(ui.painter(), rect.center(), 6.0, p.foreground_muted, ui.input(|i| i.time));
+        if crate::motion::is_on() {
+            ui.ctx().request_repaint();
+        }
+    } else {
+        paint_icon(ui, icon, rect.center(), 16.0, if active { p.accent_text() } else if hot { p.foreground } else { p.foreground_muted });
+    }
     paint_focus_ring(ui, p, rect, &resp);
     let resp = tooltip(resp, p, if ready { &tip } else { "Agent Freeze pending" }, None);
     let mut request = None;
-    if let Control::Live { disk, driver, can_pause, .. } = control {
+    if ready && let Control::Live { disk, driver, can_pause, .. } = control {
         egui::Popup::menu(&resp).align(egui::RectAlign::TOP_END).gap(6.0).show(|ui| {
-            ui.set_width(300.0);
-            let row = |ui: &mut Ui, icon, label| menu_row(ui, p, MenuRow {
-                icon: Some(icon), label, ..Default::default()
-            }).clicked();
-            if *can_pause && row(ui, Icon::CirclePause, if driver == "microvm" { "Pause machine" } else { "Freeze in memory" }) {
-                request = Some(("agent_freeze", json!({"agentId":agent,"mode":"suspend"})));
-            }
-            if let Some(kind) = disk {
-                if row(ui, Icon::HardDrive, disk_label(kind)) {
+            match freeze_menu(ui, p, driver == "microvm", *can_pause, disk.as_deref()) {
+                Some(Choice::Memory) => request = Some(("agent_freeze", json!({"agentId":agent,"mode":"suspend"}))),
+                Some(Choice::Disk(kind)) => {
                     request = Some(("agent_freeze", json!({"agentId":agent,"mode":"checkpoint","kind":kind})));
                 }
-                if kind.ends_with("session") {
-                    ui.label("Session only. Running commands end.");
-                }
-            } else {
-                ui.label("Disk unavailable. No resumable session.");
+                None => {}
             }
         });
-    } else if resp.clicked() {
+    } else if ready && resp.clicked() {
         request = Some(("agent_resume", json!({"agentId":agent})));
     }
     if ready && let Some((method, input)) = request {
@@ -195,6 +288,37 @@ pub(super) fn show(ui: &Ui, state: &mut AppState, agent: &str, composer: egui::I
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn descriptions_activate_only_available_freeze_choices() {
+        let p = Palette::for_theme(crate::theme::ThemeKind::Light);
+        for (disk, note, expected) in [
+            (None, "This agent", None),
+            (None, "Pause work", Some(Choice::Memory)),
+            (Some("durable-session"), "Save the session", Some(Choice::Disk("durable-session"))),
+        ] {
+            let ctx = egui::Context::default();
+            let mut picked = None;
+            let mut frame = |events| {
+                let out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    picked = freeze_menu(ui, &p, false, true, disk);
+                });
+                let pos = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with(note) => Some(t.visual_bounding_rect().center()),
+                    _ => None,
+                }).unwrap();
+                out.drop_without_applying_deltas();
+                pos
+            };
+            let pos = frame(vec![]);
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(vec![button(false)]);
+            assert_eq!(picked, expected);
+        }
+    }
 
     #[test]
     fn freeze_controls_require_a_supported_engine_and_exact_agent() {
@@ -219,7 +343,7 @@ mod tests {
             data["records"][0]["status"] = json!("stale");
             assert!(control(&data, "a").is_none());
         }
-        assert_eq!(disk_label("criu-image"), "Suspend to disk (CRIU)");
-        assert_ne!(disk_label("durable-session"), disk_label("criu-image"));
+        assert!(disk_detail("criu-image").contains("CRIU"));
+        assert!(disk_detail("durable-session").contains("Running commands end"));
     }
 }

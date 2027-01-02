@@ -12,10 +12,11 @@ use crate::toast::Toast;
 use crate::ui::composer::{Pill, fit_pills};
 use crate::ui::new_workspace::provider_menu;
 use crate::ui::widgets::{
-    MenuRow, SelectStyle, Tone, badge, badge_width, cached_no_wrap_galley, menu_row, model_menu, model_menu_width, muted,
-    select, text_tooltip, thinking_menu, thinking_menu_width,
+    MenuRow, SelectStyle, Tone, badge, badge_width, cached_no_wrap_galley, menu_row,
+    menu_separator, model_menu, model_menu_width, muted, select, text_tooltip, thinking_menu,
+    thinking_menu_width,
 };
-use egui::{Align, Align2, Layout, Pos2, Role, Ui, UiBuilder, Vec2, WidgetInfo};
+use egui::{Align, Align2, Color32, Key, Layout, Pos2, RichText, Role, Ui, UiBuilder, Vec2, WidgetInfo};
 use fastframe_fonts::Weight;
 use std::borrow::Cow;
 use std::hash::Hash;
@@ -87,7 +88,7 @@ fn field_head(
     let top = ui.cursor().top();
     label(ui, text);
     let Some(hint) = hint else { return };
-    let name = cached_no_wrap_galley(ui.painter(), text, ui_font(Weight::Medium, 13.0), p.foreground);
+    let name = cached_no_wrap_galley(ui.painter(), text, ui_font(Weight::Medium, 13.0), Color32::PLACEHOLDER);
     let size = Vec2::new(badge_width(ui, &hint.short), ui_row(18.0));
     if name.size().x + 8.0 + size.x > ui.available_width() {
         return;
@@ -215,6 +216,44 @@ fn accessible_combo_label(role_label: &str, kind: &str, value: &str) -> String {
     }
 }
 
+fn provider_tooltip(choice: &ModelChoice, resolved: &ResolvedChoice<'_>) -> String {
+    if choice.provider.is_empty() {
+        "Choose provider".to_owned()
+    } else {
+        format!("Provider: {}", resolved.provider_label)
+    }
+}
+
+fn model_tooltip(choice: &ModelChoice, resolved: &ResolvedChoice<'_>) -> String {
+    if choice.provider.is_empty() {
+        return "Choose a provider first".to_owned();
+    }
+    let default_name = resolved
+        .models
+        .iter()
+        .find(|m| m.is_default == Some(true))
+        .map(AgentModelDefinition::name);
+    let mut tip = match (choice.model.as_deref(), default_name) {
+        (None, Some(name)) => format!("Model: {name} · Provider default"),
+        (None, None) => format!("Model: Provider default · {}", resolved.provider_label),
+        (Some(_), _) => format!("Model: {} · {}", resolved.model_label, resolved.provider_label),
+    };
+    if let Some(hint) = &resolved.benchmark {
+        tip.push('\n');
+        tip.push_str(&hint.short);
+    }
+    tip
+}
+
+fn may_open_select_menu(ui: &Ui) -> bool {
+    ui.input(|i| {
+        i.pointer.primary_clicked()
+            || i.pointer.primary_pressed()
+            || i.key_pressed(Key::Enter)
+            || i.key_pressed(Key::Space)
+    })
+}
+
 /// Renders the shared thinking/effort popup contents (Default + model thinking options).
 fn thinking_popup(
     ui: &mut Ui,
@@ -232,6 +271,9 @@ fn thinking_popup(
     };
     if menu_row(ui, p, default_row).clicked() {
         picked = Some(None);
+    }
+    if !resolved.thinking_options.is_empty() {
+        menu_separator(ui, p);
     }
     if let Some(option) = thinking_menu(
         ui,
@@ -287,13 +329,16 @@ pub(crate) fn show_fields(
     label: &dyn Fn(&mut Ui, &str),
 ) -> bool {
     let room = ui.available_width();
-    let (layout, width) = if room < 460.0 {
-        (Layout::top_down(Align::Min), room)
+    let (layout, width) = if room < ui_row(460.0) {
+        (Layout::top_down(Align::Min), room.max(0.0))
     } else {
-        (Layout::left_to_right(Align::Min), ((room - 12.0) * 0.5).floor())
+        (Layout::left_to_right(Align::Min), ((room - 12.0) * 0.5).floor().max(0.0))
     };
     ui.push_id(id, |ui| {
         let resolved = resolve_choice(providers, choice);
+        let provider_tip = provider_tooltip(choice, &resolved);
+        let model_tip = model_tooltip(choice, &resolved);
+        let may_open = may_open_select_menu(ui);
         let (mut picked_provider, mut picked_model, mut picked_thinking) = (None, None, None);
         ui.with_layout(layout, |ui| {
             let line_gap = ui.spacing().item_spacing.y;
@@ -307,8 +352,9 @@ pub(crate) fn show_fields(
                 icon: (!choice.provider.is_empty() && resolved.provider_brand.is_none())
                     .then_some(resolved.provider_icon),
                 brand: resolved.provider_brand,
+                tooltip: &provider_tip,
                 width: Some(width),
-                menu_width: 260.0,
+                menu_width: ui_row(260.0),
                 ..Default::default()
             };
             ui.vertical(|ui| {
@@ -327,33 +373,45 @@ pub(crate) fn show_fields(
                 });
             });
 
-            let menu_width = model_menu_width(ui, &choice.provider, resolved.models, true);
-            let model_style = SelectStyle {
-                icon: Some(Icon::Sparkles),
-                brand: resolved.model_brand,
-                width: Some(width),
-                menu_width,
-                ..Default::default()
-            };
             ui.vertical(|ui| {
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing.y = line_gap;
                 field_head(ui, p, "Model", resolved.benchmark.as_ref(), label);
-                let resp = select(ui, p, "model", &resolved.model_label, model_style, |ui| {
-                    picked_model = model_menu(
-                        ui,
-                        p,
-                        &choice.provider,
-                        resolved.models,
-                        choice.model.as_deref(),
-                        true,
-                        0.0,
-                    );
-                });
+                let model_popup_id = ui.make_persistent_id("model");
+                let menu_width = if egui::Popup::is_id_open(ui.ctx(), model_popup_id) || may_open {
+                    model_menu_width(ui, &choice.provider, resolved.models, true)
+                } else {
+                    0.0
+                };
+                let model_style = SelectStyle {
+                    icon: Some(Icon::Sparkles),
+                    brand: resolved.model_brand,
+                    tooltip: &model_tip,
+                    width: Some(width),
+                    menu_width,
+                    inner_scroll: true,
+                    ..Default::default()
+                };
+                let has_provider = !choice.provider.is_empty();
+                let resp = ui
+                    .add_enabled_ui(has_provider, |ui| {
+                        select(ui, p, "model", &resolved.model_label, model_style, |ui| {
+                            picked_model = model_menu(
+                                ui,
+                                p,
+                                &choice.provider,
+                                resolved.models,
+                                choice.model.as_deref(),
+                                true,
+                                0.0,
+                            );
+                        })
+                    })
+                    .inner;
                 resp.widget_info(|| {
                     WidgetInfo::labeled(
                         Role::ComboBox,
-                        ui.is_enabled(),
+                        ui.is_enabled() && has_provider,
                         accessible_combo_label(role_label, "model", &resolved.model_label),
                     )
                 });
@@ -363,8 +421,10 @@ pub(crate) fn show_fields(
         let has_thinking = !resolved.thinking_options.is_empty();
         if has_thinking {
             ui.add_space(8.0);
+            let thinking_tip = format!("Thinking: {}", resolved.thinking_text);
             let thinking_style = SelectStyle {
                 icon: Some(Icon::Brain),
+                tooltip: &thinking_tip,
                 width: Some(width),
                 menu_width: thinking_menu_width(),
                 ..Default::default()
@@ -414,16 +474,9 @@ pub(crate) fn show_inline(
         } else {
             resolved.provider_label.clone()
         };
-        let provider_tip = if choice.provider.is_empty() {
-            "Choose provider".to_owned()
-        } else {
-            format!("Provider: {}", resolved.provider_label)
-        };
-        let model_tip = if choice.model.is_none() && !resolved.models.is_empty() {
-            format!("Model: {} · Provider default", resolved.model_label)
-        } else {
-            format!("Model: {} · {}", resolved.model_label, resolved.provider_label)
-        };
+        let provider_tip = provider_tooltip(choice, &resolved);
+        let model_tip = model_tooltip(choice, &resolved);
+        let may_open = may_open_select_menu(ui);
         let mut pills: Vec<Pill<'_>> = vec![Pill {
             icon: resolved.provider_icon,
             brand: resolved.provider_brand,
@@ -467,7 +520,7 @@ pub(crate) fn show_inline(
         };
         let (mut picked_provider, mut picked_model, mut picked_thinking) = (None, None, None);
         ui.spacing_mut().item_spacing.x = 2.0;
-        let resp = select(ui, p, "provider", pill_text(0), style(0, 260.0), |ui| {
+        let resp = select(ui, p, "provider", pill_text(0), style(0, ui_row(260.0)), |ui| {
             picked_provider = provider_menu(ui, p, providers, &choice.provider);
         });
         resp.widget_info(|| {
@@ -478,18 +531,33 @@ pub(crate) fn show_inline(
             )
         });
         if let Some(i) = model_idx {
-            let menu_w = model_menu_width(ui, &choice.provider, resolved.models, true);
-            let resp = select(ui, p, "model", pill_text(i), style(i, menu_w), |ui| {
-                picked_model = model_menu(
-                    ui,
-                    p,
-                    &choice.provider,
-                    resolved.models,
-                    choice.model.as_deref(),
-                    true,
-                    0.0,
-                );
-            });
+            let model_popup_id = ui.make_persistent_id("model");
+            let menu_w = if egui::Popup::is_id_open(ui.ctx(), model_popup_id) || may_open {
+                model_menu_width(ui, &choice.provider, resolved.models, true)
+            } else {
+                0.0
+            };
+            let resp = select(
+                ui,
+                p,
+                "model",
+                pill_text(i),
+                SelectStyle {
+                    inner_scroll: true,
+                    ..style(i, menu_w)
+                },
+                |ui| {
+                    picked_model = model_menu(
+                        ui,
+                        p,
+                        &choice.provider,
+                        resolved.models,
+                        choice.model.as_deref(),
+                        true,
+                        0.0,
+                    );
+                },
+            );
             resp.widget_info(|| {
                 WidgetInfo::labeled(
                     Role::ComboBox,
@@ -695,7 +763,7 @@ pub(crate) fn show_benchmark_note(ui: &mut Ui, p: &Palette) {
         "Scores from {}{source}, {date}. Best value picks the lowest cost per task within 10 percentage points of the best Terminal-Bench 4.1 score or 100 Elo of the best GDPval-AA 2.1 score.",
         store.source,
     );
-    ui.label(muted(p, &note));
+    ui.add(egui::Label::new(muted(p, &note)).wrap());
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
@@ -703,7 +771,7 @@ pub(crate) fn show_benchmark_note(ui: &mut Ui, p: &Palette) {
             ("Terminal-Bench 4.1", benchmarks::TERMINAL_URL),
             ("GDPval-AA 2.1", benchmarks::GDPVAL_URL),
         ] {
-            let resp = ui.link(label);
+            let resp = ui.link(RichText::new(label).font(ui_font(Weight::Regular, 13.0)));
             if resp.clicked() && !cfg!(test) {
                 let external = ui.input(|i| i.modifiers.ctrl || i.modifiers.mac_cmd);
                 if let Err(err) = crate::browser::open_link(ui.ctx(), url, None, external) {
@@ -1001,5 +1069,43 @@ mod tests {
         subs.accounts[1].limited_until = None;
         subs.accounts[1].usage = None;
         assert_eq!(quota_ok(&subs, "agent"), None);
+    }
+
+    #[test]
+    fn empty_providers_and_benchmark_note_render_without_overflow_on_narrow_widths() {
+        let (ctx, state) = crate::ui::tests::test_ctx_and_state();
+        ctx.enable_accesskit();
+        let mut choice = ModelChoice::default();
+        let width = 260.0;
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 480.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_max_width(width);
+                show_fields(
+                    ui,
+                    &state.palette,
+                    &[],
+                    "empty_providers",
+                    &mut choice,
+                    "Worker",
+                    &|ui, text| drop(ui.label(text)),
+                );
+                show_benchmark_note(ui, &state.palette);
+            },
+        );
+        for clipped in &out.shapes {
+            if let Shape::Text(text) = &clipped.shape {
+                let rect = Rect::from_min_size(text.pos, text.galley.size());
+                assert!(
+                    rect.right() <= width + 1.0,
+                    "text {:?} overflowed {width}: {rect:?}",
+                    text.galley.text()
+                );
+            }
+        }
+        out.drop_without_applying_deltas();
     }
 }

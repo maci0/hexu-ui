@@ -2,6 +2,6 @@
   "id": "manager",
   "bundleVersion": 12,
   "name": "Manager",
-  "description": "Persistent pinned Manager assistant with full workspace, Sortie, plugin, settings, and live UI awareness plus preference memory.",
+  "description": "Persistent pinned Manager assistant with workspace, plugin, settings, and live UI awareness plus preference memory.",
   "requirements": { "paseo": ">=0.23.0" }
 }

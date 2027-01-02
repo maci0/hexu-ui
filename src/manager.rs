@@ -2059,6 +2059,7 @@ impl AppState {
         if !self.manager.watched {
             let watch = self.manager.next_watch();
             self.manager.watched = true;
+            self.manager.retry_ui_state();
             self.send_cmd(UiCommand::WatchManager(Some(watch)));
             let call = self.manager.next_call();
             self.send_cmd(UiCommand::PluginCall {
@@ -4495,6 +4496,10 @@ impl AppState {
                 self.config.vsync = value.as_bool()?;
                 Some("settings.vsync")
             }
+            "adaptivesync" | "adaptive_sync" => {
+                self.config.adaptive_sync = value.as_bool()?;
+                Some("settings.adaptive_sync")
+            }
             "maxfps" | "max_fps" => {
                 if value.is_null() {
                     self.config.max_fps = None;
@@ -5665,6 +5670,7 @@ mod tests {
                         "sidebarSort": "az",
                         "workspaceNames": "branch",
                         "vsync": false,
+                        "adaptiveSync": true,
                         "maxFps": 120,
                         "density": "comfortable",
                         "contentWidth": "wide",
@@ -5684,6 +5690,7 @@ mod tests {
         assert_eq!(state.config.sidebar_sort, SidebarSort::AlphabeticalAsc);
         assert_eq!(state.config.workspace_names, WorkspaceNames::Branch);
         assert!(!state.config.vsync);
+        assert!(state.config.adaptive_sync);
         assert_eq!(state.config.max_fps, Some(120));
         assert_eq!(state.config.density, DensityPreset::Comfortable);
         assert_eq!(state.config.content_width, ContentWidthPreset::Wide);
@@ -6328,6 +6335,11 @@ mod tests {
             "key":"max_fps","value":60}));
         assert_eq!(result["key"], "maxFps");
         assert_eq!(state.config.max_fps, Some(60));
+        let result = call(&mut state, &mut rx, json!({"domain":"settings","action":"set",
+            "scope":"hexu-ui","key":"adaptiveSync","value":true}));
+        assert_eq!(result["oldValue"], false);
+        assert_eq!(result["newValue"], true);
+        assert!(state.config.adaptive_sync);
         let result = call(&mut state, &mut rx, json!({"domain":"settings","action":"set",
             "key":"motion","value":false}));
         assert_eq!(result["key"], "animateInterface");

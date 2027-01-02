@@ -14,6 +14,16 @@ use fastframe_fonts::Weight;
 
 pub(crate) const USAGE_PANEL_WIDTH: f32 = 272.0;
 
+fn card_radius(p: &Palette) -> CornerRadius {
+    if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(7)
+    }
+}
+
 pub(super) fn api_session_metrics(metrics: &[crate::protocol::AgentMetric]) -> [(&'static str, Option<&str>); 2] {
     let value = |label| {
         metrics.iter().find(|metric| metric.label == label).map(|metric| metric.value.as_str())
@@ -37,10 +47,11 @@ pub(super) fn show_api_session_summary(
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ui_row(height)), Sense::hover());
     let painter = ui.painter();
     let card = rect.shrink2(Vec2::new(2.0, 3.0));
-    painter.rect_filled(card, CornerRadius::same(7), p.accent_tint(0.09));
+    let radius = card_radius(p);
+    painter.rect_filled(card, radius, p.accent_tint(0.09));
     painter.rect_stroke(
         card,
-        CornerRadius::same(7),
+        radius,
         Stroke::new(1.0, p.border),
         StrokeKind::Inside,
     );
@@ -48,28 +59,28 @@ pub(super) fn show_api_session_summary(
     let title_y = card.top() + ui_row(12.0);
     paint_icon(ui, Icon::KeyRound, Pos2::new(left + 6.0, title_y), 12.0, p.accent_bright);
     paint_truncated_text(
-        painter, left + 19.0, title_y, card.width() - 39.0,
+        painter, left + 19.0, title_y, (card.width() - 39.0).max(0.0),
         &format!("This chat · {}", account.label), ui_font(Weight::Medium, 11.0), p.foreground,
     );
     if count == 0 {
-        painter.text(
-            Pos2::new(left, card.top() + ui_row(32.0)), egui::Align2::LEFT_CENTER,
+        paint_truncated_text(
+            painter, left, card.top() + ui_row(32.0), (card.width() - 20.0).max(0.0),
             "No session usage reported", ui_font(Weight::Regular, 11.0), p.foreground_muted,
         );
         return;
     }
-    let cell_width = (card.width() - 20.0) / count as f32;
+    let cell_width = ((card.width() - 20.0) / count as f32).max(0.0);
     for (index, (label, value)) in metrics.into_iter()
         .filter_map(|(label, value)| value.map(|value| (label, value)))
         .enumerate()
     {
         let x = left + index as f32 * cell_width;
-        painter.text(
-            Pos2::new(x, card.top() + ui_row(33.0)), egui::Align2::LEFT_CENTER,
+        paint_truncated_text(
+            painter, x, card.top() + ui_row(33.0), (cell_width - 6.0).max(0.0),
             label, ui_font(Weight::Regular, 11.0), p.foreground_muted,
         );
         paint_truncated_text(
-            painter, x, card.top() + ui_row(51.0), cell_width - 6.0, value,
+            painter, x, card.top() + ui_row(51.0), (cell_width - 6.0).max(0.0), value,
             ui_mono(14.0), p.foreground,
         );
     }
@@ -223,6 +234,7 @@ fn show_usage_panel(
         }
     }
 
+    let groups = group_usage_windows(account);
     if let Some(u) = account.usage.as_ref().filter(|_| account.status != "signed_out") {
         if let Some(c) = &u.credits {
             if c.unlimited {
@@ -234,11 +246,10 @@ fn show_usage_panel(
         if let Some(n) = u.agy_credits {
             ui.label(muted(p, format!("{n} AI credits left")));
         }
-        if u.cached || u.error.is_some() {
+        if !groups.is_empty() && (u.cached || u.error.is_some()) {
             ui.label(muted(p, "Stale usage"));
         }
     }
-    let groups = group_usage_windows(account);
     // Old figures of a signed-out account would look current.
     if groups.is_empty() || account.status == "signed_out" {
         ui.add_space(4.0);
@@ -309,22 +320,24 @@ fn show_usage_panel(
                 ui_font(Weight::Medium, 12.0),
                 pct_color,
             );
-            let label_max_w = (pct_rect.left() - row.left() - 10.0).max(40.0);
-            paint_truncated_text(
-                ui.painter(),
-                row.left(),
-                top_y,
-                label_max_w,
-                &label,
-                ui_font(Weight::Regular, 12.5),
-                p.foreground_muted,
-            );
+            let label_max_w = (pct_rect.left() - row.left() - 10.0).max(0.0);
+            if label_max_w > 0.0 {
+                paint_truncated_text(
+                    ui.painter(),
+                    row.left(),
+                    top_y,
+                    label_max_w,
+                    &label,
+                    ui_font(Weight::Regular, 12.5),
+                    p.foreground_muted,
+                );
+            }
             if let Some(left) = reset {
                 paint_truncated_text(
                     ui.painter(),
                     row.left(),
                     row.top() + ui_row(26.0),
-                    row.width() - 4.0,
+                    (row.width() - 4.0).max(0.0),
                     &format!("Resets in {left}"),
                     ui_font(Weight::Regular, 11.5),
                     p.foreground_extra_muted,
@@ -347,7 +360,7 @@ pub(crate) fn show_subscription_usage_card(
     egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(7))
+        .corner_radius(card_radius(p))
         .inner_margin(Margin::symmetric(10, 8))
         .outer_margin(Margin::symmetric(2, 3))
         .show(ui, |ui| {
@@ -397,6 +410,12 @@ pub(crate) fn show_model_usage_submenu(
     if row_resp.clicked() {
         pinned = !pinned;
         is_open = pinned;
+    } else if row_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+        pinned = true;
+        is_open = true;
+    } else if row_resp.has_focus() && is_open && ui.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+        pinned = false;
+        is_open = false;
     } else if row_resp.hovered() {
         is_open = true;
     } else if is_open && !pinned {
@@ -427,8 +446,9 @@ pub(crate) fn show_model_usage_submenu(
     let mut refresh = false;
     if is_open {
         let screen = ui.ctx().viewport_rect();
+        let panel_w = ui_row(USAGE_PANEL_WIDTH).min((screen.width() - 24.0).max(180.0));
         let anchor = row_resp.rect.expand2(Vec2::new(5.0, 0.0));
-        let align = if anchor.right() + USAGE_PANEL_WIDTH + 14.0 <= screen.right() {
+        let align = if anchor.right() + panel_w + 14.0 <= screen.right() {
             RectAlign::RIGHT_END
         } else {
             RectAlign::LEFT_END
@@ -441,7 +461,7 @@ pub(crate) fn show_model_usage_submenu(
             .align(align)
             .gap(6.0)
             .show(|ui| {
-                ui.set_width(USAGE_PANEL_WIDTH);
+                ui.set_width(panel_w);
                 egui::Frame::new()
                     .inner_margin(Margin::symmetric(8, 6))
                     .show(ui, |ui| {
@@ -576,12 +596,10 @@ pub(super) fn account_gauge(p: &Palette, account: &SubscriptionAccount) -> Optio
 
 /// Amber from 75% of a limit, red from 90%.
 pub fn usage_tone(used_percent: f64) -> Option<Tone> {
-    if used_percent >= 90.0 {
-        Some(Tone::Danger)
-    } else if used_percent >= 75.0 {
-        Some(Tone::Warning)
-    } else {
-        None
+    match crate::core_services::quota_tone(used_percent) {
+        Some(hexu_provider_api::account::QuotaTone::Danger) => Some(Tone::Danger),
+        Some(hexu_provider_api::account::QuotaTone::Warning) => Some(Tone::Warning),
+        Some(hexu_provider_api::account::QuotaTone::Normal) | None => None,
     }
 }
 
@@ -651,5 +669,68 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(account_gauge(&p, &signed_out), Some((0.0, p.meter())));
+    }
+
+    #[test]
+    fn narrow_usage_panel_and_api_card_never_overlap_or_exceed_bounds() {
+        let (ctx, _) = crate::ui::tests::test_ctx_and_state();
+        let sub: SubscriptionAccount = serde_json::from_value(json!({
+            "id": "sub-1",
+            "family": "claude",
+            "label": "Very Long Subscription Account Name",
+            "ceiling": 80.0,
+            "usage": {
+                "windows": [
+                    {"id": "five_hour", "label": "5-hour", "usedPercent": 76.0}
+                ]
+            }
+        }))
+        .unwrap();
+        let api: SubscriptionAccount = serde_json::from_value(json!({
+            "id": "api-1",
+            "family": "claude",
+            "kind": "api",
+            "label": "Production API Key Account"
+        }))
+        .unwrap();
+
+        for kind in [
+            crate::theme::ThemeKind::PaseoDark,
+            crate::theme::ThemeKind::Windows2000,
+            crate::theme::ThemeKind::WinXp,
+            crate::theme::ThemeKind::NextStep,
+        ] {
+            let p = Palette::for_theme(kind);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 260.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(170.0);
+                    show_subscription_usage_card(ui, &p, &sub, false);
+                    show_api_session_summary(ui, &p, &api, &[]);
+                },
+            );
+            out.textures_delta.clear();
+            let pct_rect = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("% used") => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            });
+            let label_rect = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with("5h") => {
+                    Some(t.visual_bounding_rect())
+                }
+                _ => None,
+            });
+            if let (Some(label_r), Some(pct_r)) = (label_rect, pct_rect) {
+                assert!(
+                    label_r.right() <= pct_r.left() + 1.0,
+                    "label {label_r:?} overlapped pct {pct_r:?} in {kind:?}"
+                );
+            }
+        }
     }
 }

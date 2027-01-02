@@ -127,6 +127,7 @@ pub(super) fn daybreak_mode_row(ui: &mut Ui, p: &Palette, db: DaybreakState<'_>)
         ui.available_width().ceil()
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, menu_row_height()), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hot = resp.hovered() || resp.has_focus();
     let row_p = if p.classic_controls() && hot {
         p.on_selection()
@@ -134,7 +135,7 @@ pub(super) fn daybreak_mode_row(ui: &mut Ui, p: &Palette, db: DaybreakState<'_>)
         p.in_row_on(hot, ui.stack().bg_color().blend(hover_fill(p)))
     };
     let colors = daybreak_colors(&row_p, db);
-    let radius = if p.win2k {
+    let radius = if p.win2k || p.macos9 || p.nextstep {
         CornerRadius::ZERO
     } else if p.winxp {
         CornerRadius::same(2)
@@ -143,6 +144,18 @@ pub(super) fn daybreak_mode_row(ui: &mut Ui, p: &Palette, db: DaybreakState<'_>)
     };
     if p.classic_controls() && hot {
         ui.painter().rect_filled(rect, radius, p.surface_selected);
+        if resp.has_focus() {
+            if p.win2k {
+                crate::win2k::paint_focus(ui.painter(), rect.shrink(1.0), p.on_selection().foreground);
+            } else {
+                ui.painter().rect_stroke(
+                    rect,
+                    radius,
+                    Stroke::new(1.0, p.border_focus),
+                    StrokeKind::Inside,
+                );
+            }
+        }
     } else {
         let fill = if hot { colors.hover_bg } else { colors.row_bg };
         ui.painter().rect_filled(rect, radius, fill);
@@ -205,9 +218,12 @@ pub(in crate::ui) fn daybreak_pill(
     let text_w = if label.is_empty() {
         0.0
     } else {
-        let galley = ui
-            .painter()
-            .layout_no_wrap(label.to_owned(), font.clone(), colors.text);
+        let galley = crate::ui::widgets::cached_no_wrap_galley(
+            ui.painter(),
+            label,
+            font.clone(),
+            Color32::PLACEHOLDER,
+        );
         galley.size().x.min(max_text_width)
     };
     let width = if label.is_empty() {
@@ -215,10 +231,13 @@ pub(in crate::ui) fn daybreak_pill(
     } else {
         (8.0 + 7.0 + 5.0 + 14.0 + 5.0 + text_w + 8.0).ceil()
     };
-    let (rect, resp) = ui.allocate_exact_size(
+    let (rect, mut resp) = ui.allocate_exact_size(
         Vec2::new(width, ui_row(CONTROL_HEIGHT)),
         if interactive { Sense::click() } else { Sense::hover() },
     );
+    if interactive {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
     resp.widget_info(|| {
         if db.blocked.is_none() {
             egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), active, pill.text.as_ref())
@@ -229,11 +248,24 @@ pub(in crate::ui) fn daybreak_pill(
     });
     let hot = interactive && (resp.hovered() || resp.has_focus());
     let bg = if hot { colors.hover_bg } else { colors.bg };
-    let border = if hot { p.hover_border() } else { colors.border };
-    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    let border = if interactive && resp.has_focus() {
+        p.border_focus
+    } else if hot {
+        p.hover_border()
+    } else {
+        colors.border
+    };
+    let pill_radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same((rect.height() * 0.5) as u8)
+    };
+    ui.painter().rect_filled(rect, pill_radius, bg);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(6),
+        pill_radius,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );

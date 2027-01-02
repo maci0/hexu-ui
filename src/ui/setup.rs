@@ -7,9 +7,9 @@ mod tools;
 use self::preview::{Feature, Scene};
 use super::settings::{row_rule, section_heading, setting_row, setting_row_with, theme_card};
 use super::widgets::{
-    ButtonKind, TextButton, busy_button, card, key_cap, muted, neutral_fill, page_column,
-    page_shifted, painted_fill, hairline, paint_focus_ring, paint_icon, paint_provider,
-    paint_truncated_text, radio_row, segmented_control, toggle_switch, wrapped_galley,
+    ButtonKind, TextButton, busy_button, cached_no_wrap_galley, card, hairline, key_cap, muted, neutral_fill,
+    page_column, page_shifted, paint_focus_ring, paint_icon, paint_provider, paint_radio,
+    paint_truncated_text, painted_fill, radio_row, segmented_control, toggle_switch, wrapped_galley,
 };
 use crate::config::{AlertMode, AppConfig, DensityPreset, OnboardingPreset, SendShortcut, SettingsLevel};
 use crate::flow;
@@ -231,7 +231,7 @@ impl Step {
             ),
             Self::Features => (
                 "How do you use AI?",
-                "Pick what describes you best — we’ll match your workspace to how you work. You can turn any tool on or off anytime in Settings → Plugins.",
+                "Pick what describes you best, and we’ll match your workspace to how you work. You can turn any tool on or off anytime in Settings → Plugins.",
             ),
             Self::Explore if tour_only => (
                 "Explore hexu",
@@ -337,6 +337,15 @@ impl Wizard {
 
     /// The steps that apply here, in their order.
     fn steps(&self, state: &AppState) -> Vec<Step> {
+        if !self.tour_only && matches!(self.step, Step::Features | Step::Daemon)
+            && matches!(self.draft.active_interface_preset(), Some(OnboardingPreset::Focused | OnboardingPreset::Standard))
+        {
+            let mut steps = vec![Step::Features];
+            if self.step == Step::Daemon || !matches!(state.connection, ConnectionState::Connected(_)) {
+                steps.push(Step::Daemon);
+            }
+            return steps;
+        }
         Step::ALL.into_iter()
             .filter(|step| match step {
                 Step::Dictation => self.step == *step || state.features().speech_settings,
@@ -356,6 +365,13 @@ impl Wizard {
     }
 
     fn select_preset(&mut self, preset: OnboardingPreset) {
+        if matches!(preset, OnboardingPreset::Focused | OnboardingPreset::Standard) {
+            self.import = false;
+            self.editing = false;
+            self.launch_after = None;
+            self.connectors_touched = false;
+            self.open_connectors_after = false;
+        }
         self.draft.apply_onboarding_preset(preset);
         self.preset_changed = true;
     }
@@ -646,7 +662,13 @@ impl Wizard {
             }
         });
         ui.add_space(14.0);
-        ui.label(muted(p, "This changes which settings you see. Your agent permissions stay the same."));
+        ui.add(
+            egui::Label::new(muted(
+                p,
+                "This changes which settings you see. Your agent permissions stay the same.",
+            ))
+            .wrap(),
+        );
     }
 
     fn features_step(&mut self, ui: &mut Ui, p: &Palette) {
@@ -665,16 +687,22 @@ impl Wizard {
         }
         ui.add_space(12.0);
         if !self.preset_changed && self.has_custom_tools() {
-            ui.label(muted(
-                p,
-                "Your current tool customizations stay as they are unless you pick an option above.",
-            ));
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    "Your current tool customizations stay as they are unless you pick an option above.",
+                ))
+                .wrap(),
+            );
             ui.add_space(4.0);
         }
-        ui.label(muted(
-            p,
-            "You can turn any tool on or off anytime in Settings → Plugins or the Command Palette.",
-        ));
+        ui.add(
+            egui::Label::new(muted(
+                p,
+                "You can turn any tool on or off anytime in Settings → Plugins or the Command Palette.",
+            ))
+            .wrap(),
+        );
     }
 
     /// Interactive showcase grid + detail panel. Returns whether a quick-try action closed tour mode.
@@ -740,7 +768,13 @@ impl Wizard {
                     self.draft.active_plugin_theme = None;
                 }
                 let keep = if self.tour_only { "Done" } else { "Finish" };
-                ui.label(muted(p, format!("{keep} keeps the theme you pick. Settings → Appearance has more.")));
+                ui.add(
+                    egui::Label::new(muted(
+                        p,
+                        format!("{keep} keeps the theme you pick. Settings → Appearance has more."),
+                    ))
+                    .wrap(),
+                );
             } else {
                 let launches: Vec<QuickLaunch> = feature_launches(active)
                     .iter()
@@ -794,10 +828,13 @@ impl Wizard {
             }
         });
         ui.add_space(10.0);
-        ui.label(muted(
-            p,
-            "Arrow keys and 1 to 7 switch cards. Help and Settings open this tour again.",
-        ));
+        ui.add(
+            egui::Label::new(muted(
+                p,
+                "Arrow keys and 1 to 7 switch cards. Help and Settings open this tour again.",
+            ))
+            .wrap(),
+        );
         close
     }
 
@@ -833,7 +870,7 @@ impl Wizard {
             _ => None,
         };
         let busy = self.step == Step::Daemon && self.daemon.busy() || self.tools.busy();
-        let next = action.unwrap_or(if last { "Finish" } else if self.editing || index + 2 == steps.len() {
+        let next = action.unwrap_or(if last { "Finish" } else if self.editing || steps.get(index + 1) == Some(&Step::Review) {
             "Review"
         } else {
             "Continue"
@@ -886,11 +923,23 @@ impl Wizard {
     fn sessions(&mut self, ui: &mut Ui, p: &Palette, state: &mut AppState) {
         super::session_import::live::show(ui, p, state, true);
         if !state.config.builtin_plugin_uis.enabled {
-            ui.label(muted(p, "Built-in pages are disabled. Enable them in Settings → Plugins to use Import sessions."));
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    "Built-in pages are disabled. Enable them in Settings → Plugins to use Import sessions.",
+                ))
+                .wrap(),
+            );
             return;
         }
         if !matches!(state.connection, ConnectionState::Connected(_)) {
-            ui.label(muted(p, "You’re offline. After you connect, open Tools → Import sessions to choose conversations."));
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    "You’re offline. After you connect, open Tools → Import sessions to choose conversations.",
+                ))
+                .wrap(),
+            );
             return;
         }
         card(ui, p, |ui| {
@@ -923,7 +972,7 @@ impl Wizard {
         ui.add_space(16.0);
         if self.import {
             if !state.config.builtin_plugin_uis.import_sessions {
-                ui.label(muted(p, "Finish will enable the Import sessions page."));
+                ui.add(egui::Label::new(muted(p, "Finish will enable the Import sessions page.")).wrap());
             }
             let source = match &state.connection {
                 ConnectionState::Connected(info) if !info.hostname.is_empty() =>
@@ -931,9 +980,15 @@ impl Wizard {
                 ConnectionState::Connected(_) => "The session picker will search your connected computer.".into(),
                 _ => "Connect to the computer where you worked to see its sessions.".into(),
             };
-            ui.label(muted(p, source));
+            ui.add(egui::Label::new(muted(p, source)).wrap());
         } else {
-            ui.label(muted(p, "Your existing conversations stay where they are. To bring them in later, open Tools → Import sessions."));
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    "Your existing conversations stay where they are. To bring them in later, open Tools → Import sessions.",
+                ))
+                .wrap(),
+            );
         }
     }
 
@@ -1093,7 +1148,7 @@ impl Wizard {
         } else {
             "Offline · Finish to open Settings → Connection.".to_owned()
         };
-        ui.label(muted(p, footer));
+        ui.add(egui::Label::new(muted(p, footer)).wrap());
     }
 }
 
@@ -1246,7 +1301,13 @@ fn example_group(ui: &mut Ui, p: &Palette, heading: &str, examples: &[&str]) {
     );
     ui.label(head);
     ui.add_space(4.0);
-    let radius = if p.win2k { CornerRadius::ZERO } else { CornerRadius::same(6) };
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(6)
+    };
     for (idx, phrase) in examples.iter().enumerate() {
         if idx > 0 {
             ui.add_space(4.0);
@@ -1287,16 +1348,22 @@ fn paint_chip_row(ui: &mut Ui, p: &Palette, heading: &str, items: &[&str], muted
     if items.is_empty() {
         return;
     }
-    let radius = if p.win2k { CornerRadius::ZERO } else { CornerRadius::same(5) };
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(3)
+    } else {
+        CornerRadius::same(5)
+    };
     let fill = if muted_chip { p.surface0 } else { p.accent_tint(0.12) };
     let stroke = Stroke::new(1.0, if muted_chip { p.border } else { p.border_accent });
     let ink = if muted_chip { p.foreground_extra_muted } else { p.foreground_muted };
     let head_font = ui_font(Weight::Medium, 11.0);
     let chip_font = ui_font(Weight::Medium, 11.0);
-    let head_galley = ui.painter().layout_no_wrap(heading.to_owned(), head_font, p.foreground_extra_muted);
+    let head_galley = cached_no_wrap_galley(ui.painter(), heading, head_font, p.foreground_extra_muted);
     let chips: Vec<_> = items
         .iter()
-        .map(|label| ui.painter().layout_no_wrap((*label).to_owned(), chip_font.clone(), ink))
+        .map(|label| cached_no_wrap_galley(ui.painter(), label, chip_font.clone(), ink))
         .collect();
     let pad_x = 6.0;
     let pad_y = 2.0;
@@ -1353,7 +1420,21 @@ fn preset_choice_card(
     preset: OnboardingPreset,
     selected: bool,
 ) -> egui::Response {
-    let radius = if p.win2k { CornerRadius::ZERO } else { CornerRadius::same(10) };
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(10)
+    };
+    let icon_radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(6)
+    };
+    let card_bg = if selected { p.surface2 } else { p.surface1 };
     let bg = ui.painter().add(egui::Shape::Noop);
     let inner = egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(14, 12))
@@ -1363,7 +1444,7 @@ fn preset_choice_card(
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(ui_row(28.0)), Sense::hover());
                 let icon_fill = if selected { p.accent_tint(0.18) } else { neutral_fill(p) };
-                ui.painter().rect_filled(icon_rect, 6, icon_fill);
+                ui.painter().rect_filled(icon_rect, icon_radius, icon_fill);
                 paint_icon(
                     ui,
                     preset_icon(preset),
@@ -1412,15 +1493,16 @@ fn preset_choice_card(
             }
             if preset == OnboardingPreset::Daredevil {
                 ui.add_space(6.0);
+                let warn = p.status_text(p.status_warning, card_bg);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let (warn_rect, _) = ui.allocate_exact_size(Vec2::splat(ui_row(14.0)), Sense::hover());
-                    paint_icon(ui, Icon::TriangleAlert, warn_rect.center(), 12.0, p.status_warning);
+                    paint_icon(ui, Icon::TriangleAlert, warn_rect.center(), 12.0, warn);
                     let note = wrapped_galley(
                         ui,
                         "Experimental features may change or have rough edges. YOLO auto-approval stays off until you turn it on.",
                         ui_font(Weight::Regular, 11.5),
-                        p.status_warning,
+                        warn,
                         ui.available_width().max(60.0),
                     );
                     ui.label(note);
@@ -1430,7 +1512,9 @@ fn preset_choice_card(
 
     let rect = inner.response.rect;
     let id = ui.scope_id().with(("onboarding_preset_card", preset.label()));
-    let resp = ui.interact(rect, id, Sense::click());
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     crate::render_cache::record_widget(&resp);
     let hot = resp.hovered() || resp.has_focus();
     let glow = motion::hover(resp.id, hot);
@@ -1451,12 +1535,7 @@ fn preset_choice_card(
     paint_focus_ring(ui, p, rect, &resp);
 
     let dot_center = Pos2::new(rect.right() - 18.0, rect.top() + 20.0);
-    if selected {
-        ui.painter().circle_filled(dot_center, 7.0, p.accent);
-        ui.painter().circle_filled(dot_center, 2.8, p.on_accent(p.accent));
-    } else {
-        ui.painter().circle_stroke(dot_center, 7.0, Stroke::new(1.25, p.border_accent));
-    }
+    paint_radio(ui, p, dot_center, selected);
 
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -1484,10 +1563,24 @@ fn feature_card(
 ) -> egui::Response {
     let height = ui_row(48.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     crate::render_cache::record_widget(&resp);
     let hot = resp.hovered() || resp.has_focus();
     let glow = motion::hover(resp.id, hot);
-    let radius = CornerRadius::same(8);
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(8)
+    };
+    let icon_radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(6)
+    };
     let fill = if selected {
         p.surface2
     } else {
@@ -1509,7 +1602,7 @@ fn feature_card(
         Vec2::splat(ui_row(26.0)),
     );
     let icon_fill = if selected { p.accent_tint(0.18) } else { neutral_fill(p) };
-    ui.painter().rect_filled(icon_box, 6, icon_fill);
+    ui.painter().rect_filled(icon_box, icon_radius, icon_fill);
     paint_icon(
         ui,
         feature.icon(),
@@ -1612,10 +1705,11 @@ fn on_off(on: bool) -> &'static str {
 fn paint_progress(ui: &mut Ui, p: &Palette, index: usize, count: usize) {
     let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), egui::Sense::hover());
     let left = |i: usize| (i as f32 * (bar.width() + 5.0) / count as f32).round();
+    let radius = if p.win2k || p.macos9 || p.nextstep { 0 } else { 2 };
     for i in 0..count {
         let size = Vec2::new(left(i + 1) - left(i) - 5.0, 4.0);
         let part = Rect::from_min_size(bar.min + Vec2::new(left(i), 0.0), size);
-        ui.painter().rect_filled(part, 2, if i <= index { p.accent } else { p.surface3 });
+        ui.painter().rect_filled(part, radius, if i <= index { p.accent } else { p.surface3 });
     }
 }
 
@@ -1645,18 +1739,29 @@ fn theme(ui: &mut Ui, p: &Palette, d: &mut AppConfig, state: &AppState) {
     if d.active_plugin_theme.is_none() && themes.iter().all(|(kind, ..)| *kind != d.theme) {
         themes.push((d.theme, None, vec![Palette::for_theme(d.theme)]));
     }
-    let count = themes.len() as f32;
-    let width = ((ui.available_width() - 8.0 * (count - 1.0)) / count).floor();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        for (kind, plugin, colors) in themes {
-            let name = theme_name(kind, plugin.as_deref());
-            let selected = d.active_plugin_theme == plugin && (plugin.is_some() || d.theme == kind);
-            if theme_card(ui, name, &colors, selected, width, p).clicked() {
-                (d.theme, d.active_plugin_theme) = (kind, plugin);
-            }
+    let gap = 8.0;
+    let avail = ui.available_width();
+    let cols = if themes.len() > 3 && avail < 460.0 {
+        2
+    } else {
+        themes.len()
+    };
+    let width = ((avail - gap * (cols - 1) as f32) / cols as f32).floor();
+    for (row_idx, row) in themes.chunks(cols).enumerate() {
+        if row_idx > 0 {
+            ui.add_space(gap);
         }
-    });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (kind, plugin, colors) in row {
+                let name = theme_name(*kind, plugin.as_deref());
+                let selected = d.active_plugin_theme == *plugin && (plugin.is_some() || d.theme == *kind);
+                if theme_card(ui, name, colors, selected, width, p).clicked() {
+                    (d.theme, d.active_plugin_theme) = (*kind, plugin.clone());
+                }
+            }
+        });
+    }
     ui.add_space(14.0);
 }
 
@@ -1904,9 +2009,22 @@ mod tests {
     }
 
     #[test]
+    fn simple_and_standard_skip_optional_questions() {
+        let (_, state) = super::super::tests::test_ctx_and_state();
+        let mut wizard = Wizard::new(&state.config);
+        for preset in [OnboardingPreset::Focused, OnboardingPreset::Standard] {
+            wizard.select_preset(preset);
+            assert!(wizard.steps(&state).iter().all(|s| matches!(s, Step::Features | Step::Daemon)));
+        }
+        wizard.select_preset(OnboardingPreset::Everything);
+        assert!(wizard.steps(&state).contains(&Step::Tools));
+    }
+
+    #[test]
     fn enter_goes_to_the_next_page_unless_a_control_has_the_focus() {
         let (ctx, mut state) = super::super::tests::test_ctx_and_state();
         let mut wizard = Wizard::new(&state.config);
+        wizard.select_preset(OnboardingPreset::Everything);
         let steps = wizard.steps(&state);
         let mut enter = |wizard: &mut Wizard, pressed: bool| {
             let modifiers = egui::Modifiers::NONE;

@@ -127,6 +127,7 @@ export const terminalAction = defineRpc({
 export const layoutAction = defineRpc({
   name: "manager.layout.action",
   input: z.object({
+    windowTarget: z.enum(["local_ipc", "relay", "direct"]).optional().describe("Select one window by daemon transport when several are connected."),
     ...scope,
     action: z.enum([
       "list",
@@ -400,14 +401,14 @@ export const viewsAction = defineRpc({
     side: z.enum(["old", "new"]).optional(),
     dimension: z.enum(["2d", "3d"]).optional(),
     replay: z.boolean().optional(),
-    musicStyle: z.enum(["Orbit", "Focus", "Drive", "Reggae", "Jazz", "Chiptune", "Marimba", "Erhu", "Classic", "Random"]).optional(),
+    musicStyle: z.enum(["Orbit", "Focus", "Drive", "Reggae", "Jazz", "Chiptune", "Marimba", "Erhu", "Classic", "Epic", "Random"]).optional(),
     mood: z.enum(["Aurora", "Ember", "Mono"]).optional(),
     layout: z.enum(["record", "stream"]).optional(),
     volume: z.number().int().min(0).max(10).optional(),
     handsFree: z.boolean().optional(),
     syncResources: z.boolean().optional(),
     potato: z.boolean().optional(),
-    scene: z.enum(["gladiators", "pirates", "samurai", "space", "western"]).optional(),
+    scene: z.enum(["gladiators", "pirates", "samurai", "space", "western", "atlantis"]).optional(),
     sound: z.boolean().optional(),
     showDuel: z.boolean().optional(),
     sessionIds: z.array(z.string().regex(/^(?:[0-9]{4})?[0-9]{4}-[0-9]{6}$/)).min(1).max(12).optional(),

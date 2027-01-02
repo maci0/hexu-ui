@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use crate::highlight::{self, Token};
 use crate::markdown::inline_code_font;
 use crate::theme::Palette;
 use egui::text::{ByteIndex, LayoutJob, LayoutSection};
@@ -12,6 +13,8 @@ pub(in crate::ui) struct MarkdownColors {
     code_mark: Color32,
     code_fill: Color32,
     code_radius: u8,
+    tokens: [Color32; Token::ALL.len()],
+    weighted: bool,
 }
 
 impl MarkdownColors {
@@ -25,7 +28,9 @@ impl MarkdownColors {
             muted: p.foreground_muted,
             code_mark: p.status_text(p.foreground_muted, code_fill),
             code_fill,
-            code_radius: if p.win2k { 0 } else { 4 },
+            code_radius: if p.win2k || p.macos9 || p.nextstep { 0 } else { 4 },
+            tokens: Token::ALL.map(|token| p.status_text(token.color(p), code_fill)),
+            weighted: p.eink,
         }
     }
 }
@@ -63,6 +68,7 @@ enum MarkKind {
     Pending,
     Open(Style),
     Close(Style),
+    Token(Token),
 }
 
 struct Mark {
@@ -100,8 +106,9 @@ fn fence(line: &str) -> Option<Range<usize>> {
 
 // Scan delimiters in source order. Pending marks are promoted only when their closing
 // delimiter arrives. Code takes precedence over emphasis inside its delimiters.
-fn marks(text: &str) -> Vec<Mark> {
-    let mut marks = Vec::new();
+fn marks(text: &str, ctx: &egui::Context) -> (Vec<Mark>, bool) {
+    let mut marks = Vec::<Mark>::new();
+    let mut ready = true;
     let mut emphasis = Vec::new();
     let mut block = None::<(u8, usize, usize)>;
     let mut offset = 0;
@@ -114,6 +121,8 @@ fn marks(text: &str) -> Vec<Mark> {
                 && range.len() >= count
                 && line[range.end..].trim_ascii().is_empty()
             {
+                let start = marks[index].range.end;
+                ready &= mark_tokens(&mut marks, &text[start..offset], start, ctx);
                 close(
                     &mut marks,
                     index,
@@ -133,7 +142,33 @@ fn marks(text: &str) -> Vec<Mark> {
         }
         offset += line.len();
     }
-    marks
+    (marks, ready)
+}
+
+// Keep the info string and the line breaks in the draft, outside the syntax spans.
+fn mark_tokens(marks: &mut Vec<Mark>, body: &str, start: usize, ctx: &egui::Context) -> bool {
+    let Some((info, code)) = body.split_once('\n') else { return true };
+    let Some(lang) = info.split_whitespace().next() else { return true };
+    let mut offset = start + info.len() + 1;
+    let code = code.trim_end_matches('\n');
+    if code.is_empty() {
+        return true;
+    }
+    if !highlight::is_ready(lang, code, ctx) {
+        return false;
+    }
+    if let Some(tokens) = highlight::tokens(lang, code) {
+        for (i, line) in code.split('\n').enumerate() {
+            for span in tokens.line(i) {
+                marks.push(Mark {
+                    range: offset + span.range.start..offset + span.range.end,
+                    kind: MarkKind::Token(span.token),
+                });
+            }
+            offset += line.len() + 1;
+        }
+    }
+    true
 }
 
 fn inline_marks(
@@ -205,14 +240,19 @@ fn inline_marks(
     }
 }
 
-pub(in crate::ui) fn style_editor_markdown(job: &mut LayoutJob, colors: MarkdownColors) {
-    let marks = marks(&job.text);
+/// Returns false while a grammar is loading so the next repaint can apply its colors.
+pub(in crate::ui) fn style_editor_markdown(
+    job: &mut LayoutJob,
+    colors: MarkdownColors,
+    ctx: &egui::Context,
+) -> bool {
+    let (marks, ready) = marks(&job.text, ctx);
     let mut marks = marks
         .into_iter()
         .filter(|mark| !matches!(mark.kind, MarkKind::Pending))
         .peekable();
     if marks.peek().is_none() {
-        return;
+        return ready;
     }
 
     let base = job.sections[0].format.clone();
@@ -233,6 +273,13 @@ pub(in crate::ui) fn style_editor_markdown(job: &mut LayoutJob, colors: Markdown
     for mark in marks {
         section(at..mark.range.start, &format);
         at = mark.range.end;
+        if let MarkKind::Token(token) = mark.kind {
+            let mut syntax = format.clone();
+            syntax.color = colors.tokens[token as usize];
+            syntax.font_id = highlight::token_font(&format.font_id, token, colors.weighted);
+            section(mark.range, &syntax);
+            continue;
+        }
         if matches!(
             mark.kind,
             MarkKind::Open(Style::Code) | MarkKind::Close(Style::Code)
@@ -251,10 +298,11 @@ pub(in crate::ui) fn style_editor_markdown(job: &mut LayoutJob, colors: Markdown
                 style.apply(&mut format, colors);
             }
             MarkKind::Close(_) => format = parents.pop().expect("matched opener"),
-            MarkKind::Pending => unreachable!(),
+            MarkKind::Pending | MarkKind::Token(_) => unreachable!(),
         }
     }
     section(at..job.text.len(), &format);
+    ready
 }
 
 #[cfg(test)]
@@ -274,7 +322,14 @@ mod tests {
             },
         );
         job.wrap.max_width = 80.0;
-        style_editor_markdown(&mut job, MarkdownColors::for_palette(&p));
+        let ctx = egui::Context::default();
+        let start = std::time::Instant::now();
+        let plain = job.clone();
+        while !style_editor_markdown(&mut job, MarkdownColors::for_palette(&p), &ctx) {
+            assert!(start.elapsed().as_secs() < 30);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            job = plain.clone();
+        }
         assert_eq!(job.text, text);
         assert_eq!(job.wrap.max_width, 80.0);
         let mut end = 0;
@@ -394,6 +449,25 @@ mod tests {
         assert!(at(&job, "再見").italics);
         assert_eq!(at(&job, "café").font_id, Weight::SemiBold.font_id(14.0));
         assert_eq!(at(&job, "🌱").font_id, FontId::proportional(14.0));
+    }
+
+    #[test]
+    fn syntax_spans_respect_fence_boundaries_and_language_tags() {
+        let p = Palette::for_theme(ThemeKind::Light);
+        let job = job(
+            "🍃\n  ~~~SQL title\r\nSELECT '猫'\r\nFROM t\r\n  ~~~\n\
+             ```unknown-lang\nWHERE x\n```\n`LIMIT` **after**",
+            p,
+        );
+        let colors = MarkdownColors::for_palette(&p);
+        for word in ["SELECT", "FROM"] {
+            assert_eq!(at(&job, word).color, colors.tokens[Token::Keyword as usize]);
+        }
+        assert_eq!(at(&job, "猫").color, colors.tokens[Token::Text as usize]);
+        for word in ["SQL", "title", "WHERE", "LIMIT"] {
+            assert_eq!(at(&job, word).color, p.foreground);
+        }
+        assert_eq!(at(&job, "after").font_id, Weight::SemiBold.font_id(14.0));
     }
 
     #[test]

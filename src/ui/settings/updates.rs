@@ -559,12 +559,13 @@ fn show_overview(
         Some(Err(error)) if updates.updating_only.is_none() => Some(error.clone()),
         _ => None,
     };
+    let danger_text = p.status_text(p.status_danger, p.surface1);
     let (title, detail, color, dot) = if updates.is_checking() {
         ("Checking for updates".to_owned(), "Looking for new releases.".to_owned(), p.foreground_muted, p.dot_idle)
     } else if let Some(error) = all_failed {
-        ("Could not update".to_owned(), error, p.status_danger, p.dot_danger)
+        ("Could not update".to_owned(), error, danger_text, p.dot_danger)
     } else if let Some(Err(Trouble::Failed(error))) = &updates.snapshot {
-        ("Could not check the hexu installation".to_owned(), error.clone(), p.status_danger, p.dot_danger)
+        ("Could not check the hexu installation".to_owned(), error.clone(), danger_text, p.dot_danger)
     } else if let Some(Err(error)) = updates.update_check() {
         ("Could not check for updates".to_owned(), error.clone(), p.foreground_muted, p.dot_warning)
     } else if count > 0 {
@@ -589,7 +590,7 @@ fn show_overview(
                     updates.start_update(ui.ctx(), None);
                 }
             }
-            let check = if updates.is_checking() {
+            let check = if updates.is_checking() || matches!(build.status, ReleaseStatus::Checking) {
                 TextButton::new(ButtonKind::Secondary, "Checking").busy()
             } else {
                 TextButton::new(ButtonKind::Secondary, "Check for updates")
@@ -617,33 +618,56 @@ pub(crate) fn show_install(ui: &mut Ui, config: &mut AppConfig, p: &Palette, upd
     let bin = plan.bin.display().to_string();
     let missing_path = plan.missing_path;
     card(ui, p, |ui| {
+        let heading = |text: &str| {
+            egui::RichText::new(text)
+                .font(crate::theme::ui_font(fastframe_fonts::Weight::SemiBold, 14.0))
+                .color(p.foreground)
+        };
         if let Some(progress) = installer.progress {
-            ui.strong(progress);
-            ui.label(muted(p, if installer.installed || progress == CLI_DOWNLOAD_PROGRESS { &bin } else { &destination }));
+            crate::ui::widgets::loading_row(ui, p, progress);
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    if installer.installed || progress == CLI_DOWNLOAD_PROGRESS {
+                        &bin
+                    } else {
+                        &destination
+                    },
+                ))
+                .wrap(),
+            );
             return;
         }
         if installer.installed {
-            ui.strong("hexu is installed");
-            ui.label(muted(p, &destination));
+            ui.label(heading("hexu is installed"));
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(muted(p, &destination)).wrap());
             if let Some(error) = &installer.cli_error {
                 ui.add_space(6.0);
                 notice(ui, p, Icon::TriangleAlert, Tone::Warning, &format!("Could not install the hexu CLI. {error}"));
             } else {
-                ui.label(muted(p, format!("The hexu CLI is ready in {bin}.")));
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(muted(p, format!("The hexu CLI is ready in {bin}."))).wrap());
             }
             if missing_path {
-                ui.label(muted(p, format!("For terminal commands, add {bin} to PATH.")));
+                ui.add_space(2.0);
+                ui.add(egui::Label::new(muted(p, format!("For terminal commands, add {bin} to PATH."))).wrap());
             }
         } else {
-            ui.strong("Keep hexu on this computer");
-            ui.label(muted(p, format!("Install the app at {destination} and the hexu CLI in {bin}.")));
+            ui.label(heading("Keep hexu on this computer"));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(muted(p, format!("Install the app at {destination} and the hexu CLI in {bin}."))).wrap(),
+            );
         }
         if let Some(error) = &installer.error {
             ui.add_space(6.0);
             notice(ui, p, Icon::CircleAlert, Tone::Danger, &format!("Could not install hexu. {error}"));
         }
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::new(8.0, 6.0);
             if installer.installed {
                 if installer.cli_error.is_some()
                     && TextButton::new(ButtonKind::Secondary, "Retry hexu CLI").show(ui, p).clicked()
@@ -748,7 +772,11 @@ fn show_hexu_ui_card(
                 .map(|check| check.effective_hexu_ui_tag().to_owned());
             let is_updating = hexu_updates.is_changing(Component::App);
             let failure = hexu_updates.failure_of(Component::App).map(str::to_owned);
-            let color = if failure.is_some() { p.status_danger } else { p.foreground_muted };
+            let color = if failure.is_some() {
+                p.status_text(p.status_danger, p.surface1)
+            } else {
+                p.foreground_muted
+            };
             let detail = if is_updating {
                 hexu_updates.progress_text().to_owned()
             } else if let Some(waiting) = hexu_updates.waiting(Component::App) {
@@ -805,7 +833,7 @@ fn show_hexu_ui_card(
             ReleaseStatus::Checking => "Checking for updates".to_owned(),
             ReleaseStatus::UpToDate { .. } => "hexu is up to date".to_owned(),
             ReleaseStatus::Failed(error) => {
-                detail = (error, p.status_danger);
+                detail = (error, p.status_text(p.status_danger, p.surface1));
                 "Could not update hexu".to_owned()
             }
             ReleaseStatus::Idle => "Installed build".to_owned(),
@@ -914,7 +942,12 @@ fn show_installed_rows(ui: &mut Ui, p: &Palette, updates: &mut HexuUpdatesState,
     };
     let (title, mut detail, mut color, dot) = if let Some(error) = &failure {
         let verb = if updates.is_rollback { "roll back" } else { "update" };
-        (format!("Could not {verb} {name}"), error.clone(), p.status_danger, p.dot_danger)
+        (
+            format!("Could not {verb} {name}"),
+            error.clone(),
+            p.status_text(p.status_danger, p.surface1),
+            p.dot_danger,
+        )
     } else if installed.is_missing {
         let detail = installed.latest.map_or_else(String::new, |tag| format!("Version {} is available.", number(tag)));
         (format!("{name} is not installed"), detail, p.foreground_muted, p.dot_warning)
@@ -1011,7 +1044,7 @@ fn show_server_card(ui: &mut Ui, p: &Palette, updates: &mut HexuUpdatesState) {
             let pid = report.pid().map_or_else(|| "running".into(), |pid| format!("PID {pid}"));
             let unit = snapshot.local.service.as_deref().map(|unit| format!(" ({unit})")).unwrap_or_default();
             let (detail, color) = match &updates.daemon_restart_error {
-                Some(error) => (error.clone(), p.status_danger),
+                Some(error) => (error.clone(), p.status_text(p.status_danger, p.surface1)),
                 None => (format!("The running server ({pid}{unit}) is still on another release."), p.foreground_muted),
             };
             let can_start = !updates.is_busy();
@@ -1054,9 +1087,9 @@ fn show_rollback_confirm_dialog(ui: &Ui, p: &Palette, updates: &mut HexuUpdatesS
         if component == Component::Server {
             text.push_str(" A running server changes when you reload it.");
         }
-        ui.label(muted(p, &text));
+        ui.add(egui::Label::new(muted(p, &text)).wrap());
     };
-    let button = TextButton::new(ButtonKind::Primary, "Roll back");
+    let button = TextButton::new(ButtonKind::Danger, "Roll back");
     let title = format!("Roll back {name}?");
     match confirm_dialog(ui.ctx(), p, "updates_rollback", 420.0, &title, content, button) {
         Some(true) => {
@@ -1087,7 +1120,7 @@ fn show_restart_confirm_dialog(
             "Reloading {server} switches it to the installed release. {} Clients reconnect on their own.",
             local_agents.fate(),
         );
-        ui.label(muted(p, &text));
+        ui.add(egui::Label::new(muted(p, &text)).wrap());
         local_agents.show_notice(ui, p);
     };
     let button = TextButton::new(local_agents.restart_button(), "Reload server");

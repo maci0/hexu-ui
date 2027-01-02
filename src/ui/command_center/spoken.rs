@@ -49,6 +49,10 @@ impl Plan {
 fn is_on(command: Command, state: &AppState) -> bool {
     match command {
         Command::ToggleQuickTerminal => state.quick_terminal.open_id().is_some(),
+        Command::TogglePinWorkspace => state
+            .selected_workspace_id
+            .as_deref()
+            .is_some_and(|id| state.workspace_is_pinned(id)),
         command => command.is_checked(state),
     }
 }
@@ -97,6 +101,10 @@ impl Step {
         let switched = |name: &str, on: bool| format!("{name} {}", if on { "on" } else { "off" });
         match self {
             Self::Run(command) => command.label_for(state).to_owned(),
+            Self::Set(Command::TogglePinWorkspace, true) => "Pin current workspace".to_owned(),
+            Self::Set(Command::TogglePinWorkspace, false) => "Unpin current workspace".to_owned(),
+            Self::Set(Command::ToggleMaximizePane, true) => "Maximize active pane".to_owned(),
+            Self::Set(Command::ToggleMaximizePane, false) => "Restore split layout".to_owned(),
             Self::Set(command, on) => switched(command.menu_label(state), *on),
             Self::Vibe { on: true, docked: true } => "Vibe Mode on, in the dock".to_owned(),
             Self::Vibe { on, .. } => switched("Vibe Mode", *on),
@@ -106,11 +114,11 @@ impl Step {
                 let name = setting_name(key);
                 match value {
                     Value::Bool(on) => switched(name, *on),
-                    Value::String(text) => format!("{name}: {}", text),
+                    Value::String(text) => format!("{name}: {}", setting_value_label(key, text)),
                     value => format!("{name}: {}", value.as_f64().unwrap_or_default()),
                 }
             }
-            Self::SettingsSection(name) => format!("Settings: {name}"),
+            Self::SettingsSection(name) => format!("Settings: {}", name.replace('_', " ")),
             Self::Palette => "Command palette".to_owned(),
             Self::Workspace(id) => {
                 let name = state.workspaces.get(id).map_or(id.as_str(), |workspace| workspace.display_name());
@@ -133,7 +141,7 @@ pub fn plan(state: &AppState, text: &str) -> Option<Plan> {
     }
     let mut at = skip(FILLERS, &words, 0);
     let name = self::words(state.manager_display_name());
-    if words[at..].starts_with(&name) {
+    if !name.is_empty() && words[at..].starts_with(&name) {
         at = skip(FILLERS, &words, at + name.len());
     }
     let mut steps: Vec<Step> = Vec::new();
@@ -182,7 +190,7 @@ fn words(text: &str) -> Vec<String> {
 
 const CONNECTORS: &[&str] = &["and", "then", "also", "but", "plus"];
 const FILLERS: &[&str] = &[
-    "please", "hey", "hi", "manager", "ok", "okay", "can|could|would|will you", "i want|need you to",
+    "please", "hey|hi|ok|okay hexu", "hey", "hi", "manager", "ok", "okay", "can|could|would|will you", "i want|need you to",
     "i want|need to", "i would|d like [you] to", "id like [you] to", "lets", "let us", "just", "now", "right now", "go ahead and",
     "um", "uh", "uhm", "so", "for me", "thanks", "thank you", "real quick", "quickly",
 ];
@@ -241,7 +249,8 @@ const PHRASES: &[(&str, Step)] = &[
     ("create|make a workspace", Step::Run(Command::NewWorkspace)),
     ("[open|create|make|start] [a] new chat|agent|tab|conversation", Step::Run(Command::NewAgentInWorkspace)),
     ("add a|another [new] project", Step::Run(Command::AddProject)),
-    ("pin this|the [current] workspace", Step::Run(Command::TogglePinWorkspace)),
+    ("pin this|the [current] workspace", Step::Set(Command::TogglePinWorkspace, true)),
+    ("unpin this|the [current] workspace", Step::Set(Command::TogglePinWorkspace, false)),
     ("reopen [the|my] [last] closed tab|tabs", Step::Run(Command::ReopenClosedTabs)),
     ("split [the] [screen|view|window|pane|tab] [to] [the] right", Step::Run(Command::SplitHorizontal)),
     ("split [the] screen|view|window", Step::Run(Command::SplitHorizontal)),
@@ -431,6 +440,22 @@ fn setting_name(key: &str) -> &'static str {
     }
 }
 
+fn setting_value_label<'a>(key: &str, value: &'a str) -> &'a str {
+    if key == "terminalTheme" {
+        return match value {
+            "dark" => "Dark",
+            "light" => "Light",
+            "classicConsole" => "Classic console",
+            "tokyoNight" => "Tokyo Night",
+            "gruvboxDark" => "Gruvbox Dark",
+            "solarizedDark" => "Solarized Dark",
+            "nord" => "Nord",
+            other => other,
+        };
+    }
+    value
+}
+
 /// How the user wants the step before it, as in "but don't make it fullscreen".
 fn read_modifier(last: Option<&Step>, words: &[String], at: usize) -> Option<(usize, Step)> {
     const DOCKED: &[&str] = &[
@@ -582,6 +607,7 @@ fn read_theme(state: &AppState, words: &[String], at: usize) -> Option<(usize, S
     ];
     const ALIASES: &[(&str, ThemeKind)] = &[
         ("dark", ThemeKind::PaseoDark),
+        ("hexu dark", ThemeKind::PaseoDark),
         ("light", ThemeKind::Light),
         ("system", ThemeKind::Auto),
         ("black", ThemeKind::PureBlack),
@@ -595,7 +621,10 @@ fn read_theme(state: &AppState, words: &[String], at: usize) -> Option<(usize, S
         ("[win] xp", ThemeKind::WinXp),
         ("macos 9", ThemeKind::MacOs9),
         ("os 9", ThemeKind::MacOs9),
+        ("anti gravity light", ThemeKind::AntigravityLight),
         ("anti gravity", ThemeKind::Antigravity),
+        ("eink", ThemeKind::EInk),
+        ("paper", ThemeKind::EInk),
     ];
     let name_at = |at: usize| {
         let mut best = find(ALIASES, words, at).map(|(end, kind)| (end, Step::Theme(*kind)));

@@ -618,3 +618,441 @@ fn live_modal_escape_cancels_and_dispatches_cancel_rpc() {
         other => panic!("unexpected command: {other:?}"),
     }
 }
+
+#[test]
+fn playground_digit_keys_switch_widget_tabs() {
+    let ctx = egui::Context::default();
+    let mut state = test_state(None);
+    assert_eq!(state.visual_ask.playground_kind, VisualAskKind::Annotator);
+
+    let mut press_3 = base_input();
+    press_3.events.push(Event::Key {
+        key: Key::Num3,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    run_frame(&ctx, press_3, |ui| {
+        show_playground(ui, &mut state);
+    });
+    assert_eq!(state.visual_ask.playground_kind, VisualAskKind::Tradeoff);
+}
+
+#[test]
+fn modal_escape_exits_ab_picker_annotator_handoff_before_cancelling() {
+    let ctx = egui::Context::default();
+    let (mut state, mut cmd_rx) = test_state_with_client();
+    state.visual_ask.watch_sub = Some(WATCH_SUB_BASE);
+    let mut session = VisualAskSession::from_request(VisualAskRequest {
+        request_id: "req-handoff".into(),
+        kind: VisualAskKind::AbPicker,
+        title: "Pick a variant".into(),
+        prompt: "Compare A and B".into(),
+        ..Default::default()
+    });
+    if let WidgetState::AbPicker(picker) = &mut session.widget {
+        picker.start_annotating();
+    }
+    state.visual_ask.pending_queue.push_back(session);
+
+    let esc_input = || {
+        let mut raw = base_input();
+        raw.events.push(Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        raw
+    };
+
+    // First Escape closes annotator handoff without cancelling the modal
+    let mut full = ctx.run_ui(esc_input(), |ui| {
+        assert!(show_modal(ui.ctx(), &mut state));
+    });
+    full.textures_delta.clear();
+    assert_eq!(state.visual_ask.pending_queue.len(), 1);
+    assert!(cmd_rx.try_recv().is_err());
+    if let WidgetState::AbPicker(picker) = &state.visual_ask.pending_queue[0].widget {
+        assert!(picker.annotating.is_none());
+    } else {
+        panic!("expected AbPicker widget");
+    }
+
+    // Second Escape cancels the modal
+    let mut full = ctx.run_ui(esc_input(), |ui| {
+        assert!(show_modal(ui.ctx(), &mut state));
+    });
+    full.textures_delta.clear();
+    assert!(state.visual_ask.pending_queue.is_empty());
+    assert!(cmd_rx.try_recv().is_ok());
+}
+
+#[test]
+fn empty_and_narrow_viewport_states_render_cleanly() {
+    let p = Palette::for_theme(ThemeKind::PaseoDark);
+    let narrow = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(340.0, 480.0))),
+        time: Some(1.0),
+        ..Default::default()
+    };
+
+    for kind in VisualAskKind::ALL {
+        let ctx = egui::Context::default();
+        let mut session = VisualAskSession::playground(kind);
+        let (full, _) = run_frame(&ctx, narrow.clone(), |ui| render_widget(ui, &p, &mut session));
+        assert!(!full.shapes.is_empty(), "narrow {:?} rendered empty", kind);
+    }
+
+    // Empty AbPicker variants
+    let ctx = egui::Context::default();
+    let mut empty_ab = AbPickerState::sample();
+    empty_ab.variants.clear();
+    let (full, _) = run_frame(&ctx, narrow.clone(), |ui| ab_picker::show(ui, &p, &mut empty_ab, "empty_ab"));
+    assert!(!full.shapes.is_empty());
+
+    // Empty PriorityBoard columns
+    let ctx = egui::Context::default();
+    let mut empty_board = PriorityBoardState::sample();
+    empty_board.columns.clear();
+    let (full, _) = run_frame(&ctx, narrow.clone(), |ui| priority_board::show(ui, &p, &mut empty_board, "empty_pb"));
+    assert!(!full.shapes.is_empty());
+
+    // Empty Sketchpad nodes
+    let ctx = egui::Context::default();
+    let mut empty_sketch = SketchpadState::sample();
+    empty_sketch.nodes.clear();
+    empty_sketch.edges.clear();
+    let (full, _) = run_frame(&ctx, narrow.clone(), |ui| sketchpad::show(ui, &p, &mut empty_sketch, "empty_sp"));
+    assert!(!full.shapes.is_empty());
+
+    // Failed Annotator image load state
+    let ctx = egui::Context::default();
+    let mut failed_ann = AnnotatorState::sample();
+    failed_ann.image_slot = AsyncImageSlot::Failed("file not found".into());
+    let (full, _) = run_frame(&ctx, narrow, |ui| annotator::show(ui, &p, &mut failed_ann, "failed_ann", "Send"));
+    assert!(!full.shapes.is_empty());
+}
+
+#[test]
+fn modal_escape_cancels_in_widget_actions_before_closing_modal() {
+    let esc_input = || {
+        let mut raw = base_input();
+        raw.events.push(Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        raw
+    };
+
+    // 1. Sketchpad active connection
+    let ctx = egui::Context::default();
+    let (mut state, mut cmd_rx) = test_state_with_client();
+    state.visual_ask.watch_sub = Some(WATCH_SUB_BASE);
+    let mut session = VisualAskSession::from_request(VisualAskRequest {
+        request_id: "req-sketch-esc".into(),
+        kind: VisualAskKind::Sketchpad,
+        title: "Sketch flow".into(),
+        ..Default::default()
+    });
+    if let WidgetState::Sketchpad(pad) = &mut session.widget {
+        pad.tool = SketchTool::Connect;
+        pad.connect_from = Some("agent".into());
+    }
+    state.visual_ask.pending_queue.push_back(session);
+
+    let mut full = ctx.run_ui(esc_input(), |ui| {
+        assert!(show_modal(ui.ctx(), &mut state));
+    });
+    full.textures_delta.clear();
+    assert_eq!(state.visual_ask.pending_queue.len(), 1);
+    assert!(cmd_rx.try_recv().is_err());
+    if let WidgetState::Sketchpad(pad) = &state.visual_ask.pending_queue[0].widget {
+        assert!(pad.connect_from.is_none());
+    } else {
+        panic!("expected Sketchpad widget");
+    }
+
+    // Second Escape closes the modal
+    let mut full = ctx.run_ui(esc_input(), |ui| {
+        assert!(show_modal(ui.ctx(), &mut state));
+    });
+    full.textures_delta.clear();
+    assert!(state.visual_ask.pending_queue.is_empty());
+    assert!(cmd_rx.try_recv().is_ok());
+
+    // 2. PriorityBoard active card drag
+    let ctx = egui::Context::default();
+    let (mut state, mut cmd_rx) = test_state_with_client();
+    state.visual_ask.watch_sub = Some(WATCH_SUB_BASE);
+    let mut session = VisualAskSession::from_request(VisualAskRequest {
+        request_id: "req-board-esc".into(),
+        kind: VisualAskKind::PriorityBoard,
+        title: "Sort tasks".into(),
+        ..Default::default()
+    });
+    if let WidgetState::PriorityBoard(board) = &mut session.widget {
+        board.dragging_item = Some("fix_race".into());
+    }
+    state.visual_ask.pending_queue.push_back(session);
+
+    let mut full = ctx.run_ui(esc_input(), |ui| {
+        assert!(show_modal(ui.ctx(), &mut state));
+    });
+    full.textures_delta.clear();
+    assert_eq!(state.visual_ask.pending_queue.len(), 1);
+    assert!(cmd_rx.try_recv().is_err());
+    if let WidgetState::PriorityBoard(board) = &state.visual_ask.pending_queue[0].widget {
+        assert!(board.dragging_item.is_none());
+    } else {
+        panic!("expected PriorityBoard widget");
+    }
+}
+
+#[test]
+fn context_preview_cache_hits_and_invalidates_on_input_changes() {
+    use crate::protocol::{AgentModelDefinition, ProviderSnapshotEntry};
+
+    let mut va = VisualAskState::default();
+    let providers_a = vec![ProviderSnapshotEntry {
+        provider: "claude".into(),
+        enabled: Some(true),
+        error: None,
+        models: Some(vec![AgentModelDefinition {
+            id: "claude-sonnet-4-6".into(),
+            label: "Claude Sonnet 4.6".into(),
+            is_default: Some(true),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    }];
+    let providers_b = vec![ProviderSnapshotEntry {
+        provider: "codex".into(),
+        enabled: Some(true),
+        error: None,
+        models: Some(vec![AgentModelDefinition {
+            id: "gpt-5.4".into(),
+            label: "GPT-5.4".into(),
+            is_default: Some(true),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    }];
+
+    assert_eq!(va.context_preview_cache_hits(), 0);
+    let first = va.cached_context_preview(&providers_a).to_owned();
+    assert_eq!(va.context_preview_cache_hits(), 0);
+    assert!(first.contains("\"claude-sonnet-4-6\""));
+
+    // Repeated read with identical inputs must hit the cache.
+    let second = va.cached_context_preview(&providers_a).to_owned();
+    assert_eq!(second, first);
+    assert_eq!(va.context_preview_cache_hits(), 1);
+
+    // Changing revision invalidates the cache.
+    va.bump();
+    let _ = va.cached_context_preview(&providers_a);
+    assert_eq!(va.context_preview_cache_hits(), 1);
+    let _ = va.cached_context_preview(&providers_a);
+    assert_eq!(va.context_preview_cache_hits(), 2);
+
+    // Changing active playground widget invalidates the cache.
+    va.playground_kind = VisualAskKind::MotionCurve;
+    let curve_json = va.cached_context_preview(&providers_a).to_owned();
+    assert!(curve_json.contains("\"motion_curve\""));
+    assert_eq!(va.context_preview_cache_hits(), 2);
+
+    // Changing resolved provider/model invalidates the cache.
+    let switched = va.cached_context_preview(&providers_b).to_owned();
+    assert!(switched.contains("\"gpt-5.4\""));
+    assert_eq!(va.context_preview_cache_hits(), 2);
+}
+
+#[test]
+fn dirty_modal_escape_opens_discard_confirmation_and_submitting_ignores_escape() {
+    let esc_input = || {
+        let mut raw = base_input();
+        raw.events.push(Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        raw
+    };
+
+    // 1. Dirty modal asks for confirmation instead of silently discarding edits.
+    let ctx = egui::Context::default();
+    let (mut state, mut cmd_rx) = test_state_with_client();
+    let mut session = VisualAskSession::from_request(VisualAskRequest {
+        request_id: "req-dirty".into(),
+        kind: VisualAskKind::Tradeoff,
+        title: "Tradeoff".into(),
+        ..Default::default()
+    });
+    session.dirty = true;
+    state.visual_ask.pending_queue.push_back(session);
+
+    let mut full = ctx.run_ui(esc_input(), |ui| {
+        assert!(show_modal(ui.ctx(), &mut state));
+    });
+    full.textures_delta.clear();
+    assert!(state.visual_ask.confirm_discard_modal);
+    assert_eq!(state.visual_ask.pending_queue.len(), 1);
+    assert!(cmd_rx.try_recv().is_err());
+
+    // 2. Submitting modal ignores Escape so no duplicate cancel RPC is dispatched.
+    let ctx = egui::Context::default();
+    let (mut state, mut cmd_rx) = test_state_with_client();
+    let mut session = VisualAskSession::from_request(VisualAskRequest {
+        request_id: "req-submitting".into(),
+        kind: VisualAskKind::Nudger,
+        title: "Nudger".into(),
+        ..Default::default()
+    });
+    session.submitting = true;
+    state.visual_ask.pending_queue.push_back(session);
+
+    let mut full = ctx.run_ui(esc_input(), |ui| {
+        assert!(show_modal(ui.ctx(), &mut state));
+    });
+    full.textures_delta.clear();
+    assert_eq!(state.visual_ask.pending_queue.len(), 1);
+    assert!(cmd_rx.try_recv().is_err());
+}
+
+#[test]
+fn annotator_escape_cancels_inline_clear_confirmation_before_closing_modal() {
+    let ctx = egui::Context::default();
+    let (mut state, mut cmd_rx) = test_state_with_client();
+    let mut session = VisualAskSession::from_request(VisualAskRequest {
+        request_id: "req-ann-confirm".into(),
+        kind: VisualAskKind::Annotator,
+        title: "Annotate".into(),
+        ..Default::default()
+    });
+    if let WidgetState::Annotator(ann) = &mut session.widget {
+        ann.entries.push(AnnotationEntry::Pin(PinAnnotation {
+            number: 1,
+            color: INK_SWATCHES[0].hex.to_owned(),
+            position: NormPoint::clamped(0.5, 0.5),
+            note: "Important note".into(),
+        }));
+        ann.confirm_clear = true;
+    }
+    state.visual_ask.pending_queue.push_back(session);
+
+    let mut esc = base_input();
+    esc.events.push(Event::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    let mut full = ctx.run_ui(esc, |ui| {
+        assert!(show_modal(ui.ctx(), &mut state));
+    });
+    full.textures_delta.clear();
+
+    assert_eq!(state.visual_ask.pending_queue.len(), 1);
+    assert!(cmd_rx.try_recv().is_err());
+    if let WidgetState::Annotator(ann) = &state.visual_ask.pending_queue[0].widget {
+        assert!(!ann.confirm_clear);
+        assert_eq!(ann.entries.len(), 1);
+    } else {
+        panic!("expected Annotator widget");
+    }
+}
+
+#[test]
+fn priority_board_scales_with_visible_rows_for_large_lists() {
+    let p = Palette::for_theme(ThemeKind::PaseoDark);
+
+    let make_board = |per_col: usize| {
+        let mut board = PriorityBoardState::sample();
+        board.items.clear();
+        for col in &board.columns {
+            for i in 0..per_col {
+                board.items.push(PriorityItem {
+                    id: format!("{}_{i}", col.id),
+                    title: format!("Task item #{i} in {}", col.title),
+                    tag: "task".into(),
+                    column: col.id.clone(),
+                });
+            }
+        }
+        board
+    };
+
+    let ctx_small = egui::Context::default();
+    let mut small = make_board(8);
+    let (small_out, _) = run_frame(&ctx_small, base_input(), |ui| {
+        priority_board::show(ui, &p, &mut small, "pb_small")
+    });
+
+    let ctx_large = egui::Context::default();
+    let mut large = make_board(200);
+    let (large_out, _) = run_frame(&ctx_large, base_input(), |ui| {
+        priority_board::show(ui, &p, &mut large, "pb_large")
+    });
+
+    // With 25x more items (600 vs 24), emitted shapes must remain bounded by visible rows.
+    assert!(
+        large_out.shapes.len() <= small_out.shapes.len() * 2 + 40,
+        "expected visible-row scaling: small={} shapes, large={} shapes",
+        small_out.shapes.len(),
+        large_out.shapes.len()
+    );
+}
+
+#[test]
+fn all_seven_widgets_render_across_classic_and_high_contrast_themes() {
+    let themes = [
+        ThemeKind::Windows2000,
+        ThemeKind::WinXp,
+        ThemeKind::MacOs9,
+        ThemeKind::NextStep,
+        ThemeKind::HighContrastDark,
+        ThemeKind::HighContrastLight,
+        ThemeKind::EInk,
+    ];
+    for theme in themes {
+        let p = Palette::for_theme(theme);
+        for kind in VisualAskKind::ALL {
+            let ctx = egui::Context::default();
+            let mut session = VisualAskSession::playground(kind);
+            let (full, _) = run_frame(&ctx, base_input(), |ui| render_widget(ui, &p, &mut session));
+            assert!(
+                !full.shapes.is_empty(),
+                "widget {:?} in {:?} should emit shapes",
+                kind,
+                theme
+            );
+        }
+    }
+}
+
+#[test]
+fn sample_copy_and_param_sanitization_are_clean() {
+    let board = PriorityBoardState::sample();
+    for item in &board.items {
+        assert!(!item.title.contains("TP3"), "legacy TP3 label in sample: {}", item.title);
+        assert!(!item.title.contains('\u{2014}'), "em dash in sample: {}", item.title);
+    }
+
+    let sketch = SketchpadState::from_params(&json!({
+        "nodes": [{ "id": "a", "label": "A", "x": 0.2, "y": 0.5 }],
+        "edges": [
+            { "from": "a", "to": "a", "label": "self" },
+            { "from": "a", "to": "missing", "label": "dangling" }
+        ]
+    }));
+    assert!(sketch.edges.is_empty(), "self-loops and dangling edges should be filtered");
+}

@@ -5,7 +5,7 @@
 //! `_MARK` is adjusted for status, which is drawn as dots, bars and small text.
 
 use crate::highlight::Token;
-use crate::theme::{Palette, TerminalPalette, ThemeKind};
+use crate::theme::{Palette, TerminalPalette, ThemeKind, rgba_translucent};
 use egui::Color32;
 
 const fn rgb(rgb: u32) -> Color32 {
@@ -14,12 +14,12 @@ const fn rgb(rgb: u32) -> Color32 {
 }
 
 const fn see_through(rgb: u32, alpha: u8) -> Color32 {
-    const fn premul(c: u8, a: u8) -> u8 {
-        ((c as u16 * a as u16 + 127) / 255) as u8
-    }
     let [_, r, g, b] = rgb.to_be_bytes();
-    Color32::from_rgba_premultiplied(premul(r, alpha), premul(g, alpha), premul(b, alpha), alpha)
+    rgba_translucent(r, g, b, alpha)
 }
+
+pub const MAIN_SWATCH: Color32 = rgb(main::ROSE);
+pub const DAWN_SWATCH: Color32 = rgb(dawn::ROSE);
 
 mod main {
     pub const BASE: u32 = 0x19_17_24;

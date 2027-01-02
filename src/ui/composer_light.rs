@@ -42,10 +42,13 @@ struct Track {
 
 impl Track {
     fn new(p: &Palette, rect: Rect, radius: u8) -> Self {
-        if p.nextstep {
+        if p.win2k || p.nextstep {
             return Self { rect: rect.expand(LINE * 0.5), radius: 0.0 };
         }
-        Self { rect: rect.shrink(0.5), radius: f32::from(radius) - 0.5 }
+        let shrunk = rect.shrink(0.5);
+        let max_r = (shrunk.width().min(shrunk.height()) * 0.5).max(0.0);
+        let r = (f32::from(radius) - 0.5).clamp(0.0, max_r);
+        Self { rect: shrunk, radius: r }
     }
 
     fn is_flat(&self) -> bool {
@@ -54,15 +57,22 @@ impl Track {
 
     fn length(&self) -> f32 {
         let size = self.rect.size();
-        2.0 * (size.x + size.y) - (8.0 - TAU) * self.radius
+        if size.x <= 0.0 || size.y <= 0.0 {
+            return 0.0;
+        }
+        (2.0 * (size.x + size.y) - (8.0 - TAU) * self.radius).max(0.0)
     }
 
     /// Position and outward normal at `along` perimeter distance.
     fn at(&self, along: f32) -> (Pos2, Vec2) {
+        let length = self.length();
+        if length <= 0.0 {
+            return (self.rect.center(), Vec2::DOWN);
+        }
         let radius = self.radius;
         let inner = self.rect.shrink(radius);
         let quarter = radius * FRAC_PI_2;
-        let mut left = along.rem_euclid(self.length());
+        let mut left = along.rem_euclid(length);
         let sides = [
             (inner.width(), inner.right_bottom(), Vec2::LEFT, Vec2::DOWN),
             (inner.height(), inner.left_bottom(), Vec2::UP, Vec2::LEFT),
@@ -87,6 +97,14 @@ impl Track {
     /// Puts the pieces of a flat line on the last `tail` points of the way to `head`. Each piece ends
     /// in the corner it runs into, so none covers another. Those left over have no area.
     fn place_line(&self, pieces: &mut [Vertex], head: f32, tail: f32) {
+        let length = self.length();
+        if length <= 0.0 {
+            let center = self.rect.center();
+            for vertex in pieces.iter_mut() {
+                vertex.pos = center;
+            }
+            return;
+        }
         let size = self.rect.size();
         let sides = [
             (size.x, self.rect.right_bottom(), Vec2::LEFT, Vec2::DOWN),
@@ -94,7 +112,7 @@ impl Track {
             (size.x, self.rect.left_top(), Vec2::RIGHT, Vec2::UP),
             (size.y, self.rect.right_top(), Vec2::DOWN, Vec2::RIGHT),
         ];
-        let from = (head - tail).rem_euclid(self.length());
+        let from = (head - tail).rem_euclid(length);
         let mut corner = 0.0;
         let mut found = sides.iter().cycle().take(2 * sides.len()).filter_map(|&(side, at, toward, out)| {
             let start = (from - corner).max(0.0);
@@ -254,13 +272,13 @@ fn left_at(agent: &str, works: bool, now: f64) -> f64 {
     })
 }
 
-/// Paints the light of `agent` on the 1 point border of its message box `rect`, or in NeXTSTEP as a
-/// flat line around it. `now` is the clock that spinners share.
+/// Paints the light of `agent` on the 1 point border of its message box `rect`, or in Windows 2000
+/// and NeXTSTEP as a flat line around it. `now` is the clock that spinners share.
 pub fn show(ui: &Ui, p: &Palette, agent: &str, status: AgentStatus, rect: Rect, radius: u8, now: f64) {
     let works = status == AgentStatus::Running;
     let since = left_at(agent, works, now);
     let shown = flow::presence(Id::unique("composer_light").with(agent), works);
-    if !motion::effect(motion::Effect::StatusMotion) {
+    if !motion::effect(motion::Effect::StatusMotion) || !rect.is_positive() {
         return;
     }
     let track = Track::new(p, rect, radius);
@@ -281,6 +299,9 @@ pub fn show(ui: &Ui, p: &Palette, agent: &str, status: AgentStatus, rect: Rect, 
 
 /// The light of an agent that works, on the message box of a picture of the window.
 pub fn show_sample(painter: &egui::Painter, p: &Palette, rect: Rect, radius: u8) {
+    if !rect.is_positive() {
+        return;
+    }
     let light = Circling { track: Track::new(p, rect, radius), color: p.dot_running, since: 0.0, glows: !p.eink };
     let now = painter.ctx().input(|i| i.time);
     let mesh = RefCell::new(light.mesh(now));
@@ -490,6 +511,27 @@ mod tests {
         assert_eq!(left_at("a", true, 7.0), 7.0);
         assert_eq!(left_at("a", true, 8.0), 7.0);
         assert_eq!(left_at("b", true, 9.0), 0.0);
+    }
+
+    #[test]
+    fn narrow_or_zero_radius_tracks_stay_finite_and_valid() {
+        let dark = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let win2k = Palette::for_theme(crate::theme::ThemeKind::Windows2000);
+        for (p, rect, radius) in [
+            (&dark, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(12.0, 8.0)), 18),
+            (&dark, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(100.0, 40.0)), 0),
+            (&dark, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(0.5, 0.5)), 18),
+            (&win2k, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(100.0, 40.0)), 18),
+        ] {
+            let track = Track::new(p, rect, radius);
+            assert!(track.radius >= 0.0);
+            assert!(track.length() >= 0.0);
+            let light = Circling { track, color: Color32::WHITE, since: 0.0, glows: true };
+            for mesh in [light.mesh(1.5), light.ring(1.5, Color32::GREEN, 0.3)] {
+                assert!(mesh.is_valid());
+                assert!(mesh.vertices.iter().all(|v| v.pos.x.is_finite() && v.pos.y.is_finite()));
+            }
+        }
     }
 
     #[test]

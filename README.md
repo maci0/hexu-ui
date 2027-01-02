@@ -33,6 +33,17 @@ To enable native embedded terminals, build `libghostty-vt` once before compiling
 make ghostty
 ```
 
+## Adaptive Sync
+
+In **Settings → Performance** (Expert), turn on **Adaptive Sync** to request VRR-compatible presentation on Windows with wgpu's DirectX 12 backend. Enable VRR for windowed apps in your display, driver, and system settings as applicable. If Hexu selects a different graphics backend, launch it from PowerShell with:
+
+```powershell
+$env:WGPU_BACKEND = 'dx12'
+hexu-ui
+```
+
+Manager can change the same saved setting with `manager_set_setting` using `{"scope":"hexu-ui","key":"adaptiveSync","value":true}`. The setting defaults to off. Unsupported surfaces follow the VSync setting. On Wayland, the compositor controls display VRR.
+
 ## Components
 
 | Path | Role |

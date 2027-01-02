@@ -1,6 +1,7 @@
-//! Voice and transcription settings managed by the connected Paseo daemon.
+//! Voice and transcription settings managed by the connected daemon.
 
 use crate::config::AppConfig;
+use crate::display::single_line_summary;
 use crate::icons::Icon;
 use crate::protocol::{
     DaemonConfig, LocalSpeechModel, SpeechSttSettings, SpeechTtsSettings,
@@ -11,17 +12,21 @@ use crate::ui::settings::{
     field_label, row_rule, section_gap, section_heading, setting_row, setting_row_with,
 };
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, FieldStyle, MenuRow, SelectStyle, TextButton, Tone, badge, card, confirm_removal,
-    menu_row, muted, notice, paint_hover, paint_radio, paint_truncated_text, segmented_control, select, text_field,
-    toggle_switch, wrapped_galley,
+    ButtonKind, CONTROL_HEIGHT, FieldStyle, MenuRow, SelectStyle, TextButton, Tone, badge,
+    cached_no_wrap_galley, card, confirm_dialog, confirm_removal, loading_row, menu_row, muted,
+    notice, paint_focus_ring, paint_hairline, paint_hover, paint_radio, paint_truncated_text,
+    pointer_in, row_galley_top, segmented_control, select, text_field, toggle_switch, tooltip,
+    truncated_galley, wrapped_galley,
 };
-use egui::{Align, CornerRadius, Pos2, Rect, Sense, Ui, Vec2};
+use egui::{Align, CornerRadius, Pos2, Rect, ScrollArea, Sense, Ui, Vec2};
 use fastframe_fonts::Weight;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use crate::time::{Duration, Instant};
 
 const DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Catalogs larger than this use a virtualized scroll list so work scales with visible rows.
+const LOCAL_MODELS_INLINE: usize = 12;
 const DEFAULT_OPENAI_OFFICIAL_STT_MODEL: &str = "gpt-transcribe";
 const DEFAULT_OPENAI_CUSTOM_STT_MODEL: &str = "whisper-1";
 const DEFAULT_OPENAI_TTS_MODEL: &str = "tts-1";
@@ -35,6 +40,16 @@ const COHERE: &str = "gguf-cohere-transcribe-2.0-nano-q8";
 const PARAKEET_ENGLISH: &str = "parakeet-tdt-0.6b-v2-int8";
 const PARAKEET_EUROPEAN: &str = "parakeet-tdt-0.6b-v3-int8";
 const NEMOTRON: &str = "gguf-nemotron-3.5-asr-streaming-0.6b-q8";
+
+fn control_radius(p: &Palette) -> CornerRadius {
+    if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(6)
+    }
+}
 
 struct RecommendedSetup {
     scenario: &'static str,
@@ -206,6 +221,7 @@ impl VoiceModelsState {
             if !self.models.iter().any(LocalSpeechModel::is_busy) {
                 return None;
             }
+            crate::pane::changes_in_duration(DOWNLOAD_POLL_INTERVAL);
             ctx.request_repaint_after(DOWNLOAD_POLL_INTERVAL);
         }
         let is_due = |at: Instant| now.saturating_duration_since(at) >= DOWNLOAD_POLL_INTERVAL;
@@ -226,6 +242,7 @@ pub struct VoiceDrafts {
     pub voice_tts: SiteDraft,
     pub custom_term_input: String,
     runtime_filter: RuntimeFilter,
+    deleting_model: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -347,16 +364,21 @@ pub fn show_context_biasing_settings(
         );
         row_rule(ui, p);
         field_label(ui, p, "Custom vocabulary");
-        ui.label(muted(
-            p,
-            "Add project names, acronyms, or filenames separated by commas (up to 64 terms).",
-        ));
+        ui.add(
+            egui::Label::new(muted(
+                p,
+                "Add project names, acronyms, or filenames separated by commas (up to 64 terms).",
+            ))
+            .wrap(),
+        );
         ui.add_space(8.0);
 
         let mut submit_terms = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let field_w = (ui.available_width() - 88.0).clamp(160.0, 420.0);
+            let field_w = (ui.available_width() - ui_row(76.0))
+                .min(ui_row(420.0))
+                .max(80.0);
             let field = text_field(
                 ui,
                 p,
@@ -399,17 +421,23 @@ pub fn show_context_biasing_settings(
         if !config.dictation_custom_terms.is_empty() {
             ui.add_space(10.0);
             let mut remove_idx: Option<usize> = None;
+            let max_chip_w = ui.available_width().max(40.0);
+            let rounding = control_radius(p);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 let font = ui_font(Weight::Medium, 12.0);
                 for (idx, term) in config.dictation_custom_terms.iter().enumerate() {
-                    let galley = ui.painter().layout_no_wrap(
-                        format!("{term}  ×"),
+                    let chip_text = format!("{term}  ×");
+                    let galley = truncated_galley(
+                        ui.painter(),
+                        &chip_text,
                         font.clone(),
                         p.foreground,
+                        (max_chip_w - 16.0).max(24.0),
                     );
-                    let size = Vec2::new(galley.size().x + 16.0, 24.0);
+                    let size = Vec2::new((galley.size().x + 16.0).min(max_chip_w), ui_row(24.0));
                     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                    crate::render_cache::record_widget(&response);
                     response.widget_info(|| {
                         egui::WidgetInfo::labeled(
                             egui::Role::Button,
@@ -417,34 +445,24 @@ pub fn show_context_biasing_settings(
                             format!("Remove custom term {term}"),
                         )
                     });
-                    let rounding = CornerRadius::same(6);
-                    let fill = if response.hovered() {
-                        p.surface_hover
-                    } else {
-                        p.surface2
-                    };
+                    let hot = response.hovered() || response.has_focus();
                     ui.painter().rect(
                         rect,
                         rounding,
-                        fill,
+                        p.surface2,
                         egui::Stroke::new(1.0, p.border),
                         egui::StrokeKind::Inside,
                     );
-                    paint_hover(ui, p, response.id, rect, rounding, response.hovered());
-                    if response.has_focus() {
-                        ui.painter().rect_stroke(
-                            rect,
-                            rounding,
-                            egui::Stroke::new(1.5, p.border_focus),
-                            egui::StrokeKind::Outside,
-                        );
-                    }
+                    paint_hover(ui, p, response.id, rect, rounding, hot);
+                    paint_focus_ring(ui, p, rect, &response);
                     let text_pos = Pos2::new(
                         rect.min.x + 8.0,
-                        (rect.center().y - galley.size().y * 0.5).round(),
+                        row_galley_top(ui.painter(), rect.center().y, &galley),
                     );
                     ui.painter().galley(text_pos, galley, p.foreground);
-                    if response.clicked() {
+                    let clicked = response.clicked();
+                    tooltip(response, p, &format!("Remove “{term}”"), None);
+                    if clicked {
                         remove_idx = Some(idx);
                     }
                 }
@@ -454,32 +472,36 @@ pub fn show_context_biasing_settings(
                 changed = true;
             }
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(muted(
-                    p,
-                    format!(
-                        "{} of {} custom terms",
-                        config.dictation_custom_terms.len(),
-                        crate::dictation::context_bias::MAX_CUSTOM_TERMS
-                    ),
-                ));
-                ui.add_space(8.0);
-                let asking = ui.id().with("clear_custom_terms");
-                if ui.data(|d| d.get_temp::<bool>(asking)).unwrap_or(false) {
-                    if let Some(clear) = confirm_removal(ui, p, "Clear terms") {
-                        ui.data_mut(|d| d.remove::<bool>(asking));
-                        if clear {
-                            config.dictation_custom_terms.clear();
-                            changed = true;
+            ui.with_layout(
+                egui::Layout::left_to_right(Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.set_min_height(ui_row(CONTROL_HEIGHT));
+                    ui.label(muted(
+                        p,
+                        format!(
+                            "{} of {} custom terms",
+                            config.dictation_custom_terms.len(),
+                            crate::dictation::context_bias::MAX_CUSTOM_TERMS
+                        ),
+                    ));
+                    let asking = ui.id().with("clear_custom_terms");
+                    if ui.data(|d| d.get_temp::<bool>(asking)).unwrap_or(false) {
+                        if let Some(clear) = confirm_removal(ui, p, "Clear terms") {
+                            ui.data_mut(|d| d.remove::<bool>(asking));
+                            if clear {
+                                config.dictation_custom_terms.clear();
+                                changed = true;
+                            }
                         }
+                    } else if TextButton::new(ButtonKind::Ghost, "Clear all")
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        ui.data_mut(|d| d.insert_temp(asking, true));
                     }
-                } else if TextButton::new(ButtonKind::Ghost, "Clear all")
-                    .show(ui, p)
-                    .clicked()
-                {
-                    ui.data_mut(|d| d.insert_temp(asking, true));
-                }
-            });
+                },
+            );
         }
     });
     changed
@@ -592,6 +614,7 @@ pub(super) fn show_controls(ui: &mut Ui, p: &Palette, voice: VoiceView<'_>, in_s
                     Some("extracting") => (Tone::Info, "Extracting model"),
                     Some("failed") => (Tone::Danger, "Model download failed"),
                     None if models.loading => (Tone::Info, "Checking local model"),
+                    None if models.error.is_some() => (Tone::Danger, "Could not load models"),
                     None => (Tone::Warning, "Model unavailable"),
                     _ => (Tone::Warning, "Download required"),
                 };
@@ -726,7 +749,7 @@ pub(super) fn show_controls(ui: &mut Ui, p: &Palette, voice: VoiceView<'_>, in_s
         );
         if in_setup {
             ui.add_space(12.0);
-            ui.label(muted(p, "All models are in Settings → Voice."));
+            ui.add(egui::Label::new(muted(p, "All models are in Settings → Voice.")).wrap());
             return out;
         }
         section_gap(ui);
@@ -745,6 +768,7 @@ pub(super) fn show_controls(ui: &mut Ui, p: &Palette, voice: VoiceView<'_>, in_s
             saved_dictation_model.as_deref(),
             model_env.is_some(),
             &mut drafts.runtime_filter,
+            &mut drafts.deleting_model,
             models,
             &mut out,
             |model_id| {
@@ -1071,16 +1095,28 @@ fn show_local_language_row(
         .map(|v| format!("Set by {v}"))
         .unwrap_or_else(|| "Such as en or pt-BR. Leave blank to auto-detect.".to_owned());
     let saved = stt.language.clone().unwrap_or_default();
+    let mut entered = false;
     setting_row(ui, p, "Language", &hint, |ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
         let field = ui.add_enabled_ui(lang_env.is_none(), |ui| {
-            text_field(ui, p, id, &mut draft.language, "Auto-detect", 120.0, FieldStyle::default())
+            text_field(
+                ui,
+                p,
+                id,
+                &mut draft.language,
+                "Auto-detect",
+                ui.available_width().min(ui_row(120.0)),
+                FieldStyle::default(),
+            )
         });
-        let entered = field.inner.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        let trimmed = draft.language.trim().to_owned();
-        if lang_env.is_some() || trimmed == saved {
-            return;
-        }
+        entered = field.inner.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+    });
+    let trimmed = draft.language.trim().to_owned();
+    if lang_env.is_some() || trimmed == saved {
+        return;
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         if TextButton::new(ButtonKind::Primary, "Save").show(ui, p).clicked() || entered {
             let value = (!trimmed.is_empty()).then_some(trimmed.as_str());
             stt.language = value.map(ToOwned::to_owned);
@@ -1163,6 +1199,7 @@ fn show_local_model_catalog(
     saved_model: Option<&str>,
     locked: bool,
     filter: &mut RuntimeFilter,
+    deleting_model: &mut Option<String>,
     models: &VoiceModelsState,
     out: &mut VoiceOutcome,
     mut build_patch: impl FnMut(&str) -> Value,
@@ -1182,7 +1219,11 @@ fn show_local_model_catalog(
                 setting_row_with(
                     ui,
                     p,
-                    ("Could not load local models", err.as_str(), Tone::Danger.color(p)),
+                    (
+                        "Could not load local models",
+                        err.as_str(),
+                        p.status_text(Tone::Danger.color(p), p.surface1),
+                    ),
                     |ui| {
                         if TextButton::new(ButtonKind::Secondary, "Retry")
                             .show(ui, p)
@@ -1193,9 +1234,9 @@ fn show_local_model_catalog(
                     },
                 );
             } else if models.loading || !models.loaded {
-                ui.label(muted(p, "Loading local models"));
+                loading_row(ui, p, "Loading local models");
             } else {
-                ui.label(muted(p, "No local models available on this daemon."));
+                ui.add(egui::Label::new(muted(p, "No local models available on this daemon.")).wrap());
             }
             return;
         }
@@ -1226,43 +1267,140 @@ fn show_local_model_catalog(
             .filter(|m| filter.matches(m.runtime.as_deref()))
             .collect();
 
+        if kind_models.is_empty() {
+            ui.add(egui::Label::new(muted(p, "No models match this engine filter.")).wrap());
+            return;
+        }
+
         let selected_id = saved_model
             .filter(|id| !id.is_empty())
             .or_else(|| all_kind_models.iter().find(|m| m.is_default).map(|m| m.id.as_str()));
 
-        for (index, model) in kind_models.iter().enumerate() {
-            if index > 0 {
-                row_rule(ui, p);
+        if kind_models.len() > LOCAL_MODELS_INLINE {
+            let stacked = ui.available_width() < ui_row(600.0);
+            let title_h = ui_row(CONTROL_HEIGHT);
+            let controls_h = if stacked { title_h + 4.0 } else { 0.0 };
+            let row_height = title_h + controls_h + ui_row(38.0) + 16.0;
+            ScrollArea::vertical()
+                .id_salt(("local_models_catalog", kind))
+                .max_height(ui_row(460.0))
+                .show_rows(ui, row_height, kind_models.len(), |ui, rows| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let first = rows.start;
+                    for (offset, model) in kind_models[rows].iter().enumerate() {
+                        let selected = selected_id == Some(model.id.as_str());
+                        show_local_model_row(
+                            ui,
+                            p,
+                            model,
+                            selected,
+                            locked,
+                            deleting_model,
+                            out,
+                            &mut build_patch,
+                            Some((row_height, first + offset > 0)),
+                        );
+                    }
+                });
+        } else {
+            for (index, model) in kind_models.iter().enumerate() {
+                if index > 0 {
+                    row_rule(ui, p);
+                }
+                let selected = selected_id == Some(model.id.as_str());
+                show_local_model_row(
+                    ui,
+                    p,
+                    model,
+                    selected,
+                    locked,
+                    deleting_model,
+                    out,
+                    &mut build_patch,
+                    None,
+                );
             }
-            let selected = selected_id == Some(model.id.as_str());
-            show_local_model_row(ui, p, model, selected, locked, out, &mut build_patch);
         }
     });
+
+    if let Some(target_id) = deleting_model.clone() {
+        let Some(model) = all_kind_models
+            .iter()
+            .copied()
+            .find(|m| m.id == target_id && !m.in_use && m.status == "installed")
+        else {
+            *deleting_model = None;
+            return;
+        };
+        let label = single_line_summary(&model.label, 80);
+        if let Some(confirmed) = confirm_dialog(
+            ui.ctx(),
+            p,
+            "delete_speech_model",
+            ui_row(420.0),
+            "Delete local model?",
+            |ui| {
+                ui.add(
+                    egui::Label::new(muted(
+                        p,
+                        format!(
+                            "Remove “{label}” from this daemon? You can download it again."
+                        ),
+                    ))
+                    .wrap(),
+                );
+            },
+            TextButton::new(ButtonKind::Danger, "Delete"),
+        ) {
+            *deleting_model = None;
+            if confirmed {
+                out.action = Some(VoiceAction::DeleteModel(model.id.clone()));
+            }
+        }
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_local_model_row(
     ui: &mut Ui,
     p: &Palette,
     model: &LocalSpeechModel,
     selected: bool,
     locked: bool,
+    deleting_model: &mut Option<String>,
     out: &mut VoiceOutcome,
     build_patch: &mut impl FnMut(&str) -> Value,
+    virtualized: Option<(f32, bool)>,
 ) {
     // The first line has the name and the controls, the text below stands under the name.
     const INDENT: f32 = 24.0;
     let width = ui.available_width();
     let title_h = ui_row(CONTROL_HEIGHT);
     let small = ui_font(Weight::Regular, 12.0);
-    let about = wrapped_galley(ui, &model.description, small.clone(), p.foreground_muted, width - INDENT);
+    let about = wrapped_galley(ui, &model.description, small.clone(), p.foreground_muted, (width - INDENT).max(40.0));
     let stacked = width < ui_row(600.0);
     let controls_h = if stacked { title_h + 4.0 } else { 0.0 };
-    let (_, rect) = ui.allocate_space(Vec2::new(width, title_h + controls_h + about.size().y));
+    let rect = if let Some((row_height, top_rule)) = virtualized {
+        let (_, outer) = ui.allocate_space(Vec2::new(width, row_height));
+        if top_rule {
+            paint_hairline(ui, p, Rect::from_min_size(outer.min, Vec2::new(width, 1.0)));
+        }
+        outer.shrink2(Vec2::new(0.0, 6.0))
+    } else {
+        let (_, outer) = ui.allocate_space(Vec2::new(width, title_h + controls_h + about.size().y));
+        outer
+    };
     let title_row = Rect::from_min_size(rect.min, Vec2::new(width, title_h));
     let select_id = ui.make_persistent_id(("voice_model_select", &model.id));
     let resp = ui.interact(rect, select_id, Sense::click());
+    crate::render_cache::record_widget(&resp);
     let hot = !locked && !selected && (resp.hovered() || resp.has_focus());
-    paint_hover(ui, p, select_id, rect.expand2(Vec2::new(8.0, 6.0)), CornerRadius::same(6), hot);
+    let highlight_rect = if virtualized.is_some() {
+        rect.expand2(Vec2::new(0.0, 2.0))
+    } else {
+        rect.expand2(Vec2::new(8.0, 6.0))
+    };
+    paint_hover(ui, p, select_id, highlight_rect, control_radius(p), hot);
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::RadioButton, !locked, selected, model.label.as_str())
     });
@@ -1270,7 +1408,7 @@ fn show_local_model_row(
         out.daemon_patch = Some(build_patch(&model.id));
     }
 
-    crate::ui::widgets::paint_focus_ring(ui, p, rect.expand(3.0), &resp);
+    paint_focus_ring(ui, p, highlight_rect, &resp);
     let button_row = title_row.translate(Vec2::new(0.0, controls_h));
     let mut controls = ui.new_child(egui::UiBuilder::new().max_rect(button_row));
     let controls = {
@@ -1284,7 +1422,7 @@ fn show_local_model_row(
                             .show(ui, p)
                             .clicked()
                     {
-                        ui.data_mut(|d| d.insert_temp(select_id.with("delete"), true));
+                        *deleting_model = Some(model.id.clone());
                     }
                     let label = if model.in_use { "In use" } else { "Downloaded" };
                     badge(ui, p, Tone::Success, label);
@@ -1335,49 +1473,83 @@ fn show_local_model_row(
         .rect
     };
 
-    let delete = select_id.with("delete");
-    if !model.in_use && model.status == "installed" && ui.data(|d| d.get_temp::<bool>(delete)).unwrap_or(false)
-        && let Some(confirmed) = crate::ui::widgets::confirm_dialog(
-            ui.ctx(), p, "delete_speech_model", 420.0, "Delete local model?",
-            |ui| { ui.label(muted(p, format!("Remove {} from this daemon? You can download it again.", model.label))); },
-            TextButton::new(ButtonKind::Danger, "Delete"),
-        )
-    {
-        ui.data_mut(|d| d.remove::<bool>(delete));
-        if confirmed {
-            out.action = Some(VoiceAction::DeleteModel(model.id.clone()));
-        }
-    }
     let cy = title_row.center().y;
     paint_radio(ui, p, Pos2::new(rect.left() + 7.0, cy), selected);
     let left = rect.left() + INDENT;
     let right = if stacked { rect.right() } else { controls.left() - 12.0 };
+    let name_room = (right - left).max(0.0);
     let weight = if selected { Weight::SemiBold } else { Weight::Medium };
+    let name_font = ui_font(weight, 13.0);
     let name_w = paint_truncated_text(
         ui.painter(),
         left,
         cy,
-        right - left,
+        name_room,
         &model.label,
-        ui_font(weight, 13.0),
+        name_font.clone(),
         p.foreground,
     );
-    let meta = format!(
-        "{} · {}",
-        format_model_size(model.download_size_bytes),
-        format_languages_short(&model.languages)
-    );
     let meta_left = left + name_w + 10.0;
-    paint_truncated_text(ui.painter(), meta_left, cy, right - meta_left, &meta, small.clone(), p.foreground_muted);
-    ui.painter().galley(Pos2::new(left, button_row.bottom()), about, p.foreground_muted);
-
-    if model.status == "failed"
-        && let Some(err) = model.error.as_deref().filter(|s| !s.trim().is_empty())
-    {
-        let color = Tone::Danger.color(p);
-        let galley = wrapped_galley(ui, err, small, color, width - INDENT);
-        let (_, rect) = ui.allocate_space(Vec2::new(width, galley.size().y + 2.0));
-        ui.painter().galley(rect.min + Vec2::new(INDENT, 2.0), galley, color);
+    if right - meta_left > 12.0 {
+        let meta = format!(
+            "{} · {}",
+            format_model_size(model.download_size_bytes),
+            format_languages_short(&model.languages)
+        );
+        paint_truncated_text(ui.painter(), meta_left, cy, right - meta_left, &meta, small.clone(), p.foreground_muted);
+    }
+    let body_painter = if virtualized.is_some() {
+        ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()))
+    } else {
+        ui.painter().clone()
+    };
+    let failed_error = (model.status == "failed")
+        .then(|| model.error.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .flatten();
+    if virtualized.is_some() && let Some(err) = failed_error {
+        let body_w = (width - INDENT).max(0.0);
+        paint_truncated_text(
+            &body_painter,
+            left,
+            button_row.bottom() + ui_row(9.0),
+            body_w,
+            &model.description,
+            small.clone(),
+            p.foreground_muted,
+        );
+        let color = p.status_text(Tone::Danger.color(p), p.surface1);
+        let err_y = button_row.bottom() + ui_row(26.0);
+        paint_truncated_text(&body_painter, left, err_y, body_w, err, small.clone(), color);
+        let err_rect = Rect::from_min_size(
+            Pos2::new(left, button_row.bottom() + ui_row(18.0)),
+            Vec2::new(body_w, ui_row(16.0)),
+        );
+        if pointer_in(ui, err_rect) {
+            let full_w = cached_no_wrap_galley(ui.painter(), err, small, color).size().x;
+            if full_w > body_w + 1.0 {
+                let err_resp = ui.interact(
+                    err_rect,
+                    ui.make_persistent_id(("voice_model_err_tip", &model.id)),
+                    Sense::hover(),
+                );
+                tooltip(err_resp, p, err, None);
+            }
+        }
+    } else {
+        body_painter.galley(Pos2::new(left, button_row.bottom()), about, p.foreground_muted);
+        if let Some(err) = failed_error {
+            let color = p.status_text(Tone::Danger.color(p), p.surface1);
+            let galley = wrapped_galley(ui, err, small, color, (width - INDENT).max(40.0));
+            let (_, rect) = ui.allocate_space(Vec2::new(width, galley.size().y + 2.0));
+            ui.painter().galley(rect.min + Vec2::new(INDENT, 2.0), galley, color);
+        }
+    }
+    let name_rect = Rect::from_min_size(Pos2::new(left, title_row.top()), Vec2::new(name_room, title_h));
+    if name_room > 0.0 && pointer_in(ui, name_rect) {
+        let full_w = cached_no_wrap_galley(ui.painter(), &model.label, name_font, p.foreground).size().x;
+        if full_w > name_room + 1.0 {
+            tooltip(resp, p, &model.label, None);
+        }
     }
 }
 
@@ -1409,7 +1581,7 @@ fn show_local_model_select_row(
         .map(|v| format!("Set by {v}"))
         .unwrap_or_else(|| {
             if kind == "stt" {
-                "Local sherpa-onnx model used during voice mode.".to_owned()
+                "Local model used during voice mode.".to_owned()
             } else {
                 "Local ONNX voice used for spoken replies.".to_owned()
             }
@@ -1423,7 +1595,7 @@ fn show_local_model_select_row(
                 id_salt,
                 current_label,
                 SelectStyle {
-                    width: Some(210.0),
+                    width: Some(ui.available_width().min(ui_row(210.0))),
                     ..Default::default()
                 },
                 |ui| {
@@ -1478,18 +1650,27 @@ fn show_openai_stt_fields(
     let api_key_env = env_overrides.get(&format!("{site_path}.apiKey"));
     let lang_env = env_overrides.get(&format!("{site_path}.language"));
     let width = ui.available_width();
+    let base_url_error = {
+        let trimmed = draft.base_url.trim();
+        (!trimmed.is_empty() && !is_valid_http_url(trimmed))
+            .then_some("Base URL must start with http:// or https://.")
+    };
+    if let Some(err) = base_url_error {
+        notice(ui, p, Icon::TriangleAlert, Tone::Warning, err);
+        ui.add_space(10.0);
+    }
 
     // Model + presets
     field_label(ui, p, "Model");
     if let Some(env_name) = model_env {
-        ui.label(muted(p, &format!("Set by {env_name}")));
+        ui.add(egui::Label::new(muted(p, format!("Set by {env_name}"))).wrap());
         ui.add_space(4.0);
     }
     ui.add_enabled_ui(model_env.is_none(), |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let preset_w = 112.0;
-            let field_w = (width - preset_w - 8.0).max(140.0);
+            let preset_w = ui_row(112.0).min((width * 0.4).max(ui_row(72.0)));
+            let field_w = (width - preset_w - 8.0).max(80.0);
             let placeholder = if draft_custom {
                 DEFAULT_OPENAI_CUSTOM_STT_MODEL
             } else {
@@ -1537,7 +1718,7 @@ fn show_openai_stt_fields(
     ui.add_space(12.0);
     field_label(ui, p, "Base URL");
     if let Some(env_name) = base_url_env {
-        ui.label(muted(p, &format!("Fallback from {env_name}")));
+        ui.add(egui::Label::new(muted(p, format!("Fallback from {env_name}"))).wrap());
         ui.add_space(4.0);
     }
     text_field(
@@ -1562,7 +1743,7 @@ fn show_openai_stt_fields(
     if let Some(env_name) = api_key_env
         && !stt.has_api_key
     {
-        ui.label(muted(p, &format!("Fallback from {env_name}")));
+        ui.add(egui::Label::new(muted(p, format!("Fallback from {env_name}"))).wrap());
         ui.add_space(4.0);
     }
     if text_field(
@@ -1586,18 +1767,29 @@ fn show_openai_stt_fields(
         } else {
             "Clear saved key"
         };
-        if TextButton::new(ButtonKind::Secondary, label)
-            .show(ui, p)
-            .clicked()
-        {
-            draft.clear_api_key = !draft.clear_api_key;
-        }
+        ui.with_layout(
+            egui::Layout::left_to_right(Align::Center).with_main_wrap(true),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.set_min_height(ui_row(CONTROL_HEIGHT));
+                if TextButton::new(ButtonKind::Secondary, label)
+                    .show(ui, p)
+                    .clicked()
+                {
+                    draft.clear_api_key = !draft.clear_api_key;
+                }
+                if draft.clear_api_key {
+                    let warn = p.status_text(Tone::Warning.color(p), p.surface1);
+                    ui.label(muted(p, "Saved key will be removed on save.").color(warn));
+                }
+            },
+        );
     }
 
     ui.add_space(12.0);
     field_label(ui, p, "Language");
     if let Some(env_name) = lang_env {
-        ui.label(muted(p, &format!("Set by {env_name}")));
+        ui.add(egui::Label::new(muted(p, format!("Set by {env_name}"))).wrap());
         ui.add_space(4.0);
     }
     ui.add_enabled_ui(lang_env.is_none(), |ui| {
@@ -1625,10 +1817,14 @@ fn show_openai_stt_fields(
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if TextButton::new(ButtonKind::Primary, "Save")
-                .show(ui, p)
-                .clicked()
-            {
+            let save_clicked = ui
+                .add_enabled_ui(base_url_error.is_none(), |ui| {
+                    TextButton::new(ButtonKind::Primary, "Save")
+                        .show(ui, p)
+                        .clicked()
+                })
+                .inner;
+            if save_clicked {
                 let mut map = Map::new();
                 map.insert("provider".into(), Value::String("openai".into()));
                 if model_env.is_none() && draft.model.trim() != saved_model {
@@ -1708,10 +1904,16 @@ fn show_openai_tts_fields(
     }
 
     let width = ui.available_width();
+    let base_url_env = env_overrides.get("features.voiceMode.tts.baseUrl");
+    let api_key_env = env_overrides.get("features.voiceMode.tts.apiKey");
     let model_env = env_overrides.get("features.voiceMode.tts.model");
     let voice_env = env_overrides.get("features.voiceMode.tts.voice");
 
     field_label(ui, p, "Base URL");
+    if let Some(env_name) = base_url_env {
+        ui.add(egui::Label::new(muted(p, format!("Fallback from {env_name}"))).wrap());
+        ui.add_space(4.0);
+    }
     text_field(
         ui,
         p,
@@ -1729,6 +1931,12 @@ fn show_openai_tts_fields(
     } else {
         "Optional"
     };
+    if let Some(env_name) = api_key_env
+        && !tts.has_api_key
+    {
+        ui.add(egui::Label::new(muted(p, format!("Fallback from {env_name}"))).wrap());
+        ui.add_space(4.0);
+    }
     if text_field(
         ui,
         p,
@@ -1743,14 +1951,43 @@ fn show_openai_tts_fields(
     {
         draft.clear_api_key = false;
     }
+    if tts.has_api_key && draft.api_key.trim().is_empty() {
+        ui.add_space(6.0);
+        let label = if draft.clear_api_key {
+            "Keep saved key"
+        } else {
+            "Clear saved key"
+        };
+        ui.with_layout(
+            egui::Layout::left_to_right(Align::Center).with_main_wrap(true),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.set_min_height(ui_row(CONTROL_HEIGHT));
+                if TextButton::new(ButtonKind::Secondary, label)
+                    .show(ui, p)
+                    .clicked()
+                {
+                    draft.clear_api_key = !draft.clear_api_key;
+                }
+                if draft.clear_api_key {
+                    let warn = p.status_text(Tone::Warning.color(p), p.surface1);
+                    ui.label(muted(p, "Saved key will be removed on save.").color(warn));
+                }
+            },
+        );
+    }
 
     ui.add_space(12.0);
     field_label(ui, p, "Model");
+    if let Some(env_name) = model_env {
+        ui.add(egui::Label::new(muted(p, format!("Set by {env_name}"))).wrap());
+        ui.add_space(4.0);
+    }
     ui.add_enabled_ui(model_env.is_none(), |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let preset_w = 112.0;
-            let field_w = (width - preset_w - 8.0).max(140.0);
+            let preset_w = ui_row(112.0).min((width * 0.4).max(ui_row(72.0)));
+            let field_w = (width - preset_w - 8.0).max(80.0);
             text_field(
                 ui,
                 p,
@@ -1787,11 +2024,15 @@ fn show_openai_tts_fields(
 
     ui.add_space(12.0);
     field_label(ui, p, "Voice");
+    if let Some(env_name) = voice_env {
+        ui.add(egui::Label::new(muted(p, format!("Set by {env_name}"))).wrap());
+        ui.add_space(4.0);
+    }
     ui.add_enabled_ui(voice_env.is_none(), |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let preset_w = 112.0;
-            let field_w = (width - preset_w - 8.0).max(140.0);
+            let preset_w = ui_row(112.0).min((width * 0.4).max(ui_row(72.0)));
+            let field_w = (width - preset_w - 8.0).max(80.0);
             text_field(
                 ui,
                 p,
@@ -2578,5 +2819,284 @@ mod tests {
         click("Clear all", &mut config, &mut drafts);
         click("Clear terms", &mut config, &mut drafts);
         assert!(config.dictation_custom_terms.is_empty());
+    }
+
+    #[test]
+    fn openai_tts_can_clear_saved_api_key() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut config = sample_config();
+        let tts = &mut config.features.as_mut().unwrap().voice_mode.tts;
+        tts.provider = "openai".into();
+        tts.base_url = Some("https://speech.example/v1".into());
+        tts.has_api_key = true;
+        let mut models = sample_models();
+        let mut drafts = VoiceDrafts::default();
+        let mut controls = Vec::new();
+        let mut time = 0.0;
+
+        let mut pass = |events: Vec<egui::Event>,
+                        config: &mut DaemonConfig,
+                        models: &mut VoiceModelsState,
+                        drafts: &mut VoiceDrafts,
+                        controls: &mut Vec<(String, Pos2)>| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 2400.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut outcome = VoiceOutcome::default();
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(680.0);
+                outcome = show(
+                    ui,
+                    &Palette::for_theme(ThemeKind::Light),
+                    &mut AppConfig::default(),
+                    VoiceView {
+                        connected: true,
+                        supported: true,
+                        config: Some(config),
+                        models,
+                        drafts,
+                    },
+                );
+            });
+            let update = output.platform_output.accesskit_update.take().expect("accesskit");
+            output.drop_without_applying_deltas();
+            controls.clear();
+            for (_, node) in &update.nodes {
+                if let Some(bounds) = node.bounds()
+                    && let Some(label) = node.label().or_else(|| node.value())
+                {
+                    let center =
+                        Pos2::new((bounds.x0 + bounds.x1) as f32, (bounds.y0 + bounds.y1) as f32)
+                            * 0.5;
+                    controls.push((label.to_owned(), center));
+                }
+            }
+            outcome
+        };
+
+        let mut click = |label: &str| {
+            pass(Vec::new(), &mut config, &mut models, &mut drafts, &mut controls);
+            let pos = controls
+                .iter()
+                .rev()
+                .find(|(shown, _)| shown == label)
+                .unwrap_or_else(|| panic!("no {label:?} in {controls:?}"))
+                .1;
+            pass(vec![egui::Event::PointerMoved(pos)], &mut config, &mut models, &mut drafts, &mut controls);
+            pass(
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut config,
+                &mut models,
+                &mut drafts,
+                &mut controls,
+            );
+            pass(
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut config,
+                &mut models,
+                &mut drafts,
+                &mut controls,
+            )
+        };
+
+        click("Clear saved key");
+        let outcome = click("Save");
+        assert_eq!(
+            outcome.daemon_patch,
+            Some(json!({
+                "features": {
+                    "voiceMode": {
+                        "tts": {
+                            "provider": "openai",
+                            "apiKey": null
+                        }
+                    }
+                }
+            }))
+        );
+    }
+
+    #[test]
+    fn deleting_installed_local_model_requires_confirmation_even_in_virtualized_catalog() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut config = sample_config();
+        let mut models = sample_models();
+        for i in 0..20 {
+            models.models.push(LocalSpeechModel {
+                id: format!("extra-model-{i}"),
+                kind: "stt".into(),
+                label: format!("Extra Model {i}"),
+                description: "Extra transcription model.".into(),
+                languages: vec!["en".into()],
+                download_size_bytes: 120_000_000,
+                is_default: false,
+                in_use: false,
+                status: if i == 0 { "installed".into() } else { "not_installed".into() },
+                ..Default::default()
+            });
+        }
+        let mut drafts = VoiceDrafts::default();
+        let mut controls = Vec::new();
+        let mut time = 0.0;
+
+        let mut pass = |events: Vec<egui::Event>,
+                        config: &mut DaemonConfig,
+                        models: &mut VoiceModelsState,
+                        drafts: &mut VoiceDrafts,
+                        controls: &mut Vec<(String, Pos2)>| {
+            time += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 2200.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut outcome = VoiceOutcome::default();
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(680.0);
+                outcome = show(
+                    ui,
+                    &Palette::for_theme(ThemeKind::Light),
+                    &mut AppConfig::default(),
+                    VoiceView {
+                        connected: true,
+                        supported: true,
+                        config: Some(config),
+                        models,
+                        drafts,
+                    },
+                );
+            });
+            let update = output.platform_output.accesskit_update.take().expect("accesskit");
+            output.drop_without_applying_deltas();
+            controls.clear();
+            for (_, node) in &update.nodes {
+                if let Some(bounds) = node.bounds()
+                    && let Some(label) = node.label().or_else(|| node.value())
+                {
+                    let center =
+                        Pos2::new((bounds.x0 + bounds.x1) as f32, (bounds.y0 + bounds.y1) as f32)
+                            * 0.5;
+                    controls.push((label.to_owned(), center));
+                }
+            }
+            outcome
+        };
+
+        let mut click = |label: &str| {
+            pass(Vec::new(), &mut config, &mut models, &mut drafts, &mut controls);
+            let pos = controls
+                .iter()
+                .rev()
+                .find(|(shown, _)| shown == label)
+                .unwrap_or_else(|| panic!("no {label:?} in {controls:?}"))
+                .1;
+            pass(vec![egui::Event::PointerMoved(pos)], &mut config, &mut models, &mut drafts, &mut controls);
+            pass(
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut config,
+                &mut models,
+                &mut drafts,
+                &mut controls,
+            );
+            pass(
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut config,
+                &mut models,
+                &mut drafts,
+                &mut controls,
+            )
+        };
+
+        let before = click("Delete");
+        assert_eq!(before.action, None, "first click opens confirmation dialog");
+        assert_eq!(drafts.deleting_model.as_deref(), Some("extra-model-0"));
+        let confirmed = click("Delete");
+        assert_eq!(
+            confirmed.action,
+            Some(VoiceAction::DeleteModel("extra-model-0".into()))
+        );
+    }
+
+    #[test]
+    fn large_local_model_catalog_virtualizes_visible_rows_including_failed_state() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut config = sample_config();
+        let mut models = sample_models();
+        for i in 0..40 {
+            models.models.push(LocalSpeechModel {
+                id: format!("catalog-model-{i}"),
+                kind: "stt".into(),
+                label: format!("Catalog Model {i}"),
+                description: "A long description that wraps across multiple lines in standard rows."
+                    .into(),
+                languages: vec!["en".into()],
+                download_size_bytes: 150_000_000,
+                is_default: false,
+                in_use: false,
+                status: if i == 0 { "failed".into() } else { "not_installed".into() },
+                error: (i == 0).then(|| "Checksum mismatch while verifying download".into()),
+                ..Default::default()
+            });
+        }
+        let mut drafts = VoiceDrafts::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 2200.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_width(680.0);
+            show(
+                ui,
+                &Palette::for_theme(ThemeKind::Light),
+                &mut AppConfig::default(),
+                VoiceView {
+                    connected: true,
+                    supported: true,
+                    config: Some(&mut config),
+                    models: &mut models,
+                    drafts: &mut drafts,
+                },
+            );
+        });
+        let update = output.platform_output.accesskit_update.take().expect("accesskit");
+        let model_rows = update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+            .filter(|label| label.starts_with("Catalog Model "))
+            .count();
+        assert!(
+            model_rows > 0 && model_rows < 15,
+            "expected virtualized local model catalog rows, got {model_rows}"
+        );
+        output.drop_without_applying_deltas();
     }
 }

@@ -213,17 +213,15 @@ impl SmoothScrolling {
         }
 
         let options = ctx.options(|o| o.input_options);
-        let (now, dt, viewport_h, pointer, any_down, batch) = ctx.input(|i| {
+        let (now, dt, pointer, any_down, batch) = ctx.input(|i| {
             (
                 i.time,
                 i.stable_dt.clamp(0.001, 0.05),
-                i.viewport_rect().height().max(1.0),
                 i.pointer.latest_pos(),
                 i.pointer.any_down(),
                 read_wheel_batch(&i.events, &options, self.wheel_step, viewport_h_from(i)),
             )
         });
-        let _ = viewport_h;
 
         // Leave Ctrl+scroll zoom untouched so egui handles zoom_delta normally.
         if batch.is_zoom {
@@ -382,7 +380,7 @@ impl SmoothScrolling {
 
         // --- 4. Advance touchpad momentum glide ---
         if let Some(speed) = self.glide {
-            if drifted(self.glide_at, pointer, GLIDE_DRIFT) {
+            if drifted(self.glide_at, pointer, GLIDE_DRIFT) || crate::motion::is_calm() {
                 self.glide = None;
             } else if batch.point_delta != Vec2::ZERO {
                 // This frame already applied the final finger delta; start coasting on the next VSync.
@@ -812,5 +810,48 @@ mod tests {
         assert!(s.gliding(), "coalesced Move+End must still launch momentum glide");
         let d_next = run_step(&ctx, &mut s, (2.0 * dt) as f64, dt, Vec::new());
         assert!(d_next.y < -5.0, "glide must coast on next frame, got {d_next:?}");
+    }
+
+    #[test]
+    fn zen_mode_cancels_active_touchpad_glide_immediately() {
+        let ctx = Context::default();
+        let mut s = SmoothScrolling::with(120.0, 2.5, true);
+        let dt = 1.0 / 120.0;
+        let ptr = pos2(400.0, 400.0);
+        let _ = run_step(
+            &ctx,
+            &mut s,
+            0.0,
+            dt,
+            vec![
+                Event::PointerMoved(ptr),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0.0, -12.0),
+                    phase: TouchPhase::Start,
+                    source: MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_step(
+            &ctx,
+            &mut s,
+            dt as f64,
+            dt,
+            vec![Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: Vec2::ZERO,
+                phase: TouchPhase::End,
+                source: MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(s.gliding(), "flick must start momentum glide");
+        crate::motion::set_calm(true);
+        let d = run_step(&ctx, &mut s, (2.0 * dt) as f64, dt, Vec::new());
+        crate::motion::set_calm(false);
+        assert_eq!(d, Vec2::ZERO, "enabling Zen Mode mid-glide must stop coasting immediately");
+        assert!(!s.gliding());
     }
 }

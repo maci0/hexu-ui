@@ -486,3 +486,71 @@ fn custom_multi_key_chord_triggers_within_timeout_and_expires_after() {
     assert!(!state.chord_state.is_pending());
     assert_ne!(state.active_view, ActiveView::Settings);
 }
+
+#[test]
+fn overlays_block_chat_input_field_targeting() {
+    let (ctx, mut state) = state_with_tabs(2);
+    run_pass(&ctx, &mut state, Vec::new());
+    assert!(crate::ui::input::chat_input_field(&ctx, &state).is_some());
+
+    state.goal_clear_confirm = Some("agent-0".into());
+    assert!(crate::ui::input::chat_input_field(&ctx, &state).is_none());
+    state.goal_clear_confirm = None;
+
+    state.switcher = Some(crate::navigate::Switcher {
+        ids: vec!["w0".into()],
+        at: 0,
+    });
+    assert!(crate::ui::input::chat_input_field(&ctx, &state).is_none());
+    state.switcher = None;
+
+    state.manager.rename_open = true;
+    assert!(crate::ui::input::chat_input_field(&ctx, &state).is_none());
+    state.manager.rename_open = false;
+
+    state.visual_ask.pending_queue.push_back(
+        crate::ui::visual_ask::VisualAskSession::playground(crate::ui::visual_ask::VisualAskKind::Annotator),
+    );
+    assert!(crate::ui::input::chat_input_field(&ctx, &state).is_none());
+    state.visual_ask.pending_queue.clear();
+
+    assert!(crate::ui::input::chat_input_field(&ctx, &state).is_some());
+}
+
+#[test]
+fn bare_space_in_bug_report_form_does_not_hijack_new_workspace_prompt() {
+    let (ctx, mut state) = test_ctx_and_state();
+    state.active_view = ActiveView::BugReports;
+    state.bug_reports.form.open = true;
+    state.new_workspace.prompt.clear();
+    run_pass(&ctx, &mut state, Vec::new());
+
+    ctx.memory_mut(|m| m.request_focus(crate::ui::bug_reports::report_field()));
+    run_pass(&ctx, &mut state, Vec::new());
+
+    let press = vec![
+        egui::Event::Key {
+            key: Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        },
+        egui::Event::Text(" ".into()),
+    ];
+    run_pass(&ctx, &mut state, press);
+    assert!(state.space_hold.is_none(), "BugReports field must not enter bare-Space hold dictation");
+
+    let release = vec![egui::Event::Key {
+        key: Key::Space,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }];
+    run_pass(&ctx, &mut state, release);
+    assert!(
+        state.new_workspace.prompt.is_empty(),
+        "releasing Space in BugReports must never mutate new_workspace.prompt"
+    );
+}

@@ -1010,7 +1010,11 @@ impl AppState {
         if self.looks_here() || !should_notify || !self.config.alerts.plugins
             || !alerts::SUPPORTED || self.config.alert_mode() != AlertMode::Standard
         {
-            self.show_toast(Toast::note(title).detail(body));
+            let mut toast = Toast::note(title).detail(body);
+            if matches!(target, AlertTarget::BugReport(_)) {
+                toast.open_alert = Some(target);
+            }
+            self.show_toast(toast);
             return;
         }
         self.desktop_alert(Alert { id, target, title, body, sound: self.config.alerts.sound, escalated: false });
@@ -1062,8 +1066,18 @@ impl AppState {
             }
             AlertTarget::BugReport(id) => {
                 self.command_center.open = false;
-                self.open_view(ActiveView::BugReports);
-                self.bug_reports.open_case = Some(id);
+                let agent = self.bug_reports.case(&id)
+                    .filter(|case| case.stage == crate::bug_reports::Stage::Answer)
+                    .and_then(|case| case.run.as_ref())
+                    .map(|run| &run.agent)
+                    .filter(|agent| self.agents.contains_key(*agent))
+                    .cloned();
+                if let Some(agent) = agent {
+                    self.select_agent(agent);
+                } else {
+                    self.open_view(ActiveView::BugReports);
+                    self.bug_reports.open_case = Some(id);
+                }
             }
             AlertTarget::Terminal(id) => {
                 self.command_center.open = false;
@@ -1174,6 +1188,7 @@ impl AppState {
 
     /// Tells the daemon what the user looks at, for it to know when and where to alert them.
     pub fn report_presence(&mut self, focused: bool, has_input: bool) {
+        crate::perf::set_frame_threads_focused(focused);
         let watches = self.active_view == ActiveView::Conversation && self.viewing_provider_subagent.is_none();
         let agent_id = self.selected_agent_id.as_ref().filter(|_| watches);
         let dock = if self.quick_terminal.open_id().is_some() {

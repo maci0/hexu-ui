@@ -22,14 +22,14 @@ use crate::protocol::{AgentPermissionRequest, AgentStatus, PermissionAnswer};
 use crate::session::{recall, remember};
 use crate::sound::{NO_PLAYER, Player};
 use crate::state::{ActiveView, AppState, ConnectionState, TimelineRowKind, tool_label};
-use crate::theme::{Palette, identity_color, ui_font};
+use crate::theme::{Palette, identity_color, ui_font, ui_row};
 use crate::toast::Toast;
 use crate::ui::tabs;
 use crate::ui::timeline::{self, TimelineOpts};
 use crate::ui::widgets::{
     ButtonKind, IconButton, MenuRow, TextButton, dialog_buttons, has_open_menu, menu_row,
-    menu_separator, name_button, paint_focus_ring, paint_hover, paint_icon, paint_status_indicator, pulse_phase, show_message_line,
-    toggle_switch, tooltip, truncated_galley, wrapped_galley,
+    menu_separator, name_button, paint_focus_ring, paint_hover, paint_icon, paint_selection, paint_status_indicator,
+    pulse_phase, selected_fill, show_message_line, toggle_switch, tooltip, truncated_galley, wrapped_galley,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, Id, Key, Layout, Margin, Mesh, Modifiers, Painter, Pos2, Rect,
@@ -61,6 +61,7 @@ const CARD_SEEN: f64 = 0.5;
 /// Where the choices are kept across restarts.
 const TASTE: &str = "vibe";
 const ON_VINYL: Color32 = Color32::from_rgb(232, 234, 237);
+const VINYL_BG: Color32 = Color32::from_rgb(4, 7, 13);
 /// Fullscreen enter transition duration (s).
 pub(super) const ENTER_DURATION: f64 = 0.55;
 /// Fullscreen exit transition duration (s).
@@ -223,6 +224,17 @@ struct SentEcho {
     started: f64,
 }
 
+/// Bounded single-slot cache for `last_words` keyed on every input read.
+struct LastWordsCache {
+    agent_id: String,
+    is_running: bool,
+    row_id: u64,
+    raw_window: String,
+    value: String,
+    #[cfg(test)]
+    hits: usize,
+}
+
 pub struct VibeState {
     pub active: bool,
     /// Running in the background as a small dock orb while music keeps playing.
@@ -272,6 +284,7 @@ pub struct VibeState {
     orb_started: f64,
     /// Last painted center and radius of the fullscreen Vibe disc.
     last_record: Option<(Pos2, f32)>,
+    last_words: Option<LastWordsCache>,
 }
 
 impl Default for VibeState {
@@ -320,6 +333,7 @@ impl VibeState {
             dock_rect: None,
             orb_started: 0.0,
             last_record: None,
+            last_words: None,
         }
     }
 
@@ -685,6 +699,8 @@ struct Colors {
     bg: Color32,
     /// The middle of the record, and the needle.
     label: Color32,
+    /// Contrast-checked mood accent for HUD chrome and focus cues on `bg`.
+    accent: Color32,
     on_label: Color32,
     glass: Color32,
     text: Color32,
@@ -694,7 +710,7 @@ struct Colors {
 impl Colors {
     fn new(mood: Mood, p: &Palette) -> Self {
         let rgb = Color32::from_rgb;
-        let (bg, label) = match (mood, p.dark) {
+        let (mut bg, label) = match (mood, p.dark) {
             (Mood::Aurora, true) => (rgb(2, 5, 15), rgb(110, 226, 184)),
             (Mood::Aurora, false) => (rgb(238, 245, 243), rgb(92, 205, 168)),
             (Mood::Ember, true) => (rgb(13, 4, 10), rgb(245, 158, 92)),
@@ -702,19 +718,53 @@ impl Colors {
             (Mood::Mono, true) => (rgb(4, 5, 8), rgb(214, 216, 220)),
             (Mood::Mono, false) => (p.surface0, rgb(206, 208, 212)),
         };
+        if p.high_contrast || p.eink {
+            bg = p.surface0;
+        }
+        let surface = p.on_own_surface().surface1;
+        let alpha = if p.high_contrast || p.eink { 255 } else if p.dark { 235 } else { 242 };
         Self {
             mood,
             bg,
             label,
+            accent: p.status_text(label, bg),
             on_label: rgb(16, 20, 22),
-            glass: if p.dark {
-                Color32::from_rgba_unmultiplied(22, 26, 31, 235)
-            } else {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 240)
-            },
-            text: p.foreground,
-            muted: p.foreground_muted,
+            glass: Color32::from_rgba_unmultiplied(surface.r(), surface.g(), surface.b(), alpha),
+            text: p.status_text(p.foreground, bg),
+            muted: p.status_text(p.foreground_muted, bg),
         }
+    }
+}
+
+/// Adapts theme focus and status colors for controls painted over the always-dark vinyl/trim.
+fn vinyl_palette(p: &Palette) -> Palette {
+    let border_focus = if p.dark && crate::theme::contrast(VINYL_BG.blend(p.border_focus), VINYL_BG) >= 3.0 {
+        p.border_focus
+    } else {
+        ON_VINYL
+    };
+    Palette {
+        dark: true,
+        foreground: ON_VINYL,
+        foreground_muted: ON_VINYL.gamma_multiply(0.72),
+        border_focus,
+        dot_running: p.status_text(p.dot_running, VINYL_BG),
+        dot_warning: p.status_text(p.dot_warning, VINYL_BG),
+        dot_rate_limit: p.status_text(p.dot_rate_limit, VINYL_BG),
+        dot_danger: p.status_text(p.dot_danger, VINYL_BG),
+        dot_success: p.status_text(p.dot_success, VINYL_BG),
+        dot_idle: p.status_text(p.dot_idle, VINYL_BG),
+        ..*p
+    }
+}
+
+/// Adapts status dot colors for marks painted directly over the Vibe backdrop `bg`.
+fn backdrop_palette(p: &Palette, bg: Color32) -> Palette {
+    Palette {
+        dot_warning: p.status_text(p.dot_warning, bg),
+        dot_danger: p.status_text(p.dot_danger, bg),
+        dot_success: p.status_text(p.dot_success, bg),
+        ..*p
     }
 }
 
@@ -955,7 +1005,7 @@ pub(crate) fn manager_options(
         Some(_) => return Err("potato expects a boolean."),
     };
     if potato == Some(false) && motion::is_calm() {
-        return Err("Zen Mode keeps Potato view on.");
+        return Err("Zen Mode keeps Potato mode on.");
     }
     let is_classic_target = match music_style {
         Some(None) => false,
@@ -1386,9 +1436,31 @@ pub fn render_vibe_mode(ui: &mut Ui, state: &mut AppState) {
         (state.vibe.pointer, state.vibe.pointer_moved) = (pointer, now);
     }
     let screen = ctx.viewport_rect();
+    let hud_id = Id::unique("vibe_hud");
+    let hud_focused = ctx.memory(|m| {
+        m.focused().is_some_and(|focused| {
+            focused == Id::unique("vibe_potato")
+                || focused == Id::unique("vibe_style_button")
+                || [
+                    "yolo_badge",
+                    "Previous agent",
+                    "Next agent",
+                    "leave",
+                    "minimize",
+                    "type",
+                    "hands_free",
+                    "sound",
+                    "mood",
+                    "layout",
+                    "yolo",
+                ]
+                .into_iter()
+                .any(|name| focused == hud_id.with(name))
+        })
+    });
     let on_hud = pointer.is_some_and(|pos| pos.y < screen.top() + HUD_HEIGHT)
         || menu::hud_open(&ctx)
-        || ctx.memory(|m| m.has_focus(Id::unique("vibe_hud").with("minimize")))
+        || hud_focused
         || egui::Popup::is_id_open(&ctx, Id::unique("vibe_styles"));
     let is_still = now - state.vibe.pointer_moved > HUD_STAYS;
     let hud = if on_hud || !is_still || state.vibe.typing { 1.0 } else { HUD_FADED };
@@ -1425,7 +1497,7 @@ pub fn render_vibe_mode(ui: &mut Ui, state: &mut AppState) {
     let mut record_geom = None;
     egui::CentralPanel::default().frame(egui::Frame::NONE.fill(c.bg)).show(ui, |ui| {
         let rect = ui.max_rect();
-        let caption_h = 148.0;
+        let caption_h = ui_row(148.0).min((rect.height() - HUD_HEIGHT - 80.0).max(80.0));
         let stage = Rect::from_min_max(
             rect.min + Vec2::new(0.0, HUD_HEIGHT),
             Pos2::new(rect.right(), (rect.bottom() - caption_h).max(rect.top() + HUD_HEIGHT + 80.0)),
@@ -1460,14 +1532,27 @@ pub fn render_vibe_mode(ui: &mut Ui, state: &mut AppState) {
                     }
                     show_legend(ui, state, rect, &c);
                 }
-                let caption = Rect::from_min_max(Pos2::new(rect.left(), stage.bottom() + 10.0), rect.max);
+                let speaking = (!state.manager.dictation.open
+                    && (state.dictation.is_recording() || state.dictation.is_transcribing()))
+                    || state.vibe.speech.has_words();
+                let show_asking_banner =
+                    state.vibe.card.is_none() && !state.vibe.typing && !speaking && asking(state).is_some();
+                let caption_bottom = if show_asking_banner {
+                    (rect.bottom() - ui_row(48.0)).max(stage.bottom() + 28.0)
+                } else {
+                    rect.bottom()
+                };
+                let caption = Rect::from_min_max(
+                    Pos2::new(rect.left(), stage.bottom() + 10.0),
+                    Pos2::new(rect.right(), caption_bottom),
+                );
                 show_caption(ui, state, caption, &c, now, connected);
                 if !state.vibe.is_potato() {
-                    let vibe = &state.vibe;
+                    let vibe = &mut state.vibe;
                     let record = (stage.center(), radius, label_radius(radius, true));
                     vibe.speech.paint(ui.painter(), &vibe.sky, record, &c, p.dark, now);
                 }
-                if state.vibe.card.is_none() && !state.vibe.typing {
+                if show_asking_banner {
                     let at = Pos2::new(rect.center().x, rect.bottom() - 28.0);
                     let room = (counter.left() - at.x - 10.0) * 2.0;
                     show_asking(ui, state, at, Align::Center, room.min(rect.width() - 48.0), &c);
@@ -1477,8 +1562,10 @@ pub fn render_vibe_mode(ui: &mut Ui, state: &mut AppState) {
                 state.vibe.sky.lens = sky::Lens::default();
                 let radius = if state.vibe.is_potato() { 32.0 } else { 74.0 };
                 let dock = 2.0 * radius + 28.0;
-                let caption_h = 64.0;
-                let above = Rect::from_min_max(stage.min, Pos2::new(rect.right(), rect.bottom() - dock - caption_h));
+                let caption_h = ui_row(64.0);
+                let dock_top = (rect.bottom() - dock).max(stage.min.y + 40.0);
+                let above_bottom = (dock_top - caption_h).max(stage.min.y + 40.0).min(dock_top);
+                let above = Rect::from_min_max(stage.min, Pos2::new(rect.right(), above_bottom));
                 show_stream(ui, state, above, &c);
                 let center = Pos2::new(rect.center().x, rect.bottom() - radius - 14.0);
                 record_geom = Some((center, radius));
@@ -1487,10 +1574,10 @@ pub fn render_vibe_mode(ui: &mut Ui, state: &mut AppState) {
                 } else {
                     show_record(ui, state, center, radius, false, &c, now);
                 }
-                let caption = Rect::from_min_max(above.left_bottom(), Pos2::new(rect.right(), rect.bottom() - dock));
+                let caption = Rect::from_min_max(above.left_bottom(), Pos2::new(rect.right(), dock_top));
                 show_caption(ui, state, caption, &c, now, connected);
                 if !state.vibe.is_potato() {
-                    let vibe = &state.vibe;
+                    let vibe = &mut state.vibe;
                     let record = (center, radius, label_radius(radius, false));
                     vibe.speech.paint(ui.painter(), &vibe.sky, record, &c, p.dark, now);
                 }
@@ -1501,7 +1588,7 @@ pub fn render_vibe_mode(ui: &mut Ui, state: &mut AppState) {
         }
         show_request(ui, state, rect, counter, &c, now);
         if state.vibe.typing {
-            show_typing(ui, state, rect, &c, now);
+            show_typing(ui, state, rect, counter, &c, now);
         }
         show_hud(ui, state, Rect::from_min_size(rect.min, Vec2::new(rect.width(), HUD_HEIGHT)), &c);
     });
@@ -1607,18 +1694,49 @@ fn grooves(state: &AppState) -> Vec<Groove> {
 }
 
 fn bank_picker(ui: &mut Ui, state: &AppState, all: &[Groove], start: usize, at: Pos2) -> Option<String> {
+    bank_picker_with_backdrop(ui, state, all, start, at, false)
+}
+
+fn bank_picker_with_backdrop(
+    ui: &mut Ui,
+    state: &AppState,
+    all: &[Groove],
+    start: usize,
+    at: Pos2,
+    backdrop: bool,
+) -> Option<String> {
     let mut choose = None;
     let end = (start + BANK_SIZE).min(all.len());
     let range = format!("{:02}–{end:02} / {}", start + 1, all.len());
-    ui.painter().text(at, Align2::CENTER_CENTER, range, crate::theme::ui_mono(11.5), ON_VINYL);
+    let galley = ui.painter().layout_no_wrap(range, crate::theme::ui_mono(11.5), ON_VINYL);
+    let btn_h = ui_row(25.0);
+    let half = (galley.size().x * 0.5 + ui_row(16.0)).max(ui_row(51.0));
+    if backdrop {
+        let pill = Rect::from_center_size(at, Vec2::new(half * 2.0 + ui_row(28.0), btn_h));
+        ui.painter().rect(
+            pill,
+            CornerRadius::same(6),
+            Color32::from_black_alpha(200),
+            Stroke::new(1.0, ON_VINYL.gamma_multiply(0.16)),
+            StrokeKind::Inside,
+        );
+    }
+    ui.painter().galley(at - galley.size() * 0.5, galley, ON_VINYL);
+    let focus_p = vinyl_palette(&state.palette);
     for (by, icon, tip, key) in [
         (-1, Icon::ChevronLeft, "Previous bank", "Page Up"),
         (1, Icon::ChevronRight, "Next bank", "Page Down"),
     ] {
-        let center = at + Vec2::new(by as f32 * 51.0, 0.0);
+        let center = at + Vec2::new(by as f32 * half, 0.0);
         let id = Id::unique(("vibe_bank", by));
-        let resp = ui.interact(Rect::from_center_size(center, Vec2::splat(25.0)), id, Sense::click());
-        let color = if resp.hovered() || resp.has_focus() { Color32::WHITE } else { ON_VINYL.gamma_multiply(0.8) };
+        let hit = Rect::from_center_size(center, Vec2::splat(btn_h));
+        let resp = ui.interact(hit, id, Sense::click());
+        let hot = resp.hovered() || resp.has_focus();
+        if hot {
+            ui.painter().rect_filled(hit.shrink(2.0), CornerRadius::same(5), ON_VINYL.gamma_multiply(0.14));
+        }
+        let color = if hot { Color32::WHITE } else { ON_VINYL.gamma_multiply(0.8) };
+        crate::ui::widgets::paint_focus_ring(ui, &focus_p, hit, &resp);
         paint_icon(ui, icon, center, 17.0, color);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
         if tooltip(resp.on_hover_cursor(CursorIcon::PointingHand), &state.palette, tip, Some(key)).clicked() {
@@ -1666,14 +1784,25 @@ fn show_record(ui: &mut Ui, state: &mut AppState, center: Pos2, radius: f32, is_
     let start = bank_start(&all, state.selected_agent_id.as_deref());
     let grooves = &all[start..(start + BANK_SIZE).min(all.len())];
     let p = state.palette;
+    let vinyl_p = vinyl_palette(&p);
     let clock = clock(&state.vibe);
     let level = if motion::is_on() { state.vibe.band.level() } else { 0.0 };
     let label = label_radius(radius, is_large);
     let painter = ui.painter().clone();
 
     let (heat, ring) = (state.vibe.speech.heat, state.vibe.speech.ring(now, label, radius));
-    let record =
-        sky::Record { center, radius, label, large: is_large, edge: c.label, mood: c.mood, dark: p.dark, heat, ring };
+    let record = sky::Record {
+        center,
+        radius,
+        label,
+        large: is_large,
+        edge: c.label,
+        text: c.text,
+        mood: c.mood,
+        dark: p.dark,
+        heat,
+        ring,
+    };
     state.vibe.sky.paint(&painter, record, &all, clock, level);
     let lens = state.vibe.sky.lens;
 
@@ -1698,17 +1827,20 @@ fn show_record(ui: &mut Ui, state: &mut AppState, center: Pos2, radius: f32, is_
             Pos2::new(center.x - ((radius * radius - at * at).max(0.0).sqrt() - 14.0).max(60.0), center.y - at - gap * 0.5),
             Pos2::new(center.x + 14.0, center.y - at + gap * 0.5),
         );
-        let is_hovered = is_large && {
+        let (is_hovered, is_focused) = if is_large {
             let resp = ui.interact(row, Id::unique(("vibe_groove", &groove.id)), Sense::click());
             resp.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), is_selected, &groove.title)
             });
+            let focused = resp.has_focus();
+            let highlighted = resp.hovered() || focused;
+            let resp = tooltip(resp.on_hover_cursor(CursorIcon::PointingHand), &p, &groove.title, None);
             if resp.clicked() {
                 chosen = Some(groove.id.clone());
             }
-            let highlighted = resp.hovered() || resp.has_focus();
-            resp.on_hover_cursor(CursorIcon::PointingHand);
-            highlighted
+            (highlighted, focused)
+        } else {
+            (false, false)
         };
         // The ring of a message brightens each groove it passes, and stays with the agent it is for.
         let passing = ring.map_or(0.0, |(r, power)| (1.0 - (r - at).abs() / 26.0).max(0.0) * power);
@@ -1735,23 +1867,26 @@ fn show_record(ui: &mut Ui, state: &mut AppState, center: Pos2, radius: f32, is_
             }
             painter.add(Shape::line(points, Stroke::new(if is_selected { 1.6 + 1.4 * lit } else { 1.0 }, color)));
         }
-        for note in &groove.notes {
+        for note in groove.notes.iter().rev() {
             let age = clock - note.at;
-            if (0.0..TURN).contains(&age) {
-                paint_note(&painter, center, at, note, age, scale, groove.color, &p, lens);
+            if age >= TURN {
+                break;
+            }
+            if age >= 0.0 {
+                paint_note(&painter, center, at, note, age, scale, groove.color, &vinyl_p, lens);
             }
         }
         if has_names {
             let color = match groove.status {
-                AgentStatus::NeedsInput => p.dot_warning.lerp_to_gamma(Color32::WHITE, 0.25),
-                AgentStatus::Failed => p.dot_danger.lerp_to_gamma(Color32::WHITE, 0.3),
+                AgentStatus::NeedsInput => vinyl_p.dot_warning.lerp_to_gamma(Color32::WHITE, 0.25),
+                AgentStatus::Failed => vinyl_p.dot_danger.lerp_to_gamma(Color32::WHITE, 0.3),
                 _ if is_selected || is_hovered => ON_VINYL,
                 _ => ON_VINYL.gamma_multiply(if is_busy { 0.72 } else { 0.48 }),
             };
             let dot = Pos2::new(center.x - 15.0, center.y - at);
-            paint_status_indicator(&painter, dot, groove.status, &p, state.anim_time());
+            paint_status_indicator(&painter, dot, groove.status, &vinyl_p, state.anim_time());
             let font = groove.font(12.5, is_selected);
-            let name = truncated_galley(&painter, &groove.title, font, color, (dot.x - 20.0 - row.left()).max(20.0));
+            let name = truncated_galley(&painter, &groove.title, font, color, (dot.x - 28.0 - row.left()).max(20.0));
             let text_at = Pos2::new(dot.x - 18.0 - name.size().x, dot.y - name.size().y * 0.5);
             if is_selected || is_hovered {
                 let pill = Rect::from_min_max(
@@ -1759,6 +1894,9 @@ fn show_record(ui: &mut Ui, state: &mut AppState, center: Pos2, radius: f32, is_
                     Pos2::new(dot.x - 10.0, dot.y + name.size().y * 0.5 + 2.0),
                 );
                 painter.rect_filled(pill, 5.0, groove.color.gamma_multiply(if is_selected { 0.24 } else { 0.13 }));
+                if is_focused {
+                    painter.rect_stroke(pill, 5.0, Stroke::new(1.0, vinyl_p.border_focus), StrokeKind::Inside);
+                }
             }
             painter.galley(text_at, name, color);
         }
@@ -1778,9 +1916,8 @@ fn show_record(ui: &mut Ui, state: &mut AppState, center: Pos2, radius: f32, is_
 
     show_label(ui, state, center, label, is_large, c);
     if is_large && all.len() > BANK_SIZE {
-        let at = center + Vec2::new(0.0, label + 15.0);
-        painter.rect_filled(Rect::from_center_size(at, Vec2::new(128.0, 22.0)), 5, Color32::from_black_alpha(200));
-        chosen = bank_picker(ui, state, &all, start, at).or(chosen);
+        let at = center + Vec2::new(0.0, label + 4.0 + ui_row(25.0) * 0.5);
+        chosen = bank_picker_with_backdrop(ui, state, &all, start, at, true).or(chosen);
         // Lower-rim ticks track every agent across all banks.
         let shown = all.len().min(100);
         let step = (PI * 0.76 / shown as f32).min(0.045);
@@ -1793,7 +1930,7 @@ fn show_record(ui: &mut Ui, state: &mut AppState, center: Pos2, radius: f32, is_
             } else {
                 0.0
             };
-            let tint = if g.status == AgentStatus::NeedsInput { p.dot_warning } else { g.color };
+            let tint = if g.status == AgentStatus::NeedsInput { vinyl_p.dot_warning } else { g.color };
             let ink = tint.gamma_multiply((if active { 0.65 } else { 0.28 }) + hit * 0.35);
             let base = radius - 6.0;
             painter.line_segment(
@@ -1915,12 +2052,22 @@ fn show_label(ui: &mut Ui, state: &mut AppState, center: Pos2, radius: f32, is_l
     } else {
         f32::from(pressed)
     };
+    let label_ink = if matches!(phase, DictationPhase::Error(_)) {
+        state.palette.on_accent(fill)
+    } else {
+        c.on_label
+    };
     if !keycap {
         painter.circle_filled(center, radius + 2.0, c.on_label);
         painter.circle_stroke(center, radius + 2.0, Stroke::new(1.0, fill.gamma_multiply(0.55)));
     }
     if resp.has_focus() {
-        painter.circle_stroke(center, radius + 5.0, Stroke::new(1.5, c.label));
+        let ring_color = if state.palette.high_contrast || state.palette.eink {
+            ON_VINYL
+        } else {
+            c.label
+        };
+        painter.circle_stroke(center, radius + 5.0, Stroke::new(1.5, ring_color));
     }
     let center = center + Vec2::new(0.0, 1.5 * depth);
     let radius = radius - 2.0 * depth;
@@ -1928,10 +2075,10 @@ fn show_label(ui: &mut Ui, state: &mut AppState, center: Pos2, radius: f32, is_l
     if !keycap {
         painter.circle_stroke(center, radius - 1.0, Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.38)));
     }
-    painter.circle_stroke(center, radius - 5.0, Stroke::new(1.0, c.on_label.gamma_multiply(0.18)));
+    painter.circle_stroke(center, radius - 5.0, Stroke::new(1.0, label_ink.gamma_multiply(0.18)));
     if motion::is_on() && !state.vibe.is_potato() {
         let turned = state.vibe.turned * TAU;
-        painter.circle_filled(around(center, radius - 5.0, turned), if is_large { 2.4 } else { 1.4 }, c.on_label.gamma_multiply(0.7));
+        painter.circle_filled(around(center, radius - 5.0, turned), if is_large { 2.4 } else { 1.4 }, label_ink.gamma_multiply(0.7));
     }
 
     let icon = match &phase {
@@ -1940,7 +2087,7 @@ fn show_label(ui: &mut Ui, state: &mut AppState, center: Pos2, radius: f32, is_l
         _ => Icon::MicVocal,
     };
     let lift = if is_large { 8.0 } else { 0.0 };
-    paint_icon(ui, icon, center - Vec2::new(0.0, lift), if is_large { 22.0 } else { 16.0 }, c.on_label);
+    paint_icon(ui, icon, center - Vec2::new(0.0, lift), if is_large { 22.0 } else { 16.0 }, label_ink);
     let (word, tip) = match &phase {
         DictationPhase::Recording if state.vibe.ends.is_some() => ("Wait", "Turning speech into text"),
         DictationPhase::Recording if state.vibe.held.is_some() => ("Release", "Let go of Space to send what you said"),
@@ -1952,8 +2099,8 @@ fn show_label(ui: &mut Ui, state: &mut AppState, center: Pos2, radius: f32, is_l
         DictationPhase::Muted => ("Space", "Talk to the chosen agent. Hold Space and let go to send, or tap it and press Enter."),
     };
     if is_large {
-        let font = ui_font(Weight::SemiBold, 11.5);
-        ui.painter().text(center + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, word, font, c.on_label);
+        let font = ui_font(Weight::SemiBold, (radius * 0.22).min(11.5));
+        ui.painter().text(center + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, word, font, label_ink);
     }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
     let shortcut = match phase {
@@ -1986,7 +2133,9 @@ fn show_legend(ui: &Ui, state: &AppState, rect: Rect, c: &Colors) {
     }
     let mut painter = ui.painter().clone();
     painter.multiply_opacity(alpha);
-    let mut y = rect.bottom() - 26.0 - 22.0 * (MARKS.len() - 1) as f32;
+    let legend_p = backdrop_palette(&state.palette, c.bg);
+    let step = ui_row(22.0);
+    let mut y = rect.bottom() - 26.0 - step * (MARKS.len() - 1) as f32;
     for (touch, text) in MARKS {
         let at = Pos2::new(rect.left() + 32.0, y);
         // Drawn a little after the needle, where a mark has its own look and stands upright.
@@ -1994,9 +2143,9 @@ fn show_legend(ui: &Ui, state: &AppState, rect: Rect, c: &Colors) {
         let age = 1.0;
         let turned = (age / TURN) as f32 * TAU;
         let center = at - Vec2::new(turned.sin(), -turned.cos()) * 60.0;
-        paint_note(&painter, center, 60.0, &note, age, 1.0, c.text, &state.palette, sky::Lens::default());
+        paint_note(&painter, center, 60.0, &note, age, 1.0, c.text, &legend_p, sky::Lens::default());
         painter.text(at + Vec2::new(16.0, 0.0), Align2::LEFT_CENTER, text, ui_font(Weight::Regular, 12.5), c.muted);
-        y += 22.0;
+        y += step;
     }
 }
 
@@ -2017,11 +2166,11 @@ fn show_caption(ui: &mut Ui, state: &mut AppState, rect: Rect, c: &Colors, now: 
     if state.vibe.speech.is_flying() {
         return;
     }
-    let width = (rect.width() - 80.0).clamp(240.0, 720.0);
+    let width = (rect.width() - 80.0).min(720.0).max((rect.width() - 24.0).min(240.0).max(1.0));
     let area = Rect::from_center_size(rect.center(), Vec2::new(width, rect.height()));
     let layout = Layout::top_down(Align::Center);
     let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(layout));
-    ui.set_clip_rect(area.expand(8.0));
+    ui.set_clip_rect(area.expand(8.0).intersect(ui.clip_rect()));
     let mut line = |text: &str, weight: Weight, size: f32, color: Color32| {
         let text = RichText::new(text).font(ui_font(weight, size)).color(color);
         ui.add(egui::Label::new(text).wrap().selectable(false));
@@ -2033,7 +2182,7 @@ fn show_caption(ui: &mut Ui, state: &mut AppState, rect: Rect, c: &Colors, now: 
         return;
     }
     if let DictationPhase::Error(error) = &state.dictation.phase {
-        line(error, Weight::Regular, 13.5, state.palette.status_warning);
+        line(error, Weight::Regular, 13.5, state.palette.status_text(state.palette.status_warning, c.bg));
         return;
     }
     if !connected {
@@ -2052,7 +2201,7 @@ fn show_caption(ui: &mut Ui, state: &mut AppState, rect: Rect, c: &Colors, now: 
         let hint = if motion::is_calm() {
             "Hold Space to talk"
         } else {
-            "Hold Space to talk  ·  P to switch back to the record"
+            "Hold Space to talk · P to switch back to the record"
         };
         line(hint, Weight::Regular, 13.0, c.muted);
         return;
@@ -2069,11 +2218,19 @@ fn show_caption(ui: &mut Ui, state: &mut AppState, rect: Rect, c: &Colors, now: 
     }
     let agent = state.selected_agent_id.as_deref().and_then(|id| Some((id, state.agents.get(id)?)));
     let Some((id, agent)) = agent else {
-        let hint = if state.vibe.is_potato() { "Choose an agent on the panel." } else { "Click a groove to choose an agent." };
+        let hint = if !is_record {
+            "Use [ or ] to choose an agent."
+        } else if state.vibe.is_potato() {
+            "Choose an agent on the panel."
+        } else {
+            "Click a groove to choose an agent."
+        };
         line(hint, Weight::Regular, 14.0, c.muted);
         return;
     };
-    let doing = agent.snapshot.is_running().then(|| activity(state, id));
+    let id = id.to_owned();
+    let title = agent.snapshot.display_title().to_owned();
+    let doing = (agent.snapshot.is_running() || agent.snapshot.has_pending_permissions()).then(|| activity(state, &id));
     if !is_record {
         if let Some(doing) = doing {
             line(&doing, Weight::Regular, 13.0, c.muted);
@@ -2084,10 +2241,9 @@ fn show_caption(ui: &mut Ui, state: &mut AppState, rect: Rect, c: &Colors, now: 
         // The card has this place and names the agent.
         return;
     }
-    let title = agent.snapshot.display_title();
-    let above = doing.as_ref().map_or_else(|| title.to_owned(), |doing| format!("{title}: {doing}"));
+    let above = doing.as_ref().map_or(title, |doing| format!("{title}: {doing}"));
     line(&head(&above, 110), Weight::Regular, 13.0, c.muted);
-    if let Some(words) = last_words(state, id, doing.is_some()) {
+    if let Some(words) = cached_last_words(state, &id, doing.is_some()) {
         line(&words, Weight::Regular, 16.5, c.text);
         if !state.vibe.is_potato() && motion::is_on() {
             state.vibe.sky.caption(words);
@@ -2117,30 +2273,89 @@ fn show_speech(ui: &Ui, state: &mut AppState, rect: Rect, c: &Colors, now: f64) 
     let warning = state.dictation.recording_limit_warning().map(|seconds| {
         format!("{seconds}s left before the 30-minute recording limit")
     });
-    painter.text(keys, Align2::CENTER_CENTER, warning.as_deref().unwrap_or(hint), ui_font(Weight::Regular, 12.5), c.muted);
-    let width = (rect.width() - 80.0).clamp(240.0, 34.0 * size);
+    let hint_color = if warning.is_some() {
+        state.palette.status_text(state.palette.status_warning, c.bg)
+    } else {
+        c.muted
+    };
+    painter.text(keys, Align2::CENTER_CENTER, warning.as_deref().unwrap_or(hint), ui_font(Weight::Regular, 12.5), hint_color);
+    let width = (rect.width() - 80.0).min(34.0 * size).max((rect.width() - 24.0).min(240.0).max(1.0));
     let high = size * 1.26 * rows as f32;
     let area = Rect::from_center_size(Pos2::new(rect.center().x, keys.y - 12.0 - high * 0.5), Vec2::new(width, high));
     if state.vibe.speech.has_words() {
         let dt = ui.input(|i| i.stable_dt).min(0.1);
-        state.vibe.speech.show(painter, area, size, rows, c, dt, now);
+        let clip = if is_record { rect } else { rect.with_min_y(rect.top() - 20.0) };
+        let clipped = painter.with_clip_rect(clip.intersect(painter.clip_rect()));
+        state.vibe.speech.show(&clipped, area, size, rows, c, dt, now);
     } else if !state.vibe.speech.has_left() {
         let text = if is_recording { "Listening" } else { "Turning speech into text" };
         painter.text(area.center(), Align2::CENTER_CENTER, text, ui_font(Weight::Medium, size), c.muted);
     }
 }
 
-/// Tail of streaming reply or start of finished conclusion.
-fn last_words(state: &AppState, agent_id: &str, is_running: bool) -> Option<String> {
-    let rows = &state.timelines.get(agent_id)?.rows;
-    let text = rows.iter().rev().find_map(|row| match &row.kind {
-        TimelineRowKind::Assistant { md, .. } if !md.source.trim().is_empty() => Some(md.source.trim()),
-        _ => None,
-    })?;
-    let mut parts = text.split("\n\n").map(str::trim).filter(|part| !part.is_empty() && !part.starts_with("```"));
-    let part = if is_running { parts.last() } else { parts.next() }?;
-    let words = plain(part);
-    Some(if is_running { tail(&words, 210).to_owned() } else { head(&words, 210) })
+/// Max raw bytes inspected from a single paragraph before stripping markdown to 210 characters.
+const MAX_CAPTION_SCAN: usize = 2048;
+
+fn bounded_slice(text: &str, from_end: bool) -> &str {
+    if text.len() <= MAX_CAPTION_SCAN {
+        return text;
+    }
+    if from_end {
+        let mut start = text.len() - MAX_CAPTION_SCAN;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        let slice = &text[start..];
+        slice.find(char::is_whitespace).map_or(slice, |ws| &slice[ws + 1..])
+    } else {
+        let mut end = MAX_CAPTION_SCAN;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    }
+}
+
+/// Tail of streaming reply or start of finished conclusion, cached across frames.
+fn cached_last_words(state: &mut AppState, agent_id: &str, is_running: bool) -> Option<String> {
+    let (row_id, raw_window) = {
+        let rows = &state.timelines.get(agent_id)?.rows;
+        let (row_id, text) = rows.iter().rev().find_map(|row| match &row.kind {
+            TimelineRowKind::Assistant { md, .. } if !md.source.trim().is_empty() => Some((row.id, md.source.trim())),
+            _ => None,
+        })?;
+        let part = if is_running {
+            text.rsplit("\n\n").map(str::trim).find(|part| !part.is_empty() && !part.starts_with("```"))?
+        } else {
+            text.split("\n\n").map(str::trim).find(|part| !part.is_empty() && !part.starts_with("```"))?
+        };
+        (row_id, bounded_slice(part, is_running))
+    };
+    if let Some(cache) = &mut state.vibe.last_words
+        && cache.agent_id == agent_id
+        && cache.is_running == is_running
+        && cache.row_id == row_id
+        && cache.raw_window == raw_window
+    {
+        #[cfg(test)]
+        {
+            cache.hits += 1;
+        }
+        return Some(cache.value.clone());
+    }
+    let raw_window = raw_window.to_owned();
+    let words = plain(&raw_window);
+    let value = if is_running { tail(&words, 210).to_owned() } else { head(&words, 210) };
+    state.vibe.last_words = Some(LastWordsCache {
+        agent_id: agent_id.to_owned(),
+        is_running,
+        row_id,
+        raw_window,
+        value: value.clone(),
+        #[cfg(test)]
+        hits: 0,
+    });
+    Some(value)
 }
 
 /// Markdown without its marks, on one line.
@@ -2220,7 +2435,7 @@ fn show_stream(ui: &mut Ui, state: &mut AppState, rect: Rect, c: &Colors) {
     let mut content = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     content.set_clip_rect(rect.intersect(ui.clip_rect()));
     let surface2 = state.palette.surface2;
-    if !state.palette.dark {
+    if !state.palette.dark && !state.palette.high_contrast && !state.palette.eink {
         // The gray behind inline code would vanish on the tint of the mood.
         state.palette.surface2 = c.bg.lerp_to_gamma(Color32::BLACK, 0.06);
     }
@@ -2269,7 +2484,7 @@ fn show_request(ui: &mut Ui, state: &mut AppState, screen: Rect, counter: Rect, 
     }
     let agent = state.selected_agent_id.as_deref().and_then(|id| state.agents.get(id));
     let agent = agent.map(|agent| agent.snapshot.display_title().to_owned()).unwrap_or_default();
-    let width = (screen.width() - 48.0).clamp(300.0, 540.0);
+    let width = (screen.width() - 48.0).min(540.0).max((screen.width() - 16.0).min(300.0).max(120.0));
     let inset = if screen.center().x + width * 0.5 > counter.left() - 8.0 {
         screen.bottom() - counter.top() + 8.0
     } else {
@@ -2277,33 +2492,42 @@ fn show_request(ui: &mut Ui, state: &mut AppState, screen: Rect, counter: Rect, 
     };
     let can_answer = request.auto_approve_answer().is_some();
     let (mut allow, mut deny, mut open) = (false, false, false);
+    let p = state.palette.on_own_surface();
+    let shadow = p.shadow(egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 110 } else { 42 }),
+    });
     egui::Area::new(Id::unique("vibe_request"))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -inset))
         .show(ui.ctx(), |ui| {
             egui::Frame::new()
                 .fill(c.glass)
-                .stroke(Stroke::new(1.0, state.palette.dot_warning.gamma_multiply(0.6)))
+                .stroke(Stroke::new(1.0, p.dimmed(p.dot_warning, 0.6)))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::symmetric(16, 12))
+                .shadow(shadow)
                 .show(ui, |ui| {
                     ui.set_width(width - 32.0);
-                    ui.label(RichText::new(head(&agent, 60)).font(ui_font(Weight::Regular, 12.5)).color(c.muted));
+                    let agent_text = RichText::new(head(&agent, 60)).font(ui_font(Weight::Regular, 12.5)).color(p.foreground_muted);
+                    ui.add(egui::Label::new(agent_text).truncate().selectable(false));
                     let title = request.title.as_deref().filter(|title| !title.trim().is_empty()).unwrap_or(&request.name);
-                    ui.label(RichText::new(title).font(ui_font(Weight::SemiBold, 13.5)).color(c.text));
+                    let title_text = RichText::new(title).font(ui_font(Weight::SemiBold, 13.5)).color(p.foreground);
+                    ui.add(egui::Label::new(title_text).wrap().selectable(false));
                     if let Some(more) = request.description.as_deref().filter(|text| !text.trim().is_empty()) {
-                        let more = RichText::new(head(more, 180)).font(ui_font(Weight::Regular, 12.5)).color(c.muted);
+                        let more = RichText::new(head(more, 180)).font(ui_font(Weight::Regular, 12.5)).color(p.foreground_muted);
                         ui.add(egui::Label::new(more).wrap());
                     }
                     ui.add_space(10.0);
                     dialog_buttons(ui, |ui| {
-                        let p = &state.palette;
                         if can_answer {
                             let label = format!("{} (Y)", request.allow_label());
-                            allow = TextButton::new(ButtonKind::Primary, &label).show(ui, p).clicked();
-                            deny = TextButton::new(ButtonKind::Secondary, "Deny (N)").show(ui, p).clicked();
+                            allow = TextButton::new(ButtonKind::Primary, &label).show(ui, &p).clicked();
+                            deny = TextButton::new(ButtonKind::Secondary, "Deny (N)").show(ui, &p).clicked();
                         } else {
-                            open = TextButton::new(ButtonKind::Primary, "Answer (Enter)").show(ui, p).clicked();
+                            open = TextButton::new(ButtonKind::Primary, "Answer (Enter)").show(ui, &p).clicked();
                         }
                     });
                 });
@@ -2320,60 +2544,96 @@ fn show_asking(ui: &mut Ui, state: &mut AppState, at: Pos2, align: Align, max_wi
     let Some((id, title)) = asking(state).filter(|_| max_width > 140.0) else {
         return;
     };
-    let p = state.palette;
+    let p = state.palette.on_own_surface();
     let painter = ui.painter().clone();
     let font = ui_font(Weight::Medium, 13.0);
-    let text = truncated_galley(&painter, &format!("Question from {title}"), font, c.text, max_width.min(420.0) - 82.0);
-    let size = Vec2::new(text.size().x + 82.0, 34.0);
+    let key_size = ui_row(20.0);
+    let pad = 62.0 + key_size;
+    let text = truncated_galley(
+        &painter,
+        &format!("Question from {title}"),
+        font,
+        p.foreground,
+        (max_width.min(420.0) - pad).max(24.0),
+    );
+    let size = Vec2::new(text.size().x + pad, ui_row(34.0));
     let left = if align == Align::Center { at.x - size.x * 0.5 } else { at.x };
     let rect = Rect::from_min_size(Pos2::new(left, at.y - size.y * 0.5), size);
     let resp = ui.interact(rect, Id::unique("vibe_asking"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Question from {title}")));
-    let line = p.dot_warning.gamma_multiply(if resp.hovered() || resp.has_focus() { 1.0 } else { 0.6 });
+    let hot = resp.hovered() || resp.has_focus();
+    let line = if hot { p.dot_warning } else { p.dimmed(p.dot_warning, 0.6) };
     painter.rect(rect, CornerRadius::same(10), c.glass, Stroke::new(1.0, line), StrokeKind::Inside);
+    paint_hover(ui, &p, resp.id, rect, CornerRadius::same(10), hot);
+    paint_focus_ring(ui, &p, rect, &resp);
     let dot = Pos2::new(rect.left() + 20.0, at.y);
     paint_status_indicator(&painter, dot, AgentStatus::NeedsInput, &p, state.anim_time());
-    painter.galley(Pos2::new(dot.x + 14.0, at.y - text.size().y * 0.5), text, c.text);
-    let key = Rect::from_center_size(Pos2::new(rect.right() - 22.0, at.y), Vec2::splat(20.0));
-    painter.rect_stroke(key, CornerRadius::same(5), Stroke::new(1.0, c.muted.gamma_multiply(0.5)), StrokeKind::Inside);
-    painter.text(key.center(), Align2::CENTER_CENTER, "J", ui_font(Weight::SemiBold, 11.5), c.muted);
-    if resp.clicked() {
+    painter.galley(Pos2::new(dot.x + 14.0, at.y - text.size().y * 0.5), text, p.foreground);
+    let key = Rect::from_center_size(Pos2::new(rect.right() - key_size * 0.5 - 12.0, at.y), Vec2::splat(key_size));
+    painter.rect_stroke(key, CornerRadius::same(5), Stroke::new(1.0, p.dimmed(p.foreground_muted, 0.5)), StrokeKind::Inside);
+    painter.text(key.center(), Align2::CENTER_CENTER, "J", ui_font(Weight::SemiBold, 11.5), p.foreground_muted);
+    let tip = format!("Jump to {title}");
+    if tooltip(resp, &p, &tip, Some("J")).clicked() {
         state.select_agent(id);
     }
 }
 
-fn show_typing(ui: &mut Ui, state: &mut AppState, screen: Rect, c: &Colors, now: f64) {
-    let width = (screen.width() - 64.0).clamp(260.0, 600.0);
+fn show_typing(ui: &mut Ui, state: &mut AppState, screen: Rect, counter: Rect, c: &Colors, now: f64) {
+    let width = (screen.width() - 64.0).min(600.0).max((screen.width() - 16.0).min(260.0).max(120.0));
+    let inset = if screen.center().x + width * 0.5 > counter.left() - 8.0 {
+        (screen.bottom() - counter.top() + 8.0).max(36.0)
+    } else {
+        36.0
+    };
     let mut submit = false;
+    let p = state.palette.on_own_surface();
+    let shadow = p.shadow(egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 110 } else { 42 }),
+    });
+    let border = if p.high_contrast || p.eink { p.border_focus } else { c.accent.gamma_multiply(0.7) };
+    let placeholder = state
+        .selected_agent_id
+        .as_deref()
+        .and_then(|id| state.agents.get(id))
+        .map(|agent| format!("Message {}", head(agent.snapshot.display_title(), 48)))
+        .unwrap_or_else(|| "Choose an agent first".to_owned());
     egui::Area::new(Id::unique("vibe_typing"))
         .order(egui::Order::Foreground)
-        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -36.0))
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -inset))
         .show(ui.ctx(), |ui| {
             egui::Frame::new()
                 .fill(c.glass)
-                .stroke(Stroke::new(1.0, c.label.gamma_multiply(0.7)))
+                .stroke(Stroke::new(1.0, border))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::symmetric(16, 12))
+                .shadow(shadow)
                 .show(ui, |ui| {
                     let field_id = Id::unique("vibe_typing_field");
-                    let p = state.palette;
                     let resp = show_message_line(
                         ui,
                         &p,
                         field_id,
                         &mut state.vibe.typed,
                         |ui, text| {
-                            let hint = RichText::new("Message to the chosen agent").color(c.muted);
+                            let hint = RichText::new(&placeholder).color(p.foreground_muted);
                             let field = egui::TextEdit::singleline(text)
                                 .id(field_id)
                                 .frame(egui::Frame::NONE)
                                 .desired_width(width - 32.0)
                                 .font(ui_font(Weight::Regular, 15.0))
-                                .text_color(c.text)
+                                .text_color(p.foreground)
                                 .hint_text(hint);
                             field.show(ui)
                         },
                     );
+                    ui.add_space(4.0);
+                    let hint = RichText::new("Enter sends, Esc closes")
+                        .font(ui_font(Weight::Regular, 11.5))
+                        .color(p.foreground_muted);
+                    ui.add(egui::Label::new(hint).selectable(false));
                     if std::mem::take(&mut state.vibe.focus_typing) {
                         resp.request_focus();
                     }
@@ -2393,26 +2653,47 @@ fn show_typing(ui: &mut Ui, state: &mut AppState, screen: Rect, c: &Colors, now:
 fn show_hud(ui: &mut Ui, state: &mut AppState, rect: Rect, c: &Colors) {
     let ctx = ui.ctx().clone();
     let (p, y, id) = (state.palette, rect.center().y, Id::unique("vibe_hud"));
+    let hud_p = Palette { foreground: c.text, foreground_muted: c.muted, ..p };
     let alpha = state.vibe.hud_alpha.clamp(HUD_FADED, 1.0);
+    let toggle_w = panel::toggle_width(ui);
+    let show_yolo_btn = state.config.builtin_plugin_uis.use_yolo() && !state.yolo_mode;
+    let right_buttons = 7 + usize::from(show_yolo_btn);
+    let style_right = rect.right() - 26.0 - 32.0 * right_buttons as f32 + 13.0;
 
     // Always in sight, since it approves everything meanwhile.
-    if state.yolo_mode {
-        let badge = Rect::from_center_size(Pos2::new(rect.center().x, y), Vec2::new(78.0, 26.0));
+    let yolo_badge = if state.yolo_mode {
+        let font = ui_font(Weight::SemiBold, 12.5);
+        let warn_ink = p.status_text(p.status_warning, c.bg);
+        let galley = ui.painter().layout_no_wrap("YOLO".to_owned(), font, warn_ink);
+        let badge_w = (galley.size().x + 38.0).max(78.0);
+        let min_left_end = rect.left() + 92.0 + toggle_w + 12.0;
+        let max_badge_right = (style_right - 72.0 - 12.0).max(min_left_end + badge_w);
+        let badge_x = rect
+            .center()
+            .x
+            .min(max_badge_right - badge_w * 0.5)
+            .max(min_left_end + badge_w * 0.5);
+        let badge = Rect::from_center_size(Pos2::new(badge_x, y), Vec2::new(badge_w, ui_row(26.0)));
+        let resp = ui.interact(badge, id.with("yolo_badge"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let hot = resp.hovered() || resp.has_focus();
         // The same pulse as in the main window.
         let phase = if motion::is_on() && !state.vibe.is_resting { pulse_phase(ctx.input(|i| i.time)) } else { 0.5 };
-        let line = Stroke::new(1.0, p.dot_warning.gamma_multiply(0.15 + 0.45 * phase));
-        let fill = p.dot_warning.gamma_multiply(0.08 + 0.22 * phase);
+        let boost = if hot { 0.16 } else { 0.0 };
+        let line = Stroke::new(1.0, p.dot_warning.gamma_multiply((0.15 + 0.45 * phase + boost).min(1.0)));
+        let fill = p.dot_warning.gamma_multiply((0.08 + 0.22 * phase + boost * 0.6).min(1.0));
         ui.painter().rect(badge, CornerRadius::same(6), fill, line, StrokeKind::Inside);
-        let font = ui_font(Weight::SemiBold, 12.5);
-        let at = Pos2::new(rect.center().x - 23.0, y);
-        paint_icon(ui, Icon::Zap, at, 15.0, p.status_warning);
-        ui.painter().text(at + Vec2::new(12.0, 0.0), Align2::LEFT_CENTER, "YOLO", font, p.status_warning);
-        let resp = ui.interact(badge, id.with("yolo_badge"), Sense::click());
+        let content_w = 15.0 + 5.0 + galley.size().x;
+        let left = badge_x - content_w * 0.5;
+        paint_icon(ui, Icon::Zap, Pos2::new(left + 7.5, y), 15.0, warn_ink);
+        ui.painter().galley(Pos2::new(left + 20.0, y - galley.size().y * 0.5), galley, warn_ink);
         name_button(ui, &p, &resp, "Turn YOLO off");
         if tooltip(resp, &p, "What the agents want permission for is approved. Click to turn that off.", None).clicked() {
             state.disable_yolo_mode();
         }
-    }
+        Some(badge)
+    } else {
+        None
+    };
     if alpha <= HUD_FADED + 0.01 {
         return;
     }
@@ -2420,52 +2701,87 @@ fn show_hud(ui: &mut Ui, state: &mut AppState, rect: Rect, c: &Colors) {
     hud.set_opacity(alpha);
     let ui = &mut hud;
 
+    let style_max_w = if let Some(badge) = yolo_badge {
+        (style_right - (badge.right() + 12.0)).max(56.0)
+    } else {
+        let min_left_end = rect.left() + 92.0 + toggle_w + 12.0;
+        (style_right - min_left_end).max(56.0)
+    };
+    let style_w = style_picker_width(ui, state, c, style_max_w);
+    let right_edge = style_right - style_w;
+    let left_limit = yolo_badge.map_or(right_edge - 12.0, |badge| (badge.left() - 12.0).min(right_edge - 12.0));
+
     let selected = state.selected_agent_id.as_deref().and_then(|id| state.agents.get(id));
-    let project = selected.map_or("No agent chosen", |agent| agent.project_label.as_str());
-    let room = (rect.width() * 0.5 - 238.0).clamp(30.0, 260.0);
-    let name = truncated_galley(ui.painter(), project, ui_font(Weight::SemiBold, 13.5), c.text, room);
+    let project = selected.map_or("No agent chosen", |agent| {
+        if agent.project_label.trim().is_empty() {
+            agent.snapshot.display_title()
+        } else {
+            agent.project_label.as_str()
+        }
+    });
+    let left_fixed = rect.left() + 22.0 + 24.0 + 56.0 + toggle_w + 4.0;
+    let room = (left_limit - left_fixed).clamp(0.0, 260.0);
     let mut x = rect.left() + 22.0;
-    let width = name.size().x;
-    ui.painter().galley(Pos2::new(x, y - name.size().y * 0.5), name, c.text);
-    x += width + 24.0;
+    if room >= 24.0 {
+        let name = truncated_galley(ui.painter(), project, ui_font(Weight::SemiBold, 13.5), c.text, room);
+        let width = name.size().x;
+        ui.painter().galley(Pos2::new(x, y - name.size().y * 0.5), name, c.text);
+        x += width + 24.0;
+    } else {
+        x += 12.0;
+    }
     let agents = [
         (Icon::ChevronLeft, "Previous agent", "[", -1),
         (Icon::ChevronRight, "Next agent", "]", 1),
     ];
     for (icon, tip, key, by) in agents {
-        if IconButton::new(icon, tip).shortcut(key).show_at(ui, &p, Pos2::new(x, y), id.with(tip)).clicked() {
+        if IconButton::new(icon, tip)
+            .tooltip_palette(&p)
+            .shortcut(key)
+            .show_at(ui, &hud_p, Pos2::new(x, y), id.with(tip))
+            .clicked()
+        {
             step_agent(state, by);
         }
         x += 28.0;
     }
 
-    let toggle = Rect::from_center_size(Pos2::new(x + 48.0, y), Vec2::new(94.0, 30.0));
+    let toggle = Rect::from_center_size(Pos2::new(x + toggle_w * 0.5 + 2.0, y), Vec2::new(toggle_w, ui_row(30.0)));
     if panel::toggle(ui, state, toggle, c) {
         toggle_potato(state);
         ctx.request_repaint();
     }
-    let mut x = rect.right() - 26.0;
+
+    // Lay out right-side controls left-to-right so keyboard Tab order matches visual order.
+    style_picker(ui, state, Pos2::new(style_right, y), style_max_w, c);
+    let mut x = rect.right() - 26.0 - 32.0 * (right_buttons - 1) as f32;
     let mut button = |button: IconButton, name: &str| {
-        let response = button.show_at(ui, &p, Pos2::new(x, y), id.with(name));
-        x -= 32.0;
+        let response = button.tooltip_palette(&p).show_at(ui, &hud_p, Pos2::new(x, y), id.with(name));
+        x += 32.0;
         response
     };
-    if button(IconButton::new(Icon::X, "Leave Vibe Mode").shortcut("Esc"), "leave").clicked() {
-        state.exit_vibe_mode(&ctx);
-        return;
+    if show_yolo_btn && button(IconButton::new(Icon::Zap, "Turn YOLO on"), "yolo").clicked() {
+        state.request_toggle_yolo_mode();
     }
-    let minimize = button(IconButton::new(Icon::Minimize2, "Minimize Vibe Mode. Keep music playing.").shortcut("-"), "minimize");
-    icon_menu(&minimize, state);
-    if !state.vibe.active {
-        return;
+    let is_record = state.vibe.layout == VibeLayout::Record;
+    let (icon, tip) = if is_record {
+        (Icon::MessageSquare, "Show the conversation")
+    } else if state.vibe.is_potato() {
+        (Icon::SlidersHorizontal, "Show the front panel")
+    } else {
+        (Icon::Disc3, "Show the record")
+    };
+    if button(IconButton::new(icon, tip).shortcut("T"), "layout").clicked() {
+        toggle_layout(state);
     }
-    if minimize.clicked() {
-        state.minimize_vibe_mode(&ctx);
-        return;
+    let tip = format!("Mood: {}", state.vibe.band.mood().label());
+    if button(IconButton::new(Icon::Palette, &tip).shortcut("V"), "mood").clicked() {
+        next_mood(state);
     }
-    if button(IconButton::new(Icon::Type, "Type a message").shortcut("/").active(state.vibe.typing), "type").clicked() {
-        state.vibe.typing = !state.vibe.typing;
-        state.vibe.focus_typing = state.vibe.typing;
+    let is_on = state.vibe.is_sound_on();
+    let (icon, tip) = if is_on { (Icon::Volume2, "Mute music") } else { (Icon::VolumeX, "Unmute music") };
+    if button(IconButton::new(icon, tip).shortcut("M"), "sound").clicked() {
+        set_sound(state, !is_on);
     }
     let hands_free = state.dictation.listen_mode == ListenMode::HandsFree;
     let tip = if hands_free {
@@ -2476,50 +2792,56 @@ fn show_hud(ui: &mut Ui, state: &mut AppState, rect: Rect, c: &Colors) {
     if button(IconButton::new(Icon::MicVocal, tip).shortcut("H").active(hands_free), "hands_free").clicked() {
         toggle_hands_free(&ctx, state);
     }
-    let is_on = state.vibe.is_sound_on();
-    let (icon, tip) = if is_on { (Icon::Volume2, "Music off") } else { (Icon::VolumeX, "Music on") };
-    if button(IconButton::new(icon, tip).shortcut("M"), "sound").clicked() {
-        set_sound(state, !is_on);
+    if button(IconButton::new(Icon::Type, "Type a message").shortcut("/").active(state.vibe.typing), "type").clicked() {
+        state.vibe.typing = !state.vibe.typing;
+        state.vibe.focus_typing = state.vibe.typing;
     }
-    let tip = format!("Mood: {}", state.vibe.band.mood().label());
-    if button(IconButton::new(Icon::Palette, &tip).shortcut("V"), "mood").clicked() {
-        next_mood(state);
+    let minimize = button(
+        IconButton::new(Icon::Minimize2, "Minimize Vibe Mode. Keep music playing, right-click for menu.").shortcut("-"),
+        "minimize",
+    );
+    icon_menu(&minimize, state);
+    if !state.vibe.active {
+        return;
     }
-    let is_record = state.vibe.layout == VibeLayout::Record;
-    let (icon, tip) = if is_record {
-        (Icon::MessageSquare, "Show the conversation")
-    } else if state.vibe.is_potato() {
-        (Icon::Disc3, "Show the front panel")
-    } else {
-        (Icon::Disc3, "Show the record")
-    };
-    if button(IconButton::new(icon, tip).shortcut("T"), "layout").clicked() {
-        toggle_layout(state);
+    if minimize.clicked() {
+        state.minimize_vibe_mode(&ctx);
+        return;
     }
-    if state.config.builtin_plugin_uis.use_yolo()
-        && !state.yolo_mode
-        && button(IconButton::new(Icon::Zap, "YOLO mode on"), "yolo").clicked()
-    {
-        state.request_toggle_yolo_mode();
+    if button(IconButton::new(Icon::X, "Exit Vibe Mode").shortcut("Esc"), "leave").clicked() {
+        state.exit_vibe_mode(&ctx);
     }
-    style_picker(ui, state, Pos2::new(x + 13.0, y), c);
 }
 
-fn style_picker(ui: &mut Ui, state: &mut AppState, right: Pos2, c: &Colors) {
+fn style_picker_spec(ui: &Ui, state: &AppState, max_width: f32) -> (String, bool) {
     let current = state.vibe.band.style();
     let is_random = state.vibe.random.is_enabled();
-    let narrow = ui.ctx().viewport_rect().width() < 770.0;
+    let vp_w = ui.ctx().viewport_rect().width();
+    let narrow = vp_w < 840.0 || (state.yolo_mode && vp_w < 1040.0) || max_width < 156.0;
     let label = if is_random {
         if narrow { "Random".to_owned() } else { format!("Random · {}", current.label()) }
     } else {
         current.label().to_owned()
     };
+    (label, narrow)
+}
+
+fn style_picker_width(ui: &Ui, state: &AppState, c: &Colors, max_width: f32) -> f32 {
+    let (label, narrow) = style_picker_spec(ui, state, max_width);
     let font = ui_font(Weight::Medium, 13.0);
-    let text_w = ui.painter().layout_no_wrap(label.clone(), font.clone(), c.text).size().x;
-    let min_width = if narrow { 78.0 } else { 108.0 };
-    let pad = if narrow { 28.0 } else { 52.0 };
-    let width = (text_w + pad).max(min_width);
-    let rect = Rect::from_center_size(right - Vec2::new(width * 0.5, 0.0), Vec2::new(width, 30.0));
+    let text_w = ui.painter().layout_no_wrap(label, font, c.text).size().x;
+    let min_width = if narrow { 72.0 } else { 108.0 };
+    let pad = if narrow { 30.0 } else { 54.0 };
+    (text_w + pad).max(min_width).min(max_width)
+}
+
+fn style_picker(ui: &mut Ui, state: &mut AppState, right: Pos2, max_width: f32, c: &Colors) {
+    let current = state.vibe.band.style();
+    let is_random = state.vibe.random.is_enabled();
+    let (label, narrow) = style_picker_spec(ui, state, max_width);
+    let font = ui_font(Weight::Medium, 13.0);
+    let width = style_picker_width(ui, state, c, max_width);
+    let rect = Rect::from_center_size(right - Vec2::new(width * 0.5, 0.0), Vec2::new(width, ui_row(30.0)));
     let resp =
         ui.interact(rect, Id::unique("vibe_style_button"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     resp.widget_info(|| {
@@ -2530,19 +2852,30 @@ fn style_picker(ui: &mut Ui, state: &mut AppState, right: Pos2, c: &Colors) {
         };
         egui::WidgetInfo::labeled(egui::Role::ComboBox, true, accessible)
     });
-    let ink = if resp.hovered() { c.label } else { c.text };
+    let open = egui::Popup::is_id_open(ui.ctx(), Id::unique("vibe_styles"));
+    let hot = resp.hovered() || resp.has_focus() || open;
+    let ink = if hot { c.accent } else { c.text };
+    paint_hover(ui, &state.palette, resp.id, rect, CornerRadius::same(6), hot);
+    crate::ui::widgets::paint_focus_ring(ui, &state.palette, rect, &resp);
     if !narrow {
+        let bar_color = if state.vibe.is_sound_on() { c.accent } else { state.palette.dimmed(c.muted, 0.55) };
         for (i, h) in [3.0, 6.0, 4.0, 7.0, 2.5].into_iter().enumerate() {
             ui.painter().vline(
-                rect.left() + 6.0 + i as f32 * 3.5,
+                rect.left() + 8.0 + i as f32 * 3.5,
                 right.y - h..=right.y + h,
-                Stroke::new(2.0, c.label),
+                Stroke::new(2.0, bar_color),
             );
         }
     }
-    let at = right - Vec2::new(19.0, 0.0);
-    ui.painter().text(at, Align2::RIGHT_CENTER, label, font, ink);
-    paint_icon(ui, Icon::ChevronDown, right - Vec2::new(9.0, 0.0), 13.0, ink);
+    let text_left = if narrow { rect.left() + 8.0 } else { rect.left() + 30.0 };
+    let text_right = right.x - 20.0;
+    let label_galley = truncated_galley(ui.painter(), &label, font, ink, (text_right - text_left).max(20.0));
+    ui.painter().galley(
+        Pos2::new(text_right - label_galley.size().x, right.y - label_galley.size().y * 0.5),
+        label_galley,
+        ink,
+    );
+    paint_icon(ui, Icon::ChevronDown, right - Vec2::new(10.0, 0.0), 13.0, ink);
     let tip = if is_random {
         format!("Sound style (Random · {})", current.label())
     } else {
@@ -2550,12 +2883,15 @@ fn style_picker(ui: &mut Ui, state: &mut AppState, right: Pos2, c: &Colors) {
     };
     let resp = tooltip(resp, &state.palette, &tip, Some("S"));
     egui::Popup::menu(&resp).id(Id::unique("vibe_styles")).align(egui::RectAlign::BOTTOM_END).show(|ui| {
-        ui.set_width(272.0);
+        ui.set_width(ui_row(308.0));
         ui.spacing_mut().item_spacing.y = 0.0;
         let room = (ui.ctx().viewport_rect().height() - 160.0).max(96.0);
         egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
-            let p = state.palette;
-            let (rand_rect, rand_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::click());
+            let p = state.palette.on_own_surface();
+            let row_h = ui_row(48.0);
+            let title_dy = ui_row(9.0);
+            let body_dy = ui_row(10.0);
+            let (rand_rect, rand_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
             let rand_resp = rand_resp.on_hover_cursor(CursorIcon::PointingHand);
             rand_resp.widget_info(|| {
                 let rand_accessible = if is_random {
@@ -2565,35 +2901,36 @@ fn style_picker(ui: &mut Ui, state: &mut AppState, right: Pos2, c: &Colors) {
                 };
                 egui::WidgetInfo::selected(egui::Role::RadioButton, true, is_random, rand_accessible)
             });
-            if is_random || rand_resp.hovered() {
-                ui.painter().rect_filled(
-                    rand_rect,
-                    4,
-                    p.foreground.gamma_multiply(if rand_resp.hovered() { 0.13 } else { 0.07 }),
-                );
+            let rand_hot = rand_resp.hovered() || rand_resp.has_focus();
+            if is_random {
+                paint_selection(ui.painter(), &p, rand_rect, 5, selected_fill(&p));
+            } else {
+                paint_hover(ui, &p, rand_resp.id, rand_rect, CornerRadius::same(5), rand_hot);
             }
+            crate::ui::widgets::paint_focus_ring(ui, &p, rand_rect, &rand_resp);
+            let rand_p = p.when_selected(is_random);
             let rand_at = rand_rect.left_center() + Vec2::new(10.0, 0.0);
             let rand_desc = if is_random {
                 format!("Playing {} · every 8–12 min", current.label())
             } else {
                 "Switch style every 8–12 minutes".to_owned()
             };
-            ui.painter().text(
-                rand_at - Vec2::new(0.0, 9.0),
-                Align2::LEFT_CENTER,
-                "Random",
-                ui_font(Weight::SemiBold, 13.5),
-                p.foreground,
+            let right_pad = if is_random { 30.0 } else { 10.0 };
+            let text_room = (rand_rect.width() - 10.0 - right_pad).max(40.0);
+            let rand_title = truncated_galley(ui.painter(), "Random", ui_font(Weight::SemiBold, 13.5), rand_p.foreground, text_room);
+            let rand_body = truncated_galley(ui.painter(), &rand_desc, ui_font(Weight::Regular, 12.0), rand_p.foreground_muted, text_room);
+            ui.painter().galley(
+                Pos2::new(rand_at.x, rand_at.y - title_dy - rand_title.size().y * 0.5),
+                rand_title,
+                rand_p.foreground,
             );
-            ui.painter().text(
-                rand_at + Vec2::new(0.0, 10.0),
-                Align2::LEFT_CENTER,
-                rand_desc,
-                ui_font(Weight::Regular, 12.0),
-                p.foreground_muted,
+            ui.painter().galley(
+                Pos2::new(rand_at.x, rand_at.y + body_dy - rand_body.size().y * 0.5),
+                rand_body,
+                rand_p.foreground_muted,
             );
             if is_random {
-                paint_icon(ui, Icon::Check, rand_rect.right_center() - Vec2::new(15.0, 0.0), 14.0, p.accent_bright);
+                paint_icon(ui, Icon::Check, rand_rect.right_center() - Vec2::new(15.0, 0.0), 14.0, rand_p.accent_bright);
             }
             if rand_resp.clicked() {
                 choose_random_style(state, ui.input(|i| i.time));
@@ -2601,7 +2938,7 @@ fn style_picker(ui: &mut Ui, state: &mut AppState, right: Pos2, c: &Colors) {
             }
             menu_separator(ui, &p);
             for style in SoundStyle::ALL {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                 let is_playing = style == current;
                 let selected = !is_random && is_playing;
@@ -2613,34 +2950,60 @@ fn style_picker(ui: &mut Ui, state: &mut AppState, right: Pos2, c: &Colors) {
                     };
                     egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, row_accessible)
                 });
-                let p = &state.palette;
-                if selected || resp.hovered() {
-                    ui.painter().rect_filled(
-                        rect,
-                        4,
-                        p.foreground.gamma_multiply(if resp.hovered() { 0.13 } else { 0.07 }),
-                    );
+                let hot = resp.hovered() || resp.has_focus();
+                if selected {
+                    paint_selection(ui.painter(), &p, rect, 5, selected_fill(&p));
+                } else {
+                    paint_hover(ui, &p, resp.id, rect, CornerRadius::same(5), hot);
                 }
+                crate::ui::widgets::paint_focus_ring(ui, &p, rect, &resp);
+                let row_p = p.when_selected(selected);
                 let at = rect.left_center() + Vec2::new(10.0, 0.0);
-                let title = at - Vec2::new(0.0, 9.0);
-                let body = at + Vec2::new(0.0, 10.0);
-                ui.painter().text(title, Align2::LEFT_CENTER, style.label(), ui_font(Weight::SemiBold, 13.5), p.foreground);
-                ui.painter().text(
-                    body,
-                    Align2::LEFT_CENTER,
+                let title_y = at.y - title_dy;
+                let body_y = at.y + body_dy;
+                let playing_badge = (is_random && is_playing).then(|| {
+                    let ink = row_p.accent_text();
+                    (ui.painter().layout_no_wrap("Playing".to_owned(), ui_font(Weight::Medium, 11.0), ink), ink)
+                });
+                let title_pad = if selected {
+                    30.0
+                } else if let Some((ref badge, _)) = playing_badge {
+                    badge.size().x + 18.0
+                } else {
+                    10.0
+                };
+                let body_pad = if selected { 30.0 } else { 10.0 };
+                let title_galley = truncated_galley(
+                    ui.painter(),
+                    style.label(),
+                    ui_font(Weight::SemiBold, 13.5),
+                    row_p.foreground,
+                    (rect.width() - 10.0 - title_pad).max(40.0),
+                );
+                let body_galley = truncated_galley(
+                    ui.painter(),
                     style.description(),
                     ui_font(Weight::Regular, 12.0),
-                    p.foreground_muted,
+                    row_p.foreground_muted,
+                    (rect.width() - 10.0 - body_pad).max(40.0),
+                );
+                ui.painter().galley(
+                    Pos2::new(at.x, title_y - title_galley.size().y * 0.5),
+                    title_galley,
+                    row_p.foreground,
+                );
+                ui.painter().galley(
+                    Pos2::new(at.x, body_y - body_galley.size().y * 0.5),
+                    body_galley,
+                    row_p.foreground_muted,
                 );
                 if selected {
-                    paint_icon(ui, Icon::Check, rect.right_center() - Vec2::new(15.0, 0.0), 14.0, p.accent_bright);
-                } else if is_random && is_playing {
-                    ui.painter().text(
-                        Pos2::new(rect.right() - 10.0, title.y),
-                        Align2::RIGHT_CENTER,
-                        "Playing",
-                        ui_font(Weight::Medium, 11.0),
-                        p.accent_bright,
+                    paint_icon(ui, Icon::Check, rect.right_center() - Vec2::new(15.0, 0.0), 14.0, row_p.accent_bright);
+                } else if let Some((badge, ink)) = playing_badge {
+                    ui.painter().galley(
+                        Pos2::new(rect.right() - 10.0 - badge.size().x, title_y - badge.size().y * 0.5),
+                        badge,
+                        ink,
                     );
                 }
                 if resp.clicked() {
@@ -2649,15 +3012,16 @@ fn style_picker(ui: &mut Ui, state: &mut AppState, right: Pos2, c: &Colors) {
                 }
             }
         });
-        let p = state.palette;
+        let p = state.palette.on_own_surface();
         menu_separator(ui, &p);
         let enabled = state.vibe.band.style() != SoundStyle::Classic;
         let mut changed = false;
         egui::Frame::new().inner_margin(Margin::symmetric(10, 5)).show(ui, |ui| {
             ui.add_enabled_ui(enabled, |ui| {
                 ui.horizontal(|ui| {
-                    ui.set_min_height(20.0);
-                    ui.label(RichText::new("Sync to Resources").font(ui_font(Weight::SemiBold, 13.5)).color(p.foreground));
+                    ui.set_min_height(ui_row(20.0));
+                    let ink = if enabled { p.foreground } else { p.foreground_muted };
+                    ui.label(RichText::new("Sync to Resources").font(ui_font(Weight::SemiBold, 13.5)).color(ink));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         changed = toggle_switch(ui, &p, &mut state.vibe.sync_resources, "Sync to Resources");
                     });
@@ -2748,7 +3112,7 @@ fn paint_mini_orb(
 
     // Soft outer mood aura.
     let aura_alpha = (0.14 + 0.16 * energy + if hot { 0.08 } else { 0.0 }) * alpha;
-    painter.circle_filled(center, r + 1.2 + 2.0 * energy, c.label.gamma_multiply(aura_alpha));
+    painter.circle_filled(center, r + 1.2 + 2.0 * energy, c.accent.gamma_multiply(aura_alpha));
 
     // Vinyl disc body, inner groove, and luminous rim.
     painter.circle_filled(center, r, c.on_label.gamma_multiply(alpha));
@@ -2756,7 +3120,7 @@ fn paint_mini_orb(
     painter.circle_stroke(
         center,
         r,
-        Stroke::new(1.2, c.label.gamma_multiply((0.72 + 0.28 * energy) * alpha)),
+        Stroke::new(1.2, c.accent.gamma_multiply((0.72 + 0.28 * energy) * alpha)),
     );
 
     // Two orbiting groove glints that spin gently while Motion is on.
@@ -2765,7 +3129,7 @@ fn paint_mini_orb(
     painter.circle_filled(around(center, r * 0.64, angle + PI * 1.15), 1.0, c.label.gamma_multiply(0.65 * alpha));
 
     if listening {
-        painter.circle_stroke(center, r + 2.0, Stroke::new(1.0, c.label.gamma_multiply(0.8 * alpha)));
+        painter.circle_stroke(center, r + 2.0, Stroke::new(1.0, c.accent.gamma_multiply(0.8 * alpha)));
     }
     // Center record label and spindle dot.
     painter.circle_filled(center, (r * 0.32).max(2.2), c.label.gamma_multiply(alpha));
@@ -2864,6 +3228,8 @@ pub fn show_dock_orb(ui: &mut Ui, state: &mut AppState, p: &Palette, center: Pos
 
     let tip = if closing {
         "Vibe Mode closing. Click to reopen."
+    } else if listening {
+        "Vibe Mode minimized (listening). Click to restore, right-click for menu."
     } else if music_on {
         "Vibe Mode minimized (music playing). Click to restore, right-click for menu."
     } else {
@@ -4420,5 +4786,216 @@ mod tests {
         assert!(state.vibe.active && !state.manager.dictation.open);
         assert!(state.dictation.is_recording(), "bare Space must still start Vibe dictation when Manager modal is closed");
         assert!(state.vibe.held.is_some());
+    }
+
+    #[test]
+    fn last_words_cache_hits_invalidates_and_handles_large_streaming_messages() {
+        let (mut state, _sent) = window();
+        let mut tl = crate::state::AgentTimeline::new("a");
+        let long_prefix = "Intro paragraph with plenty of filler text. ".repeat(200);
+        let msg = format!("{long_prefix}\n\nFinal **streaming** paragraph with `code`.");
+        tl.push_item(
+            crate::protocol::TimelineItem::AssistantMessage { text: msg, message_id: None },
+            "2026-12-28T16:00:00Z",
+            Some(1),
+        );
+        state.timelines.insert("a".into(), tl);
+
+        // First call computes and populates the single-slot cache.
+        let first = cached_last_words(&mut state, "a", true).unwrap();
+        assert_eq!(first, "Final streaming paragraph with code.");
+        assert_eq!(state.vibe.last_words.as_ref().unwrap().hits, 0);
+
+        // Second call with identical inputs hits cache.
+        let second = cached_last_words(&mut state, "a", true).unwrap();
+        assert_eq!(second, first);
+        assert_eq!(state.vibe.last_words.as_ref().unwrap().hits, 1);
+
+        // Switching `is_running` invalidates and returns the head of the first paragraph.
+        let finished = cached_last_words(&mut state, "a", false).unwrap();
+        assert!(finished.starts_with("Intro paragraph with plenty of filler text."));
+        assert_eq!(state.vibe.last_words.as_ref().unwrap().hits, 0);
+        assert_eq!(cached_last_words(&mut state, "a", false).unwrap(), finished);
+        assert_eq!(state.vibe.last_words.as_ref().unwrap().hits, 1);
+
+        // Streaming append invalidates cleanly.
+        state.timelines.get_mut("a").unwrap().push_item(
+            crate::protocol::TimelineItem::AssistantMessage {
+                text: "Brand new conclusion.".into(),
+                message_id: None,
+            },
+            "2026-12-28T16:01:00Z",
+            Some(2),
+        );
+        let updated = cached_last_words(&mut state, "a", true).unwrap();
+        assert_eq!(updated, "Brand new conclusion.");
+        assert_eq!(state.vibe.last_words.as_ref().unwrap().hits, 0);
+    }
+
+    #[test]
+    fn front_panel_uses_hexu_branding_and_keeps_hud_visible_under_focus() {
+        let ctx = egui::Context::default();
+        let (mut state, _sent) = window();
+        state.config.animate_interface = false;
+        state.enter_vibe_mode(&ctx);
+        let shapes = frame(&ctx, &mut state, 1.0, &[Key::P]);
+        let letters: Vec<&str> = shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text().len() == 1 => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        for ch in ["h", "e", "x", "u"] {
+            assert!(letters.contains(&ch), "expected '{ch}' in front panel brand badge, got {letters:?}");
+        }
+        assert!(!letters.contains(&"p"), "front panel brand must not render 'paseo'");
+
+        // Focusing any HUD control (e.g. sound button) keeps the HUD visible even when pointer is idle.
+        state.vibe.pointer_moved = -10.0;
+        let sound_id = Id::unique("vibe_hud").with("sound");
+        ctx.memory_mut(|m| m.request_focus(sound_id));
+        frame(&ctx, &mut state, 20.0, &[]);
+        assert!(state.vibe.hud_alpha > 0.9, "HUD must stay visible while a HUD control has keyboard focus");
+    }
+
+    #[test]
+    fn colors_maintain_wcag_contrast_across_moods_and_themes() {
+        use crate::theme::{ThemeKind, contrast};
+        for theme in [
+            ThemeKind::Light,
+            ThemeKind::PaseoDark,
+            ThemeKind::HighContrastDark,
+            ThemeKind::HighContrastLight,
+            ThemeKind::EInk,
+        ] {
+            let p = Palette::for_theme(theme);
+            let min = p.least_contrast();
+            for mood in Mood::ALL {
+                let c = Colors::new(mood, &p);
+                assert!(
+                    contrast(c.text, c.bg) >= min,
+                    "text contrast failed for {theme:?}/{mood:?}: {}",
+                    contrast(c.text, c.bg)
+                );
+                assert!(
+                    contrast(c.muted, c.bg) >= min,
+                    "muted contrast failed for {theme:?}/{mood:?}: {}",
+                    contrast(c.muted, c.bg)
+                );
+                assert!(
+                    contrast(c.accent, c.bg) >= min,
+                    "accent contrast failed for {theme:?}/{mood:?}: {}",
+                    contrast(c.accent, c.bg)
+                );
+                if p.high_contrast || p.eink {
+                    assert_eq!(c.bg, p.surface0, "{theme:?} should keep surface0 background");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_hud_with_yolo_avoids_horizontal_overlap() {
+        for width in [760.0, 640.0] {
+            let ctx = egui::Context::default();
+            let (mut state, _sent) = window();
+            state.config.animate_interface = false;
+            state.enable_yolo_mode();
+            state.enter_vibe_mode(&ctx);
+            state.vibe.band.set_style(SoundStyle::Chiptune);
+            choose_random_style(&mut state, 1.0);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0))),
+                time: Some(1.0),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| crate::ui::render_app(ui, &mut state));
+            out.textures_delta.clear();
+            let potato = ctx.read_response(Id::unique("vibe_potato")).unwrap().rect;
+            let yolo = ctx.read_response(Id::unique("vibe_hud").with("yolo_badge")).unwrap().rect;
+            let style = ctx.read_response(Id::unique("vibe_style_button")).unwrap().rect;
+            assert!(potato.right() <= yolo.left() + 0.5, "width {width}: potato {potato:?} overlaps yolo {yolo:?}");
+            assert!(yolo.right() <= style.left() + 0.5, "width {width}: yolo {yolo:?} overlaps style {style:?}");
+        }
+    }
+
+    #[test]
+    fn vinyl_palette_maintains_contrast_on_dark_vinyl_across_light_and_eink_themes() {
+        use crate::theme::{ThemeKind, contrast};
+        for theme in [
+            ThemeKind::Light,
+            ThemeKind::PaseoDark,
+            ThemeKind::HighContrastDark,
+            ThemeKind::HighContrastLight,
+            ThemeKind::EInk,
+        ] {
+            let p = Palette::for_theme(theme);
+            let vp = vinyl_palette(&p);
+            let min = p.least_contrast();
+            assert!(
+                contrast(VINYL_BG.blend(vp.border_focus), VINYL_BG) >= 3.0,
+                "vinyl focus ring low contrast for {theme:?}"
+            );
+            for (name, dot) in [
+                ("running", vp.dot_running),
+                ("warning", vp.dot_warning),
+                ("danger", vp.dot_danger),
+                ("success", vp.dot_success),
+                ("idle", vp.dot_idle),
+            ] {
+                assert!(
+                    contrast(dot, VINYL_BG) >= min,
+                    "vinyl dot {name} contrast failed for {theme:?}: {}",
+                    contrast(dot, VINYL_BG)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stream_speech_clip_rect_allows_two_lines_without_chopping_top() {
+        let ctx = egui::Context::default();
+        let (mut state, _sent) = open_microphone(&ctx);
+        state.vibe.layout = VibeLayout::Stream;
+        space(&ctx, &mut state, 1.0, true);
+        speak(
+            &mut state,
+            "first line of a longer dictated message that wraps onto two lines cleanly in stream layout",
+        );
+        let mut shapes = Vec::new();
+        for i in 1..20 {
+            shapes = frame(&ctx, &mut state, 1.0 + f64::from(i) / 60.0, &[]);
+        }
+        let first_word = shapes.iter().find_map(|c| match &c.shape {
+            Shape::Text(t) if t.galley.text() == "first" => Some((t.pos.y, c.clip_rect.top())),
+            _ => None,
+        });
+        let (top_y, clip_top) = first_word.expect("first line of two-line stream speech must render");
+        assert!(top_y >= clip_top - 1.0, "top line at y={top_y} was clipped by clip_top={clip_top}");
+    }
+
+    #[test]
+    fn front_panel_focus_ring_renders_above_selected_row_fill() {
+        let ctx = egui::Context::default();
+        let (mut state, _sent) = window();
+        state.config.animate_interface = false;
+        state.palette = Palette::for_theme(crate::theme::ThemeKind::Light);
+        state.enter_vibe_mode(&ctx);
+        frame(&ctx, &mut state, 1.0, &[Key::P]);
+        let row_id = Id::unique(("vibe_channel", "a"));
+        ctx.memory_mut(|m| m.request_focus(row_id));
+        let shapes = frame(&ctx, &mut state, 1.1, &[]);
+        let row_rect = ctx.read_response(row_id).unwrap().rect;
+        let fill_idx = shapes.iter().position(|c| match &c.shape {
+            Shape::Rect(r) => (r.rect.min - row_rect.min).length() < 1.0 && r.fill != Color32::TRANSPARENT,
+            _ => false,
+        });
+        let stroke_idx = shapes.iter().rposition(|c| match &c.shape {
+            Shape::Rect(r) => (r.rect.min - row_rect.min).length() < 1.0 && r.stroke.width > 0.0,
+            _ => false,
+        });
+        let (fill_idx, stroke_idx) = (fill_idx.expect("row fill"), stroke_idx.expect("focus ring stroke"));
+        assert!(stroke_idx > fill_idx, "focus ring ({stroke_idx}) must paint after row fill ({fill_idx})");
     }
 }

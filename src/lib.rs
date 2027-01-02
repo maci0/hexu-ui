@@ -20,6 +20,7 @@ mod clipboard;
 mod clipboard_sync;
 mod compaction;
 mod config;
+mod core_services;
 mod cron;
 #[path = "../mobile/src/connection.rs"]
 mod connection;
@@ -429,6 +430,7 @@ impl HexuApp {
             Some(client),
             config,
         );
+        state.local_slot.ctx = Some(cc.egui_ctx.clone());
         state.attach_browser(browser_handle, browser_event_rx);
         state.build_time = build_time;
         // 5. Apply exact Paseo theme palette + fastframe-ui look
@@ -697,45 +699,48 @@ fn sync_updater_state(
     changed
 }
 
-/// `surface` with frames that wait for the display, or do not. Without support for the latter they wait.
-fn with_vsync(
+/// Applies the saved presentation preferences to a surface.
+fn with_display_sync(
     surface: eframe::egui_wgpu::SurfaceConfig,
     vsync: bool,
+    adaptive_sync: bool,
 ) -> eframe::egui_wgpu::SurfaceConfig {
     use eframe::wgpu::PresentMode;
     let present_mode = if vsync { PresentMode::AutoVsync } else { PresentMode::AutoNoVsync };
-    eframe::egui_wgpu::SurfaceConfig { present_mode, ..surface }
+    eframe::egui_wgpu::SurfaceConfig { present_mode, adaptive_sync, ..surface }
 }
 
-/// Returns the updated surface config when `vsync` differs from `surface`, or `None` if already in sync.
+/// Returns a surface update only when the presentation preferences change.
 #[cfg(test)]
-fn vsync_surface_update(
+fn display_sync_surface_update(
     surface: Option<eframe::egui_wgpu::SurfaceConfig>,
     vsync: bool,
+    adaptive_sync: bool,
 ) -> Option<eframe::egui_wgpu::SurfaceConfig> {
     let surface = surface?;
-    let wanted = with_vsync(surface, vsync);
+    let wanted = with_display_sync(surface, vsync, adaptive_sync);
     (wanted != surface).then_some(wanted)
 }
 
-/// Applies `vsync` and CUA low-latency swapchain depth (`desired_maximum_frame_latency = 1`
+/// Applies display sync preferences and CUA low-latency swapchain depth (`desired_maximum_frame_latency = 1`
 /// while the user actively controls a desktop) to `frame`'s wgpu surface configuration.
-fn sync_surface_config(frame: &mut eframe::Frame, vsync: bool, low_latency: bool) -> bool {
+fn sync_surface_config(frame: &mut eframe::Frame, config: &config::AppConfig, low_latency: bool) -> bool {
     let Some(surface) = frame.wgpu_surface_config() else {
         return false;
     };
-    let mut wanted = with_vsync(surface, vsync);
+    let mut wanted = with_display_sync(surface, config.vsync, config.adaptive_sync);
     let default_latency = eframe::egui_wgpu::SurfaceConfig::HIGH_THROUGHPUT.desired_maximum_frame_latency;
     wanted.desired_maximum_frame_latency = if low_latency { Some(1) } else { default_latency };
     if wanted == surface {
         return false;
     }
-    let vsync_changed = wanted.present_mode != surface.present_mode;
+    let display_sync_changed = wanted.present_mode != surface.present_mode
+        || wanted.adaptive_sync != surface.adaptive_sync;
     frame.set_wgpu_surface_config(wanted);
-    if vsync_changed {
-        perf::set_frame_threads_realtime(vsync);
+    if wanted.present_mode != surface.present_mode {
+        perf::set_frame_threads_realtime(config.vsync);
     }
-    vsync_changed
+    display_sync_changed
 }
 
 impl eframe::App for HexuApp {
@@ -847,7 +852,7 @@ impl eframe::App for HexuApp {
             .status
             .as_ref()
             .is_some_and(crate::cua::CuaStatus::controls_desktop);
-        if sync_surface_config(frame, self.state.config.vsync, cua_low_latency) {
+        if sync_surface_config(frame, &self.state.config, cua_low_latency) {
             self.state.on_vsync_changed(&self.ctx);
         }
         #[cfg(not(target_os = "ios"))]
@@ -1737,7 +1742,7 @@ pub fn run_native() -> eframe::Result {
     #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
         wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
-        surface: with_vsync(default_wgpu.surface, config.vsync),
+        surface: with_display_sync(default_wgpu.surface, config.vsync, config.adaptive_sync),
         ..default_wgpu
     };
     #[cfg(target_os = "linux")]
@@ -1844,18 +1849,19 @@ pub fn run_native() -> eframe::Result {
 
 #[cfg(test)]
 mod vsync_tests {
-    use super::{vsync_surface_update, with_vsync};
+    use super::{display_sync_surface_update, with_display_sync};
     use eframe::{egui_wgpu::SurfaceConfig, wgpu::PresentMode};
 
     #[test]
     fn vsync_is_on_unless_turned_off_and_changes_only_the_present_mode() {
         let old: crate::config::AppConfig = serde_json::from_str("{}").expect("an old config");
         assert!(old.vsync);
+        assert!(!old.adaptive_sync);
         let surface = SurfaceConfig::HIGH_THROUGHPUT;
-        assert_eq!(with_vsync(surface, true), surface);
-        let off = with_vsync(surface, false);
+        assert_eq!(with_display_sync(surface, true, false), surface);
+        let off = with_display_sync(surface, false, false);
         assert_eq!(off, SurfaceConfig { present_mode: PresentMode::AutoNoVsync, ..surface });
-        assert_eq!(with_vsync(off, true), surface);
+        assert_eq!(with_display_sync(off, true, false), surface);
     }
 
     #[test]
@@ -1876,18 +1882,23 @@ mod vsync_tests {
     #[test]
     fn toggling_vsync_updates_surface_config_on_the_same_frame() {
         let mut surface = Some(SurfaceConfig::LOW_LATENCY);
-        assert_eq!(vsync_surface_update(surface, true), None);
+        assert_eq!(display_sync_surface_update(surface, true, false), None);
 
         // User toggles VSync off during render_app -> update applies before this frame paints.
-        let updated = vsync_surface_update(surface, false).expect("expected surface update");
+        let updated = display_sync_surface_update(surface, false, false).expect("expected surface update");
         assert_eq!(updated.present_mode, PresentMode::AutoNoVsync);
         surface = Some(updated);
-        assert_eq!(vsync_surface_update(surface, false), None);
+        assert_eq!(display_sync_surface_update(surface, false, false), None);
 
         // User toggles VSync back on -> update applies on the same frame.
-        let updated = vsync_surface_update(surface, true).expect("expected surface update");
+        let updated = display_sync_surface_update(surface, true, false).expect("expected surface update");
         assert_eq!(updated.present_mode, PresentMode::AutoVsync);
-        assert_eq!(vsync_surface_update(None, false), None);
+        assert_eq!(display_sync_surface_update(None, false, false), None);
+
+        let adaptive = display_sync_surface_update(Some(updated), true, true).unwrap();
+        assert_eq!(adaptive, SurfaceConfig { adaptive_sync: true, ..updated });
+        assert_eq!(display_sync_surface_update(Some(adaptive), true, true), None);
+        assert_eq!(display_sync_surface_update(Some(adaptive), true, false), Some(updated));
     }
 
     #[test]

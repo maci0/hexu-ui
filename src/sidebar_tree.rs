@@ -820,8 +820,10 @@ impl SidebarTree {
             }
         }
 
+        let files = crate::core_services::files_presentation();
         projects.sort_by(|a, b| {
-            cmp_ascii_case_insensitive(&a.label, &b.label)
+            files
+                .compare_names(&a.label, &b.label)
                 .then_with(|| a.norm_dir.cmp(&b.norm_dir))
                 .then_with(|| a.collapse_key.cmp(&b.collapse_key))
         });
@@ -1445,8 +1447,10 @@ impl SidebarTree {
             return;
         }
 
+        let files = crate::core_services::files_presentation();
         projects.sort_by(|a, b| {
-            cmp_ascii_case_insensitive(&a.label, &b.label)
+            files
+                .compare_names(&a.label, &b.label)
                 .then_with(|| a.norm_dir.cmp(&b.norm_dir))
                 .then_with(|| a.scope.cmp(&b.scope))
         });
@@ -1574,12 +1578,6 @@ fn workspace_collapse_key<'a>(state: &'a AppState, ws: &'a WorkspaceDescriptor) 
         .map(|p| p.effective_name())
         .unwrap_or_else(|| ws.effective_project_name());
     Cow::Borrowed(label)
-}
-
-fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
-    a.bytes()
-        .map(|c| c.to_ascii_lowercase())
-        .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
 fn workspace_project_identity(

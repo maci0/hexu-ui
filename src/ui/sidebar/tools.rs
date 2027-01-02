@@ -116,14 +116,22 @@ pub(in crate::ui) fn catalog<'a>(
                 tool.screen = Some(target);
                 continue;
             }
+            let title = screen.title.trim();
+            let screen_id = screen.id.trim();
             let label = if primary && plugin_id == crate::cua::PLUGIN {
                 "Computer Use"
-            } else if !screen.title.is_empty() {
-                &screen.title
-            } else if !primary && !screen.id.is_empty() {
-                &screen.id
+            } else if !title.is_empty() {
+                title
+            } else if !primary && !screen_id.is_empty() {
+                screen_id
             } else {
-                plugins.iter().find(|p| p.id == plugin_id).and_then(|p| p.name.as_deref()).unwrap_or(plugin_id)
+                plugins
+                    .iter()
+                    .find(|p| p.id == plugin_id)
+                    .and_then(|p| p.name.as_deref())
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(plugin_id)
             };
             tools.push(Tool {
                 key: Cow::Owned(format!("screen:{}:{canonical}:{}", canonical.len(), screen.id)),
@@ -196,5 +204,34 @@ mod tests {
         assert!(config.uses_compiled_plugin_ui("demo"));
         config.experimental_aot_plugins = false;
         assert!(catalog(&config, &[], &host).iter().all(|tool| tool.screen.is_none()));
+    }
+
+    #[test]
+    fn whitespace_only_compiled_screen_title_falls_back_to_plugin_name_or_id() {
+        let mut config = AppConfig::default();
+        config.experimental_aot_plugins = true;
+        let mut host = AotPluginHost::default();
+        host.show_output(
+            "demo-blank",
+            serde_json::json!({
+                "screens": [
+                    { "id": "main", "title": "   " },
+                    { "id": "detail", "title": "  " }
+                ]
+            }),
+        );
+        let plugins = [PluginListItem {
+            id: "demo-blank".into(),
+            name: Some("  Demo Plugin  ".into()),
+            enabled: true,
+            ..Default::default()
+        }];
+        let tools = catalog(&config, &plugins, &host);
+        let labels: Vec<&str> = tools
+            .iter()
+            .filter(|t| t.category == ToolCategory::Plugins)
+            .map(|t| t.label)
+            .collect();
+        assert_eq!(labels, ["Demo Plugin", "detail"]);
     }
 }

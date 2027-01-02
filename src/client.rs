@@ -250,3 +250,6 @@ pub(crate) fn valid_artifact_path(path: &str) -> bool {
 
 #[cfg(all(test, target_os = "linux"))]
 mod upstream_interop;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod shared_board;

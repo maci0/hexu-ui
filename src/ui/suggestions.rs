@@ -19,22 +19,92 @@ use crate::ui::processes::{
     paint_name,
 };
 use crate::ui::units::project_label;
-use crate::ui::win2k_window;
 use crate::ui::widgets::{
-    ButtonKind, IconButton, TextButton, Tone, copy_icon, dialog_backdrop, dialog_buttons, empty_state, growing_field,
-    hairline, mark_copied, muted, notice, paint_cached_text, paint_hover, paint_icon, text_tooltip,
+    ButtonKind, IconButton, TextButton, Tone, cached_no_wrap_galley, confirm_dialog, copy_icon,
+    empty_state, growing_field, mark_copied, muted, notice, paint_cached_text,
+    paint_focus_ring, paint_hairline, paint_hover, paint_icon, text_tooltip,
 };
 use crate::units::{Unit, UnitState};
-use egui::{Align2, CornerRadius, Key, Pos2, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Align2, Color32, CornerRadius, Pos2, Role, Sense, Ui, Vec2, WidgetInfo};
 use fastframe_fonts::Weight;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const ROW_H: f32 = 36.0;
 const ACTION_W: f32 = 36.0;
 /// Width reserved for two buttons or confirmation prompt.
 const BUTTONS_W: f32 = 76.0;
 const MAX_PROMPT_PATHS: usize = 15;
+const WORKSPACE_CACHE_TTL: Duration = Duration::from_secs(10);
+const WORKSPACE_CACHE_MAX_ENTRIES: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct WorkspaceCacheKey {
+    folder: String,
+    home: Option<String>,
+    cargo_target_dir: Option<String>,
+}
+
+struct WorkspaceCacheEntry {
+    at: Instant,
+    dirs: Vec<String>,
+}
+
+thread_local! {
+    static WORKSPACE_CACHE_DIRS: RefCell<HashMap<WorkspaceCacheKey, WorkspaceCacheEntry>> =
+        RefCell::new(HashMap::new());
+}
+
+fn cached_workspace_cache_dirs(folder: &str) -> Vec<String> {
+    cached_workspace_cache_dirs_with(
+        folder,
+        std::env::var("HOME").ok(),
+        std::env::var("CARGO_TARGET_DIR").ok(),
+        Instant::now(),
+        detect_workspace_cache_dirs,
+    )
+}
+
+fn cached_workspace_cache_dirs_with(
+    folder: &str,
+    home: Option<String>,
+    cargo_target_dir: Option<String>,
+    now: Instant,
+    probe: impl FnOnce(&str) -> Vec<String>,
+) -> Vec<String> {
+    let key = WorkspaceCacheKey {
+        folder: folder.to_owned(),
+        home,
+        cargo_target_dir,
+    };
+    if let Some(hit) = WORKSPACE_CACHE_DIRS.with(|cache| {
+        cache
+            .borrow()
+            .get(&key)
+            .filter(|entry| now.saturating_duration_since(entry.at) < WORKSPACE_CACHE_TTL)
+            .map(|entry| entry.dirs.clone())
+    }) {
+        return hit;
+    }
+    let dirs = probe(folder);
+    WORKSPACE_CACHE_DIRS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|_, entry| now.saturating_duration_since(entry.at) < WORKSPACE_CACHE_TTL);
+        if cache.len() >= WORKSPACE_CACHE_MAX_ENTRIES
+            && !cache.contains_key(&key)
+            && let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.at)
+                .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest);
+        }
+        cache.insert(key, WorkspaceCacheEntry { at: now, dirs: dirs.clone() });
+    });
+    dirs
+}
 
 const MIB: u64 = 1_048_576;
 const GIB: u64 = 1024 * MIB;
@@ -680,7 +750,11 @@ fn suggestions(state: &AppState, scan_caches: bool) -> Vec<Suggestion> {
             } else {
                 let mut detail = label;
                 if !unit.description.is_empty() {
-                    detail = format!("{detail} · {}", unit.description);
+                    if detail.is_empty() {
+                        detail = unit.description.clone();
+                    } else {
+                        detail = format!("{detail} · {}", unit.description);
+                    }
                 }
                 (format!("Systemd unit: {}", unit.name), detail)
             };
@@ -722,7 +796,7 @@ fn suggestions(state: &AppState, scan_caches: bool) -> Vec<Suggestion> {
                 },
                 trailing: Some(TrailingAction::CopyPath {
                     path: file_str.clone(),
-                    tip: "Copy the path of the unit file",
+                    tip: "Copy unit file path",
                 }),
                 cleanup,
                 meta: SuggestionMeta {
@@ -805,7 +879,7 @@ fn suggestions(state: &AppState, scan_caches: bool) -> Vec<Suggestion> {
     for (bytes, agent, folder) in large_folders.into_iter().take(MAX_LARGE_FOLDERS) {
         let label = agent.project_label.clone();
         let rel = home_relative(Path::new(&folder));
-        let caches = if scan_caches { detect_workspace_cache_dirs(&folder) } else { Vec::new() };
+        let caches = if scan_caches { cached_workspace_cache_dirs(&folder) } else { Vec::new() };
         let title = format!("Large workspace: {label}");
         let detail = if caches.is_empty() {
             rel.clone()
@@ -872,7 +946,12 @@ fn suggestions(state: &AppState, scan_caches: bool) -> Vec<Suggestion> {
             HealthLevel::Ok => continue,
         };
         let title = format!("Filesystem {}", fs.mount_point);
-        let detail = format!("{} · {}", fs.fstype.to_uppercase(), fs.health.reason);
+        let fstype = fs.fstype.to_uppercase();
+        let detail = if fs.health.reason.trim().is_empty() {
+            fstype
+        } else {
+            format!("{fstype} · {}", fs.health.reason)
+        };
         let tip = format!("{title}\n{detail}\nClick to inspect in Filesystem");
         out.push(Suggestion {
             key: format!("fs-health:{}", fs.id),
@@ -1406,19 +1485,35 @@ pub fn show_suggestions(
 
     // The figures change all the time, which must not move the rows under the pointer.
     if ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
-        suggestions.sort_by_key(|s| order.iter().position(|key| *key == s.key).unwrap_or(usize::MAX));
+        let rank: HashMap<&str, usize> = order
+            .iter()
+            .enumerate()
+            .map(|(idx, key)| (key.as_str(), idx))
+            .collect();
+        suggestions.sort_by_key(|s| rank.get(s.key.as_str()).copied().unwrap_or(usize::MAX));
     }
     *order = suggestions.iter().map(|s| s.key.clone()).collect();
 
     let mut action = None;
     let mut still_asking = false;
+    let card_radius = if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        7
+    };
     list_card(ui, p, |ui| {
         let end = suggestions.len() - 1;
         for (i, item) in suggestions.iter().enumerate() {
             if i > 0 {
-                hairline(ui, p);
+                let (line_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::empty());
+                if ui.is_rect_visible(line_rect) {
+                    paint_hairline(ui, p, line_rect);
+                }
             }
-            let corners = (if i == 0 { 7 } else { 0 }, if i == end { 7 } else { 0 });
+            let corners = (if i == 0 { card_radius } else { 0 }, if i == end { card_radius } else { 0 });
             let asked = matches!(
                 item.trailing,
                 Some(TrailingAction::EndProcess { pid, started, .. }) if *confirming == Some((pid, started))
@@ -1442,23 +1537,42 @@ fn show_suggestion(
     asked: bool,
 ) -> Option<Action> {
     let size = Vec2::new(ui.available_width(), ui_row(ROW_H));
-    let (rect, slot) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, slot) = ui.allocate_exact_size(size, Sense::empty());
     if !ui.is_rect_visible(rect) {
         return None;
     }
     let id = slot.id.with(&item.key);
-    let resp = ui.interact(rect, id, Sense::click());
-    let hovered = resp.has_focus() || ui.rect_contains_pointer(rect);
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let child_focused = ui.memory(|m| {
+        m.has_focus(id.with("end"))
+            || m.has_focus(id.with("end").with("confirm"))
+            || m.has_focus(id.with("copy"))
+            || m.has_focus(id.with("cleanup"))
+    });
+    let hovered = resp.has_focus() || child_focused || ui.rect_contains_pointer(rect);
     let radius = CornerRadius { nw: top, ne: top, sw: bottom, se: bottom };
     paint_hover(ui, p, id, rect, radius, hovered);
+    paint_focus_ring(ui, p, rect, &resp);
     let mut action = resp.clicked().then(|| match &item.click {
         ClickAction::OpenLocalDaemonSettings => Action::OpenLocalDaemonSettings,
         ClickAction::OpenAgent(agent_id) => Action::Open(agent_id.clone()),
         ClickAction::SwitchTab { view, filter } => Action::SwitchView(*view, filter.clone()),
     });
 
+    let action_w = ui_row(ACTION_W);
+    let buttons_w = ui_row(BUTTONS_W);
     let cy = rect.center().y;
-    let tint = item.severity.tone().map_or(p.foreground_muted, |tone| tone.color(p));
+    let row_bg = if hovered {
+        p.surface1.blend(super::widgets::hover_fill(p))
+    } else {
+        p.surface1
+    };
+    let tint = item
+        .severity
+        .tone()
+        .map_or(p.foreground_muted, |tone| p.status_text(tone.color(p), row_bg));
     paint_icon(ui, item.icon, Pos2::new(rect.left() + 24.0, cy), 16.0, tint);
 
     match &item.trailing {
@@ -1472,7 +1586,7 @@ fn show_suggestion(
             }
         }
         Some(TrailingAction::CopyPath { path, tip }) if hovered => {
-            let center = Pos2::new(rect.right() - ACTION_W * 0.5, cy);
+            let center = Pos2::new(rect.right() - action_w * 0.5, cy);
             let copy = copy_icon(ui, id, tip).small();
             if copy.show_at(ui, p, center, id.with("copy")).clicked() {
                 write_clipboard_text(ui.ctx(), path);
@@ -1482,7 +1596,8 @@ fn show_suggestion(
         _ => {}
     }
     if let Some(offer) = item.cleanup.as_ref().filter(|_| !asked) {
-        let center = Pos2::new(rect.right() - ACTION_W * 1.5, cy);
+        let slot_offset = if item.trailing.is_some() { 1.5 } else { 0.5 };
+        let center = Pos2::new(rect.right() - action_w * slot_offset, cy);
         let tip = format!("Ask {} to clean up", offer.agent_title);
         let button = IconButton::new(Icon::BrushCleaning, &tip).small();
         if button.show_at(ui, p, center, id.with("cleanup")).clicked() {
@@ -1490,14 +1605,35 @@ fn show_suggestion(
         }
     }
 
-    let at = Pos2::new(rect.right() - BUTTONS_W, cy);
+    let at = Pos2::new(rect.right() - buttons_w, cy);
     let font = ui_font(Weight::Regular, 12.0);
-    // Narrow windows prioritize name width.
-    let figure = if rect.width() >= ui_row(280.0) { &item.figure } else { "" };
-    let text_color = p.status_text(tint, p.surface1.blend(super::widgets::hover_fill(p)));
-    let figure = paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, figure, font.clone(), text_color);
+    let name_left = rect.left() + 40.0;
+    let figure_w = if item.figure.is_empty() {
+        0.0
+    } else {
+        cached_no_wrap_galley(ui.painter(), &item.figure, font.clone(), Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    // Narrow windows prioritize title width over the right-hand figure.
+    let show_figure = !item.figure.is_empty()
+        && rect.width() >= ui_row(280.0)
+        && (at.x - figure_w - 16.0 - name_left) >= ui_row(96.0);
+    let name_right = if show_figure {
+        let figure = paint_cached_text(
+            ui.painter(),
+            at,
+            Align2::RIGHT_CENTER,
+            &item.figure,
+            font.clone(),
+            tint,
+        );
+        figure.left() - 16.0
+    } else {
+        at.x
+    };
     let names = (item.title.as_str(), item.detail.as_str());
-    paint_name(ui, p, rect.left() + 40.0, cy, figure.left() - 16.0, names, Weight::Medium);
+    paint_name(ui, p, name_left, cy, name_right, names, Weight::Medium);
 
     resp.widget_info(|| {
         let label = if item.key == "btrfs-cow" {
@@ -1519,70 +1655,52 @@ pub fn show_cleanup_confirm_modal(
     pending: &mut Option<PendingCleanupPrompt>,
 ) -> Option<Action> {
     const WIDTH: f32 = 560.0;
-    const PAD: f32 = 20.0;
     let offer = pending.as_mut()?;
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-        *pending = None;
-        return None;
-    }
+    let filled = !offer.prompt.trim().is_empty();
+    let confirm = TextButton::new(ButtonKind::Primary, "Send prompt").enabled(filled);
+    let answer = confirm_dialog(
+        ctx,
+        p,
+        "cleanup_confirm",
+        ui_row(WIDTH),
+        "Ask an agent to clean up?",
+        |ui| {
+            let to = if offer.project_label.trim().is_empty() {
+                format!("To {}", offer.agent_title)
+            } else {
+                format!("To {} in {}", offer.agent_title, offer.project_label)
+            };
+            ui.add(egui::Label::new(muted(p, to)).wrap());
+            ui.add_space(10.0);
+            let mut warning = offer.warning.clone();
+            if offer.agent_running {
+                let effect = match behavior {
+                    SendBehavior::Steer => "joins its running turn",
+                    SendBehavior::Queue => "waits for its turn to finish",
+                    SendBehavior::Interrupt => "cancels its running turn",
+                };
+                warning = format!("{warning}\nIt is working now, and the prompt {effect}.");
+            }
+            notice(ui, p, Icon::TriangleAlert, Tone::Warning, &warning);
+            ui.add_space(8.0);
+            let width = ui.available_width();
+            let field = growing_field(ui, p, "cleanup_prompt", &mut offer.prompt, "Prompt", width);
+            field.widget_info(|| WidgetInfo::labeled(Role::TextInput, ui.is_enabled(), "Cleanup prompt"));
+        },
+        confirm,
+    );
 
-    let screen = ctx.viewport_rect();
-    let panel = egui::Id::unique("paseo_cleanup_confirm_panel");
-    let (mut close, mut send) = (dialog_backdrop(ctx, p, panel), false);
-
-    let width = (screen.width() - 32.0).min(WIDTH).floor();
-    egui::Area::new(panel)
-        .order(egui::Order::Foreground)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(p.surface1)
-                .stroke(Stroke::new(1.0, p.surface1.blend(p.border_accent)))
-                .corner_radius(CornerRadius::same(12))
-                .shadow(ui.visuals().window_shadow)
-                .inner_margin(egui::Margin::same(PAD as i8))
-                .show(ui, |ui| {
-                    let width = width - 2.0 * PAD;
-                    ui.set_width(width);
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    close |= win2k_window::dialog_caption(ui, "Cleanup", PAD);
-                    let title = RichText::new("Ask an agent to clean up?")
-                        .font(ui_font(Weight::SemiBold, 15.0))
-                        .color(p.foreground);
-                    ui.label(title);
-                    let to = format!("To {} in {}", offer.agent_title, offer.project_label);
-                    ui.add(egui::Label::new(muted(p, to)).truncate());
-                    ui.add_space(10.0);
-                    let mut warning = offer.warning.clone();
-                    if offer.agent_running {
-                        let effect = match behavior {
-                            SendBehavior::Steer => "joins its running turn",
-                            SendBehavior::Queue => "waits for its turn to finish",
-                            SendBehavior::Interrupt => "cancels its running turn",
-                        };
-                        warning = format!("{warning}\nIt is working now, and the prompt {effect}.");
-                    }
-                    notice(ui, p, Icon::TriangleAlert, Tone::Warning, &warning);
-                    ui.add_space(8.0);
-                    growing_field(ui, p, "cleanup_prompt", &mut offer.prompt, "Prompt", width);
-                    ui.add_space(12.0);
-                    dialog_buttons(ui, |ui| {
-                        let filled = !offer.prompt.trim().is_empty();
-                        let button = TextButton::new(ButtonKind::Primary, "Send prompt");
-                        send = ui.add_enabled_ui(filled, |ui| button.show(ui, p).clicked()).inner;
-                        close |= TextButton::new(ButtonKind::Secondary, "Cancel").show(ui, p).clicked();
-                    });
-                });
-        });
-
-    if send {
-        let offer = pending.take()?;
-        return Some(Action::SendPrompt { agent_id: offer.agent_id, prompt: offer.prompt });
+    match answer {
+        Some(true) => {
+            let offer = pending.take()?;
+            Some(Action::SendPrompt { agent_id: offer.agent_id, prompt: offer.prompt })
+        }
+        Some(false) => {
+            *pending = None;
+            None
+        }
+        None => None,
     }
-    if close {
-        *pending = None;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1861,5 +1979,127 @@ mod tests {
         let offer = folder_item.cleanup.as_ref().expect("large folder offers cleanup prompt");
         assert_eq!(offer.agent_id, "a1");
         assert!(offer.prompt.contains("/w/huge"));
+    }
+
+    #[test]
+    fn workspace_cache_dirs_hits_keys_all_inputs_expires_and_bounds_entries() {
+        WORKSPACE_CACHE_DIRS.with(|c| c.borrow_mut().clear());
+        let t0 = Instant::now();
+        let mut probes = 0usize;
+        let first = cached_workspace_cache_dirs_with(
+            "/w/repo",
+            Some("/home/a".into()),
+            None,
+            t0,
+            |_| {
+                probes += 1;
+                vec!["target".into()]
+            },
+        );
+        assert_eq!(first, ["target"]);
+        assert_eq!(probes, 1);
+
+        // Same key within TTL hits cache.
+        let hit = cached_workspace_cache_dirs_with(
+            "/w/repo",
+            Some("/home/a".into()),
+            None,
+            t0 + Duration::from_secs(2),
+            |_| {
+                probes += 1;
+                vec!["should-not-run".into()]
+            },
+        );
+        assert_eq!(hit, ["target"]);
+        assert_eq!(probes, 1);
+
+        // Changing HOME or CARGO_TARGET_DIR misses cache.
+        let diff_home = cached_workspace_cache_dirs_with(
+            "/w/repo",
+            Some("/home/b".into()),
+            None,
+            t0 + Duration::from_secs(2),
+            |_| {
+                probes += 1;
+                vec!["node_modules".into()]
+            },
+        );
+        assert_eq!(diff_home, ["node_modules"]);
+        assert_eq!(probes, 2);
+
+        let diff_target = cached_workspace_cache_dirs_with(
+            "/w/repo",
+            Some("/home/a".into()),
+            Some("/tmp/cargo-target".into()),
+            t0 + Duration::from_secs(2),
+            |_| {
+                probes += 1;
+                vec!["dist".into()]
+            },
+        );
+        assert_eq!(diff_target, ["dist"]);
+        assert_eq!(probes, 3);
+
+        // Expiring TTL refreshes the entry.
+        let expired = cached_workspace_cache_dirs_with(
+            "/w/repo",
+            Some("/home/a".into()),
+            None,
+            t0 + WORKSPACE_CACHE_TTL + Duration::from_secs(1),
+            |_| {
+                probes += 1;
+                vec!["refreshed".into()]
+            },
+        );
+        assert_eq!(expired, ["refreshed"]);
+        assert_eq!(probes, 4);
+
+        // Cache stays bounded at WORKSPACE_CACHE_MAX_ENTRIES.
+        let base = t0 + WORKSPACE_CACHE_TTL + Duration::from_secs(2);
+        for i in 0..(WORKSPACE_CACHE_MAX_ENTRIES + 12) {
+            cached_workspace_cache_dirs_with(
+                &format!("/w/repo-{i}"),
+                None,
+                None,
+                base + Duration::from_millis(i as u64),
+                |_| vec![],
+            );
+        }
+        let len = WORKSPACE_CACHE_DIRS.with(|c| c.borrow().len());
+        assert!(len <= WORKSPACE_CACHE_MAX_ENTRIES, "cache exceeded bound: {len}");
+    }
+
+    #[test]
+    fn cleanup_modal_handles_empty_project_label_and_narrow_viewports() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let mut pending = Some(PendingCleanupPrompt {
+            agent_id: "a1".into(),
+            agent_title: "Cleanup Helper".into(),
+            project_label: String::new(),
+            agent_running: true,
+            warning: "The agent may delete scratch files.".into(),
+            prompt: "Clean up old caches.".into(),
+        });
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 500.0))),
+                ..Default::default()
+            },
+            |ui| {
+                show_cleanup_confirm_modal(ui.ctx(), &p, SendBehavior::Queue, &mut pending);
+            },
+        );
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        assert!(texts.iter().any(|t| t == "To Cleanup Helper"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("To Cleanup Helper in")), "{texts:?}");
     }
 }

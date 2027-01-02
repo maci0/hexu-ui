@@ -324,3 +324,43 @@ fn bulk_archive_preview_cancel_and_partial_undo() {
     page.pass(vec![]);
     assert_eq!(page.state.sweep.queue.len(), 3);
 }
+
+#[test]
+fn up_next_header_centers_title_and_badge_and_fits_narrow_classic_themes() {
+    use crate::theme::ThemeKind;
+
+    let mut page = Page::new(4);
+    page.state.workspaces.get_mut("w0000").unwrap().branch = Some("feature/very-long-branch-name-that-should-truncate".into());
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 820.0))),
+        ..Default::default()
+    };
+    let out = page.ctx.run_ui(input, |ui| show(ui, &mut page.state));
+    let rect_of = |text: &str| {
+        out.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(Rect::from_min_size(t.pos, t.galley.size())),
+            _ => None,
+        })
+    };
+    let title = rect_of("Up next").expect("Up next title");
+    let count = rect_of("3").expect("Up next count badge");
+    assert!((title.center().y - count.center().y).abs() <= 2.0, "title {title:?} not aligned with badge {count:?}");
+    out.drop_without_applying_deltas();
+
+    for theme in [ThemeKind::Windows2000, ThemeKind::MacOs9, ThemeKind::HighContrastDark] {
+        page.state.theme = theme;
+        page.state.palette = Palette::for_theme(theme);
+        let narrow = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 900.0))),
+            ..Default::default()
+        };
+        let out = page.ctx.run_ui(narrow, |ui| show(ui, &mut page.state));
+        for shape in &out.shapes {
+            if let egui::Shape::Text(t) = &shape.shape {
+                let right = t.pos.x + t.galley.size().x;
+                assert!(right <= 361.0, "{theme:?}: {:?} overflows at {right}", t.galley.text());
+            }
+        }
+        out.drop_without_applying_deltas();
+    }
+}

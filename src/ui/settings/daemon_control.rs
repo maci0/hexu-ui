@@ -23,12 +23,14 @@ use crate::hexu_cli::{
 use crate::ui::widgets::{
     CONTROL_HEIGHT, FieldStyle, IconButton, MenuRow, SelectStyle, Tone, badge, badge_width, busy_button, command_box,
     confirm_dialog, copy_button, fact_row, field_fill, fold_row, loading_row, menu_row, notice, paint_cached_text,
-    paint_focus_ring, paint_hover, paint_icon, paint_truncated_text, segmented_control, select, text_field,
+    paint_focus_ring, paint_hover, paint_icon, paint_truncated_text, segmented_control, select, text_field, tooltip,
+    truncated_galley,
 };
 use crossbeam_channel::{Receiver, Sender};
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use fastframe_fonts::Weight;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const LOG_LINE_CHOICES: &[(usize, &str)] = &[(100, "100"), (200, "200"), (500, "500")];
 
@@ -136,7 +138,7 @@ pub struct DaemonControlState {
     failed_switch: Option<FailedRuntimeSwitch>,
 
     // Config (`hexu config`)
-    config: Option<Result<ConfigList, Trouble>>,
+    config: Option<Result<Arc<ConfigList>, Trouble>>,
     loading_config: bool,
     // Only unsaved custom text overrides the mode inferred from the saved value.
     config_drafts: HashMap<String, String>,
@@ -152,6 +154,10 @@ pub struct DaemonControlState {
     logs_open: bool,
     log_lines: usize,
     logs: Option<Result<LogsResult, Trouble>>,
+    /// Cached `(start, end)` byte ranges for each line in `logs.text`, keyed by `(len, first_ptr)`
+    /// so scrolling 500-line logs only lays out visible rows.
+    log_line_ranges: Vec<(usize, usize)>,
+    log_lines_key: (usize, usize),
     loading_logs: bool,
 
 
@@ -196,6 +202,8 @@ impl Default for DaemonControlState {
             logs_open: false,
             log_lines: 100,
             logs: None,
+            log_line_ranges: Vec::new(),
+            log_lines_key: (0, 0),
             loading_logs: false,
             releases: None,
             loading_releases: false,
@@ -546,7 +554,7 @@ impl DaemonControlState {
 
     fn find_setting_mut(&mut self, name: &str) -> Option<&mut ConfigSetting> {
         let Ok(list) = self.config.as_mut()? else { return None };
-        list.items.iter_mut().find(|s| s.name == name)
+        Arc::make_mut(list).items.iter_mut().find(|s| s.name == name)
     }
 
     /// Adds what `hexu status` knows to the detected runtimes. Either answer can arrive first.
@@ -673,7 +681,7 @@ impl DaemonControlState {
                 }
                 JobResult::ConfigList(res) => {
                     self.loading_config = false;
-                    self.config = Some(res);
+                    self.config = Some(res.map(Arc::new));
                 }
                 JobResult::ConfigUpdate {
                     name,
@@ -717,6 +725,8 @@ impl DaemonControlState {
                 JobResult::Logs { lines, result } => {
                     self.loading_logs = false;
                     if lines == self.log_lines {
+                        self.log_line_ranges.clear();
+                        self.log_lines_key = (0, 0);
                         self.logs = Some(result);
                     }
                 }
@@ -831,7 +841,7 @@ fn show_status_card(
     super::group_heading(
         ui,
         p,
-        Icon::Server,
+        Icon::SquareTerminal,
         "Local daemon",
         "Manage the daemon on this computer with the hexu CLI.",
     );
@@ -846,13 +856,19 @@ fn show_status_card(
                     p.dot_warning,
                 ),
                 |ui| {
-                    let enabled = !state.loading_status && installer.progress.is_none();
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let installing = installer.progress.is_some();
+                    let enabled = !state.loading_status && !installing;
                     let label = installer.progress.unwrap_or("Install hexu CLI");
-                    let button = busy_button(TextButton::new(ButtonKind::Primary, label), !enabled);
-                    if ui.add_enabled_ui(enabled, |ui| button.show(ui, p)).inner.clicked() {
+                    let install_btn = busy_button(TextButton::new(ButtonKind::Primary, label), installing);
+                    if ui.add_enabled_ui(enabled, |ui| install_btn.show(ui, p)).inner.clicked() {
                         installer.install_missing_cli(ui.ctx());
                     }
-                    if enabled && TextButton::new(ButtonKind::Secondary, "Check again").show(ui, p).clicked() {
+                    let check_btn = busy_button(
+                        TextButton::new(ButtonKind::Secondary, "Check again"),
+                        state.loading_status,
+                    );
+                    if ui.add_enabled_ui(enabled, |ui| check_btn.show(ui, p)).inner.clicked() {
                         state.refresh_all(ui.ctx());
                     }
                 },
@@ -1067,7 +1083,7 @@ fn show_runtime_card(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState) {
             }),
         };
 
-        if width >= STACK_ROW_WIDTH {
+        if width >= ui_row(STACK_ROW_WIDTH) {
             let gap = 10.0;
             let tile_w = ((width - gap) * 0.5).floor().max(160.0);
             ui.horizontal(|ui| {
@@ -1181,8 +1197,13 @@ fn runtime_option_card(
         .installed
         .then(|| info.binary.as_deref().map(home_relative))
         .flatten();
+    let card_fill = if is_active { p.surface2 } else { p.surface1 };
     let footer_text = if is_switching_to {
-        Some((format!("Switching to {}", runtime.short_label()), p.status_warning, None))
+        Some((
+            format!("Switching to {}", runtime.short_label()),
+            p.status_text(p.status_warning, card_fill),
+            None,
+        ))
     } else if info.installed && !is_active {
         Some((
             format!("Switch to {}", runtime.short_label()),
@@ -1215,6 +1236,9 @@ fn runtime_option_card(
                 ui.set_opacity(opacity);
             }
             let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+            if resp.gained_focus() {
+                resp.scroll_to_me(None);
+            }
             let radius = CornerRadius::same(8);
             let fill = if is_active { p.surface2 } else { p.surface1 };
             ui.painter().rect_filled(rect, radius, fill);
@@ -1288,17 +1312,13 @@ fn runtime_option_card(
                 },
             );
 
+            let mut path_elided = false;
             if let Some(path) = &path_line {
                 let path_cy = rect.top() + pad + header_h + 6.0 + version_h + 2.0 + path_h * 0.5;
-                paint_truncated_text(
-                    ui.painter(),
-                    left,
-                    path_cy,
-                    inner_w,
-                    path,
-                    ui_mono(11.0),
-                    p.foreground_muted,
-                );
+                let galley = truncated_galley(ui.painter(), path, ui_mono(11.0), p.foreground_muted, inner_w);
+                path_elided = galley.elided;
+                let top = super::row_galley_top(ui.painter(), path_cy, &galley);
+                ui.painter().galley(Pos2::new(left, top), galley, p.foreground_muted);
             }
 
             if let Some((footer, color, footer_icon)) = &footer_text {
@@ -1329,7 +1349,11 @@ fn runtime_option_card(
                     accessible_name.clone(),
                 )
             });
-            resp
+            if path_elided && let Some(path) = path_line.as_deref() {
+                tooltip(resp, p, path, None)
+            } else {
+                resp
+            }
         })
         .inner;
 
@@ -1339,8 +1363,50 @@ fn runtime_option_card(
 fn paint_inline_badge(ui: &Ui, p: &Palette, rect: Rect, tone: Tone, text: &str) {
     let fill = tone.badge_fill(p);
     let color = p.status_text(tone.color(p), p.surface1.blend(fill));
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(5), fill);
+    if p.win2k {
+        let fill = if tone == Tone::Neutral {
+            crate::win2k::FACE
+        } else {
+            crate::win2k::WINDOW.blend(fill)
+        };
+        let frame = Stroke::new(1.0, crate::win2k::SHADOW);
+        ui.painter()
+            .rect(rect, CornerRadius::ZERO, fill, frame, StrokeKind::Inside);
+    } else if let Some(g) = p.glass
+        && g.kind == crate::theme::GlassKind::LiquidGlass
+    {
+        let r = (rect.height() * 0.5).round() as u8;
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(r),
+            fill,
+            Stroke::new(1.0, g.bevel_outer),
+            StrokeKind::Inside,
+        );
+        crate::ui::glass::paint_top_specular_rim(
+            ui.painter(),
+            rect,
+            f32::from(r),
+            g.rim_top.gamma_multiply(0.70),
+        );
+    } else {
+        let radius = if p.macos9 || p.nextstep {
+            CornerRadius::ZERO
+        } else if p.winxp {
+            CornerRadius::same(3)
+        } else {
+            CornerRadius::same(5)
+        };
+        ui.painter().rect_filled(rect, radius, fill);
+        if let Some(g) = p.glass {
+            crate::ui::glass::paint_top_specular_rim(
+                ui.painter(),
+                rect,
+                5.0,
+                g.rim_top.gamma_multiply(0.55),
+            );
+        }
+    }
     paint_cached_text(
         ui.painter(),
         rect.center(),
@@ -1367,7 +1433,7 @@ fn show_config_card(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState) {
             loading_row(ui, p, "Loading hexu configuration");
             return;
         }
-        let items = match &state.config {
+        let list = match &state.config {
             None => {
                 ui.label(muted(p, "Configuration has not been loaded yet."));
                 return;
@@ -1376,7 +1442,7 @@ fn show_config_card(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState) {
                 notice(ui, p, Icon::CircleAlert, Tone::Danger, trouble.display_message());
                 return;
             }
-            Some(Ok(list)) => list.items.clone(),
+            Some(Ok(list)) => Arc::clone(list),
         };
 
         if let Some(note) = &state.config_notice {
@@ -1384,25 +1450,27 @@ fn show_config_card(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState) {
             ui.add_space(10.0);
         }
 
-        let (primary, more): (Vec<_>, Vec<_>) =
-            items.into_iter().partition(ConfigSetting::is_primary_limit);
+        let primary_count = list.items.iter().filter(|s| s.is_primary_limit()).count();
+        let more_count = list.items.len() - primary_count;
 
-        for (index, setting) in primary.iter().enumerate() {
-            if index > 0 {
+        let mut shown_primary = 0usize;
+        for setting in list.items.iter().filter(|s| s.is_primary_limit()) {
+            if shown_primary > 0 {
                 row_rule(ui, p);
             }
+            shown_primary += 1;
             show_config_row(ui, p, state, setting);
         }
 
-        if !more.is_empty() {
-            if !primary.is_empty() {
+        if more_count > 0 {
+            if primary_count > 0 {
                 row_rule(ui, p);
             }
             fold_row(ui, p, "Mounts and daemon settings", &mut state.show_more_config, |ui| {
-                ui.label(muted(p, &more.len().to_string()));
+                ui.label(muted(p, &more_count.to_string()));
             });
             if state.show_more_config {
-                for setting in &more {
+                for setting in list.items.iter().filter(|s| !s.is_primary_limit()) {
                     row_rule(ui, p);
                     show_config_row(ui, p, state, setting);
                 }
@@ -1545,7 +1613,7 @@ fn percent_slider(ui: &mut Ui, p: &Palette, title: &str, saved: u8) -> Option<St
     let response = slider(ui, p, &mut value, 1.0..=100.0, 1.0, title);
     let text = format!("{value}%");
     let (readout, _) = ui.allocate_exact_size(Vec2::new(ui_row(44.0), ui_row(24.0)), Sense::hover());
-    ui.painter().text(readout.left_center(), Align2::LEFT_CENTER, &text, ui_font(Weight::Medium, 13.0), p.foreground);
+    paint_cached_text(ui.painter(), readout.left_center(), Align2::LEFT_CENTER, &text, ui_font(Weight::Medium, 13.0), p.foreground);
     if response.is_pointer_button_down_on() {
         ui.data_mut(|data| data.insert_temp(id, value));
         return None;
@@ -1571,12 +1639,17 @@ fn custom_config_field(
         _ if setting.is_mount() => "/mnt/tmp",
         _ => &setting.default,
     };
+    let apply_button = TextButton::new(ButtonKind::Primary, "Apply").enabled(changed(&draft));
+    let field_w = ui_row(200.0).min((ui.available_width() - apply_button.width(ui) - 8.0).max(80.0));
     let field = text_field(
         ui, p, ("hexu_cfg", &setting.name), &mut draft, hint,
-        ui_row(200.0).min(ui.available_width() - 70.0),
+        field_w,
         FieldStyle { mono: true, ..Default::default() },
     );
-    let apply = TextButton::new(ButtonKind::Primary, "Apply").enabled(changed(&draft)).show(ui, p);
+    field.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), setting_title(&setting.name))
+    });
+    let apply = apply_button.show(ui, p);
     let commit = ((apply.clicked() || is_entered(ui, &field)) && changed(&draft))
         .then(|| draft.trim().to_owned());
     if field.changed() {
@@ -1602,7 +1675,10 @@ fn show_config_row(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState, set
     let title = setting_title(name);
     let mut detail = capitalized(&setting.description);
     if !detail.is_empty() {
-        detail.push_str(". ");
+        if !detail.ends_with('.') {
+            detail.push('.');
+        }
+        detail.push(' ');
     }
     detail.push_str(&format!("Default: {}", setting.default));
     let mut reset = false;
@@ -1625,7 +1701,7 @@ fn show_config_row(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState, set
             ui.set_min_height(ui_row(24.0));
             ui.spacing_mut().item_spacing.x = 8.0;
             commit = if mode == ConfigMode::Percent {
-                percent_slider(ui, p, &title, percent(&setting.value).unwrap())
+                percent_slider(ui, p, &title, percent(&setting.value).unwrap_or(50))
             } else {
                 custom_config_field(ui, p, setting, &mut state.config_drafts, saved)
             };
@@ -1778,7 +1854,11 @@ fn show_migration(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                     badge(ui, p, Tone::Success, "Applied");
-                    ui.label(RichText::new(&outcome.summary).color(p.foreground));
+                    ui.label(
+                        RichText::new(&outcome.summary)
+                            .font(ui_font(Weight::Regular, 13.0))
+                            .color(p.foreground),
+                    );
                 });
             }
             for (outcome, reason) in report.skipped.iter().filter_map(|o| Some((o, o.failure()?))) {
@@ -1786,7 +1866,11 @@ fn show_migration(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                     badge(ui, p, Tone::Danger, "Failed");
-                    ui.label(RichText::new(&outcome.summary).color(p.foreground));
+                    ui.label(
+                        RichText::new(&outcome.summary)
+                            .font(ui_font(Weight::Regular, 13.0))
+                            .color(p.foreground),
+                    );
                 });
                 ui.add_space(4.0);
                 ui.label(muted(p, reason));
@@ -1844,8 +1928,8 @@ fn show_logs_and_releases(ui: &mut Ui, p: &Palette, state: &mut DaemonControlSta
 
         if state.logs_open {
             row_rule(ui, p);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                 ui.set_min_height(ui_row(CONTROL_HEIGHT));
                 ui.label(muted(p, "Lines"));
                 if let Some(next_lines) = segmented_control(ui, p, LOG_LINE_CHOICES, state.log_lines) {
@@ -1873,29 +1957,56 @@ fn show_logs_and_releases(ui: &mut Ui, p: &Palette, state: &mut DaemonControlSta
                         ui.label(muted(p, "The daemon log is empty."));
                     }
                     Some(Ok(logs)) => {
+                        let key = (logs.text.len(), logs.text.as_ptr() as usize);
+                        if state.log_lines_key != key {
+                            state.log_line_ranges.clear();
+                            let base = logs.text.as_ptr() as usize;
+                            for line in logs.text.lines() {
+                                let start = line.as_ptr() as usize - base;
+                                state.log_line_ranges.push((start, start + line.len()));
+                            }
+                            state.log_lines_key = key;
+                        }
+                        let font = ui_mono(11.5);
+                        let row_h = ui.fonts_mut(|f| f.row_height(&font)).max(ui_row(15.0));
+                        let total = state.log_line_ranges.len();
+                        let text = logs.text.as_str();
+                        let ranges = &state.log_line_ranges;
+                        let log_radius = if p.win2k || p.macos9 || p.nextstep {
+                            0
+                        } else if p.winxp {
+                            4
+                        } else {
+                            6
+                        };
                         egui::Frame::new()
                             .fill(field_fill(p))
                             .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(6)
+                            .corner_radius(log_radius)
                             .inner_margin(egui::Margin::same(1))
                             .show(ui, |ui| {
-                                egui::ScrollArea::both()
-                                    .id_salt("hexu_daemon_logs_scroll")
-                                    .max_height(258.0)
-                                    .auto_shrink([false, true])
-                                    .stick_to_bottom(true)
-                                    .show(ui, |ui| {
-                                        egui::Frame::new().inner_margin(egui::Margin::same(9)).show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&logs.text)
-                                                        .font(ui_mono(11.5))
-                                                        .color(p.foreground),
-                                                )
-                                                .selectable(true),
-                                            );
+                                egui::Frame::new().inner_margin(egui::Margin::same(9)).show(ui, |ui| {
+                                    egui::ScrollArea::both()
+                                        .id_salt("hexu_daemon_logs_scroll")
+                                        .max_height(ui_row(240.0))
+                                        .auto_shrink([false, true])
+                                        .stick_to_bottom(true)
+                                        .show_rows(ui, row_h, total, |ui, visible| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            for &(start, end) in &ranges[visible] {
+                                                let line = &text[start..end];
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(line)
+                                                            .font(font.clone())
+                                                            .color(p.foreground),
+                                                    )
+                                                    .extend()
+                                                    .selectable(true),
+                                                );
+                                            }
                                         });
-                                    });
+                                });
                             });
                     }
                 }
@@ -1961,8 +2072,17 @@ fn show_logs_and_releases(ui: &mut Ui, p: &Palette, state: &mut DaemonControlSta
         }
 
         if let Some(Ok(list)) = &state.releases {
+            let wide = ui.available_width() >= ui_row(STACK_ROW_WIDTH);
+            let row_h = ui_row(36.0);
             for release in &list.items {
                 row_rule(ui, p);
+                if wide {
+                    let probe = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), row_h));
+                    if !ui.is_rect_visible(probe.expand(6.0)) {
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+                        continue;
+                    }
+                }
                 let label = release.display_label();
                 let subtitle = match release.tag.as_deref() {
                     None => "Local build",
@@ -2112,6 +2232,10 @@ fn show_confirm_dialog(
                             .color(p.foreground),
                     );
                 }
+                if *fixable_count > summaries.len() {
+                    ui.add_space(4.0);
+                    ui.label(muted(p, format!("… and {} more", fixable_count - summaries.len())));
+                }
             }
             ConfirmAction::SwitchRuntime { target } => {
                 let text = match target {
@@ -2200,7 +2324,7 @@ pub(super) mod tests {
                 ..Default::default()
             }),
         }));
-        state.config = Some(Ok(ConfigList {
+        state.config = Some(Ok(Arc::new(ConfigList {
             items: vec![
                 ConfigSetting {
                     name: "memory".into(),
@@ -2216,7 +2340,7 @@ pub(super) mod tests {
                 },
             ],
             path: Some("/tmp/config.json".into()),
-        }));
+        })));
         state.releases = Some(Ok(ReleasesList {
             items: vec![
                 ReleaseEntry {
@@ -2389,7 +2513,7 @@ pub(super) mod tests {
         state.set_shadow_workspace(Some(("wks_a", "Example workspace")));
         let setting = config_setting(shadows::KEY, "[]");
         assert!(setting.is_mount() && setting.requires_restart());
-        state.config.as_mut().unwrap().as_mut().unwrap().items.push(setting);
+        Arc::make_mut(state.config.as_mut().unwrap().as_mut().unwrap()).items.push(setting);
         let out = config_frame(&ctx, &mut state, 520.0, vec![]);
         let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
         let bounds = nodes.iter().find(|(_, node)| node.label() == Some("+ Skills"))
@@ -2450,7 +2574,7 @@ pub(super) mod tests {
         ctx.enable_accesskit();
         let mut state = seeded_state(true);
         state.show_more_config = true;
-        state.config.as_mut().unwrap().as_mut().unwrap().items.extend([
+        Arc::make_mut(state.config.as_mut().unwrap().as_mut().unwrap()).items.extend([
             config_setting("sandbox", "cgroup"), config_setting("ugit", "true"),
             config_setting("workspace-memory", "16G"), config_setting("tmp-mount", "/mnt/tmp"),
             config_setting("cache-mount", "tmpfs"), config_setting("worktrees-root", "auto"),
@@ -2477,7 +2601,7 @@ pub(super) mod tests {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         let mut state = seeded_state(true);
-        state.config.as_mut().unwrap().as_mut().unwrap().items.push(config_setting("swap", "0"));
+        Arc::make_mut(state.config.as_mut().unwrap().as_mut().unwrap()).items.push(config_setting("swap", "0"));
         state.config_drafts.insert("swap".into(), String::new());
 
         let out = config_frame(&ctx, &mut state, 900.0, vec![]);
@@ -2551,7 +2675,7 @@ esac
         let mut state = seeded_state(true);
         state.set_cli(HexuCli::with_program(&script));
         state.show_more_config = true;
-        state.config.as_mut().unwrap().as_mut().unwrap().items.extend([
+        Arc::make_mut(state.config.as_mut().unwrap().as_mut().unwrap()).items.extend([
             config_setting("sandbox", "auto"), config_setting("ugit", "auto"),
         ]);
         let wait = |state: &mut DaemonControlState| {
@@ -2623,6 +2747,45 @@ esac
                 .get("memory")
                 .is_some_and(|e| e.contains("bad-val"))
         );
+    }
+
+    #[test]
+    fn large_daemon_logs_only_paint_visible_rows_and_cache_line_ranges() {
+        let ctx = egui::Context::default();
+        let mut state = seeded_state(true);
+        state.logs_open = true;
+        let text = (0..500)
+            .map(|i| format!("2027-01-02 line-{i:04} daemon log entry\n"))
+            .collect::<String>();
+        state.logs = Some(Ok(LogsResult {
+            path: "/home/me/.paseo/daemon.log".into(),
+            text,
+        }));
+        let out = run_frame(&ctx, 760.0, Vec::new(), &mut state, AT_WORK);
+        assert_eq!(state.log_line_ranges.len(), 500);
+        let key_after_first = state.log_lines_key;
+        assert_ne!(key_after_first, (0, 0));
+
+        let mut log_texts = 0usize;
+        fn count_logs(shape: &egui::Shape, count: &mut usize) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().contains("daemon log entry") => {
+                    *count += 1;
+                }
+                egui::Shape::Vec(items) => items.iter().for_each(|s| count_logs(s, count)),
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            count_logs(&clipped.shape, &mut log_texts);
+        }
+        assert!(
+            log_texts > 0 && log_texts < 40,
+            "expected only visible rows to be painted from 500 log lines, got {log_texts}"
+        );
+
+        let _ = run_frame(&ctx, 760.0, Vec::new(), &mut state, AT_WORK);
+        assert_eq!(state.log_lines_key, key_after_first);
     }
 
     #[test]

@@ -306,3 +306,81 @@ fn settings_questions_and_zen_hide_the_notice() {
     state.config.zen_mode = true;
     assert_eq!(settle(&ctx, &mut state), None);
 }
+
+#[test]
+fn clicking_update_immediately_shows_updating_before_download_starts() {
+    let (ctx, mut state) = state();
+    state.update_status = ReleaseStatus::Available { latest: "hexu-ui-v1.4.0".into() };
+    settle(&ctx, &mut state).expect("available notice");
+    click(&ctx, &mut state, CARD);
+    assert!(state.install_update_requested && state.update_wanted);
+    let text = settle(&ctx, &mut state).expect("updating notice");
+    assert!(text.contains("Updating") && text.contains("Starting update"), "{text}");
+    assert!(place(&ctx, CLOSE_BUTTON).is_none(), "in-progress notice cannot be closed");
+}
+
+#[test]
+fn escape_on_focused_notice_dismisses_it_without_triggering_action() {
+    let (ctx, mut state) = state();
+    state.update_ready = true;
+    state.update_version = Some("hexu-ui-v1.4.0".into());
+    settle(&ctx, &mut state).expect("ready notice");
+    ctx.memory_mut(|memory| memory.request_focus(Id::unique(CARD)));
+    settle(&ctx, &mut state);
+    shown(&ctx, &mut state, key_press(Key::Escape));
+    assert!(!state.restart_requested, "Escape must dismiss, not restart");
+    assert_eq!(settle(&ctx, &mut state), None);
+}
+
+#[test]
+fn skipped_reason_change_invalidates_notice_key() {
+    let (ctx, mut state) = state();
+    state.update_skipped = Some(Skipped {
+        tag: "hexu-ui-v1.4.0".into(),
+        restored: Some(String::new()),
+        ..Default::default()
+    });
+    let text = settle(&ctx, &mut state).expect("skipped notice");
+    assert!(text.contains("The earlier version is back"), "empty restored should fall back cleanly: {text}");
+
+    // Changing only `reason` to a manual rollback must invalidate the cached notice.
+    state.update_skipped.as_mut().unwrap().reason = "left with hexu rollback".into();
+    assert_eq!(settle(&ctx, &mut state), None);
+}
+
+#[test]
+fn empty_failure_message_has_no_stray_leading_period() {
+    let (ctx, mut state) = state();
+    state.hexu_updates = found("v0.23.0-hexu-8", "v0.23.0-hexu-9", SkippedReleases::default());
+    settle(&ctx, &mut state);
+    click(&ctx, &mut state, CARD);
+    finish_update(&ctx, &mut state.hexu_updates, Err("...".into()));
+    let text = settle(&ctx, &mut state).expect("failure notice");
+    assert!(text.contains("Update failed") && text.contains("Click for details."), "{text}");
+    assert!(!text.contains(". Click for details."), "must not start with a stray period: {text}");
+}
+
+#[test]
+fn update_notice_renders_cleanly_across_theme_families() {
+    for kind in [
+        ThemeKind::PaseoDark,
+        ThemeKind::Light,
+        ThemeKind::HighContrastDark,
+        ThemeKind::HighContrastLight,
+        ThemeKind::EInk,
+        ThemeKind::Windows2000,
+        ThemeKind::WinXp,
+        ThemeKind::MacOs9,
+        ThemeKind::NextStep,
+        ThemeKind::LiquidGlass,
+    ] {
+        let (ctx, mut state) = state();
+        state.set_theme(&ctx, kind);
+        state.update_ready = true;
+        state.update_version = Some("hexu-ui-v2.0.0".into());
+        let text = settle(&ctx, &mut state).unwrap_or_else(|| panic!("notice missing on {kind:?}"));
+        assert!(text.contains("hexu 2.0.0 is ready"), "{kind:?}: {text}");
+        let card = place(&ctx, CARD).unwrap_or_else(|| panic!("card missing on {kind:?}"));
+        assert!(card.width() > 100.0 && card.height() > 30.0, "{kind:?}: {card:?}");
+    }
+}

@@ -51,11 +51,11 @@ fn current_host(state: &AppState) -> Option<&SavedHost> {
     state.config.hosts.iter().find(|host| saved_host_status(state, host).0)
 }
 
-fn host_name(state: &AppState) -> &str {
+pub(super) fn host_name(state: &AppState) -> &str {
     let saved = current_host(state).map(|host| host.label.as_str());
     match &state.connection {
         ConnectionState::Connected(info) if !info.hostname.is_empty() => &info.hostname,
-        ConnectionState::Connected(_) => saved.unwrap_or("local"),
+        ConnectionState::Connected(_) => saved.unwrap_or("Local"),
         _ => saved.unwrap_or("Select host"),
     }
 }
@@ -76,15 +76,25 @@ pub(super) fn host_popup_id(button: egui::Id) -> egui::Id {
 /// same menu.
 pub(super) fn show_host_button(ui: &Ui, state: &mut AppState, p: &Palette, center: Pos2, id: egui::Id) {
     let popup = host_popup_id(id);
+    let open = egui::Popup::is_id_open(ui.ctx(), popup);
     let tip = format!("{} · {}", host_name(state), connection_status(state));
     let button = IconButton::new(Icon::Server, &tip)
         .small()
-        .active(egui::Popup::is_id_open(ui.ctx(), popup))
+        .active(open)
         .show_at(ui, p, center, id);
     let dot = button.rect.right_bottom() - Vec2::splat(6.0);
     // A rim parts the dot from the icon. Glass has no colour of its own to paint it in.
     if p.glass.is_none() {
-        ui.painter().circle_filled(dot, 5.0, p.surface_sidebar);
+        let rim = if p.classic_controls() {
+            p.surface_sidebar
+        } else if open {
+            p.surface_sidebar.blend(super::super::widgets::selected_fill(p))
+        } else if button.hovered() || button.has_focus() {
+            p.surface_sidebar.blend(super::hover_fill(p))
+        } else {
+            p.surface_sidebar
+        };
+        ui.painter().circle_filled(dot, 5.0, rim);
     }
     ui.painter().circle_filled(dot, 3.5, connection_color(state, p));
 
@@ -107,8 +117,8 @@ fn host_menu(ui: &mut Ui, state: &mut AppState, p: &Palette, bottom: f32) {
     let details: Vec<String> = state.config.hosts.iter().map(|host| host_status(state, p, host).2).collect();
     let rows = state.config.hosts.iter().zip(&details).map(|(host, detail)| (&*host.label, &**detail));
     // With the room of the dots.
-    let width = (menu_width(ui, rows) + 22.0).min(screen.width() - 16.0);
-    ui.set_width(width - egui::Frame::menu(ui.style()).total_margin().sum().x);
+    let width = (menu_width(ui, rows) + 22.0).min((screen.width() - 16.0).max(0.0));
+    ui.set_width((width - egui::Frame::menu(ui.style()).total_margin().sum().x).max(0.0));
 
     show_host_summary(ui, state, p);
     menu_separator(ui, p);
@@ -182,9 +192,9 @@ fn show_host_summary(ui: &mut Ui, state: &AppState, p: &Palette) {
             ui.add(egui::Label::new(name.color(p.foreground)).truncate());
         });
         let mut line = |text: &str| {
+            ui.add_space(2.0);
             let font = ui_font(Weight::Regular, 12.0);
             ui.add(egui::Label::new(RichText::new(text).font(font).color(p.foreground_muted)).truncate());
-            ui.add_space(2.0);
         };
         let status = connection_status(state);
         match state.rtt.filter(|_| matches!(state.connection, ConnectionState::Connected(_))) {
@@ -199,11 +209,17 @@ fn show_host_summary(ui: &mut Ui, state: &AppState, p: &Palette) {
         if let Some(id) = host_id(state) {
             line(&format!("Server ID: {id}"));
         }
-        if let ConnectionState::Disconnected(reason) = &state.connection
-            && !reason.is_empty()
-        {
-            let font = ui_font(Weight::Regular, 12.0);
-            ui.label(wrapped_galley(ui, reason, font, p.foreground_muted, width));
+        if let ConnectionState::Disconnected(reason) = &state.connection {
+            let reason = reason.trim();
+            if !reason.is_empty() {
+                ui.add_space(2.0);
+                let font = ui_font(Weight::Regular, 12.0);
+                let tint = p.status_text(
+                    if state.reconnecting { p.status_warning } else { p.status_danger },
+                    p.surface1,
+                );
+                ui.label(wrapped_galley(ui, reason, font, tint, width));
+            }
         }
     });
 }

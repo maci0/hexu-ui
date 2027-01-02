@@ -260,7 +260,9 @@ impl Tools {
 
     pub(super) fn show(&mut self, ui: &mut Ui, p: &Palette, state: &mut AppState) {
         if self.scan.is_some() {
-            loading_row(ui, p, "Checking this computer for coding tools");
+            card(ui, p, |ui| {
+                loading_row(ui, p, "Checking this computer for coding tools…");
+            });
             return;
         }
         let online = local_server(state).is_some();
@@ -294,12 +296,21 @@ impl Tools {
             ui.add_space(12.0);
         } else if has_login {
             if has_import && !can_reuse {
-                ui.label(muted(
-                    p,
-                    "This version of Subscriptions supports fresh sign-in. Update hexu to reuse sign-ins.",
-                ));
+                ui.add(
+                    egui::Label::new(muted(
+                        p,
+                        "This version of Subscriptions supports fresh sign-in. Update hexu to reuse sign-ins.",
+                    ))
+                    .wrap(),
+                );
             } else if has_import {
-                ui.label(muted(p, "Reuse copies the current sign-in into a private profile. You may need to sign in again when it expires."));
+                ui.add(
+                    egui::Label::new(muted(
+                        p,
+                        "Reuse copies the current sign-in into a private profile. You may need to sign in again when it expires.",
+                    ))
+                    .wrap(),
+                );
             }
             ui.add_space(10.0);
             ui.add_enabled_ui(!self.running, |ui| {
@@ -336,7 +347,7 @@ impl Tools {
                 let detail = if tool.added {
                     "Its account is in Subscriptions.".to_owned()
                 } else if active == Some(index) {
-                    "Adding the account".to_owned()
+                    "Adding the account…".to_owned()
                 } else if !tool.installed() {
                     "Sign-in found. Install the tool to use it.".to_owned()
                 } else if !tool.can_sign_in() {
@@ -385,10 +396,13 @@ impl Tools {
         if let Some(text) = self.error {
             notice(ui, p, Icon::CircleAlert, Tone::Danger, text);
         } else if self.selected().is_some() {
-            ui.label(muted(
-                p,
-                "Accounts are added now. You can remove them later in Subscriptions.",
-            ));
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    "Accounts are added now. You can remove them later in Subscriptions.",
+                ))
+                .wrap(),
+            );
         } else if !self.running && TextButton::new(ButtonKind::Secondary, "Scan again").show(ui, p).clicked() {
             self.scan(ui.ctx());
             if matches!(state.connection, ConnectionState::Connected(_)) {

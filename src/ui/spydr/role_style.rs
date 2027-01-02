@@ -48,9 +48,9 @@ impl Style {
     pub fn badge(&self, ui: &Ui, painter: &egui::Painter, fill: Color32, rect: Rect, text: std::sync::Arc<egui::Galley>, scale: f32) {
         let ink = self.ink;
         painter.rect(rect, self.radius(rect), fill, Stroke::new(1.0, ink), StrokeKind::Inside);
-        let center = Pos2::new(rect.left() + 9.0 * scale, rect.center().y);
+        let center = Pos2::new(rect.left() + 11.0 * scale, rect.center().y);
         paint_icon(ui, self.icon, center, 12.0 * scale, ink.gamma_multiply(painter.opacity()));
-        let at = Pos2::new(rect.left() + 18.0 * scale, center.y - text.size().y * 0.5);
+        let at = Pos2::new(rect.left() + 20.0 * scale, center.y - text.size().y * 0.5);
         painter.galley(at, text, ink);
     }
 }

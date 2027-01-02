@@ -79,6 +79,10 @@ pub struct SurfaceConfig {
     /// Present mode used for the primary surface.
     pub present_mode: wgpu::PresentMode,
 
+    /// Prefer DX12 immediate presentation when the surface supports DXGI tearing for VRR.
+    /// Other surfaces use `present_mode`.
+    pub adaptive_sync: bool,
+
     /// Desired maximum number of frames that the presentation engine should queue in advance.
     ///
     /// Use `1` for low-latency, and `2` for high-throughput.
@@ -93,6 +97,7 @@ impl SurfaceConfig {
     /// Good default for GUIs with very little (or no) extra GPU work.
     pub const LOW_LATENCY: Self = Self {
         present_mode: wgpu::PresentMode::AutoVsync,
+        adaptive_sync: false,
 
         desired_maximum_frame_latency: if cfg!(target_os = "ios") {
             None // The default is good on iOS, while `Some(1)` cuts FPS in half
@@ -105,6 +110,7 @@ impl SurfaceConfig {
     /// or that want to prioritize smoothness over latency.
     pub const HIGH_THROUGHPUT: Self = Self {
         present_mode: wgpu::PresentMode::AutoVsync,
+        adaptive_sync: false,
         desired_maximum_frame_latency: Some(2), // High-throughput.
     };
 }

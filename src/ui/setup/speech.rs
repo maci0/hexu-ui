@@ -28,11 +28,17 @@ pub(super) fn language_of(locale: &str) -> Option<String> {
 
 pub(super) fn show(ui: &mut Ui, p: &Palette, state: &mut AppState, computer: &Computer, advanced: &mut bool) {
     let ConnectionState::Connected(info) = &state.connection else {
-        ui.label(muted(p, "Connect this computer to set up dictation, or continue and open Voice later."));
+        ui.add(
+            egui::Label::new(muted(
+                p,
+                "Connect this computer to set up dictation, or continue and open Voice later.",
+            ))
+            .wrap(),
+        );
         return;
     };
     if !state.features().speech_settings {
-        ui.label(muted(p, "Update the connected computer to enable dictation."));
+        ui.add(egui::Label::new(muted(p, "Update the connected computer to enable dictation.")).wrap());
         return;
     }
     let host = info.hostname.clone();
@@ -72,9 +78,26 @@ pub(super) fn show(ui: &mut Ui, p: &Palette, state: &mut AppState, computer: &Co
         } else {
             "Your voice stays on that computer."
         };
-        ui.label(muted(p, format!("These settings save at once on {host}, even if you leave without saving. {place}")));
+        let target = if host.trim().is_empty() {
+            "the connected computer"
+        } else {
+            host.as_str()
+        };
+        ui.add(
+            egui::Label::new(muted(
+                p,
+                format!("These settings save at once on {target}, even if you leave without saving. {place}"),
+            ))
+            .wrap(),
+        );
     } else {
-        ui.label(muted(p, "Voice settings aren’t ready yet. You can continue and open Voice later."));
+        ui.add(
+            egui::Label::new(muted(
+                p,
+                "Voice settings aren’t ready yet. You can continue and open Voice later.",
+            ))
+            .wrap(),
+        );
         return;
     }
     if *advanced {
@@ -175,7 +198,7 @@ fn show_model(
     let Some(model) = current else {
         let detail = match (&models.error, best) {
             (Some(error), _) => error.clone(),
-            (None, _) if !models.loaded => "Loading the models".to_owned(),
+            (None, _) if !models.loaded => "Loading models…".to_owned(),
             (None, Some(_)) => "The chosen model is not available on this computer.".to_owned(),
             (None, None) => "This computer has no models for dictation.".to_owned(),
         };

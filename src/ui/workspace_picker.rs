@@ -1,8 +1,8 @@
 //! Workspace destinations for new runs, rounds and scheduled agents.
 
 use super::widgets::{
-    ProjectMark, SelectStyle, menu_message, paint_focus_ring, paint_hover, paint_icon, paint_path,
-    paint_truncated_text, search_field, select, selected_fill, tooltip,
+    ProjectMark, SelectStyle, menu_message, paint_hover, paint_icon, paint_path, paint_selection,
+    paint_status_indicator, paint_truncated_text, search_field, select, selected_fill, tooltip,
 };
 use super::{workspace_project_icon, workspace_project_name, write_workspace_short_label};
 use crate::icons::Icon;
@@ -179,12 +179,20 @@ impl List {
     }
 
     fn step(&mut self, down: bool) {
+        self.step_by(down, 1);
+    }
+
+    fn step_by(&mut self, down: bool, count: usize) {
         let mut i = self.cursor;
-        while let Some(next) = i.checked_add_signed(if down { 1 } else { -1 }) {
+        let mut remaining = count;
+        while remaining > 0 {
+            let Some(next) = i.checked_add_signed(if down { 1 } else { -1 }) else {
+                break;
+            };
             let Some(row) = self.rows.get(next) else { break };
             if row.selectable() {
                 self.cursor = next;
-                break;
+                remaining -= 1;
             }
             i = next;
         }
@@ -296,7 +304,7 @@ fn picker(
     }
     let style = SelectStyle {
         width: Some(width),
-        menu_width: 420.0,
+        menu_width: ui_row(420.0).min((ui.ctx().viewport_rect().width() - 24.0).max(160.0)),
         inner_scroll: true,
         project,
         companion: current
@@ -309,6 +317,7 @@ fn picker(
     let mut picked = None;
     let popup = ui.make_persistent_id(id);
     let opening = !egui::Popup::is_id_open(ui.ctx(), popup);
+    let escape_pressed = !opening && ui.input(|i| i.key_pressed(Key::Escape));
     let key = popup.with("workspace-list");
     let response = select(ui, p, id, &label, style, |ui| {
         let p = &p.on_own_surface();
@@ -317,14 +326,21 @@ fn picker(
             .filter(|_| !opening)
             .unwrap_or_default();
         let opened = list.key.is_none();
-        let (up, down, enter) = if opened {
-            (false, false, false)
+        let (up, down, page_up, page_down, enter) = if opened {
+            (false, false, false, false, false)
         } else {
             ui.input_mut(|i| {
                 let mut take = |key| i.consume_key(Modifiers::NONE, key);
-                (take(Key::ArrowUp), take(Key::ArrowDown), take(Key::Enter))
+                (
+                    take(Key::ArrowUp),
+                    take(Key::ArrowDown),
+                    take(Key::PageUp),
+                    take(Key::PageDown),
+                    take(Key::Enter),
+                )
             })
         };
+        let navigated = up || down || page_up || page_down;
         ui.add_space(4.0);
         let field = search_field(
             ui,
@@ -334,13 +350,15 @@ fn picker(
             "Search workspaces, projects, branches or paths",
             ui.available_width(),
         );
-        if opened || field.changed() || up || down {
+        if opened || field.changed() || navigated {
             field.request_focus();
         }
         ui.add_space(5.0);
         list.refresh(state, mode, current, field.changed());
         if down || up {
             list.step(down);
+        } else if page_down || page_up {
+            list.step_by(page_down, 6);
         }
         let height = ui_row(46.0);
         let limit = ui.available_height().max(height);
@@ -348,16 +366,27 @@ fn picker(
         let space = limit.min(list.full_count.max(1) as f32 * height);
         ui.set_min_height(space);
         if list.rows.is_empty() {
-            menu_message(ui, p, "No matching workspaces");
+            let empty_msg = if list.query.trim().is_empty() {
+                "No workspaces yet"
+            } else {
+                "No matching workspaces"
+            };
+            menu_message(ui, p, empty_msg);
         } else {
             let mut area = egui::ScrollArea::vertical()
                 .max_height(limit)
                 .min_scrolled_height(height)
                 .auto_shrink([false, true]);
-            if opened || field.changed() || down || up {
-                let top = list.cursor as f32 * height;
+            if opened || field.changed() || navigated {
+                let first_selectable = list.rows.iter().position(Row::selectable);
+                let top = if first_selectable == Some(list.cursor) {
+                    0.0
+                } else {
+                    list.cursor as f32 * height
+                };
+                let bottom = (list.cursor + 1) as f32 * height;
                 let offset = if opened || field.changed() { 0.0 } else { list.offset };
-                let start = (top + height - limit).max(0.0);
+                let start = (bottom - limit).max(0.0);
                 area = area.vertical_scroll_offset(offset.clamp(start, top));
             }
             let shown = area.show_rows(ui, height, list.rows.len(), |ui, visible| {
@@ -370,14 +399,14 @@ fn picker(
                         if option(ui, state, p, row, selected, list.cursor == i, height) {
                             picked = Some(row.clone());
                         }
-                    } else {
-                        header(ui, state, p, row, &list.rows[i + 1], height);
+                    } else if let Some(next) = list.rows.get(i + 1) {
+                        header(ui, state, p, row, next, height);
                     }
                 }
             });
             list.offset = shown.state.clamped_offset().y;
             if enter {
-                picked = list.rows.get(list.cursor).cloned();
+                picked = list.rows.get(list.cursor).filter(|r| r.selectable()).cloned();
             }
         }
         if picked.is_some() {
@@ -386,11 +415,11 @@ fn picker(
             ui.data_mut(|d| d.insert_temp(key, list));
         }
     });
-    paint_focus_ring(ui, p, response.rect, &response);
-    if !opening && !egui::Popup::is_id_open(ui.ctx(), popup) {
+    let closed_now = !opening && !egui::Popup::is_id_open(ui.ctx(), popup);
+    if closed_now {
         ui.data_mut(|d| d.remove::<List>(key));
     }
-    if picked.is_some() || (!opening && ui.input(|i| i.key_pressed(Key::Escape))) {
+    if picked.is_some() || (closed_now && escape_pressed) {
         response.request_focus();
     }
     picked
@@ -423,7 +452,7 @@ fn header(ui: &mut Ui, state: &AppState, p: &Palette, row: &Row, first: &Row, he
         ui.painter(),
         left,
         cy,
-        rect.right() - left - 12.0,
+        (rect.right() - left - 12.0).max(0.0),
         title,
         ui_font(Weight::SemiBold, 13.0),
         p.foreground,
@@ -439,27 +468,32 @@ fn header(ui: &mut Ui, state: &AppState, p: &Palette, row: &Row, first: &Row, he
 fn option(
     ui: &mut Ui,
     state: &AppState,
-    p: &Palette,
+    palette: &Palette,
     row: &Row,
     selected: bool,
     cursor: bool,
     height: f32,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+    crate::render_cache::record_widget(&resp);
     let rect = rect.shrink(1.0);
-    let radius = if p.win2k {
+    let radius = if palette.macos9 || palette.win2k || palette.nextstep {
         CornerRadius::ZERO
+    } else if palette.winxp {
+        CornerRadius::same(3)
     } else {
         CornerRadius::same(5)
     };
-    let classic_hot = p.classic_controls() && resp.hovered();
-    if selected || classic_hot {
-        ui.painter().rect_filled(rect, radius, selected_fill(p));
+    let classic_hot = palette.classic_controls() && resp.hovered();
+    if selected {
+        paint_selection(ui.painter(), palette, rect, radius.nw, selected_fill(palette));
+    } else if classic_hot {
+        ui.painter().rect_filled(rect, radius, selected_fill(palette));
     }
     if !classic_hot {
-        paint_hover(ui, p, resp.id, rect, radius, resp.hovered());
+        paint_hover(ui, palette, resp.id, rect, radius, resp.hovered());
     }
-    let p = &if selected || classic_hot { p.on_selection() } else { *p };
+    let p = &if selected || classic_hot { palette.on_selection() } else { *palette };
     if cursor || resp.has_focus() {
         ui.painter()
             .rect_stroke(rect, radius, Stroke::new(1.0, p.border_focus), StrokeKind::Inside);
@@ -479,7 +513,10 @@ fn option(
         paint_icon(ui, Icon::Pin, pos2(right - 7.0, cy), 13.0, p.foreground_muted);
         right -= 21.0;
     }
-    if running || active {
+    if running && (p.has_shaped_states() || p.high_contrast) {
+        paint_status_indicator(ui.painter(), pos2(right - 6.0, cy), AgentStatus::Running, p, state.anim_time());
+        right -= 18.0;
+    } else if running || active {
         ui.painter().circle_filled(
             pos2(right - 4.0, cy),
             3.5,
@@ -509,10 +546,11 @@ fn option(
             .filter(|b| !b.is_empty() && !b.eq_ignore_ascii_case(name));
         let y = cy + height * 0.205;
         let font = ui_font(Weight::Regular, 12.0);
+        let text_room = (right - x).max(0.0);
         if let Some(detail) = pinned.then_some(mark.name).or(branch) {
-            paint_truncated_text(ui.painter(), x, y, right - x, detail, font, p.foreground_muted);
+            paint_truncated_text(ui.painter(), x, y, text_room, detail, font, p.foreground_muted);
         } else {
-            paint_path(ui.painter(), x, y, right - x, path, font, p.foreground_muted);
+            paint_path(ui.painter(), x, y, text_room, path, font, p.foreground_muted);
         }
     }
     let y = if project.is_some() { cy - height * 0.19 } else { cy };
@@ -520,7 +558,7 @@ fn option(
         ui.painter(),
         x,
         y,
-        right - x,
+        (right - x).max(0.0),
         name,
         ui_font(Weight::Medium, 14.0),
         p.foreground,
@@ -547,7 +585,7 @@ fn option(
         }
         WidgetInfo::selected(Role::Button, ui.is_enabled(), selected, spoken)
     });
-    tooltip(resp, p, path, None).clicked()
+    tooltip(resp, palette, path, None).clicked()
 }
 
 #[cfg(test)]

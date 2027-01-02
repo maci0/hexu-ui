@@ -13,10 +13,7 @@ use crate::markdown::{CachedMarkdown, MdStyle};
 use crate::pane;
 use crate::protocol::ToolCallDetail;
 use crate::session::{recall, remember, remember_flag};
-use crate::state::{
-    FOREGROUND_WAIT_WARNING_SECS, TimelineRow, TimelineRowKind, is_shell_tool_call, is_tool_running_status,
-    open_key,
-};
+use crate::state::{TimelineRow, TimelineRowKind, is_shell_tool_call, is_tool_running_status, open_key};
 use crate::ui::timeline_tasks::tool_copy_text;
 use egui::{Margin, Ui};
 use std::borrow::Cow;
@@ -34,10 +31,12 @@ pub(super) fn show_tool_group(ui: &mut Ui, group: &mut [TimelineRow], ctx: &RowC
                     unfinished += 1;
                 }
             }
-            failed += usize::from(status == "failed" || error.is_some());
+            failed += usize::from(
+                status == "failed" || error.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            );
         }
     }
-    let label = format!("{} tool calls", group.len());
+    let label = plural(group.len(), "tool call");
     let header = RowHeader {
         icon: Icon::Wrench,
         label: &label,
@@ -87,19 +86,25 @@ pub(super) fn show_reasoning(
         interrupted: false,
     };
     let open = *expanded ^ ctx.opts.auto_expand_reasoning;
-    let source_copy = md.source.clone();
-    let clicked = expandable_with_menu(ui, ctx, &header, open, row_id, &source_copy, |ui| {
-        scrolling_body(ui, &format!("thinking/{row_id:016x}"), |ui| {
-            let style = MdStyle {
-                font_size: ctx.opts.content_font_size - 1.0,
-                code_font_size: ctx.opts.code_font_size,
-                muted: true,
-            };
-            egui::Frame::new()
-                .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| md.render_with_images(ui, &ctx.p.on_card(), style, ctx.cwd, None, Some(ctx.images())));
-        });
-    });
+    let clicked = if open {
+        let source_copy = md.source.clone();
+        expandable_with_menu(ui, ctx, &header, true, row_id, &source_copy, |ui| {
+            scrolling_body(ui, &format!("thinking/{row_id:016x}"), |ui| {
+                let style = MdStyle {
+                    font_size: (ctx.opts.content_font_size - 1.0).max(10.0),
+                    code_font_size: ctx.opts.code_font_size,
+                    muted: true,
+                };
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        md.render_with_images(ui, &ctx.p.on_card(), style, ctx.cwd, None, Some(ctx.images()))
+                    });
+            });
+        })
+    } else {
+        expandable_with_menu(ui, ctx, &header, false, row_id, &md.source, |_| {})
+    };
     if clicked {
         *expanded = !*expanded;
         remember_flag(&open_key(row_id), *expanded);
@@ -124,7 +129,7 @@ pub(super) fn show_tool_call(ui: &mut Ui, row: &mut TimelineRow, ctx: &RowContex
     let detail = detail.as_deref();
     let kind = detail.map_or("", |d| d.kind.as_str());
     let is_path = matches!(kind, "read" | "edit" | "write");
-    let failed = status == "failed" || error.is_some();
+    let failed = status == "failed" || error.as_deref().is_some_and(|s| !s.trim().is_empty());
     let linked = linked_subagents(ctx.provider_subagents, call_id, name, detail);
     let single_desc = match linked.as_slice() {
         [LinkedSubagent::Descriptor(desc)] => Some(*desc),
@@ -175,24 +180,20 @@ pub(super) fn show_tool_call(ui: &mut Ui, row: &mut TimelineRow, ctx: &RowContex
         _ => (tool_target(summary, detail, ctx.cwd).0, Cow::Borrowed("")),
     };
     let icon = tool_row_icon(effective_label, detail, ctx.opts.tool_icons);
-    let is_running = ctx.live && is_tool_running_status(status);
-    let interrupted = !ctx.live && is_tool_running_status(status);
+    let is_running = ctx.live && !failed && is_tool_running_status(status);
+    let interrupted = !ctx.live && !failed && is_tool_running_status(status);
     let running_badge = if is_running && is_shell_tool_call(name, detail) {
         pane::changes_in(1);
-        let started_secs = timing
-            .start_ms
-            .map(|ms| ms.div_euclid(1000))
-            .or(row.ts_secs);
-        let last_output_secs = timing
-            .last_update_ms
-            .map(|ms| ms.div_euclid(1000))
-            .or(started_secs);
-        let elapsed = started_secs.map(|s| ctx.now_secs.saturating_sub(s).max(0));
-        let quiet = last_output_secs
-            .map(|s| ctx.now_secs.saturating_sub(s).max(0))
-            .or(elapsed);
-        let warn = quiet.is_some_and(|s| s >= FOREGROUND_WAIT_WARNING_SECS);
-        Some((format_running_tool_badge(elapsed), warn))
+        let wait = crate::core_services::activity_presentation().project_wait(
+            hexu_activity_api::WaitTimingInput {
+                now_secs: ctx.now_secs,
+                start_ms: timing.start_ms,
+                row_ts_secs: row.ts_secs,
+                last_update_ms: timing.last_update_ms,
+                live: ctx.live,
+            },
+        );
+        Some((format_running_tool_badge(wait.elapsed_secs), wait.warn_quiet))
     } else {
         None
     };
@@ -344,6 +345,7 @@ mod tests {
                     now_secs: 0,
                     opts,
                     live: false,
+                    can_stop: true,
                     quiet_secs: None,
                     toggled: &toggled,
                     wanted: None,
@@ -503,6 +505,7 @@ mod tests {
                         now_secs,
                         opts,
                         live,
+                        can_stop: true,
                         quiet_secs: None,
                         toggled: &toggled,
                         wanted: None,

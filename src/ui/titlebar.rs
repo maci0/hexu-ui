@@ -155,7 +155,7 @@ pub fn handle_titlebar_grip(ctx: &Context, grip: &Response, look: WindowLook) {
         store_drag_handoff(ctx, handoff);
     }
 
-    if grip.double_clicked() {
+    if grip.double_clicked_by(egui::PointerButton::Primary) {
         ctx.send_viewport_cmd(ViewportCommand::Maximized(!look.maximized));
     }
 }
@@ -481,7 +481,12 @@ pub fn titlebar_layout(
             let left = buttons[0].rect.right() + 3.0;
             let right = (buttons[1].rect.left() - 3.0).max(left);
             let drag_rect = bar.with_min_x(left).with_max_x(right).with_min_y(drag_top);
-            let title_rect = bar.shrink2(Vec2::new(50.0, 0.0));
+            let title_left = (bar.left() + 50.0).round();
+            let title_right = (bar.right() - 50.0).round().max(title_left);
+            let title_rect = Rect::from_min_max(
+                Pos2::new(title_left, bar.top()),
+                Pos2::new(title_right, bar.bottom()),
+            );
             TitlebarLayout { bar, client, drag_rect, title_rect, mark_center: None, buttons }
         }
         TitlebarVisual::NextStep => {
@@ -499,7 +504,17 @@ pub fn titlebar_layout(
             let left = buttons[1].rect.right() + 3.0;
             let right = (buttons[2].rect.left() - 3.0).max(left);
             let drag_rect = bar.with_min_x(left).with_max_x(right).with_min_y(drag_top);
-            let title_rect = bar.shrink2(Vec2::new(46.0, 0.0));
+            let title_left = (bar.left() + 46.0).round();
+            let symmetric_right = (bar.right() - 46.0).round();
+            let title_right = if symmetric_right > title_left + 80.0 {
+                symmetric_right
+            } else {
+                (right - 2.0).round().max(title_left)
+            };
+            let title_rect = Rect::from_min_max(
+                Pos2::new(title_left, bar.top()),
+                Pos2::new(title_right.max(title_left), bar.bottom()),
+            );
             TitlebarLayout { bar, client, drag_rect, title_rect, mark_center: None, buttons }
         }
         TitlebarVisual::LiquidGlass(_) => {
@@ -567,7 +582,12 @@ pub fn titlebar_layout(
                 Pos2::new(drag_right, bar.bottom()),
             );
             let mark_x = (bar.left() + 18.0).round();
-            let title_left = (mark_x + 14.0).round();
+            let show_mark = drag_right >= mark_x + 10.0;
+            let title_left = if show_mark {
+                (mark_x + 14.0).round()
+            } else {
+                (bar.left() + 8.0).max(drag_left).round().min(drag_right)
+            };
             let title_rect = Rect::from_min_max(
                 Pos2::new(title_left, bar.top()),
                 Pos2::new(drag_right.max(title_left), bar.bottom()),
@@ -577,7 +597,7 @@ pub fn titlebar_layout(
                 client,
                 drag_rect,
                 title_rect,
-                mark_center: Some(Pos2::new(mark_x, cy)),
+                mark_center: show_mark.then_some(Pos2::new(mark_x, cy)),
                 buttons,
             }
         }
@@ -603,7 +623,12 @@ pub fn titlebar_layout(
                 Pos2::new(drag_right, bar.bottom()),
             );
             let mark_x = (bar.left() + 18.0).round();
-            let title_left = (mark_x + 14.0).round();
+            let show_mark = drag_right >= mark_x + 10.0;
+            let title_left = if show_mark {
+                (mark_x + 14.0).round()
+            } else {
+                (bar.left() + 8.0).max(drag_left).round().min(drag_right)
+            };
             let title_rect = Rect::from_min_max(
                 Pos2::new(title_left, bar.top()),
                 Pos2::new(drag_right.max(title_left), bar.bottom()),
@@ -613,7 +638,7 @@ pub fn titlebar_layout(
                 client,
                 drag_rect,
                 title_rect,
-                mark_center: Some(Pos2::new(mark_x, cy)),
+                mark_center: show_mark.then_some(Pos2::new(mark_x, cy)),
                 buttons,
             }
         }
@@ -660,6 +685,23 @@ pub fn button_at(layout: &TitlebarLayout, pos: Pos2) -> Option<WindowButton> {
         .map(|slot| slot.kind)
 }
 
+/// Formats the window title into a bounded thread-local buffer to avoid per-frame allocations.
+fn with_window_title<R>(state: &AppState, f: impl FnOnce(&str) -> R) -> R {
+    thread_local! {
+        static TITLE_SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    TITLE_SCRATCH.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        buf.clear();
+        super::write_window_title(state, &mut buf);
+        let result = f(&buf);
+        if buf.capacity() > 256 {
+            buf.shrink_to(256);
+        }
+        result
+    })
+}
+
 /// Computes a retention key for [`crate::pane::Pane::Titlebar`] covering all titlebar inputs.
 fn titlebar_key(state: &AppState, window: Rect, bar_h: f32, look: WindowLook) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -670,13 +712,42 @@ fn titlebar_key(state: &AppState, window: Rect, bar_h: f32, look: WindowLook) ->
     window.max.x.to_bits().hash(&mut h);
     window.max.y.to_bits().hash(&mut h);
     bar_h.to_bits().hash(&mut h);
-    super::window_title(state).hash(&mut h);
-    state.palette.macos9.hash(&mut h);
-    state.palette.nextstep.hash(&mut h);
-    state.palette.glass.is_some().hash(&mut h);
-    state.palette.dark.hash(&mut h);
-    state.palette.surface_sidebar.hash(&mut h);
-    state.palette.foreground.hash(&mut h);
+    crate::theme::ui_px(12.5).to_bits().hash(&mut h);
+    with_window_title(state, |title| title.hash(&mut h));
+    let p = &state.palette;
+    (p.macos9, p.nextstep, p.dark, p.high_contrast, p.eink).hash(&mut h);
+    p.surface0.hash(&mut h);
+    p.surface3.hash(&mut h);
+    p.surface_sidebar.hash(&mut h);
+    p.surface_sidebar_hover.hash(&mut h);
+    p.surface_sidebar_selected.hash(&mut h);
+    p.foreground.hash(&mut h);
+    p.foreground_muted.hash(&mut h);
+    p.foreground_extra_muted.hash(&mut h);
+    p.accent_foreground.hash(&mut h);
+    p.border.hash(&mut h);
+    p.border_accent.hash(&mut h);
+    p.border_focus.hash(&mut h);
+    p.destructive.hash(&mut h);
+    p.status_danger.hash(&mut h);
+    p.dot_danger.hash(&mut h);
+    p.dot_warning.hash(&mut h);
+    p.dot_success.hash(&mut h);
+    if let Some(g) = p.glass {
+        std::mem::discriminant(&g.kind).hash(&mut h);
+        g.aurora_base.hash(&mut h);
+        g.aurora_teal.hash(&mut h);
+        g.glow_accent.hash(&mut h);
+        g.bevel_outer.hash(&mut h);
+        g.rim_top.hash(&mut h);
+        g.rim_bottom.hash(&mut h);
+        g.sheen_top.hash(&mut h);
+        g.sheen_mid.hash(&mut h);
+        g.tint_top.hash(&mut h);
+        g.tint_bottom.hash(&mut h);
+    } else {
+        0u8.hash(&mut h);
+    }
     h.finish()
 }
 
@@ -881,6 +952,9 @@ fn show_drag_and_menu(ui: &Ui, p: &Palette, drag_rect: Rect, look: WindowLook) {
 }
 
 fn show_resize_edges(ui: &Ui, window: Rect) {
+    if window.width() <= RESIZE_BORDER * 2.0 || window.height() <= RESIZE_BORDER * 2.0 {
+        return;
+    }
     let id = ui.scope_id().with("hexu_ui_window_resize");
     let inside = window.shrink(RESIZE_BORDER);
     for (i, side) in [
@@ -973,8 +1047,9 @@ fn show_caption_buttons(
                 crate::render_cache::record_widget(&resp);
                 resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
                 if p.macos9 {
+                    let held = resp.is_pointer_button_down_on() && resp.hovered();
                     crate::macos9::caption(ui.painter(), slot.rect, slot.kind, resp.hovered(),
-                        resp.is_pointer_button_down_on(), resp.has_focus());
+                        held, resp.has_focus());
                 } else if p.nextstep {
                     let held = resp.is_pointer_button_down_on() && resp.hovered();
                     nextstep::caption(ui.painter(), slot.rect, slot.kind, look.maximized, resp.hovered(), held, resp.has_focus());
@@ -1158,7 +1233,7 @@ fn paint_macos_traffic_light(
     }
 
     if group_hot {
-        let symbol_ink = p.foreground.gamma_multiply(0.82);
+        let symbol_ink = if p.dark { p.surface0 } else { p.foreground }.gamma_multiply(0.82);
         let stroke = Stroke::new(1.2, symbol_ink);
         match kind {
             WindowButton::Close => {
@@ -1182,13 +1257,22 @@ fn paint_macos_traffic_light(
             WindowButton::MaximizeRestore => {
                 let d = 2.6;
                 if look.maximized {
-                    // Two small inward arrows representing restore.
+                    // Two symmetric inward-pointing chevrons representing restore.
+                    let inner = 0.5;
                     painter.line_segment(
-                        [center + Vec2::new(-d, -d), center + Vec2::new(d, d)],
+                        [center + Vec2::new(-d, -inner), center + Vec2::new(-inner, -inner)],
                         stroke,
                     );
                     painter.line_segment(
-                        [center + Vec2::new(-d, 0.0), center + Vec2::new(0.0, 0.0)],
+                        [center + Vec2::new(-inner, -d), center + Vec2::new(-inner, -inner)],
+                        stroke,
+                    );
+                    painter.line_segment(
+                        [center + Vec2::new(d, inner), center + Vec2::new(inner, inner)],
+                        stroke,
+                    );
+                    painter.line_segment(
+                        [center + Vec2::new(inner, d), center + Vec2::new(inner, inner)],
                         stroke,
                     );
                 } else {
@@ -1267,7 +1351,6 @@ fn paint_title_and_mark(
         super::home::paint_logo(painter, mark_center, 15.0, 0.0, mark_center, p.dark);
     }
 
-    let title = super::window_title(state);
     let cy = layout.bar.center().y;
     let max_width = layout.title_rect.width();
     if max_width < 8.0 {
@@ -1292,52 +1375,54 @@ fn paint_title_and_mark(
     };
     let font = ui_font(weight, 12.5);
 
-    if visual.is_macos_style() {
-        // Center the title inside the available clip when it fits; otherwise truncate from left.
-        let galley = cached_no_wrap_galley(painter, &title, font.clone(), text_color);
-        if p.macos9 {
-            let span = layout.bar.with_min_x(layout.drag_rect.left()).with_max_x(layout.drag_rect.right());
-            let gap = galley.size().x.min(max_width) * 0.5 + 7.0;
-            crate::macos9::ridges(painter, span, layout.bar.center().x, gap);
-        }
-        if galley.size().x <= max_width {
-            let x = (layout.bar.center().x - galley.size().x * 0.5)
-                .clamp(layout.title_rect.left(), layout.title_rect.right() - galley.size().x);
-            let y = cy - galley.size().y * 0.5;
-            painter.galley(Pos2::new(x, y).round(), galley, text_color);
+    with_window_title(state, |title| {
+        if visual.is_macos_style() {
+            // Center the title inside the available clip when it fits; otherwise truncate from left.
+            let galley = cached_no_wrap_galley(painter, title, font.clone(), text_color);
+            if p.macos9 {
+                let span = layout.bar.with_min_x(layout.drag_rect.left()).with_max_x(layout.drag_rect.right());
+                let gap = galley.size().x.min(max_width) * 0.5 + 7.0;
+                crate::macos9::ridges(painter, span, layout.bar.center().x, gap);
+            }
+            if galley.size().x <= max_width {
+                let x = (layout.bar.center().x - galley.size().x * 0.5)
+                    .clamp(layout.title_rect.left(), layout.title_rect.right() - galley.size().x);
+                let y = cy - galley.size().y * 0.5;
+                painter.galley(Pos2::new(x, y).round(), galley, text_color);
+            } else {
+                paint_truncated_text(
+                    painter,
+                    layout.title_rect.left(),
+                    cy,
+                    max_width,
+                    title,
+                    font,
+                    text_color,
+                );
+            }
         } else {
+            if let TitlebarVisual::VistaAero(g) = visual {
+                paint_truncated_text(
+                    painter,
+                    layout.title_rect.left(),
+                    cy + 1.0,
+                    max_width,
+                    title,
+                    font.clone(),
+                    g.bevel_outer,
+                );
+            }
             paint_truncated_text(
                 painter,
                 layout.title_rect.left(),
                 cy,
                 max_width,
-                &title,
+                title,
                 font,
                 text_color,
             );
         }
-    } else {
-        if let TitlebarVisual::VistaAero(g) = visual {
-            paint_truncated_text(
-                painter,
-                layout.title_rect.left(),
-                cy + 1.0,
-                max_width,
-                &title,
-                font.clone(),
-                g.bevel_outer,
-            );
-        }
-        paint_truncated_text(
-            painter,
-            layout.title_rect.left(),
-            cy,
-            max_width,
-            &title,
-            font,
-            text_color,
-        );
-    }
+    });
 }
 
 #[cfg(test)]
@@ -1466,6 +1551,7 @@ mod tests {
         for visual in [
             TitlebarVisual::Standard,
             TitlebarVisual::Platinum,
+            TitlebarVisual::NextStep,
             TitlebarVisual::VistaAero(GlassMaterial::vista_aero()),
             TitlebarVisual::LiquidGlass(GlassMaterial::liquid_glass()),
         ] {
@@ -1595,5 +1681,69 @@ mod tests {
         assert!(!commands_from(&out).contains(&ViewportCommand::Decorations(false)));
         assert!(look().bare);
         assert!(!is_active(&state));
+    }
+
+    #[test]
+    fn narrow_window_hides_logo_before_overlapping_caption_buttons() {
+        for visual in [
+            TitlebarVisual::Standard,
+            TitlebarVisual::VistaAero(GlassMaterial::vista_aero()),
+        ] {
+            let narrow = titlebar_layout(
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(130.0, 400.0)),
+                visual,
+                BAR_HEIGHT,
+                true,
+            );
+            assert!(narrow.mark_center.is_none(), "{visual:?}: logo should hide when too narrow");
+            assert!(narrow.title_rect.width() >= 0.0);
+
+            let narrow_maximized = titlebar_layout(
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(130.0, 400.0)),
+                visual,
+                BAR_HEIGHT,
+                false,
+            );
+            assert!(narrow_maximized.mark_center.is_none());
+            if narrow_maximized.title_rect.width() > 0.0 {
+                assert!(
+                    narrow_maximized.title_rect.left() >= narrow_maximized.bar.left() + 8.0,
+                    "{visual:?}: narrow maximized title should keep left padding: {:?}",
+                    narrow_maximized.title_rect
+                );
+            }
+
+            let medium = titlebar_layout(
+                Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 400.0)),
+                visual,
+                BAR_HEIGHT,
+                true,
+            );
+            let mark = medium.mark_center.expect("logo fits at 240px");
+            assert!(
+                mark.x + 8.0 < medium.buttons[0].rect.left(),
+                "{visual:?}: logo must stay clear of Minimize button"
+            );
+        }
+    }
+
+    #[test]
+    fn titlebar_key_tracks_font_size_and_palette_changes() {
+        let (_, mut state) = crate::ui::tests::test_ctx_and_state();
+        let window = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let look = WindowLook { bare: true, focused: true, ..Default::default() };
+
+        crate::theme::set_ui_font_size(crate::config::DEFAULT_UI_FONT_SIZE);
+        let k1 = titlebar_key(&state, window, BAR_HEIGHT, look);
+        assert_eq!(k1, titlebar_key(&state, window, BAR_HEIGHT, look), "stable cache key");
+
+        // Shrinking UI font below default leaves `ui_row(BAR_HEIGHT)` unchanged, but changes title text size.
+        crate::theme::set_ui_font_size(crate::config::DEFAULT_UI_FONT_SIZE - 2.0);
+        let k_small_font = titlebar_key(&state, window, BAR_HEIGHT, look);
+        assert_ne!(k1, k_small_font, "titlebar key must invalidate on smaller UI font size");
+        crate::theme::set_ui_font_size(crate::config::DEFAULT_UI_FONT_SIZE);
+
+        state.palette.border_focus = Color32::from_rgb(0xFF, 0x00, 0xAA);
+        assert_ne!(k1, titlebar_key(&state, window, BAR_HEIGHT, look));
     }
 }

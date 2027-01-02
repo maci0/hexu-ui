@@ -59,7 +59,7 @@ try {
     await tap('Cancel');
     await type(n => n.class === 'android.widget.EditText' && n.password === 'true', 'bad');
     await tap('Connect');
-    await find('Invalid password');
+    await find(n => n.text && n.text.includes('Invalid password'));
     await tap('Connect');
     await find('Mobile test');
     const search = n => n['resource-id'] === 'android:id/search_src_text';

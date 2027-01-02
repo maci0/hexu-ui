@@ -61,11 +61,27 @@ memchr = "2.8"
 percent-encoding = "2"
 ruzstd = "0.9.1"
 url = "2"
+hexu-plugin-api = { git = "https://github.com/hexuai/hexu-core.git", rev = "1587c3d64184853da6459ce5254a8a63e1163280" }
+hexu-skills-api = { path = "../hexu-core/crates/hexu-skills-api" }
+hexu-skills-catalog-plugin = { path = "../hexu-core/plugins/skills-catalog" }
+hexu-files-api = { path = "../hexu-core/crates/hexu-files-api" }
+hexu-files-presentation-plugin = { path = "../hexu-core/plugins/files-presentation" }
+hexu-activity-api = { path = "../hexu-core/crates/hexu-activity-api" }
+hexu-activity-presentation-plugin = { path = "../hexu-core/plugins/activity-presentation" }
+hexu-provider-api = { path = "../hexu-core/crates/hexu-provider-api" }
+hexu-provider-plugin = { path = "../hexu-core/plugins/provider" }
+hexu-updates-selection-api = { path = "../hexu-core/crates/hexu-updates-selection-api" }
+hexu-updates-selection-plugin = { path = "../hexu-core/plugins/updates-selection" }
+hexu-endpoint-api = { path = "../hexu-core/crates/hexu-endpoint-api" }
+hexu-endpoint-plugin = { path = "../hexu-core/plugins/endpoint" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-hexu-plugin-api = { git = "https://github.com/hexuai/hexu-core.git", rev = "1587c3d64184853da6459ce5254a8a63e1163280" }
 hexu-update-api = { git = "https://github.com/hexuai/hexu-core.git", rev = "1587c3d64184853da6459ce5254a8a63e1163280" }
 hexu-update-policy-plugin = { git = "https://github.com/hexuai/hexu-core.git", rev = "1587c3d64184853da6459ce5254a8a63e1163280" }
+hexu-home-api = { path = "../hexu-core/crates/hexu-home-api" }
+hexu-paseo-home-plugin = { path = "../hexu-core/plugins/paseo-home" }
+hexu-updates-replacement-api = { path = "../hexu-core/crates/hexu-updates-replacement-api" }
+hexu-updates-replacement-plugin = { path = "../hexu-core/plugins/updates-replacement" }
 egui_extras = { version = "0.38.1", features = ["svg", "image", "file", "http"] }
 resvg = { version = "0.50.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "sync", "net", "process"] }
@@ -168,6 +184,11 @@ egui-wgpu = { path = "vendor/egui-wgpu" }
 egui_glow = { path = "vendor/egui_glow" }
 wgpu-core = { path = "vendor/wgpu-core" }
 sctk-adwaita = { path = "vendor/sctk-adwaita" }
+
+[patch."https://github.com/hexuai/hexu-core.git"]
+hexu-plugin-api = { path = "../hexu-core/crates/hexu-plugin-api" }
+hexu-update-api = { path = "../hexu-core/crates/hexu-update-api" }
+hexu-update-policy-plugin = { path = "../hexu-core/plugins/update-policy" }
 
 [profile.release]
 opt-level = "z"

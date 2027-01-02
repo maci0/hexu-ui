@@ -85,12 +85,21 @@ impl AssistantQuote {
                 .filter(|selection| selection.row == Some(row))
                 .and_then(|selection| selection.text)
         });
-        let label = if selected.is_some() {
-            "Quote selection in the message box (Ctrl/Cmd+Shift+X)"
+        let shortcut = if ui.ctx().os() == egui::os::OperatingSystem::Mac {
+            "Cmd+Shift+X"
         } else {
-            "Quote in the message box"
+            "Ctrl+Shift+X"
         };
-        let quote = IconButton::new(Icon::Quote, label).small().show(ui, p);
+        let (label, keys) = if selected.is_some() {
+            ("Quote selection in the message box", Some(shortcut))
+        } else {
+            ("Quote in the message box", None)
+        };
+        let mut button = IconButton::new(Icon::Quote, label).small();
+        if let Some(keys) = keys {
+            button = button.shortcut(keys);
+        }
+        let quote = button.show(ui, p);
         if selected.is_some() && quote.is_pointer_button_down_on() {
             ui.data_mut(|data| {
                 data.get_temp_mut_or_default::<Self>(id).quote_held = true;

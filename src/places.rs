@@ -7,6 +7,7 @@ use crate::sidebar_tree::{
 use crate::state::AppState;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 
 /// Folders, each with the folder of its project.
@@ -63,12 +64,45 @@ pub fn with_worktrees(mut places: Places) -> Places {
     places
 }
 
-/// Where the daemon keeps its data: `PASEO_HOME`, or where `~/.hexu/paseo` leads.
+/// Where the daemon keeps its data, resolved through the bound `host.paseo-home` v1 service
+/// (`HEXU_HOME > PASEO_HOME > ~/.hexu/server/paseo`, with legacy `~/.hexu/paseo` and
+/// `~/.paseo` fallbacks).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn paseo_home() -> Option<PathBuf> {
-    static LINKED: OnceLock<Option<PathBuf>> = OnceLock::new();
-    let set = std::env::var_os("PASEO_HOME").filter(|home| !home.is_empty());
-    set.map(PathBuf::from)
-        .or_else(|| LINKED.get_or_init(|| Some(crate::paseo_home::linked(&std::env::home_dir()?))).clone())
+    static DEFAULT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let env_hexu = crate::paseo_home::env_setting("HEXU_HOME");
+    let env_paseo = crate::paseo_home::env_setting("PASEO_HOME");
+    if env_hexu.is_none() && env_paseo.is_none() {
+        return DEFAULT
+            .get_or_init(|| {
+                let user = std::env::home_dir()?;
+                let cwd = std::env::current_dir().unwrap_or_default();
+                crate::paseo_home::resolve_with(
+                    None,
+                    None,
+                    None,
+                    Some(&user),
+                    &cwd,
+                    crate::core_services::paseo_home(),
+                )
+            })
+            .clone();
+    }
+    let user = std::env::home_dir();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    crate::paseo_home::resolve_with(
+        None,
+        env_hexu.as_deref(),
+        env_paseo.as_deref(),
+        user.as_deref(),
+        &cwd,
+        crate::core_services::paseo_home(),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn paseo_home() -> Option<PathBuf> {
+    None
 }
 
 /// `path` with links followed as far as it exists.
@@ -121,5 +155,58 @@ mod tests {
         let expected = [("/w/app", "/w/app"), ("/w/trees/fix", "/w/app")];
         let expected = expected.map(|(folder, project)| (folder.to_owned(), project.to_owned()));
         assert_eq!(places(&state), Places::from(expected));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn paseo_home_resolution_routes_through_bound_service_with_canonical_precedence() {
+        use hexu_home_api::{ConflictProbe, HomeProbe, HomeSelection, PaseoHomeService, PreflightStatus};
+        use std::ffi::OsStr;
+
+        let root = std::env::temp_dir().join(format!("hexu-ui-places-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let svc = crate::core_services::paseo_home();
+
+        // HEXU_HOME supersedes PASEO_HOME; whitespace-only env vars are ignored; default is ~/.hexu/server/paseo.
+        assert_eq!(
+            crate::paseo_home::resolve_with(
+                None,
+                Some(root.join("hexu").as_os_str()),
+                Some(root.join("paseo").as_os_str()),
+                Some(&root),
+                &root,
+                svc,
+            ),
+            Some(root.join("hexu/server/paseo"))
+        );
+        assert_eq!(
+            crate::paseo_home::resolve_with(
+                None,
+                Some(OsStr::new(" \t\n ")),
+                Some(OsStr::new("   ")),
+                Some(&root),
+                &root,
+                svc,
+            ),
+            Some(root.join(".hexu/server/paseo"))
+        );
+
+        // Verify no bypass: supplying an alternate PaseoHomeService changes the selected branch.
+        struct ForceUpstream;
+        impl PaseoHomeService for ForceUpstream {
+            fn resolve(&self, _: HomeProbe) -> HomeSelection {
+                HomeSelection::UpstreamFallback
+            }
+            fn preflight(&self, _: ConflictProbe) -> PreflightStatus {
+                PreflightStatus::Ready
+            }
+        }
+        assert_eq!(
+            crate::paseo_home::resolve_with(None, None, None, Some(&root), &root, &ForceUpstream),
+            Some(root.join(".paseo"))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

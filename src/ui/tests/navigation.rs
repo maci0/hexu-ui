@@ -580,3 +580,51 @@ fn compact_sidebar_density_tightens_nav_rows_and_project_gaps() {
     assert!((compact_row_pitch - 22.0).abs() <= 1.0, "compact_row_pitch={compact_row_pitch}");
     assert!((compact_group_step - 24.0).abs() <= 1.0, "compact_group_step={compact_group_step}");
 }
+
+#[test]
+fn hiding_all_tools_shows_empty_tools_message_with_configure_action() {
+    let (ctx, mut state) = test_ctx_and_state();
+    state.tools_open = true;
+    for category in crate::config::ToolCategory::ALL {
+        state.config.sidebar.hidden_categories.insert(category);
+    }
+    state.changes.everything();
+    run_pass(&ctx, &mut state, Vec::new());
+    let (shapes, _) = shapes_and_page(&mut state, &ctx);
+    let hidden_msg = shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "All tools are hidden" => {
+            Some(text.visual_bounding_rect())
+        }
+        _ => None,
+    });
+    let configure_btn = shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "Configure sidebar…" => {
+            Some(text.visual_bounding_rect())
+        }
+        _ => None,
+    });
+    let msg_rect = hidden_msg.expect("empty tools state message should appear");
+    let btn_rect = configure_btn.expect("Configure sidebar action should appear");
+    assert!(msg_rect.left() >= 8.0, "empty tools message should be inset: {msg_rect:?}");
+    assert!(btn_rect.top() > msg_rect.bottom(), "configure button should sit below message");
+}
+
+#[test]
+fn pinning_all_visible_tools_shows_pinned_message_in_tools_section() {
+    let (ctx, mut state) = test_ctx_and_state();
+    state.tools_open = true;
+    for category in crate::config::ToolCategory::ALL {
+        if category != crate::config::ToolCategory::Skills {
+            state.config.sidebar.hidden_categories.insert(category);
+        }
+    }
+    state.config.sidebar.toggle_pin("hexu-ui-skills");
+    state.config.sidebar.toggle_pin("alias");
+    state.changes.everything();
+    run_pass(&ctx, &mut state, Vec::new());
+    let (shapes, _) = shapes_and_page(&mut state, &ctx);
+    let pinned_msg = shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "All tools are pinned above")
+    });
+    assert!(pinned_msg, "empty tools section should note tools are pinned above");
+}

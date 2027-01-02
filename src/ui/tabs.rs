@@ -25,9 +25,10 @@ use crate::ui::split;
 use crate::ui::tab_drag::{self, DragSource, TabBarDrag, VerticalTabDrag};
 use crate::ui::widgets::{
     FieldStyle, IconButton, MENU_ROW_HEIGHT, MenuRow, ProjectMark, cached_no_wrap_galley, context_menu,
-    has_open_menu, hover_fill, menu_row, menu_caption, menu_separator, paint_hover, paint_icon, paint_icon_at,
-    paint_meter_mark, paint_status_indicator, paint_truncated_text, pointer_in, selected_fill, text_field, tooltip,
-    row_galley_top, truncated_galley,
+    has_open_menu, hover_fill, menu_row, menu_caption, menu_separator, muted, paint_focus_ring,
+    paint_hover, paint_icon, paint_icon_at, paint_meter_mark, paint_status_indicator,
+    paint_truncated_text, pointer_in, row_galley_top, selected_fill, text_field, tooltip,
+    truncated_galley,
 };
 use egui::emath::TSTransform;
 use egui::{
@@ -66,6 +67,7 @@ const MENU_WIDTH: f32 = 320.0;
 const GROUP_CHIP_MAX_W: f32 = 148.0;
 /// From one state in a closed group to the next.
 const PIP_STEP: f32 = 7.0;
+const CMD_CLICK: &str = if cfg!(target_os = "macos") { "Cmd+Click" } else { "Ctrl+Click" };
 
 /// Action emitted by tab strip or its menus.
 enum Action {
@@ -100,6 +102,16 @@ enum Action {
     CloseGroup(String),
 }
 
+fn tab_radius(p: &Palette) -> CornerRadius {
+    if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(6)
+    }
+}
+
 /// Fades out the tabs that run on past the ends of `view`, which shows a row of `widths` from
 /// `hidden` on. A piece that is too narrow to tell its tab is hidden.
 pub(super) fn fade_ends(ui: &Ui, view: Rect, hidden: f32, widths: impl Iterator<Item = f32>, shell: Color32) {
@@ -114,14 +126,22 @@ pub(super) fn fade_ends(ui: &Ui, view: Rect, hidden: f32, widths: impl Iterator<
         if tab.min < view.left() - 1.0 && tab.max > view.left() {
             let (covered, faded) = cut_piece(tab.max - view.left());
             let end = view.left() + covered;
-            ui.painter().rect_filled(view.with_max_x(end), CornerRadius::ZERO, shell);
-            paint_fade(ui, Rect::from_x_y_ranges(end..=end + faded, view.y_range()), shell, clear);
+            if covered > 0.0 {
+                ui.painter().rect_filled(view.with_max_x(end), CornerRadius::ZERO, shell);
+            }
+            if faded > 0.0 {
+                paint_fade(ui, Rect::from_x_y_ranges(end..=end + faded, view.y_range()), shell, clear);
+            }
         }
         if tab.max > view.right() + 1.0 && tab.min < view.right() {
             let (covered, faded) = cut_piece(view.right() - tab.min);
             let end = view.right() - covered;
-            ui.painter().rect_filled(view.with_min_x(end), CornerRadius::ZERO, shell);
-            paint_fade(ui, Rect::from_x_y_ranges(end - faded..=end, view.y_range()), clear, shell);
+            if covered > 0.0 {
+                ui.painter().rect_filled(view.with_min_x(end), CornerRadius::ZERO, shell);
+            }
+            if faded > 0.0 {
+                paint_fade(ui, Rect::from_x_y_ranges(end - faded..=end, view.y_range()), clear, shell);
+            }
         }
     }
 }
@@ -288,12 +308,12 @@ fn show_left_header(ui: &mut Ui, state: &AppState, p: &Palette, count: usize) {
     } else {
         (heading.clone(), p.foreground)
     };
-    let width = ui.available_width() - LEFT_TABS_MARGIN;
+    let width = (ui.available_width() - LEFT_TABS_MARGIN).max(0.0);
     let count = cached_no_wrap_galley(ui.painter(), &count.to_string(), regular, p.foreground_muted);
-    let count_x = width - 8.0 - count.size().x;
-    let title = truncated_galley(ui.painter(), "Open tabs", font, color, count_x - 16.0);
-    let title_x = count_x - 8.0 - title.size().x;
-    let name_room = title_x - 8.0 - MARK_W;
+    let count_x = (width - 8.0 - count.size().x).max(0.0);
+    let title = truncated_galley(ui.painter(), "Open tabs", font, color, (count_x - 16.0).max(0.0));
+    let title_x = (count_x - 8.0 - title.size().x).max(0.0);
+    let name_room = (title_x - 8.0 - MARK_W).max(0.0);
     // Keep the name legible in a narrow panel or with large UI text.
     let stacked = workspace.is_some() && name_room < ui_row(36.0);
     let extra = if stacked { ui_row(20.0) } else { 0.0 };
@@ -310,7 +330,7 @@ fn show_left_header(ui: &mut Ui, state: &AppState, p: &Palette, count: usize) {
             .or_else(|| state.project_icon_for_cwd(ws.directory()));
         ProjectMark { image, name: project }.paint(ui, Pos2::new(header.left() + 16.0, cy));
         let label = workspace_label(ws);
-        let room = if stacked { width - 8.0 - MARK_W } else { name_room };
+        let room = if stacked { (width - 8.0 - MARK_W).max(0.0) } else { name_room };
         fit::lacks(painter, |width| width(&label, &heading) - room);
         let name = truncated_galley(painter, &label, heading, p.foreground, room);
         if name.elided {
@@ -367,9 +387,21 @@ pub fn show_left_tabs(ui: &mut Ui, state: &mut AppState) {
             ui.add_space(density.sidebar_section_gap());
             if let StripSource::Editable(state) = &mut source {
                 let tools_width = (ui.available_width() - LEFT_TABS_MARGIN).max(40.0);
-                super::spydr::show_left_tab(ui, state, &p, tools_width);
-                super::cua::show_left_tab(ui, state, &p, tools_width);
+                let had_spydr = state.has_spydr_tab();
+                let had_cua = state.has_cua_tab();
+                if had_spydr {
+                    super::spydr::show_left_tab(ui, state, &p, tools_width);
+                    if had_cua {
+                        ui.add_space(density.sidebar_row_spacing());
+                    }
+                }
+                if had_cua {
+                    super::cua::show_left_tab(ui, state, &p, tools_width);
+                }
                 if state.manager_row_visible() {
+                    if had_spydr || had_cua {
+                        ui.add_space(density.sidebar_row_spacing());
+                    }
                     let row_width = (ui.available_width() - LEFT_TABS_MARGIN).max(40.0);
                     let mut mgr_action = None;
                     ui.allocate_ui(Vec2::new(row_width, 0.0), |ui| {
@@ -383,6 +415,8 @@ pub fn show_left_tabs(ui: &mut Ui, state: &mut AppState) {
                         None => {}
                     }
                     ui.add_space(density.sidebar_section_gap());
+                } else if had_spydr || had_cua {
+                    ui.add_space(density.sidebar_section_gap());
                 }
             }
             let state = source.state();
@@ -390,10 +424,15 @@ pub fn show_left_tabs(ui: &mut Ui, state: &mut AppState) {
             if entries.is_empty() {
                 let label = if state.tab_filter_query().is_some() && !state.workspace_tab_ids().is_empty() {
                     "No matching tabs"
+                } else if state.has_spydr_tab() || state.has_cua_tab() {
+                    "No open agent tabs"
                 } else {
                     "No open tabs"
                 };
-                ui.colored_label(p.foreground_muted, label);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(muted(&p, label));
+                });
                 return;
             }
 
@@ -451,12 +490,32 @@ pub fn show_left_tabs(ui: &mut Ui, state: &mut AppState) {
 
             let row_h = ui_row(density.sidebar_row_height());
             let group_h = ui_row(density.sidebar_row_height().min(32.0));
-            ui.spacing_mut().item_spacing.y = density.sidebar_row_spacing();
+            let row_gap = density.sidebar_row_spacing();
+            let group_gap = density.sidebar_group_gap();
+            let mut slot_bounds: Vec<(f32, f32)> = Vec::with_capacity(slots.len());
+            let mut total_h = 0.0f32;
+            for (index, slot) in slots.iter().enumerate() {
+                if index > 0 {
+                    total_h += row_gap;
+                }
+                let h = match slot {
+                    StripSlot::GroupChip { .. } => {
+                        if index > 0 {
+                            total_h += group_gap;
+                        }
+                        group_h
+                    }
+                    StripSlot::Tab { .. } => row_h,
+                };
+                slot_bounds.push((total_h, h));
+                total_h += h;
+            }
             let scroll_view = ui.available_rect_before_wrap();
             let scroll_out = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .animated(rail_drag.is_none())
-                .show(ui, |ui| {
+                .show_viewport(ui, |ui, viewport| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     if let Some(dy) = drag_scroll {
                         ui.scroll_with_delta(Vec2::new(0.0, -dy));
                     }
@@ -465,8 +524,54 @@ pub fn show_left_tabs(ui: &mut Ui, state: &mut AppState) {
                     let content_top = ui.min_rect().top();
                     let full_w = ui.available_width() - LEFT_TABS_MARGIN;
 
+                    let (first_idx, last_idx) = if rail_drag.is_some() {
+                        (0, slots.len())
+                    } else {
+                        let reveal_pin_id = ui.data(|data| {
+                            data.get_temp::<String>(Id::unique("reveal_pinned_tab"))
+                        });
+                        if reveal || reveal_pin_id.is_some() {
+                            for (index, slot) in slots.iter().enumerate() {
+                                let (top, h) = slot_bounds[index];
+                                let target = match slot {
+                                    StripSlot::Tab { id, .. } => {
+                                        (reveal && selected == Some(id.as_str()))
+                                            || reveal_pin_id.as_deref() == Some(id.as_str())
+                                    }
+                                    StripSlot::GroupChip { members, collapsed: true, .. } => {
+                                        reveal && members.iter().any(|id| selected == Some(id.as_str()))
+                                    }
+                                    StripSlot::GroupChip { .. } => false,
+                                };
+                                if target {
+                                    let peek = if matches!(slot, StripSlot::Tab { .. }) { PEEK } else { 0.0 };
+                                    let rect = Rect::from_min_size(
+                                        Pos2::new(ui.cursor().left(), content_top + top),
+                                        Vec2::new(full_w, h),
+                                    )
+                                    .expand2(Vec2::new(0.0, peek));
+                                    ui.scroll_to_rect(rect, None);
+                                    break;
+                                }
+                            }
+                        }
+                        let pad = row_h * 2.0 + 48.0;
+                        let min_y = viewport.min.y - pad;
+                        let max_y = viewport.max.y + pad;
+                        let first = slot_bounds.partition_point(|&(top, h)| top + h < min_y);
+                        let last = slot_bounds.partition_point(|&(top, _)| top <= max_y);
+                        (first, last)
+                    };
+
+                    let mut cursor_y = 0.0f32;
                     let targeted = state.broadcast.target_lookup(slots.len());
-                    for (index, slot) in slots.iter().enumerate() {
+                    for (index, slot) in slots[first_idx..last_idx].iter().enumerate() {
+                        let index = first_idx + index;
+                        let (slot_top, slot_h) = slot_bounds[index];
+                        if slot_top > cursor_y {
+                            ui.add_space(slot_top - cursor_y);
+                        }
+                        cursor_y = slot_top + slot_h;
                         match slot {
                             StripSlot::GroupChip {
                                 group_id,
@@ -484,9 +589,6 @@ pub fn show_left_tabs(ui: &mut Ui, state: &mut AppState) {
                                 let is_dragged_group = rail_drag.as_ref().is_some_and(|rd| {
                                     matches!(&rd.source, DragSource::Group { group_id: gid } if gid == group_id)
                                 });
-                                if index != 0 {
-                                    ui.add_space(density.sidebar_group_gap());
-                                }
                                 let y = ui.cursor().top();
                                 let drop_target_chip = *collapsed
                                     && rail_drag.as_ref().is_some_and(|rd| {
@@ -571,7 +673,7 @@ pub fn show_left_tabs(ui: &mut Ui, state: &mut AppState) {
                                             );
                                             ui.painter().rect_stroke(
                                                 rect.shrink(1.0),
-                                                CornerRadius::same(6),
+                                                tab_radius(&p),
                                                 Stroke::new(1.0, p.border.gamma_multiply(0.55)),
                                                 StrokeKind::Inside,
                                             );
@@ -625,6 +727,9 @@ pub fn show_left_tabs(ui: &mut Ui, state: &mut AppState) {
                                 }
                             }
                         }
+                    }
+                    if total_h > cursor_y {
+                        ui.add_space(total_h - cursor_y);
                     }
                     pill.paint_styled(ui, &p, 6, p.surface_sidebar.blend(p.surface_sidebar_selected));
                 });
@@ -825,9 +930,15 @@ pub fn show_tabs(
     let room_for_tabs = (right - left - extra_fixed).max(0.0);
     let scrolls = if tab_widths.is_empty() {
         chip_total_w + total_gaps > right - left
+    } else if extra_fixed > right - left {
+        true
     } else {
-        // A single tab has no others to scroll to.
-        let narrowest = if tab_widths.len() == 1 { NARROWEST.min(room_for_tabs.floor()) } else { NARROWEST };
+        // A single ungrouped tab has no others to scroll to; keep a legible floor when a group chip shares the strip.
+        let narrowest = if tab_widths.len() == 1 && chip_total_w == 0.0 {
+            NARROWEST.min(room_for_tabs.floor()).max(40.0)
+        } else {
+            NARROWEST
+        };
         !fit_widths(&mut tab_widths, room_for_tabs, narrowest)
     };
     // A strip too short for the arrows keeps the menu.
@@ -838,7 +949,8 @@ pub fn show_tabs(
         let after = if arrows { 2.0 * CONTROL } else { CONTROL };
         strip = left + before..=right - after;
     }
-    let row = Rect::from_x_y_ranges(strip, cy - HEIGHT * 0.5..=cy + HEIGHT * 0.5);
+    let tab_height = ui_row(HEIGHT).min((bar.height() - 2.0).max(HEIGHT));
+    let row = Rect::from_x_y_ranges(strip, cy - tab_height * 0.5..=cy + tab_height * 0.5);
 
     // Bring the selected tab into view when it changes or the strip shrinks, not while the user scrolls.
     let reveal_id = Id::unique("tabs_revealed_mem");
@@ -938,7 +1050,7 @@ pub fn show_tabs(
                                     p,
                                     group,
                                     members,
-                                    Vec2::new(*width, HEIGHT),
+                                    Vec2::new(*width, tab_height),
                                     is_dragged_group || drop_target_chip,
                                     false,
                                 );
@@ -981,7 +1093,7 @@ pub fn show_tabs(
                                 id,
                                 entry: &state.agents[id],
                                 width: tab_widths[*tab_idx],
-                                height: HEIGHT,
+                                height: tab_height,
                                 strip_cut: tab_widths[*tab_idx] < natural[*tab_idx]
                                     || natural[*tab_idx] >= ui_row(WIDEST),
                                 active: is_active,
@@ -999,12 +1111,12 @@ pub fn show_tabs(
                             let (key, place) = (strip.with(id), left - content_left);
                             let (rect, asked) = if let Some(bd) = dragged_in_bar {
                                 let (rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(tab.width, HEIGHT),
+                                    Vec2::new(tab.width, tab_height),
                                     Sense::click_and_drag(),
                                 );
                                 ui.painter().rect_stroke(
                                     rect.shrink(1.0),
-                                    CornerRadius::same(6),
+                                    tab_radius(p),
                                     Stroke::new(1.0, p.border.gamma_multiply(0.55)),
                                     StrokeKind::Inside,
                                 );
@@ -1012,7 +1124,7 @@ pub fn show_tabs(
                                     .clamp(row.left(), (row.right() - tab.width).max(row.left()));
                                 let drag_rect = Rect::from_min_size(
                                     Pos2::new(drag_left, rect.top()),
-                                    Vec2::new(tab.width, HEIGHT),
+                                    Vec2::new(tab.width, tab_height),
                                 );
                                 flow::pin(key, drag_left - content_left);
                                 if is_active {
@@ -1246,9 +1358,10 @@ fn paint_floating_tab(
 ) {
     let layer = LayerId::new(Order::Foreground, Id::unique("hexu_ui_dragged_tab"));
     let painter = ctx.layer_painter(layer).with_clip_rect(clip_row.expand2(Vec2::new(2.0, 2.0)));
-    painter.add(ctx.global_style().visuals.popup_shadow.as_shape(rect, CornerRadius::same(6)));
+    let radius = tab_radius(p);
+    painter.add(ctx.global_style().visuals.popup_shadow.as_shape(rect, radius));
     let fill = p.surface_sidebar.blend(p.surface_sidebar_selected);
-    painter.rect_filled(rect, CornerRadius::same(6), fill);
+    painter.rect_filled(rect, radius, fill);
     let border = if in_broadcast {
         p.accent_bright
     } else {
@@ -1256,7 +1369,7 @@ fn paint_floating_tab(
     };
     painter.rect_stroke(
         rect,
-        CornerRadius::same(6),
+        radius,
         Stroke::new(1.0, border.gamma_multiply(0.85)),
         StrokeKind::Inside,
     );
@@ -1804,7 +1917,7 @@ fn latest_tab_snippet(state: &AppState, id: &str) -> Option<TabSnippet> {
                 status,
                 summary,
                 ..
-            } if is_running && matches!(status.as_str(), "running" | "in_progress" | "pending") => {
+            } if is_running && crate::core_services::activity_presentation().is_active(status) => {
                 let body = if summary.trim().is_empty() {
                     name.clone()
                 } else {
@@ -1920,9 +2033,10 @@ fn paint_tab_preview_card(
         return;
     };
 
-    const CARD_W: f32 = 304.0;
+    let screen = ctx.viewport_rect().shrink(8.0);
+    let card_w = ui_row(304.0).min(screen.width().max(160.0));
     const PAD: f32 = 12.0;
-    let inner_w = CARD_W - PAD * 2.0;
+    let inner_w = card_w - PAD * 2.0;
     let layer = LayerId::new(Order::Tooltip, Id::unique("hexu_ui_tab_preview_card"));
     let painter = ctx.layer_painter(layer);
     crate::pane::stays_live();
@@ -1956,14 +2070,13 @@ fn paint_tab_preview_card(
         .map(|secs| relative_time(secs, state.frame_now_secs))
         .filter(|s| !s.is_empty());
     let right_tag_w = if let Some((ref label, _)) = status_badge {
-        painter
-            .layout_no_wrap(label.clone(), ui_font(Weight::Medium, 10.5), p.foreground)
+        (cached_no_wrap_galley(&painter, label, ui_font(Weight::Medium, 10.5), p.foreground)
             .size()
             .x
-            + 16.0
+            + 16.0)
+            .min(inner_w * 0.55)
     } else if let Some(ref rel) = updated_rel {
-        painter
-            .layout_no_wrap(rel.clone(), ui_font(Weight::Regular, 11.0), p.foreground_extra_muted)
+        cached_no_wrap_galley(&painter, rel, ui_font(Weight::Regular, 11.0), p.foreground_extra_muted)
             .size()
             .x
             + 6.0
@@ -2032,14 +2145,14 @@ fn paint_tab_preview_card(
         .and_then(tab_context_use);
 
     // Live snippet
+    let prefix_h = ui_row(15.0);
     let snippet = latest_tab_snippet(state, tab_id);
     let snippet_layout = snippet.as_ref().map(|snip| {
         let mut body_job = preview_job(&snip.body, ui_px(11.5), p.foreground_muted);
         body_job.wrap.max_width = inner_w - 16.0;
         body_job.wrap.max_rows = 3;
         let body_galley = painter.layout_job(body_job);
-        let prefix_h = if snip.prefix.is_some() { 15.0 } else { 0.0 };
-        let box_h = 12.0 + prefix_h + body_galley.size().y;
+        let box_h = 12.0 + if snip.prefix.is_some() { prefix_h } else { 0.0 } + body_galley.size().y;
         (snip, body_galley, box_h)
     });
 
@@ -2049,32 +2162,54 @@ fn paint_tab_preview_card(
         (done, items.len())
     });
 
+    // Wrap extra tags into rows that fit within `inner_w` so pills never overflow the card border.
+    let tag_h = ui_row(16.0);
+    let tag_step = tag_h + 4.0;
+    let mut tag_rows: Vec<Vec<(String, Color32, f32)>> = Vec::new();
+    for (tag, color) in extra_tags {
+        let g = cached_no_wrap_galley(&painter, &tag, ui_font(Weight::Medium, 10.5), color);
+        let tw = (g.size().x + 10.0).min(inner_w);
+        let fits_current = tag_rows.last().is_some_and(|row| {
+            let used: f32 = row.iter().map(|(_, _, w)| *w + 5.0).sum();
+            used + tw <= inner_w
+        });
+        if fits_current {
+            tag_rows.last_mut().unwrap().push((tag, color, tw));
+        } else {
+            tag_rows.push(vec![(tag, color, tw)]);
+        }
+    }
+
     // Total dynamic card height
-    let header_h = title_galley.size().y.max(18.0);
-    let mut card_h = PAD + header_h + 6.0 + 16.0;
-    if !extra_tags.is_empty() {
-        card_h += 22.0;
+    let meta_h = ui_row(16.0);
+    let badge_h = ui_row(18.0);
+    let ctx_label_h = ui_row(13.0);
+    let todo_h = ui_row(14.0);
+    let footer_h = ui_row(18.0);
+    let header_h = title_galley.size().y.max(badge_h);
+    let mut card_h = PAD + header_h + 6.0 + meta_h;
+    if !tag_rows.is_empty() {
+        card_h += tag_rows.len() as f32 * tag_step + 2.0;
     }
     if context.is_some() {
-        card_h += 24.0;
+        card_h += 6.0 + ctx_label_h + 5.0;
     }
     if let Some((_, _, box_h)) = &snippet_layout {
         card_h += 8.0 + *box_h;
     }
     if todos_summary.is_some() {
-        card_h += 20.0;
+        card_h += 6.0 + todo_h;
     }
-    card_h += 22.0 + 6.0;
+    card_h += 8.0 + footer_h + 4.0;
 
-    let screen = ctx.viewport_rect().shrink(8.0);
     let desired = if vertical {
-        let x = (anchor.right() + 8.0).min(screen.right() - CARD_W).max(screen.left());
+        let x = (anchor.right() + 8.0).min(screen.right() - card_w).max(screen.left());
         let y = anchor.top().clamp(screen.top(), (screen.bottom() - card_h).max(screen.top()));
-        Rect::from_min_size(Pos2::new(x, y), Vec2::new(CARD_W, card_h))
+        Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, card_h))
     } else {
-        let x = anchor.left().clamp(screen.left(), (screen.right() - CARD_W).max(screen.left()));
+        let x = anchor.left().clamp(screen.left(), (screen.right() - card_w).max(screen.left()));
         let y = (anchor.bottom() + 6.0).min((screen.bottom() - card_h).max(screen.top()));
-        Rect::from_min_size(Pos2::new(x, y), Vec2::new(CARD_W, card_h))
+        Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, card_h))
     };
     let card = motion::settle(
         Id::unique("hexu_ui_tab_preview_rect"),
@@ -2083,18 +2218,20 @@ fn paint_tab_preview_card(
     );
 
     // Shadow & surface
-    painter.rect_filled(
-        card.translate(Vec2::new(0.0, 5.0)),
-        CornerRadius::same(10),
-        Color32::from_black_alpha(if p.dark { 82 } else { 26 }),
-    );
-    painter.rect_filled(card, CornerRadius::same(10), p.surface1);
+    let classic = p.win2k || p.macos9 || p.nextstep;
+    let card_radius = if classic {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same(10)
+    };
+    painter.add(ctx.global_style().visuals.popup_shadow.as_shape(card, card_radius));
+    painter.rect_filled(card, card_radius, p.surface1);
     let border_color = group_color
         .map(|c| c.gamma_multiply(0.55))
         .unwrap_or(p.border_accent);
     painter.rect_stroke(
         card,
-        CornerRadius::same(10),
+        card_radius,
         Stroke::new(1.0, border_color),
         StrokeKind::Inside,
     );
@@ -2103,7 +2240,8 @@ fn paint_tab_preview_card(
             Pos2::new(card.left() + 10.0, card.top()),
             Pos2::new(card.right() - 10.0, card.top() + 2.5),
         );
-        painter.rect_filled(accent_bar, CornerRadius::same(2), gc.gamma_multiply(0.9));
+        let accent_radius = if classic { CornerRadius::ZERO } else { CornerRadius::same(2) };
+        painter.rect_filled(accent_bar, accent_radius, gc.gamma_multiply(0.9));
     }
 
     let mut y = card.top() + PAD;
@@ -2124,24 +2262,39 @@ fn paint_tab_preview_card(
     }
     painter.galley(Pos2::new(x0 + 21.0, y), title_galley, p.foreground);
     if let Some((label, color)) = status_badge {
-        let g = painter.layout_no_wrap(label, ui_font(Weight::Medium, 10.5), color);
-        let bw = g.size().x + 12.0;
-        let badge = Rect::from_min_size(Pos2::new(x1 - bw, y), Vec2::new(bw, 18.0));
-        painter.rect_filled(badge, CornerRadius::same(9), color.gamma_multiply(0.16));
+        let fill = color.gamma_multiply(0.16);
+        let ink = p.status_text(color, p.surface1.blend(fill));
+        let g = cached_no_wrap_galley(&painter, &label, ui_font(Weight::Medium, 10.5), ink);
+        let bw = (g.size().x + 12.0).min(inner_w * 0.55);
+        let badge = Rect::from_min_size(Pos2::new(x1 - bw, y), Vec2::new(bw, badge_h));
+        let badge_radius = if classic { CornerRadius::ZERO } else { CornerRadius::same(9) };
+        painter.rect_filled(badge, badge_radius, fill);
         painter.rect_stroke(
             badge,
-            CornerRadius::same(9),
+            badge_radius,
             Stroke::new(1.0, color.gamma_multiply(0.45)),
             StrokeKind::Inside,
         );
-        painter.galley(
-            Pos2::new(
-                (badge.center().x - g.size().x * 0.5).round(),
-                (badge.center().y - g.size().y * 0.5).round(),
-            ),
-            g,
-            color,
-        );
+        if g.size().x <= bw - 12.0 {
+            painter.galley(
+                Pos2::new(
+                    (badge.center().x - g.size().x * 0.5).round(),
+                    (badge.center().y - g.size().y * 0.5).round(),
+                ),
+                g,
+                ink,
+            );
+        } else {
+            paint_truncated_text(
+                &painter,
+                badge.left() + 6.0,
+                badge.center().y,
+                (bw - 12.0).max(0.0),
+                &label,
+                ui_font(Weight::Medium, 10.5),
+                ink,
+            );
+        }
     } else if let Some(rel) = updated_rel {
         painter.text(
             Pos2::new(x1, y + 8.5),
@@ -2157,42 +2310,48 @@ fn paint_tab_preview_card(
     paint_truncated_text(
         &painter,
         x0,
-        y + 7.0,
+        y + meta_h * 0.5,
         inner_w,
         &meta_text,
         ui_font(Weight::Regular, 11.5),
         p.foreground_muted,
     );
-    y += 16.0;
+    y += meta_h;
 
-    // Optional Split / Multi-send pills
-    if !extra_tags.is_empty() {
+    // Optional Split / Multi-send pills (wrapped cleanly inside card bounds)
+    if !tag_rows.is_empty() {
+        let tag_radius = if classic { CornerRadius::ZERO } else { CornerRadius::same(4) };
         y += 4.0;
-        let mut tx = x0;
-        for (tag, color) in extra_tags {
-            let fill = color.gamma_multiply(0.14);
-            let ink = p.status_text(color, p.surface1.blend(fill));
-            let g = painter.layout_no_wrap(tag, ui_font(Weight::Medium, 10.5), ink);
-            let tw = g.size().x + 10.0;
-            let pill = Rect::from_min_size(Pos2::new(tx, y), Vec2::new(tw, 16.0));
-            painter.rect_filled(pill, CornerRadius::same(4), fill);
-            painter.rect_stroke(
-                pill,
-                CornerRadius::same(4),
-                Stroke::new(1.0, color.gamma_multiply(0.4)),
-                StrokeKind::Inside,
-            );
-            painter.galley(
-                Pos2::new(
-                    (pill.center().x - g.size().x * 0.5).round(),
-                    (pill.center().y - g.size().y * 0.5).round(),
-                ),
-                g,
-                ink,
-            );
-            tx += tw + 5.0;
+        for (row_idx, row) in tag_rows.into_iter().enumerate() {
+            if row_idx > 0 {
+                y += 4.0;
+            }
+            let mut tx = x0;
+            for (tag, color, tw) in row {
+                let fill = color.gamma_multiply(0.14);
+                let ink = p.status_text(color, p.surface1.blend(fill));
+                let pill = Rect::from_min_size(Pos2::new(tx, y), Vec2::new(tw, tag_h));
+                painter.rect_filled(pill, tag_radius, fill);
+                painter.rect_stroke(
+                    pill,
+                    tag_radius,
+                    Stroke::new(1.0, color.gamma_multiply(0.4)),
+                    StrokeKind::Inside,
+                );
+                paint_truncated_text(
+                    &painter,
+                    pill.left() + 5.0,
+                    pill.center().y,
+                    (tw - 10.0).max(0.0),
+                    &tag,
+                    ui_font(Weight::Medium, 10.5),
+                    ink,
+                );
+                tx += tw + 5.0;
+            }
+            y += tag_h;
         }
-        y += 18.0;
+        y += 2.0;
     }
 
     // 3. Context window meter
@@ -2204,36 +2363,53 @@ fn paint_tab_preview_card(
             .map_or(p.meter(), |tone| tone.fill(p));
         let tokens = |n: u64| format_compact_count(usize::try_from(n).unwrap_or(usize::MAX));
         let label = format!("{}% · {} / {}", (share * 100.0).round() as u32, tokens(used), tokens(most));
-        painter.text(
-            Pos2::new(x0, y + 5.0),
-            Align2::LEFT_CENTER,
-            "Context",
-            ui_font(Weight::Medium, 10.5),
-            p.foreground_extra_muted,
-        );
-        painter.text(
-            Pos2::new(x1, y + 5.0),
-            Align2::RIGHT_CENTER,
-            label,
-            ui_font(Weight::Regular, 10.5),
-            p.foreground_muted,
-        );
-        let bar = Rect::from_min_size(Pos2::new(x0, y + 13.0), Vec2::new(inner_w, 4.0));
-        painter.rect_filled(bar, CornerRadius::same(2), p.surface0);
+        let label_cy = y + ctx_label_h * 0.5;
+        let val_g = cached_no_wrap_galley(&painter, &label, ui_font(Weight::Regular, 10.5), p.foreground_muted);
+        let left_room = (inner_w - val_g.size().x - 8.0).max(0.0);
+        if left_room >= 28.0 {
+            paint_truncated_text(
+                &painter,
+                x0,
+                label_cy,
+                left_room,
+                "Context",
+                ui_font(Weight::Medium, 10.5),
+                p.foreground_extra_muted,
+            );
+            painter.galley(
+                Pos2::new(x1 - val_g.size().x, row_galley_top(&painter, label_cy, &val_g)),
+                val_g,
+                p.foreground_muted,
+            );
+        } else {
+            paint_truncated_text(
+                &painter,
+                x0,
+                label_cy,
+                inner_w,
+                &label,
+                ui_font(Weight::Regular, 10.5),
+                p.foreground_muted,
+            );
+        }
+        let bar = Rect::from_min_size(Pos2::new(x0, y + ctx_label_h), Vec2::new(inner_w, 4.0));
+        let bar_radius = if classic { CornerRadius::ZERO } else { CornerRadius::same(2) };
+        painter.rect_filled(bar, bar_radius, p.surface0);
         if share > 0.0 {
             let filled = bar.with_max_x(bar.left() + (bar.width() * share).max(4.0));
-            painter.rect_filled(filled, CornerRadius::same(2), fill_color);
+            painter.rect_filled(filled, bar_radius, fill_color);
         }
         if let Some(at) = compaction::mark(&entry.snapshot) {
             paint_meter_mark(&painter, p, bar, at);
         }
-        y += 18.0;
+        y += ctx_label_h + 5.0;
     }
 
     // 4. Live conversation / tool / approval snippet
     if let Some((snip, body_galley, box_h)) = snippet_layout {
         y += 8.0;
         let box_rect = Rect::from_min_size(Pos2::new(x0, y), Vec2::new(inner_w, box_h));
+        let box_radius = if classic { CornerRadius::ZERO } else { CornerRadius::same(6) };
         let (box_fill, box_stroke, prefix_color) = match snip.tone {
             SnippetTone::Normal => (p.surface0, p.border, p.foreground_muted),
             SnippetTone::Running => (
@@ -2252,25 +2428,30 @@ fn paint_tab_preview_card(
                 p.dot_danger,
             ),
         };
-        painter.rect_filled(box_rect, CornerRadius::same(6), box_fill);
+        painter.rect_filled(box_rect, box_radius, box_fill);
         painter.rect_stroke(
             box_rect,
-            CornerRadius::same(6),
+            box_radius,
             Stroke::new(1.0, box_stroke),
             StrokeKind::Inside,
         );
         let mut sy = box_rect.top() + 6.0;
         if let Some(ref prefix) = snip.prefix {
+            let prefix_ink = if snip.tone == SnippetTone::Normal {
+                prefix_color
+            } else {
+                p.status_text(prefix_color, p.surface1.blend(box_fill))
+            };
             paint_truncated_text(
                 &painter,
                 box_rect.left() + 8.0,
-                sy + 6.0,
+                sy + prefix_h * 0.4,
                 box_rect.width() - 16.0,
                 prefix,
                 ui_font(Weight::Medium, 10.5),
-                prefix_color,
+                prefix_ink,
             );
-            sy += 15.0;
+            sy += prefix_h;
         }
         painter.galley(Pos2::new(box_rect.left() + 8.0, sy), body_galley, p.foreground_muted);
         y += box_h;
@@ -2280,14 +2461,16 @@ fn paint_tab_preview_card(
     if let Some((done, total)) = todos_summary {
         y += 6.0;
         let label = format!("Tasks: {done}/{total} done");
-        painter.text(
-            Pos2::new(x0, y + 6.0),
-            Align2::LEFT_CENTER,
-            label,
+        paint_truncated_text(
+            &painter,
+            x0,
+            y + todo_h * 0.5,
+            inner_w,
+            &label,
             ui_font(Weight::Medium, 10.5),
             p.foreground_muted,
         );
-        y += 14.0;
+        y += todo_h;
     }
 
     // 6. Footer hint
@@ -2298,9 +2481,11 @@ fn paint_tab_preview_card(
     } else {
         "Drag down to split · Middle-click to close"
     };
-    painter.text(
-        Pos2::new(x0, y + 10.0),
-        Align2::LEFT_CENTER,
+    paint_truncated_text(
+        &painter,
+        x0,
+        y + footer_h * 0.5 + 2.0,
+        inner_w,
         hint,
         ui_font(Weight::Regular, 10.5),
         p.foreground_extra_muted,
@@ -2465,8 +2650,9 @@ fn show_group_chip(
     } else {
         0.11
     };
-    ui.painter()
-        .rect_filled(pill_rect, CornerRadius::same(6), color.gamma_multiply(bg_alpha));
+    let chip_radius = tab_radius(p);
+    let chip_fill = color.gamma_multiply(bg_alpha);
+    ui.painter().rect_filled(pill_rect, chip_radius, chip_fill);
     if highlighted || group.collapsed || hot {
         let stroke_w = if highlighted { 1.5 } else { 1.0 };
         let alpha = if highlighted {
@@ -2478,22 +2664,28 @@ fn show_group_chip(
         };
         ui.painter().rect_stroke(
             pill_rect,
-            CornerRadius::same(6),
+            chip_radius,
             Stroke::new(stroke_w, color.gamma_multiply(alpha)),
             StrokeKind::Inside,
         );
     }
+    paint_focus_ring(ui, p, pill_rect, &resp);
     let cy = pill_rect.center().y;
     let label = group_chip_label(group, visible_members.len());
     let pip_count = if group.collapsed { visible_members.len().min(4) } else { 0 };
     let pips_w = pips_width(pip_count);
-    let dot_x = if label.is_empty() && pip_count == 0 {
+    let dot_x = if !vertical && label.is_empty() && pip_count == 0 {
         pill_rect.center().x
     } else {
         pill_rect.left() + 11.0
     };
     ui.painter().circle_filled(Pos2::new(dot_x, cy), 3.5, color);
     if !label.is_empty() {
+        let label_color = if p.dark {
+            p.status_text(color, p.surface_sidebar.blend(chip_fill))
+        } else {
+            p.foreground
+        };
         fit::paint_text(
             ui.painter(),
             pill_rect.left() + 20.0,
@@ -2501,7 +2693,7 @@ fn show_group_chip(
             (pill_rect.width() - 26.0 - pips_w).max(0.0),
             &label,
             ui_font(Weight::Medium, 12.0),
-            if p.dark { color } else { p.foreground },
+            label_color,
         );
     }
     if pip_count > 0 {
@@ -2578,10 +2770,11 @@ fn paint_group_hover_card(
     anchor: Rect,
     vertical: bool,
 ) {
-    const CARD_W: f32 = 248.0;
     const MAX_SHOWN: usize = 6;
     const MARK_X: f32 = 18.0;
     const TEXT_X: f32 = 32.0;
+    let screen = ui.ctx().viewport_rect();
+    let card_w = ui_row(248.0).min((screen.width() - 16.0).max(160.0));
     let row_h = ui_row(22.0);
     let head_h = ui_row(32.0);
 
@@ -2589,30 +2782,42 @@ fn paint_group_hover_card(
     let extra = members.len().saturating_sub(shown);
     let statuses: Vec<_> =
         members.iter().filter_map(|id| Some(state.agents.get(id)?.snapshot.agent_status())).collect();
+    crate::pane::stays_live();
+    if statuses
+        .iter()
+        .take(shown)
+        .any(|s| matches!(s, AgentStatus::Running | AgentStatus::NeedsInput))
+    {
+        crate::render_cache::mark_dynamic_animation();
+    }
 
     let rows = shown + usize::from(extra > 0);
     let card_h = (head_h + 4.0 + (rows + 1) as f32 * row_h + 4.0).ceil();
-    let screen = ui.ctx().viewport_rect();
     let origin = if vertical {
         Pos2::new(
-            (anchor.right() + 8.0).min(screen.right() - CARD_W - 8.0),
+            (anchor.right() + 8.0).min(screen.right() - card_w - 8.0).max(8.0),
             anchor.top().min(screen.bottom() - card_h - 8.0).max(8.0),
         )
     } else {
         Pos2::new(
-            anchor.left().clamp(8.0, (screen.right() - CARD_W - 8.0).max(8.0)),
-            (anchor.bottom() + 6.0).min(screen.bottom() - card_h - 8.0),
+            anchor.left().clamp(8.0, (screen.right() - card_w - 8.0).max(8.0)),
+            (anchor.bottom() + 6.0).min(screen.bottom() - card_h - 8.0).max(8.0),
         )
     };
-    let card = Rect::from_min_size(origin.round(), Vec2::new(CARD_W, card_h));
+    let card = Rect::from_min_size(origin.round(), Vec2::new(card_w, card_h));
     let color = group.color.color(p.dark);
     let layer = LayerId::new(Order::Tooltip, Id::unique("hexu_ui_group_hover_card"));
     let painter = ui.ctx().layer_painter(layer);
 
-    painter.add(ui.visuals().popup_shadow.as_shape(card, CornerRadius::same(10)));
+    let card_radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same(10)
+    };
+    painter.add(ui.visuals().popup_shadow.as_shape(card, card_radius));
     painter.rect(
         card,
-        CornerRadius::same(10),
+        card_radius,
         p.surface1,
         Stroke::new(1.0, p.border_accent),
         StrokeKind::Inside,
@@ -2624,26 +2829,27 @@ fn paint_group_hover_card(
     };
     let header_y = card.top() + head_h * 0.5;
     painter.circle_filled(Pos2::new(card.left() + MARK_X, header_y), 3.5, color);
-    paint_truncated_text(
-        &painter,
-        card.left() + TEXT_X,
-        header_y,
-        CARD_W - TEXT_X - 100.0,
-        title,
-        ui_font(Weight::SemiBold, 12.5),
-        p.foreground,
-    );
     let most_urgent = super::subagents::busy_parts(&statuses).into_iter().next();
     let summary = most_urgent.map_or_else(|| crate::display::plural(members.len(), "tab"), |(_, text)| text);
     let summary_color = p.foreground_muted;
     let sum_g = cached_no_wrap_galley(&painter, &summary, ui_font(Weight::Medium, 11.0), summary_color);
+    let title_room = (card_w - TEXT_X - sum_g.size().x - 20.0).max(24.0);
+    paint_truncated_text(
+        &painter,
+        card.left() + TEXT_X,
+        header_y,
+        title_room,
+        title,
+        ui_font(Weight::SemiBold, 12.5),
+        p.foreground,
+    );
     painter.galley(
-        Pos2::new(card.right() - 12.0 - sum_g.size().x, header_y - sum_g.size().y * 0.5),
+        Pos2::new(card.right() - 12.0 - sum_g.size().x, row_galley_top(&painter, header_y, &sum_g)),
         sum_g,
         summary_color,
     );
 
-    let line = Rect::from_min_size(card.left_top() + Vec2::new(1.0, head_h), Vec2::new(CARD_W - 2.0, 1.0));
+    let line = Rect::from_min_size(card.left_top() + Vec2::new(1.0, head_h), Vec2::new(card_w - 2.0, 1.0));
     painter.rect_filled(line, CornerRadius::ZERO, p.border);
 
     let mut y = card.top() + head_h + 4.0;
@@ -2657,20 +2863,18 @@ fn paint_group_hover_card(
         if status != AgentStatus::Idle {
             paint_status_indicator(&painter, mark_pos, status, p, state.anim_time());
         } else {
-            paint_icon_at(
-                ui.ctx(),
-                &painter,
-                Icon::for_provider(&entry.snapshot.provider),
-                mark_pos,
-                13.0,
-                p.foreground_muted,
-            );
+            let icon = if state.subagents.owner(id).is_some() {
+                Icon::Bot
+            } else {
+                Icon::for_provider(&entry.snapshot.provider)
+            };
+            paint_icon_at(ui.ctx(), &painter, icon, mark_pos, 13.0, p.foreground_muted);
         }
         paint_truncated_text(
             &painter,
             card.left() + TEXT_X,
             row_cy,
-            CARD_W - TEXT_X - 12.0,
+            card_w - TEXT_X - 12.0,
             entry.snapshot.display_title(),
             ui_font(Weight::Regular, 12.0),
             p.foreground,
@@ -2682,7 +2886,7 @@ fn paint_group_hover_card(
             &painter,
             card.left() + TEXT_X,
             y + row_h * 0.5,
-            CARD_W - TEXT_X - 12.0,
+            card_w - TEXT_X - 12.0,
             &format!("+{extra} more"),
             ui_font(Weight::Regular, 12.0),
             p.foreground_muted,
@@ -2693,7 +2897,7 @@ fn paint_group_hover_card(
         &painter,
         card.left() + TEXT_X,
         y + row_h * 0.5,
-        CARD_W - TEXT_X - 12.0,
+        card_w - TEXT_X - 12.0,
         "Click to expand · Right-click to edit",
         ui_font(Weight::Regular, 11.0),
         p.foreground_extra_muted,
@@ -2709,7 +2913,8 @@ fn show_group_menu(
 ) -> Option<Action> {
     let mut action = None;
     // Name field fills available width.
-    ui.set_width(218.0);
+    let menu_w = ui_row(218.0).min((ui.ctx().viewport_rect().width() - 24.0).max(180.0));
+    ui.set_width(menu_w);
 
     let draft_id = trigger.id.with("rename_draft");
     let opened = trigger.secondary_clicked();
@@ -2750,8 +2955,8 @@ fn show_group_menu(
 
     // Color swatch picker
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(6.0);
         ui.add_space(6.0);
         for color in TabGroupColor::ALL {
             let selected = group.color == color;
@@ -2934,16 +3139,25 @@ pub(super) fn cover_title_end(ui: &Ui, tab: Rect, fill: Color32) {
         || crate::nextstep::is_active();
     // The edges of a classic tab stay clear.
     let tab = if is_classic { tab.shrink2(Vec2::new(2.0, 5.0)) } else { tab };
-    let solid = tab.with_min_x(tab.right() - CLOSE_W + 3.0);
+    if tab.width() <= 0.0 || tab.height() <= 0.0 {
+        return;
+    }
+    let solid_min_x = (tab.right() - CLOSE_W + 3.0).max(tab.left());
+    let solid = tab.with_min_x(solid_min_x);
     let right = if is_classic { 0 } else { 6 };
     let radius = CornerRadius {
         ne: right,
         se: right,
         ..CornerRadius::ZERO
     };
-    let fade = Rect::from_x_y_ranges(solid.left() - 14.0..=solid.left(), tab.y_range());
-    paint_fade(ui, fade, fill.gamma_multiply(0.0), fill);
-    ui.painter().rect_filled(solid, radius, fill);
+    let fade_min_x = (solid.left() - 14.0).max(tab.left());
+    if solid.left() > fade_min_x {
+        let fade = Rect::from_x_y_ranges(fade_min_x..=solid.left(), tab.y_range());
+        paint_fade(ui, fade, fill.gamma_multiply(0.0), fill);
+    }
+    if solid.width() > 0.0 {
+        ui.painter().rect_filled(solid, radius, fill);
+    }
 }
 
 fn tab_width(ui: &Ui, state: &AppState, id: &str, pinned: bool) -> f32 {
@@ -3040,10 +3254,15 @@ fn show_tab(
         let peek = if tab.vertical { Vec2::new(0.0, PEEK) } else { Vec2::new(PEEK, 0.0) };
         ui.scroll_to_rect(rect.expand2(peek), None);
     }
-    let lit = resp.has_focus() || has_open_menu(ui, &resp) || pointer_in(ui, rect);
+    let close_id = ui.scope_id().with(("close_tab", id));
+    let lit = resp.has_focus()
+        || ui.memory(|m| m.has_focus(close_id))
+        || has_open_menu(ui, &resp)
+        || pointer_in(ui, rect);
     let hot = active || lit;
     // Until the pill is there, the tab under the pointer stays lit.
     let classic = p.classic_controls() && !tab.vertical;
+    let radius = tab_radius(p);
     let bare = !active || (!classic && pill.select(ui, Id::unique(("tab", id)), rect));
     let marked = if tab.in_broadcast {
         p.accent_tint(0.14)
@@ -3051,10 +3270,13 @@ fn show_tab(
         tab.group_color.map_or(Color32::TRANSPARENT, |gc| gc.gamma_multiply(if p.dark { 0.07 } else { 0.06 }))
     };
     if !active && marked != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), marked);
+        ui.painter().rect_filled(rect, radius, marked);
     }
     if active || !tab.in_broadcast {
-        paint_hover(ui, p, resp.id, rect, CornerRadius::same(6), lit && bare && !classic);
+        paint_hover(ui, p, resp.id, rect, radius, lit && bare && !classic);
+    }
+    if !classic {
+        paint_focus_ring(ui, p, rect, &resp);
     }
     let fill = if classic {
         paint_classic_tab(ui, p, rect, active, lit, crate::winxp::WINDOW);
@@ -3078,14 +3300,14 @@ fn show_tab(
     if tab.in_broadcast {
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(6),
+            radius,
             Stroke::new(1.0, p.accent_bright.gamma_multiply(0.75)),
             StrokeKind::Inside,
         );
     } else if tab.in_split && !active && !p.win2k {
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(6),
+            radius,
             Stroke::new(1.0, p.border_accent),
             StrokeKind::Inside,
         );
@@ -3116,7 +3338,7 @@ fn show_tab(
         p.foreground_muted
     };
     let at = Pos2::new(rect.left() + MARK_W, cy);
-    let width = tab.width - MARK_W - tail + 1.0;
+    let width = (tab.width - MARK_W - tail + 1.0).max(0.0);
     let cut = if !paint {
         if !tab.vertical {
             fit::lacks(ui.painter(), |measure| measure(title, &ui_font(Weight::Regular, 13.0)) - width);
@@ -3143,7 +3365,7 @@ fn show_tab(
         let close_key = if active { state.config.keybindings.display_for(ShortcutAction::CloseTab) } else { String::new() };
         let close = close.shortcut(&close_key);
         if close
-            .show_at(ui, p, center, ui.scope_id().with(("close_tab", id)))
+            .show_at(ui, p, center, close_id)
             .clicked()
         {
             action = Some(Action::Close(id.to_owned()));
@@ -3191,7 +3413,7 @@ fn show_tab(
     if active && (background > 0 || tab.strip_cut || cut || tab.in_broadcast || tab.in_split) {
         let mut tip = accessible_title.to_owned();
         if tab.in_broadcast {
-            tip.push_str("\nGets multi-send messages. Ctrl+Click takes it out.");
+            tip.push_str(&format!("\nGets multi-send messages. {CMD_CLICK} takes it out."));
         } else if tab.in_split {
             tip.push_str("\nShown in the split view");
         }
@@ -3248,18 +3470,8 @@ fn show_tab_menu(ui: &mut Ui, state: &AppState, p: &Palette, tab: &Tab<'_>) -> O
     if pane_id.is_none() && row(ui, Icon::LayoutGrid, "Open in split", "", false) {
         action = Some(Action::OpenInSplit(id.clone()));
     }
-    if split_visible
-        && let Some(layout) = &state.split_layout
-    {
-        for (i, pid) in layout.pane_ids().into_iter().enumerate() {
-            if Some(pid) == pane_id {
-                continue;
-            }
-            let label = format!("Move to pane {}", i + 1);
-            if row(ui, Icon::ArrowLeftRight, &label, "", false) {
-                action = Some(Action::MoveToPane(id.clone(), pid));
-            }
-        }
+    if let Some(target_pane) = split::replace_rows(ui, state, p, pane_id) {
+        action = Some(Action::MoveToPane(id.clone(), target_pane));
     }
     if let Some(pane_id) = pane_id {
         if row(ui, Icon::SquareMinus, "Show only this pane", &key(ShortcutAction::UnsplitAll), false) {
@@ -3273,14 +3485,14 @@ fn show_tab_menu(ui: &mut Ui, state: &AppState, p: &Palette, tab: &Tab<'_>) -> O
     let bc_label = if tab.in_broadcast {
         "Remove from multi-send"
     } else {
-        "Include in multi-send"
+        "Add to multi-send"
     };
-    if row(ui, Icon::Users, bc_label, "Ctrl+Click", false) {
+    if row(ui, Icon::Users, bc_label, CMD_CLICK, false) {
         action = Some(Action::ToggleBroadcast(id.clone()));
     }
 
     // Tab group actions
-    if row(ui, Icon::Group, "Add tab to new group", "", false) {
+    if row(ui, Icon::Group, "Add tab to new group", &key(ShortcutAction::NewTabGroup), false) {
         action = Some(Action::NewGroup(id.clone()));
     }
     let group_id = state.tab_groups.group_of(&id).map(|group| group.id.as_str());
@@ -3397,8 +3609,14 @@ fn show_all_tabs(
     pins: usize,
     selected: Option<&str>,
 ) -> Option<Action> {
+    enum AllTabsRow<'a> {
+        Group { group_id: &'a str, top: f32, height: f32 },
+        Tab { id: &'a str, indented: bool, pinned: bool, top: f32, height: f32 },
+    }
+
     let popup_id = ui.scope_id().with("all_tabs");
     let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let escape_pressed = open && ui.input(|i| i.key_pressed(egui::Key::Escape));
     let tip = format!("All {tab_count} tabs");
     let button = IconButton::new(Icon::ChevronDown, &tip).small().active(open);
     let resp = button.show_at(ui, p, center, ui.scope_id().with("all_tabs_button"));
@@ -3409,55 +3627,129 @@ fn show_all_tabs(
         .align(egui::RectAlign::BOTTOM_END)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_width(MENU_WIDTH);
+            let screen = ui.ctx().viewport_rect();
+            let menu_w = ui_row(MENU_WIDTH).min((screen.width() - 24.0).max(200.0));
+            let max_h = 420.0_f32.min((screen.height() - 80.0).max(120.0));
+            ui.set_width(menu_w);
             ui.spacing_mut().item_spacing.y = 0.0;
-            egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                let lookup = state.tab_groups.group_lookup();
-                for (index, entry) in entries.iter().enumerate() {
-                    match entry {
-                        StripEntry::Tab(id) => {
-                            let asked =
-                                menu_tab(ui, state, p, id, selected == Some(id.as_str()), !open, false, index < pins);
-                            if matches!(asked, Some(Action::Select(_))) {
-                                ui.close();
-                            }
-                            action = asked.or(action.take());
+
+            let lookup = state.tab_groups.group_lookup();
+            let group_h = ui_row(22.0);
+            let row_h = ui_row(MENU_ROW_HEIGHT);
+            let mut rows = Vec::with_capacity(tab_count + entries.len());
+            let mut total_h = 0.0f32;
+            let mut selected_span = None;
+            for (index, entry) in entries.iter().enumerate() {
+                match entry {
+                    StripEntry::Tab(id) => {
+                        if selected == Some(id.as_str()) {
+                            selected_span = Some((total_h, row_h));
                         }
-                        StripEntry::Group { group_id, members } => {
-                            if let Some(group) = lookup(group_id) {
-                                let (hrect, _) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), ui_row(22.0)),
-                                    Sense::hover(),
-                                );
-                                let color = group.color.color(p.dark);
-                                let cy = hrect.center().y;
-                                ui.painter()
-                                    .circle_filled(Pos2::new(hrect.left() + 12.0, cy), 3.5, color);
-                                let label = if group.name.trim().is_empty() {
-                                    "Tab group"
-                                } else {
-                                    group.name.trim()
-                                };
-                                paint_truncated_text(
-                                    ui.painter(),
-                                    hrect.left() + 22.0,
-                                    cy,
-                                    hrect.width() - 30.0,
-                                    label,
-                                    ui_font(Weight::Medium, 11.5),
-                                    color,
-                                );
+                        rows.push(AllTabsRow::Tab {
+                            id: id.as_str(),
+                            indented: false,
+                            pinned: index < pins,
+                            top: total_h,
+                            height: row_h,
+                        });
+                        total_h += row_h;
+                    }
+                    StripEntry::Group { group_id, members } => {
+                        if lookup(group_id).is_some() {
+                            rows.push(AllTabsRow::Group {
+                                group_id: group_id.as_str(),
+                                top: total_h,
+                                height: group_h,
+                            });
+                            total_h += group_h;
+                        }
+                        for id in members.iter() {
+                            if selected == Some(id.as_str()) {
+                                selected_span = Some((total_h, row_h));
                             }
-                            for id in members.iter() {
+                            rows.push(AllTabsRow::Tab {
+                                id: id.as_str(),
+                                indented: true,
+                                pinned: false,
+                                top: total_h,
+                                height: row_h,
+                            });
+                            total_h += row_h;
+                        }
+                    }
+                }
+            }
+
+            let just_opened = !open;
+            egui::ScrollArea::vertical()
+                .max_height(max_h)
+                .show_viewport(ui, |ui, viewport| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let content_top = ui.min_rect().top();
+                    if just_opened && let Some((sel_top, sel_h)) = selected_span {
+                        let target = Rect::from_min_size(
+                            Pos2::new(ui.cursor().left(), content_top + sel_top),
+                            Vec2::new(ui.available_width(), sel_h),
+                        );
+                        ui.scroll_to_rect(target, Some(egui::Align::Center));
+                    }
+                    let first = rows.partition_point(|r| match r {
+                        AllTabsRow::Group { top, height, .. }
+                        | AllTabsRow::Tab { top, height, .. } => *top + *height < viewport.min.y - row_h,
+                    });
+                    let last = rows.partition_point(|r| match r {
+                        AllTabsRow::Group { top, .. } | AllTabsRow::Tab { top, .. } => {
+                            *top <= viewport.max.y + row_h
+                        }
+                    });
+                    let mut cursor_y = 0.0f32;
+                    for row in &rows[first..last] {
+                        match *row {
+                            AllTabsRow::Group { group_id, top, height } => {
+                                if top > cursor_y {
+                                    ui.add_space(top - cursor_y);
+                                }
+                                cursor_y = top + height;
+                                if let Some(group) = lookup(group_id) {
+                                    let (hrect, _) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width(), height),
+                                        Sense::hover(),
+                                    );
+                                    let color = group.color.color(p.dark);
+                                    let label_color = p.status_text(color, p.surface1);
+                                    let cy = hrect.center().y;
+                                    ui.painter()
+                                        .circle_filled(Pos2::new(hrect.left() + 12.0, cy), 3.5, color);
+                                    let label = if group.name.trim().is_empty() {
+                                        "Tab group"
+                                    } else {
+                                        group.name.trim()
+                                    };
+                                    paint_truncated_text(
+                                        ui.painter(),
+                                        hrect.left() + 22.0,
+                                        cy,
+                                        (hrect.width() - 30.0).max(0.0),
+                                        label,
+                                        ui_font(Weight::Medium, 11.5),
+                                        label_color,
+                                    );
+                                }
+                            }
+                            AllTabsRow::Tab { id, indented, pinned, top, height } => {
+                                if top > cursor_y {
+                                    ui.add_space(top - cursor_y);
+                                }
+                                cursor_y = top + height;
                                 let asked = menu_tab(
                                     ui,
                                     state,
                                     p,
                                     id,
-                                    selected == Some(id.as_str()),
-                                    !open,
-                                    true,
+                                    selected == Some(id),
                                     false,
+                                    indented,
+                                    pinned,
                                 );
                                 if matches!(asked, Some(Action::Select(_))) {
                                     ui.close();
@@ -3466,9 +3758,15 @@ fn show_all_tabs(
                             }
                         }
                     }
-                }
-            });
+                    if total_h > cursor_y {
+                        ui.add_space(total_h - cursor_y);
+                    }
+                });
         });
+    let closed_now = open && !egui::Popup::is_id_open(ui.ctx(), popup_id);
+    if matches!(action, Some(Action::Select(_))) || (closed_now && escape_pressed) {
+        resp.request_focus();
+    }
     action
 }
 
@@ -3489,44 +3787,59 @@ fn menu_tab(
     if selected && just_opened {
         ui.scroll_to_rect(rect, Some(egui::Align::Center));
     }
-    let hot = resp.has_focus() || pointer_in(ui, rect);
+    let pin_id = resp.id.with("pin");
+    let close_id = resp.id.with("close");
+    let hot = resp.has_focus()
+        || ui.memory(|m| m.has_focus(pin_id) || m.has_focus(close_id))
+        || pointer_in(ui, rect);
+    let row_radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same(5)
+    };
     if hot || selected {
         let fill = if selected {
             selected_fill(p)
         } else {
             hover_fill(p)
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+        ui.painter().rect_filled(rect, row_radius, fill);
     }
+    super::widgets::paint_focus_ring(ui, p, rect, &resp);
     let p = &p.when_selected(selected);
     let indent = if indented { 12.0 } else { 0.0 };
     let cy = rect.center().y;
     paint_mark(ui, state, p, entry, Pos2::new(rect.left() + 15.0 + indent, cy));
     let mut action = None;
+    let background = entry.snapshot.background_tasks();
     let pin_at = Pos2::new(rect.right() - 40.0, cy);
     if hot {
         let (icon, label) = pin_action(state, id);
         if IconButton::new(icon, label)
             .tiny()
-            .show_at(ui, p, pin_at, resp.id.with("pin"))
+            .show_at(ui, p, pin_at, pin_id)
             .clicked()
         {
             action = Some(Action::TogglePin(id.to_owned()));
         }
     } else if pinned {
         paint_icon(ui, Icon::Pin, pin_at, 12.0, p.accent_bright);
+    } else if background > 0 {
+        paint_background_badge(ui.ctx(), ui.painter(), p, pin_at);
     }
     if hot {
         let at = Pos2::new(rect.right() - 14.0, cy);
         let close = IconButton::new(Icon::X, "Close tab").tiny();
-        if close.show_at(ui, p, at, resp.id.with("close")).clicked() {
+        if close.show_at(ui, p, at, close_id).clicked() {
             action = Some(Action::Close(id.to_owned()));
         }
     } else if state.broadcast.is_targeted(id) {
         ui.painter()
             .circle_filled(Pos2::new(rect.right() - 14.0, cy), 3.0, p.accent_bright);
+    } else if pinned && background > 0 {
+        paint_background_badge(ui.ctx(), ui.painter(), p, Pos2::new(rect.right() - 16.0, cy));
     }
-    let width = rect.width() - 30.0 - 54.0 - indent;
+    let width = (rect.width() - 30.0 - 54.0 - indent).max(0.0);
     let font = ui_font(Weight::Regular, 13.0);
     paint_truncated_text(
         ui.painter(),
@@ -3537,8 +3850,11 @@ fn menu_tab(
         font,
         p.foreground,
     );
+    let status_label = (background > 0)
+        .then(|| format!("{title} · {} running", plural(background, "background task")));
+    let accessible_title = status_label.as_deref().unwrap_or(title);
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, title)
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, accessible_title)
     });
     if resp.middle_clicked() {
         action = Some(Action::Close(id.to_owned()));
@@ -4134,7 +4450,7 @@ mod tests {
         state.connection = crate::state::ConnectionState::Connected(Default::default());
         state.plugins.push(crate::plugins::PluginListItem {
             id: crate::manager::PLUGIN.into(),
-            name: Some("Paseo Manager".into()),
+            name: Some("Hexu Manager".into()),
             enabled: true,
             status: "running".into(),
             ..Default::default()
@@ -4288,5 +4604,67 @@ mod tests {
         let menu = left_tabs(&ctx, &mut state, chip);
         let labels = texts(&menu);
         assert!(labels.contains(&"Multi-send to group"), "{labels:?}");
+    }
+
+    #[test]
+    fn left_tabs_virtualize_long_lists_and_reveal_the_last_tab() {
+        let (ctx, mut state) = state_with_workspaces(256);
+        let away = Pos2::new(900.0, 300.0);
+        let start = left_tabs(&ctx, &mut state, away);
+        let first = texts(&start);
+        assert!(first.contains(&"main task 0"), "{first:?}");
+        assert!(first.len() < 32, "{} texts for a 400 px left tab list", first.len());
+
+        let last = state.visual_workspace_tabs().pop().unwrap();
+        let title = state.agents[&last].snapshot.display_title().to_owned();
+        state.select_agent(last);
+        let end = left_tabs(&ctx, &mut state, away);
+        let final_titles = texts(&end);
+        assert!(final_titles.contains(&title.as_str()), "{final_titles:?}");
+        assert!(!final_titles.contains(&"main task 0"), "{final_titles:?}");
+    }
+
+    #[test]
+    fn all_tabs_overflow_menu_virtualizes_visible_rows() {
+        let (ctx, mut state) = state_with_workspaces(256);
+        let draw = |state: &mut AppState, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(920.0, 500.0))),
+                time: Some(ctx.input(|i| i.time) + 0.05),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(920.0, 40.0));
+                let palette = state.palette;
+                show_tabs(ui, state, &palette, bar, 0.0..=920.0, 20.0);
+            });
+            out.textures_delta.clear();
+            out.shapes.into_iter().map(|s| s.shape).collect::<Vec<_>>()
+        };
+        draw(&mut state, Vec::new());
+        // Click the overflow menu button at the right end of the strip (`right - CONTROL * 0.5`).
+        let btn = Pos2::new(920.0 - CONTROL * 0.5, 20.0);
+        draw(&mut state, vec![egui::Event::PointerMoved(btn)]);
+        for pressed in [true, false] {
+            draw(
+                &mut state,
+                vec![egui::Event::PointerButton {
+                    pos: btn,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        let open_shapes = draw(&mut state, Vec::new());
+        assert!(egui::Popup::is_any_open(&ctx), "all-tabs overflow popup should be open");
+        let labels = texts(&open_shapes);
+        assert!(labels.contains(&"main task 0"), "{labels:?}");
+        assert!(
+            labels.len() < 48,
+            "overflow menu must virtualize rows, got {} texts",
+            labels.len()
+        );
     }
 }

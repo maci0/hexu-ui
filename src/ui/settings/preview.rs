@@ -46,6 +46,9 @@ pub(super) fn specimens(ui: &mut Ui, p: &Palette, c: &AppConfig) {
         let (name, sample, font) = &samples[i];
         let (bg, fg) = if i == 3 { (term.background, term.foreground) } else { (p.surface2, p.foreground) };
         ui.painter().rect(rect, 6, bg, Stroke::new(1.0, p.border), StrokeKind::Inside);
+        if resp.gained_focus() {
+            resp.scroll_to_me(None);
+        }
         let hot = resp.hovered() || resp.has_focus();
         let glow = crate::motion::hover(resp.id, hot);
         if glow > 0.0 {
@@ -62,7 +65,7 @@ pub(super) fn specimens(ui: &mut Ui, p: &Palette, c: &AppConfig) {
                 ui.painter(),
                 rect.left() + 12.0,
                 rect.top() + ui_row(y),
-                rect.width() - 24.0,
+                (rect.width() - 24.0).max(1.0),
                 text,
                 font,
                 fg,
@@ -103,7 +106,7 @@ pub(super) fn density(ui: &mut Ui, p: &Palette, c: &mut AppConfig) -> bool {
         for n in 0..3 {
             let pos = rect.left_top() + Vec2::new(14.0, 12.0 + pitch * n as f32);
             ui.painter().circle_filled(pos, 2.0, p.foreground_muted);
-            let width = (rect.width() - 34.0) * [0.75, 1.0, 0.6][n];
+            let width = (rect.width() - 34.0).max(0.0) * [0.75, 1.0, 0.6][n];
             ui.painter().rect_filled(
                 Rect::from_min_size(pos + Vec2::new(8.0, -2.0), Vec2::new(width.round(), 4.0)),
                 2,
@@ -125,10 +128,19 @@ pub(super) fn density(ui: &mut Ui, p: &Palette, c: &mut AppConfig) -> bool {
 }
 
 fn choice(ui: &Ui, p: &Palette, rect: Rect, resp: &egui::Response, selected: bool, label: &str) {
-    let radius = CornerRadius::same(8);
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    let radius = CornerRadius::same(if p.winxp { 4 } else { 8 });
     ui.painter().rect_filled(rect, radius, if selected { p.surface2 } else { p.surface1 });
     paint_hover(ui, p, resp.id, rect, radius, resp.hovered());
-    let stroke = if selected { Stroke::new(2.0, p.accent_bright) } else { Stroke::new(1.0, p.border) };
+    let stroke = if selected {
+        Stroke::new(2.0, p.accent_bright)
+    } else if resp.hovered() || resp.has_focus() {
+        Stroke::new(1.0, p.hover_border())
+    } else {
+        Stroke::new(1.0, p.border)
+    };
     ui.painter().rect_stroke(rect, radius, stroke, StrokeKind::Inside);
     paint_focus_ring(ui, p, rect.expand(2.0), resp);
     let y = rect.bottom() - ui_row(18.0);
@@ -136,7 +148,7 @@ fn choice(ui: &Ui, p: &Palette, rect: Rect, resp: &egui::Response, selected: boo
         ui.painter(),
         rect.left() + 12.0,
         y,
-        rect.width() - if selected { 36.0 } else { 20.0 },
+        (rect.width() - if selected { 38.0 } else { 24.0 }).max(1.0),
         label,
         ui_font(Weight::Medium, 13.0),
         p.foreground,
@@ -164,7 +176,7 @@ pub(super) fn alerts(ui: &mut Ui, p: &Palette, c: &mut AppConfig) -> bool {
             ui.painter(),
             rect.left() + 34.0,
             y,
-            rect.width() - 40.0,
+            (rect.width() - 46.0).max(1.0),
             hint,
             ui_font(Weight::Regular, 11.0),
             p.foreground_muted,
@@ -192,7 +204,7 @@ pub(super) fn window(ui: &mut Ui, p: &Palette, style: TitlebarStyle) {
         crate::ui::home::paint_logo(ui.painter(), mark, 18.0, 0.0, mark, true);
         let start = bar.left() + 28.0;
         let font = ui_font(Weight::Bold, 12.0);
-        let color = Color32::WHITE;
+        let color = win2k::HILIGHT;
         paint_truncated_text(ui.painter(), start, mark.y, right - start - 5.0, "hexu", font, color);
         return;
     }
@@ -207,25 +219,29 @@ pub(super) fn window(ui: &mut Ui, p: &Palette, style: TitlebarStyle) {
         StrokeKind::Inside,
     );
     let y = bar.center().y;
+    let title_font = ui_font(Weight::Medium, 12.0);
+    let title_w = cached_no_wrap_galley(ui.painter(), "hexu", title_font.clone(), p.foreground)
+        .size()
+        .x;
     let start = if glass {
         for (i, color) in [p.dot_danger, p.dot_warning, p.dot_success].into_iter().enumerate() {
             ui.painter().circle_filled(Pos2::new(bar.left() + 14.0 + 16.0 * i as f32, y), 5.0, color);
         }
-        (bar.center().x - ui_row(40.0)).max(bar.left() + 62.0)
+        (bar.center().x - title_w * 0.5).max(bar.left() + 62.0)
     } else if custom {
         let mark = Pos2::new(bar.left() + 16.0, y);
         crate::ui::home::paint_logo(ui.painter(), mark, 15.0, 0.0, mark, p.dark);
         bar.left() + 32.0
     } else {
-        bar.left() + (bar.width() / 2.0 - ui_row(40.0)).max(10.0)
+        (bar.center().x - title_w * 0.5).max(bar.left() + 10.0)
     };
     paint_truncated_text(
         ui.painter(),
         start,
         y,
-        bar.right() - start - if glass { 8.0 } else { 88.0 },
+        (bar.right() - start - if glass { 8.0 } else { 88.0 }).max(1.0),
         "hexu",
-        ui_font(Weight::Medium, 12.0),
+        title_font,
         p.foreground,
     );
     if !glass {
@@ -266,11 +282,12 @@ pub(super) fn sidebar(ui: &mut Ui, p: &Palette, c: &AppConfig, tools: &[crate::u
             let top = row_galley_top(ui.painter(), y, &galley);
             ui.painter().galley(Pos2::new(end, top), galley, p.foreground_muted);
             let offset = if detail.is_some() { ui_row(8.0) } else { 0.0 };
+            let text_w = (end - x - if right.is_empty() { 28.0 } else { 34.0 }).max(1.0);
             paint_truncated_text(
                 ui.painter(),
                 x + 26.0,
                 y - offset,
-                end - x - 28.0,
+                text_w,
                 name,
                 ui_font(Weight::Medium, 12.0),
                 color,
@@ -280,7 +297,7 @@ pub(super) fn sidebar(ui: &mut Ui, p: &Palette, c: &AppConfig, tools: &[crate::u
                     ui.painter(),
                     x + 26.0,
                     y + offset,
-                    end - x - 28.0,
+                    text_w,
                     detail,
                     ui_font(Weight::Regular, 11.0),
                     p.foreground_muted,
@@ -390,7 +407,7 @@ pub(super) fn conversation(ui: &mut Ui, p: &Palette, c: &AppConfig) {
                 ui.painter(),
                 rect.left() + 8.0,
                 rect.center().y,
-                rect.width() - 16.0,
+                (rect.width() - 16.0).max(1.0),
                 text,
                 ui_font(Weight::Medium, 12.0),
                 color,

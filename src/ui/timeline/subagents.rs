@@ -2,8 +2,10 @@ use crate::display::{SUMMARY_LENGTH, single_line_summary};
 use crate::protocol::{ProviderSubagentDescriptor, ToolCallDetail};
 use crate::theme::{Palette, ui_font, ui_row};
 use crate::ui::subagents::state_color;
-use crate::ui::widgets::{ButtonKind, CONTROL_HEIGHT, TextButton, paint_status_indicator};
-use egui::{Margin, Sense, Ui, Vec2};
+use crate::ui::widgets::{
+    ButtonKind, CONTROL_HEIGHT, TextButton, paint_status_indicator, paint_truncated_text, tooltip,
+};
+use egui::{Align, Layout, Margin, Pos2, Rect, Sense, Ui, Vec2};
 use fastframe_fonts::Weight;
 
 /// A provider subagent linked to a tool call, either from the live subagent list or from a child
@@ -106,59 +108,148 @@ pub(in crate::ui) fn show_linked_subagents(
     egui::Frame::new()
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
+            let row_h = ui_row(CONTROL_HEIGHT);
             for item in linked {
-                ui.horizontal(|ui| {
-                    ui.set_min_height(ui_row(CONTROL_HEIGHT));
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let mut button_label = "Open subagent";
-                    if let LinkedSubagent::Descriptor(desc) = item {
-                        let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                        paint_status_indicator(
+                let avail_w = ui.available_width();
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
+                let cy = rect.center().y;
+                let mut button_label = "Open subagent";
+                let mut title_text: Option<String> = None;
+                let mut meta_text: Option<(String, egui::Color32)> = None;
+                let mut dot_status = None;
+                if let LinkedSubagent::Descriptor(desc) = item {
+                    dot_status = Some(desc.agent_status());
+                    let title = desc.display_title();
+                    let explicit_title = desc
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|t| !t.is_empty());
+                    let show_title = linked.len() > 1
+                        || desc.is_swarm()
+                        || (explicit_title && title != row_label && title != desc.id);
+                    if show_title {
+                        title_text = Some(single_line_summary(title, SUMMARY_LENGTH));
+                    }
+                    if desc.is_swarm() {
+                        button_label = "Open worker";
+                        let meta = match desc.swarm_model() {
+                            Some(model) => format!("{} · {}", desc.state_label(), model),
+                            None => desc.state_label().to_owned(),
+                        };
+                        let meta_color = state_color(p, desc.agent_status(), p.surface1);
+                        meta_text = Some((meta, meta_color));
+                    }
+                }
+                let button = TextButton::new(ButtonKind::Secondary, button_label);
+                let btn_w = button.width(ui);
+                let mut x = rect.left();
+                if let Some(status) = dot_status {
+                    paint_status_indicator(
+                        ui.painter(),
+                        Pos2::new(x + 7.0, cy),
+                        status,
+                        p,
+                        anim_time,
+                    );
+                    x += 22.0;
+                }
+                let text_right = (rect.right() - btn_w - 8.0).max(x);
+                let mut truncated = false;
+                if let Some(ref title) = title_text {
+                    let font = ui_font(Weight::Medium, 13.0);
+                    let room = (text_right - x).max(0.0);
+                    let full_w = crate::ui::widgets::cached_no_wrap_galley(
+                        ui.painter(),
+                        title,
+                        font.clone(),
+                        p.foreground,
+                    )
+                    .size()
+                    .x;
+                    // Leave room for swarm metadata when both are present.
+                    let title_room = if meta_text.is_some() && room > 100.0 {
+                        room.min((room * 0.55).max(full_w.min(room - 60.0)))
+                    } else {
+                        room
+                    };
+                    let painted_w = paint_truncated_text(
+                        ui.painter(),
+                        x,
+                        cy,
+                        title_room,
+                        title,
+                        font,
+                        p.foreground,
+                    );
+                    if full_w > title_room + 0.5 {
+                        truncated = true;
+                    }
+                    if painted_w > 0.0 {
+                        x += painted_w + 8.0;
+                    }
+                }
+                if let Some((ref meta, meta_color)) = meta_text {
+                    let meta_font = ui_font(Weight::Regular, 12.0);
+                    let room = (text_right - x).max(0.0);
+                    let full_w = crate::ui::widgets::cached_no_wrap_galley(
+                        ui.painter(),
+                        meta,
+                        meta_font.clone(),
+                        meta_color,
+                    )
+                    .size()
+                    .x;
+                    if room > 12.0 {
+                        let painted_w = paint_truncated_text(
                             ui.painter(),
-                            dot_rect.center(),
-                            desc.agent_status(),
-                            p,
-                            anim_time,
+                            x,
+                            cy,
+                            room,
+                            meta,
+                            meta_font,
+                            meta_color,
                         );
-                        let title = desc.display_title();
-                        let explicit_title = desc
-                            .title
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|t| !t.is_empty());
-                        let show_title = linked.len() > 1
-                            || desc.is_swarm()
-                            || (explicit_title && title != row_label && title != desc.id);
-                        if show_title {
-                            let label = single_line_summary(title, SUMMARY_LENGTH);
-                            ui.label(
-                                egui::RichText::new(label)
-                                    .font(ui_font(Weight::Medium, 13.0))
-                                    .color(p.foreground),
-                            );
+                        if full_w > room + 0.5 {
+                            truncated = true;
                         }
-                        if desc.is_swarm() {
-                            button_label = "Open worker";
-                            let meta = match desc.swarm_model() {
-                                Some(model) => format!("{} · {}", desc.state_label(), model),
-                                None => desc.state_label().to_owned(),
-                            };
-                            let meta_color = state_color(p, desc.agent_status(), p.surface1);
-                            ui.label(
-                                egui::RichText::new(meta)
-                                    .font(ui_font(Weight::Regular, 12.0))
-                                    .color(meta_color),
-                            );
+                        if painted_w > 0.0 {
+                            x += painted_w + 8.0;
                         }
+                    } else {
+                        truncated = true;
                     }
-                    if TextButton::new(ButtonKind::Secondary, button_label)
-                        .show(ui, p)
-                        .clicked()
-                    {
-                        open_id = Some(item.id().to_owned());
+                }
+                let btn_left = if linked.len() > 1 {
+                    (rect.right() - btn_w).max(rect.left())
+                } else {
+                    x.min((rect.right() - btn_w).max(rect.left()))
+                };
+                let btn_rect = Rect::from_min_max(
+                    Pos2::new(btn_left, rect.top()),
+                    Pos2::new(rect.right().max(btn_left + btn_w), rect.bottom()),
+                );
+                let mut btn_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(btn_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                if button.show(&mut btn_ui, p).clicked() {
+                    open_id = Some(item.id().to_owned());
+                }
+                if truncated {
+                    let tip = match (&title_text, &meta_text) {
+                        (Some(title), Some((meta, _))) => format!("{title} · {meta}"),
+                        (Some(title), None) => title.clone(),
+                        (None, Some((meta, _))) => meta.clone(),
+                        (None, None) => String::new(),
+                    };
+                    if !tip.is_empty() {
+                        tooltip(resp, p, &tip, None);
                     }
-                });
+                }
             }
         });
     open_id
@@ -242,5 +333,46 @@ mod tests {
             .map(|item| item.id())
             .collect();
         assert_eq!(ids, ["thread-1"]);
+    }
+
+    #[test]
+    fn linked_subagents_strip_keeps_action_button_inside_narrow_bounds() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(280.0, 120.0));
+        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let desc = ProviderSubagentDescriptor {
+            id: "worker-1".into(),
+            title: Some("Very long swarm worker name that would overflow a narrow details panel".into()),
+            status: "running".into(),
+            subtitle: Some("Swarm: Review · working · Gemini 2.5 Pro Preview".into()),
+            ..Default::default()
+        };
+        let linked = [LinkedSubagent::Descriptor(&desc)];
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                show_linked_subagents(ui, &p, 0.0, &linked, "Swarm");
+            },
+        );
+        out.textures_delta.clear();
+        let mut saw_button = false;
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                if text.galley.text() == "Open worker" {
+                    saw_button = true;
+                }
+                let right = text.pos.x + text.galley.size().x;
+                assert!(
+                    right <= screen.right() + 1.0,
+                    "text {:?} overflowed narrow strip: right={right} > {}",
+                    text.galley.text(),
+                    screen.right()
+                );
+            }
+        }
+        assert!(saw_button, "Open worker button must remain visible on narrow width");
     }
 }

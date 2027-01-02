@@ -23,7 +23,8 @@ use crate::ui::composer::{take_enter, usage_tone};
 use crate::ui::processes::{end_button, paint_cpu_use, paint_name};
 use crate::ui::timeline::{open_connection_settings, show_unconnected, unconnected_note};
 use crate::ui::widgets::{
-    CONTROL_HEIGHT, ButtonKind, FieldStyle, IconButton, TextButton, Tone, badge, confirm_removal, copy_button_at, elided_galley,
+    CONTROL_HEIGHT, ButtonKind, FieldStyle, IconButton, TextButton, Tone, badge, busy_button,
+    cached_no_wrap_galley, confirm_removal, copy_button_at, elided_galley,
     empty_state, growing_field, hairline, hover_fill, muted, notice, page, page_column, page_header,
     paint_cached_text, paint_hover, paint_icon, paint_meter, paint_path, paint_status_indicator, paint_truncated_text,
     pointer_in, row_galley_top, search_field, text_field, text_tooltip, toggle_switch, tooltip,
@@ -50,7 +51,11 @@ pub(super) fn progress_icon(ui: &Ui, at: Pos2, tint: Color32) {
 pub(super) fn progress_label(ui: &mut Ui, p: &Palette, text: &str) {
     let (slot, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
     progress_icon(ui, slot.center(), p.accent_text());
-    ui.label(text);
+    ui.label(
+        RichText::new(text)
+            .font(ui_font(Weight::Regular, 13.0))
+            .color(p.foreground_muted),
+    );
 }
 
 pub(super) fn compiling_page(ui: &mut Ui, p: &Palette, name: &str) {
@@ -59,7 +64,11 @@ pub(super) fn compiling_page(ui: &mut Ui, p: &Palette, name: &str) {
         let (slot, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
         progress_icon(ui, slot.center(), p.accent_text());
         ui.add_space(8.0);
-        ui.label(format!("Compiling {name}"));
+        ui.label(
+            RichText::new(format!("Compiling {name}"))
+                .font(ui_font(Weight::Medium, 14.0))
+                .color(p.foreground),
+        );
     });
 }
 
@@ -69,19 +78,35 @@ pub fn show_yolo_screen(ui: &mut Ui, state: &mut AppState) {
 
 /// A bordered list whose rows run edge to edge.
 pub fn list_card(ui: &mut Ui, p: &Palette, content: impl FnOnce(&mut Ui)) {
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        8
+    };
+    let fill = if p.win2k {
+        win2k::WINDOW
+    } else if let Some(g) = p.glass {
+        Color32::from_rgba_unmultiplied(p.surface1.r(), p.surface1.g(), p.surface1.b(), g.card_alpha)
+    } else {
+        p.surface1
+    };
     let mut frame = egui::Frame::new()
-        .fill(p.surface1)
+        .fill(fill)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(8));
+        .corner_radius(CornerRadius::same(radius));
     if p.win2k {
-        frame = frame.fill(win2k::WINDOW).inner_margin(1.0);
+        frame = frame.inner_margin(1.0);
     }
-    frame
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 0.0;
-            content(ui);
-        });
+    let shown = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.0;
+        content(ui);
+    });
+    if let Some(g) = p.glass {
+        super::glass::paint_glass_overlay_chrome(ui.painter(), shown.response.rect, f32::from(radius), g, 0.78);
+    }
 }
 
 pub fn section_title(ui: &mut Ui, p: &Palette, title: &str, count: Option<usize>) {
@@ -149,7 +174,7 @@ fn group_heading(ui: &mut Ui, p: &Palette, title: &str, count: usize, fixed: boo
         ui.painter(),
         rect.left(),
         cy,
-        rect.width() - 60.0,
+        (rect.width() - 60.0).max(0.0),
         title,
         ui_font(Weight::SemiBold, 13.0),
         p.foreground,
@@ -168,15 +193,25 @@ fn group_heading(ui: &mut Ui, p: &Palette, title: &str, count: usize, fixed: boo
     }
     let chevron_at = Pos2::new(count.right() + 12.0, cy);
     let button = Rect::from_x_y_ranges(rect.left() - 8.0..=chevron_at.x + 12.0, rect.y_range());
-    let resp = ui.interact(button, ui.scope_id().with(&key), Sense::click());
+    let resp = ui
+        .interact(button, ui.scope_id().with(&key), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     let hot = resp.hovered() || resp.has_focus();
     let fill = hover_fill(p).gamma_multiply(motion::hover(resp.id, hot));
-    ui.painter().set(background, egui::Shape::rect_filled(button, CornerRadius::same(6), fill));
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(3)
+    } else {
+        CornerRadius::same(6)
+    };
+    ui.painter().set(background, egui::Shape::rect_filled(button, radius, fill));
+    crate::ui::widgets::paint_focus_ring(ui, p, button, &resp);
     let chevron = if folded { Icon::ChevronRight } else { Icon::ChevronDown };
     let tint = if hot { p.foreground } else { p.foreground_muted };
     paint_icon(ui, chevron, chevron_at, 12.0, tint);
     resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, ui.is_enabled(), title)
+        egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), !folded, title)
     });
     flow::opens(&resp);
     if resp.clicked() {
@@ -188,11 +223,15 @@ fn group_heading(ui: &mut Ui, p: &Palette, title: &str, count: usize, fixed: boo
 /// The chevron after the title of a row that has more under it. Clicking it does not open the task.
 /// Returns whether it was clicked.
 fn row_chevron(ui: &Ui, p: &Palette, row: Rect, at: Pos2, open: bool, id: egui::Id) -> bool {
-    let resp = ui.interact(Rect::from_center_size(at, Vec2::splat(22.0)), id, Sense::click());
+    let hit = Rect::from_center_size(at, Vec2::splat(22.0));
+    let resp = ui
+        .interact(hit, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     let icon = if open { Icon::ChevronDown } else { Icon::ChevronRight };
     let hot = resp.hovered() || resp.has_focus();
     let tint = if hot { p.foreground } else { p.foreground_muted };
     paint_icon(ui, icon, at, 12.0, tint);
+    crate::ui::widgets::paint_focus_ring(ui, p, hit, &resp);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, true, open, "Agents in this row"));
     flow::opens_below(row, &resp);
     resp.clicked()
@@ -210,6 +249,11 @@ const ROW_CHEVRON_W: f32 = 24.0;
 /// Every workspace in one list, grouped by what it needs, with expandable groups and rows.
 pub fn show_tasks_list(ui: &mut Ui, state: &mut AppState) {
     let p = state.palette;
+    let now = if state.frame_now_secs > 0 {
+        state.frame_now_secs
+    } else {
+        jiff::Timestamp::now().as_second()
+    };
     let mut filter = recall::<String>("tasks/filter").unwrap_or_default();
     let mut action = None;
 
@@ -249,7 +293,12 @@ pub fn show_tasks_list(ui: &mut Ui, state: &mut AppState) {
                 } else {
                     ("No matching tasks", "Try a title, a project or a branch.")
                 };
-                empty_state(ui, &p, Icon::SquareKanban, title, detail, None);
+                let clear = (!query.is_empty())
+                    .then(|| TextButton::new(ButtonKind::Secondary, "Clear filter"));
+                if empty_state(ui, &p, Icon::SquareKanban, title, detail, clear) {
+                    filter.clear();
+                    ui.ctx().request_repaint();
+                }
                 return;
             }
             for (title, ids) in ["Needs attention", "Failed", "Running", "Idle"]
@@ -266,7 +315,7 @@ pub fn show_tasks_list(ui: &mut Ui, state: &mut AppState) {
                             if i > 0 {
                                 hairline(ui, &p);
                             }
-                            if let Some(picked) = board_workspace_row(ui, state, &p, ws_id, &query) {
+                            if let Some(picked) = board_workspace_row(ui, state, &p, ws_id, &query, now) {
                                 action = Some(picked);
                             }
                         }
@@ -300,7 +349,12 @@ pub fn show_tasks_list(ui: &mut Ui, state: &mut AppState) {
                 } else {
                     ("No matching tasks", "Try a different title.")
                 };
-                empty_state(ui, &p, Icon::SquareKanban, title, detail, None);
+                let clear = (!query.is_empty())
+                    .then(|| TextButton::new(ButtonKind::Secondary, "Clear filter"));
+                if empty_state(ui, &p, Icon::SquareKanban, title, detail, clear) {
+                    filter.clear();
+                    ui.ctx().request_repaint();
+                }
                 return;
             }
             for (title, ids) in ["Needs attention", "Failed", "Running", "Idle"]
@@ -317,7 +371,7 @@ pub fn show_tasks_list(ui: &mut Ui, state: &mut AppState) {
                             if i > 0 {
                                 hairline(ui, &p);
                             }
-                            if let Some(picked) = board_agent_row(ui, state, &p, id, 0, true) {
+                            if let Some(picked) = board_agent_row(ui, state, &p, id, 0, true, now) {
                                 action = Some(picked);
                             }
                         }
@@ -360,6 +414,7 @@ fn board_workspace_row(
     p: &Palette,
     ws_id: &str,
     query: &str,
+    now: i64,
 ) -> Option<BoardAction> {
     let ws = state.workspaces.get(ws_id)?;
     let agents = state.workspace_agents(ws_id);
@@ -381,12 +436,21 @@ fn board_workspace_row(
 
     let size = Vec2::new(ui.available_width(), ui_row(48.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, ws.title_across_projects()));
     let mut action = None;
     let mut toggled = false;
     if ui.is_rect_visible(rect) {
         let hovered = resp.has_focus() || pointer_in(ui, rect);
-        paint_hover(ui, p, resp.id, rect, CornerRadius::same(7), hovered);
+        let row_radius = CornerRadius::same(if p.win2k || p.macos9 || p.nextstep {
+            0
+        } else if p.winxp {
+            3
+        } else {
+            7
+        });
+        paint_hover(ui, p, resp.id, rect, row_radius, hovered);
+        crate::ui::widgets::paint_focus_ring(ui, p, rect, &resp);
         let cy = rect.center().y;
         let id = ui.scope_id().with(("board_ws", ws_id));
         let (dot_x, left) = row_columns(rect, 0);
@@ -425,10 +489,10 @@ fn board_workspace_row(
             right -= 6.0;
         } else {
             if let Some(secs) = state.workspace_updated_secs(ws_id) {
-                let text = relative_time(secs, jiff::Timestamp::now().as_second());
+                let text = relative_time(secs, now);
                 let font = ui_font(Weight::Regular, 12.0);
                 let at = Pos2::new(right, cy);
-                paint_cached_text(
+                let painted = paint_cached_text(
                     ui.painter(),
                     at,
                     Align2::RIGHT_CENTER,
@@ -436,7 +500,7 @@ fn board_workspace_row(
                     font,
                     p.foreground_extra_muted,
                 );
-                right -= ui_row(44.0);
+                right -= painted.width().max(ui_row(32.0)) + 12.0;
             }
             if let Some(cpu) = state.busy_workspaces.get(ws_id) {
                 let cores = state.processes.snapshot.cores;
@@ -450,7 +514,7 @@ fn board_workspace_row(
             ui.painter(),
             left,
             cy - line,
-            right - left - if folds { ROW_CHEVRON_W } else { 0.0 },
+            (right - left - if folds { ROW_CHEVRON_W } else { 0.0 }).max(0.0),
             ws.title_across_projects(),
             ui_font(Weight::Medium, 13.0),
             p.foreground,
@@ -475,7 +539,7 @@ fn board_workspace_row(
             ui.painter(),
             left,
             cy + line,
-            right - left,
+            (right - left).max(0.0),
             &detail,
             ui_font(Weight::Regular, 12.0),
             p.foreground_muted,
@@ -488,7 +552,7 @@ fn board_workspace_row(
     if expanded || revealed {
         for agent_id in below {
             hairline(ui, p);
-            if let Some(picked) = board_agent_row(ui, state, p, agent_id, 1, false) {
+            if let Some(picked) = board_agent_row(ui, state, p, agent_id, 1, false, now) {
                 action = Some(picked);
             }
         }
@@ -503,6 +567,7 @@ fn board_agent_row(
     agent_id: &str,
     depth: u8,
     show_project: bool,
+    now: i64,
 ) -> Option<BoardAction> {
     let entry = state.agents.get(agent_id)?;
     let snap = &entry.snapshot;
@@ -513,12 +578,21 @@ fn board_agent_row(
     let row_h = if depth == 0 { 48.0 } else { 40.0 };
     let size = Vec2::new(ui.available_width(), ui_row(row_h));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, snap.display_title()));
     let mut action = None;
     let mut toggled = false;
     if ui.is_rect_visible(rect) {
         let hovered = resp.has_focus() || pointer_in(ui, rect);
-        paint_hover(ui, p, resp.id, rect, CornerRadius::same(7), hovered);
+        let row_radius = CornerRadius::same(if p.win2k || p.macos9 || p.nextstep {
+            0
+        } else if p.winxp {
+            3
+        } else {
+            7
+        });
+        paint_hover(ui, p, resp.id, rect, row_radius, hovered);
+        crate::ui::widgets::paint_focus_ring(ui, p, rect, &resp);
         let cy = rect.center().y;
         let id = ui.scope_id().with(("board_row", agent_id));
 
@@ -556,10 +630,10 @@ fn board_agent_row(
             right -= 6.0;
         } else {
             if let Some(secs) = entry.updated_secs {
-                let text = relative_time(secs, jiff::Timestamp::now().as_second());
+                let text = relative_time(secs, now);
                 let font = ui_font(Weight::Regular, 12.0);
                 let at = Pos2::new(right, cy);
-                paint_cached_text(
+                let painted = paint_cached_text(
                     ui.painter(),
                     at,
                     Align2::RIGHT_CENTER,
@@ -567,7 +641,7 @@ fn board_agent_row(
                     font,
                     p.foreground_extra_muted,
                 );
-                right -= ui_row(44.0);
+                right -= painted.width().max(ui_row(32.0)) + 12.0;
             }
             if let Some(cpu) = state.busy_agents.get(agent_id) {
                 let cores = state.processes.snapshot.cores;
@@ -581,7 +655,7 @@ fn board_agent_row(
             ui.painter(),
             left,
             cy - line,
-            right - left - if folds { ROW_CHEVRON_W } else { 0.0 },
+            (right - left - if folds { ROW_CHEVRON_W } else { 0.0 }).max(0.0),
             snap.display_title(),
             ui_font(if depth == 0 { Weight::Medium } else { Weight::Regular }, 13.0),
             p.foreground,
@@ -608,7 +682,7 @@ fn board_agent_row(
             ui.painter(),
             left,
             cy + line,
-            right - left,
+            (right - left).max(0.0),
             &detail,
             ui_font(Weight::Regular, 12.0),
             p.foreground_muted,
@@ -621,7 +695,7 @@ fn board_agent_row(
     if expanded && !children.is_empty() {
         for child_id in children {
             hairline(ui, p);
-            if let Some(picked) = board_agent_row(ui, state, p, child_id, depth.saturating_add(1), false) {
+            if let Some(picked) = board_agent_row(ui, state, p, child_id, depth.saturating_add(1), false, now) {
                 action = Some(picked);
             }
         }
@@ -652,12 +726,15 @@ fn column_width<'a>(
     ui: &Ui,
     texts: impl Iterator<Item = &'a str>,
     font: &FontId,
+    color: Color32,
     min: f32,
     max: f32,
 ) -> f32 {
     let width = |text: &str| {
-        let galley = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
-        galley.size().x.ceil()
+        cached_no_wrap_galley(ui.painter(), text, font.clone(), color)
+            .size()
+            .x
+            .ceil()
     };
     texts.map(width).fold(min, f32::max).min(max.max(min))
 }
@@ -861,11 +938,11 @@ pub fn show_aliases_screen(ui: &mut Ui, state: &mut AppState) {
     page(ui, "paseo_aliases_screen", PAGE_WIDTH, |ui| {
         let subtitle = "Turn slash commands into prompts. Use {args} to insert the text after the command.";
         page_header(ui, &p, "Aliases", subtitle, |ui| {
-            let button = if compressing {
-                TextButton::new(ButtonKind::Secondary, "Compressing").busy()
-            } else {
-                TextButton::new(ButtonKind::Secondary, "Compress").icon(Icon::Sparkles)
-            };
+            let label = if compressing { "Compressing" } else { "Compress" };
+            let button = busy_button(
+                TextButton::new(ButtonKind::Secondary, label).icon(Icon::Sparkles),
+                compressing,
+            );
             let response = button.enabled(can_compress).show(ui, &p);
             compress = tooltip(response, &p, &compress_tip, None).clicked();
         });
@@ -899,23 +976,50 @@ pub fn show_aliases_screen(ui: &mut Ui, state: &mut AppState) {
         let found = state.aliases.found();
         if found.is_empty() {
             let detail = "No command or text contains this.";
-            empty_state(ui, &p, Icon::Search, "No matching aliases", detail, None);
+            let clear = TextButton::new(ButtonKind::Secondary, "Clear filter");
+            if empty_state(ui, &p, Icon::Search, "No matching aliases", detail, Some(clear)) {
+                state.aliases.filter.clear();
+                ui.ctx().request_repaint();
+            }
             return;
         }
-        // Of all aliases, so that a search does not move the texts.
-        let names: Vec<_> = state.aliases.aliases.keys().map(|name| format!("/{name}")).collect();
-        let font = alias_font();
-        let names = names.iter().map(String::as_str);
-        let name_w = column_width(ui, names, &font, ui_row(132.0), ui.available_width() * 0.3);
         list_card(ui, &p, |ui| {
-            for (i, name) in found.into_iter().enumerate() {
-                let expansion = &state.aliases.aliases[name];
+            let width = ui.available_width();
+            let layout = alias_list_layout(ui, &p, &state.aliases, &found, width);
+            let top = ui.cursor().top();
+            let clip = ui.clip_rect();
+            let first = layout.rows.partition_point(|r| top + r.y + r.height < clip.top());
+            let end = layout.rows.partition_point(|r| top + r.y <= clip.bottom()).max(first);
+            if first == end {
+                ui.add_space(layout.total_height);
+                #[cfg(test)]
+                ALIAS_VISIBLE_ROWS_DRAWN.set(0);
+                return;
+            }
+            if first > 0 {
+                let skip = (layout.rows[first].y - 1.0).max(0.0);
+                if skip > 0.0 {
+                    ui.add_space(skip);
+                }
+            }
+            for i in first..end {
                 if i > 0 {
                     hairline(ui, &p);
                 }
+                let name = found[i];
+                let expansion = &state.aliases.aliases[name];
                 let asks = state.aliases.removing.as_deref() == Some(name);
-                if let Some(chosen) = alias_row(ui, &p, name, expansion, name_w, asks) {
+                if let Some(chosen) = alias_row(ui, &p, name, expansion, layout.name_w, asks) {
                     action = Some((chosen, name.to_owned()));
+                }
+            }
+            #[cfg(test)]
+            ALIAS_VISIBLE_ROWS_DRAWN.set(end - first);
+            if end < layout.rows.len() {
+                let used = layout.rows[end - 1].y + layout.rows[end - 1].height;
+                let rem = (layout.total_height - used).max(0.0);
+                if rem > 0.0 {
+                    ui.add_space(rem);
                 }
             }
         });
@@ -976,8 +1080,14 @@ fn alias_form(ui: &mut Ui, p: &Palette, state: &mut AppState) -> Option<AliasCha
             (false, None) => "Save alias",
         };
         let button = TextButton::new(ButtonKind::Primary, label);
-        ui.add_enabled_ui(ready, |ui| button.show(ui, p).clicked())
-            .inner
+        let button = if is_saving { button.busy() } else { button };
+        let resp = ui.add_enabled_ui(ready, |ui| button.show(ui, p)).inner;
+        let resp = if !is_saving && !ready {
+            resp.on_disabled_hover_text("Enter a command and expansion text")
+        } else {
+            resp
+        };
+        resp.clicked()
     };
     let entered = |ui: &Ui, resp: &egui::Response| {
         resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
@@ -1023,7 +1133,14 @@ fn alias_form(ui: &mut Ui, p: &Palette, state: &mut AppState) -> Option<AliasCha
                 submit |= entered(ui, &resp);
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                let column = Vec2::new(ui_row(88.0), 0.0);
+                let save_label = match (is_saving, &replaced) {
+                    (true, _) => "Saving",
+                    (false, Some(_)) => "Replace",
+                    (false, None) => "Save alias",
+                };
+                let probe = TextButton::new(ButtonKind::Primary, save_label);
+                let probe = if is_saving { probe.busy() } else { probe };
+                let column = Vec2::new(probe.width(ui).max(ui_row(88.0)), 0.0);
                 ui.allocate_ui_with_layout(column, Layout::top_down(Align::Max), |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     // Align button with field's first line.
@@ -1053,7 +1170,7 @@ fn alias_form(ui: &mut Ui, p: &Palette, state: &mut AppState) -> Option<AliasCha
         };
     }
     let line = match (&aliases.error, replaced) {
-        (Some(error), _) => Some((error.clone(), p.status_danger)),
+        (Some(error), _) => Some((error.clone(), p.status_text(p.status_danger, p.surface1))),
         (None, Some(name)) if !is_saving => {
             Some((format!("/{name} exists. Saving replaces its text."), p.foreground_muted))
         }
@@ -1075,7 +1192,148 @@ enum AliasAction {
 }
 
 fn alias_font() -> FontId {
-    FontId::monospace(ui_font(Weight::Regular, 13.0).size)
+    crate::theme::ui_mono(13.0)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AliasLayoutKey {
+    aliases_hash: u64,
+    found_len: usize,
+    filter: String,
+    fold_gen: u64,
+    width_q: u32,
+    font_size_bits: u32,
+    mono_size_bits: u32,
+    row_height_bits: u32,
+    classic_font: bool,
+    ppp_bits: u32,
+    atlas_generation: u32,
+    ctx_uid: u64,
+}
+
+#[derive(Clone, Copy)]
+struct AliasRowSpan {
+    y: f32,
+    height: f32,
+}
+
+struct AliasListLayout {
+    name_w: f32,
+    rows: Vec<AliasRowSpan>,
+    total_height: f32,
+}
+
+const ALIAS_LAYOUT_CACHE_MAX: usize = 4;
+
+thread_local! {
+    static ALIAS_FOLD_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ALIAS_LAYOUT_CACHE: std::cell::RefCell<Vec<(AliasLayoutKey, std::sync::Arc<AliasListLayout>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static ALIAS_LAYOUT_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static ALIAS_VISIBLE_ROWS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The narrowest text column that still fits beside the name.
+const ALIAS_MIN_TEXT_W: f32 = 200.0;
+const ALIAS_BUTTONS_W: f32 = 132.0;
+/// Lines of a long expansion that a folded row shows.
+const ALIAS_FOLDED_LINES: usize = 3;
+
+fn alias_row_height(ui: &Ui, p: &Palette, name: &str, expansion: &str, name_w: f32, width: f32) -> f32 {
+    let name_col = name_w + 16.0;
+    let stacked = width - 16.0 - name_col - ALIAS_BUTTONS_W < ALIAS_MIN_TEXT_W;
+    let (left, above) = if stacked {
+        (16.0, ui_row(20.0))
+    } else {
+        (16.0 + name_col, 0.0)
+    };
+    let text_w = (width - left - ALIAS_BUTTONS_W).max(40.0);
+    let font = ui_font(Weight::Regular, 13.0);
+    let mut text = wrapped_galley(ui, expansion, font.clone(), p.foreground_muted, text_w);
+    let key = format!("alias/{name}");
+    let long = text.rows.len() > ALIAS_FOLDED_LINES;
+    let open = recall(&key).unwrap_or(false);
+    if long && !open {
+        let lines = expansion.lines().filter(|line| !line.trim().is_empty());
+        let start = lines.take(ALIAS_FOLDED_LINES + 1).collect::<Vec<_>>().join("\n");
+        text = wrapped_galley(ui, &start, font, p.foreground_muted, text_w);
+        let mut job = (*text.job).clone();
+        job.wrap.max_rows = ALIAS_FOLDED_LINES;
+        text = elided_galley(ui.painter(), job);
+    }
+    (above + text.size().y + 20.0).max(ui_row(40.0))
+}
+
+fn alias_list_layout(
+    ui: &Ui,
+    p: &Palette,
+    aliases: &crate::plugins::AliasesState,
+    found: &[&str],
+    width: f32,
+) -> std::sync::Arc<AliasListLayout> {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = crate::ui::widgets::FxHasher::default();
+    aliases.revision.hash(&mut hasher);
+    aliases.aliases.len().hash(&mut hasher);
+    for (k, v) in &aliases.aliases {
+        k.hash(&mut hasher);
+        v.hash(&mut hasher);
+    }
+    let (ppp_bits, atlas_generation) = crate::ui::widgets::frame_render_metrics(ui.ctx());
+    let key = AliasLayoutKey {
+        aliases_hash: hasher.finish(),
+        found_len: found.len(),
+        filter: aliases.filter.clone(),
+        fold_gen: ALIAS_FOLD_GEN.get(),
+        width_q: (width.max(0.0) * 2.0).round() as u32,
+        font_size_bits: crate::theme::ui_px(13.0).to_bits(),
+        mono_size_bits: alias_font().size.to_bits(),
+        row_height_bits: ui_row(40.0).to_bits(),
+        classic_font: p.has_classic_font(),
+        ppp_bits,
+        atlas_generation,
+        ctx_uid: crate::ui::widgets::frame_ctx_uid(),
+    };
+    if let Some(hit) = ALIAS_LAYOUT_CACHE.with_borrow(|cache| {
+        cache.iter().find(|(k, _)| *k == key).map(|(_, layout)| std::sync::Arc::clone(layout))
+    }) {
+        return hit;
+    }
+    #[cfg(test)]
+    ALIAS_LAYOUT_BUILDS.set(ALIAS_LAYOUT_BUILDS.get() + 1);
+
+    // Of all aliases, so that a search does not move the texts.
+    let names: Vec<_> = aliases.aliases.keys().map(|name| format!("/{name}")).collect();
+    let font = alias_font();
+    let name_w = column_width(
+        ui,
+        names.iter().map(String::as_str),
+        &font,
+        p.foreground,
+        ui_row(132.0),
+        width * 0.3,
+    );
+    let mut rows = Vec::with_capacity(found.len());
+    let mut y = 0.0_f32;
+    for (i, &name) in found.iter().enumerate() {
+        if i > 0 {
+            y += 1.0;
+        }
+        let expansion = &aliases.aliases[name];
+        let height = alias_row_height(ui, p, name, expansion, name_w, width);
+        rows.push(AliasRowSpan { y, height });
+        y += height;
+    }
+    let layout = std::sync::Arc::new(AliasListLayout { name_w, rows, total_height: y });
+    ALIAS_LAYOUT_CACHE.with_borrow_mut(|cache| {
+        if cache.len() >= ALIAS_LAYOUT_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push((key, std::sync::Arc::clone(&layout)));
+    });
+    layout
 }
 
 fn alias_row(
@@ -1086,35 +1344,29 @@ fn alias_row(
     name_w: f32,
     asks: bool,
 ) -> Option<AliasAction> {
-    /// The narrowest text column that still fits beside the name.
-    const MIN_TEXT_W: f32 = 200.0;
-    const BUTTONS_W: f32 = 132.0;
-    /// The same with the question in place of the buttons.
-    const QUESTION_W: f32 = 160.0;
-    /// Lines of a long expansion that a folded row shows.
-    const FOLDED_LINES: usize = 3;
+    let question_w = ui_row(160.0);
     let name_col = name_w + 16.0;
     let width = ui.available_width();
-    let stacked = width - 16.0 - name_col - BUTTONS_W < MIN_TEXT_W;
+    let stacked = width - 16.0 - name_col - ALIAS_BUTTONS_W < ALIAS_MIN_TEXT_W;
     let (left, above) = if stacked {
         (16.0, ui_row(20.0))
     } else {
         (16.0 + name_col, 0.0)
     };
-    let text_w = width - left - BUTTONS_W;
+    let text_w = (width - left - ALIAS_BUTTONS_W).max(40.0);
     let max_name_w = if stacked { text_w } else { name_w };
     let font = ui_font(Weight::Regular, 13.0);
     let mut text = wrapped_galley(ui, expansion, font.clone(), p.foreground_muted, text_w);
     let key = format!("alias/{name}");
-    let long = text.rows.len() > FOLDED_LINES;
+    let long = text.rows.len() > ALIAS_FOLDED_LINES;
     let open = recall(&key).unwrap_or(false);
     if long && !open {
         // Blank lines would use up the space.
         let lines = expansion.lines().filter(|line| !line.trim().is_empty());
-        let start = lines.take(FOLDED_LINES + 1).collect::<Vec<_>>().join("\n");
+        let start = lines.take(ALIAS_FOLDED_LINES + 1).collect::<Vec<_>>().join("\n");
         text = wrapped_galley(ui, &start, font, p.foreground_muted, text_w);
         let mut job = (*text.job).clone();
-        job.wrap.max_rows = FOLDED_LINES;
+        job.wrap.max_rows = ALIAS_FOLDED_LINES;
         text = elided_galley(ui.painter(), job);
     }
     let content_h = above + text.size().y;
@@ -1122,11 +1374,14 @@ fn alias_row(
     if asks {
         // Keeps the height of the row.
         let mut job = (*text.job).clone();
-        job.wrap.max_width = width - left - QUESTION_W;
+        job.wrap.max_width = (width - left - question_w).max(40.0);
         job.wrap.max_rows = text.rows.len();
         text = elided_galley(ui.painter(), job);
     }
     let (row, slot) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    if !ui.is_rect_visible(row) {
+        return None;
+    }
     let top = row.top() + (height - content_h) * 0.5;
     let line_h = if stacked {
         ui_row(18.0)
@@ -1144,8 +1399,8 @@ fn alias_row(
         p.foreground,
     );
     let name_rect = egui::Rect::from_min_size(
-        Pos2::new(row.left() + 16.0, first_line - 9.0),
-        Vec2::new(name_w, 18.0),
+        Pos2::new(row.left() + 16.0, first_line - ui_row(9.0)),
+        Vec2::new(name_w, ui_row(18.0)),
     );
     if name_w >= max_name_w - 2.0 {
         let hover = ui.interact(name_rect, slot.id.with("name"), Sense::hover());
@@ -1161,7 +1416,8 @@ fn alias_row(
 
     let mut action = None;
     if asks {
-        let line = egui::Rect::from_x_y_ranges(row.x_range(), first_line - 14.0..=first_line + 14.0);
+        let half = ui_row(CONTROL_HEIGHT) * 0.5;
+        let line = egui::Rect::from_x_y_ranges(row.x_range(), first_line - half..=first_line + half);
         let question = egui::UiBuilder::new()
             .id_salt(name)
             .max_rect(line.with_max_x(row.right() - 10.0))
@@ -1169,8 +1425,10 @@ fn alias_row(
         let remove = confirm_removal(&mut ui.new_child(question), p, "Remove")?;
         return Some(if remove { AliasAction::Remove } else { AliasAction::Keep });
     }
-    let edit = IconButton::new(Icon::Pencil, "Edit").small();
-    let remove = IconButton::new(Icon::Trash, "Remove").small().danger();
+    let edit_tip = format!("Edit /{name}");
+    let remove_tip = format!("Remove /{name}");
+    let edit = IconButton::new(Icon::Pencil, &edit_tip).small();
+    let remove = IconButton::new(Icon::Trash, &remove_tip).small().danger();
     let remove_at = Pos2::new(row.right() - 22.0, first_line);
     if long {
         let (icon, label) = if open {
@@ -1182,6 +1440,7 @@ fn alias_row(
         let fold = IconButton::new(icon, label).small();
         if fold.show_at(ui, p, at, slot.id.with("fold")).clicked() {
             remember_flag(&key, !open);
+            ALIAS_FOLD_GEN.set(ALIAS_FOLD_GEN.get().wrapping_add(1));
         }
     }
     let copy = Rect::from_center_size(remove_at - Vec2::new(52.0, 0.0), Vec2::splat(24.0));
@@ -1272,11 +1531,12 @@ pub fn show_cleanup_screen(ui: &mut Ui, state: &mut AppState) {
         let subtitle = "End stuck subagents, and archive what was quiet for a week.";
         page_header(ui, &p, "Cleanup", subtitle, |ui| {
             let label = if scanning { "Scanning" } else { "Rescan" };
+            let button = busy_button(
+                TextButton::new(ButtonKind::Secondary, label).icon(Icon::RefreshCw),
+                scanning,
+            );
             ui.add_enabled_ui(!scanning, |ui| {
-                scan = TextButton::new(ButtonKind::Secondary, label)
-                    .icon(Icon::RefreshCw)
-                    .show(ui, &p)
-                    .clicked();
+                scan = button.show(ui, &p).clicked();
             });
         });
         if let Some(error) = &cleanup.error {
@@ -1435,35 +1695,67 @@ fn cleanup_overview(
     tone: Tone,
     progress: Option<f32>,
 ) {
-    egui::Frame::new()
-        .fill(p.surface1)
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        8
+    };
+    let fill = if p.win2k {
+        win2k::WINDOW
+    } else if let Some(g) = p.glass {
+        Color32::from_rgba_unmultiplied(p.surface1.r(), p.surface1.g(), p.surface1.b(), g.card_alpha)
+    } else {
+        p.surface1
+    };
+    let shown = egui::Frame::new()
+        .fill(fill)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(radius))
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(25.0), Sense::hover());
-                ui.painter().rect_filled(rect, CornerRadius::same(6), p.surface3);
+                let icon_radius = if p.win2k || p.macos9 || p.nextstep {
+                    0
+                } else if p.winxp {
+                    3
+                } else {
+                    6
+                };
+                ui.painter().rect_filled(rect, CornerRadius::same(icon_radius), p.surface3);
                 paint_icon(ui, icon, rect.center(), 14.0, p.foreground_muted);
                 ui.label(RichText::new(title).font(ui_font(Weight::SemiBold, 13.0)).color(p.foreground));
             });
             ui.horizontal(|ui| {
-                let color = if count > 0 { p.status_warning } else { p.foreground };
+                let color = if count > 0 {
+                    p.status_text(p.status_warning, p.surface1)
+                } else {
+                    p.foreground
+                };
                 ui.label(RichText::new(count.to_string()).font(ui_font(Weight::SemiBold, 26.0)).color(color));
                 ui.label(muted(p, unit));
             });
-            let (line, _) =
+            let (line, line_resp) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(17.0)), Sense::hover());
             let font = ui_font(Weight::Regular, 12.0);
             let (cy, color) = (line.center().y, p.status_text(tone.color(p), p.surface1));
-            paint_truncated_text(ui.painter(), line.left(), cy, line.width(), status, font, color);
+            let used_w = paint_truncated_text(ui.painter(), line.left(), cy, line.width(), status, font, color);
+            if used_w >= line.width() - 2.0 {
+                tooltip(line_resp, p, status, None);
+            }
             // Placed in margin so metered and unmetered cards match height.
             if let Some(progress) = progress {
                 let meter = Rect::from_x_y_ranges(line.x_range(), line.bottom() + 5.0..=line.bottom() + 8.0);
                 paint_meter(ui, p, meter, progress, p.dot_running);
             }
         });
+    if let Some(g) = p.glass {
+        super::glass::paint_glass_overlay_chrome(ui.painter(), shown.response.rect, f32::from(radius), g, 0.78);
+    }
 }
 
 fn cleanup_oldest_first(agents: &[StuckAgent]) -> Vec<&StuckAgent> {
@@ -1483,12 +1775,14 @@ pub(super) const OPENS_W: f32 = 30.0;
 
 /// Makes `row` a button that opens a chat, with a chevron at its end.
 pub(super) fn opening_row(ui: &Ui, p: &Palette, row: Rect, id: egui::Id, label: &str, radius: CornerRadius) -> egui::Response {
-    let resp = ui.interact(row, id, Sense::click());
+    let resp = ui.interact(row, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     crate::render_cache::record_widget(&resp);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    paint_hover(ui, p, id, row, radius, resp.hovered() || resp.has_focus());
+    let hot = resp.hovered() || resp.has_focus();
+    paint_hover(ui, p, id, row, radius, hot);
+    crate::ui::widgets::paint_focus_ring(ui, p, row, &resp);
     let at = Pos2::new(row.right() - 15.0, row.center().y);
-    paint_icon(ui, Icon::ChevronRight, at, 13.0, p.foreground_muted);
+    paint_icon(ui, Icon::ChevronRight, at, 13.0, if hot { p.foreground } else { p.foreground_muted });
     resp
 }
 
@@ -1506,7 +1800,14 @@ fn cleanup_card_head(
     let mut right = head.right() - 16.0;
     let mut open = false;
     if opens {
-        let radius = CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 };
+        let top = if p.win2k || p.macos9 || p.nextstep {
+            0
+        } else if p.winxp {
+            3
+        } else {
+            7
+        };
+        let radius = CornerRadius { nw: top, ne: top, sw: 0, se: 0 };
         let resp = opening_row(ui, p, head, slot.id.with("open"), title, radius);
         open = resp.clicked();
         tooltip(resp, p, "Open the agent’s chat", None);
@@ -1525,13 +1826,13 @@ fn cleanup_card_head(
         });
     }
     let left = head.left() + 16.0;
-    let (line, cy, width) = (ui_row(9.0), head.center().y, right - left);
+    let (line, cy, width) = (ui_row(9.0), head.center().y, (right - left).max(0.0));
     let font = ui_font(Weight::Medium, 13.0);
     paint_truncated_text(ui.painter(), left, cy - line, width, title, font, p.foreground);
     let folder = home_relative(cwd.unwrap_or_default().as_ref());
     let font = ui_font(Weight::Regular, 12.0);
     paint_path(ui.painter(), left, cy + line, width, &folder, font, p.foreground_muted);
-    (open, ended)
+    (open && !ended, ended)
 }
 
 /// What one agent started long ago and still runs.
@@ -1558,7 +1859,12 @@ fn long_running_card(ui: &mut Ui, p: &Palette, state: &AppState, agent_id: &str)
             let count = entry.pids.len();
             let name = if count > 1 { format!("{count} × {}", entry.name) } else { entry.name.clone() };
             let resp = ui.interact(row, id, Sense::hover());
-            text_tooltip(resp, p, &format!("{} {}", entry.name, entry.args), ui_font(Weight::Regular, 12.0));
+            let cmd = if entry.args.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{} {}", entry.name, entry.args)
+            };
+            text_tooltip(resp, p, &cmd, ui_font(Weight::Regular, 12.0));
 
             let cy = row.center().y;
             let icon_at = Pos2::new(row.left() + 24.0, cy);
@@ -1574,7 +1880,13 @@ fn long_running_card(ui: &mut Ui, p: &Palette, state: &AppState, agent_id: &str)
                 } else if ui.input(|i| i.pointer.any_click()) && !pointer_in(ui, row) {
                     ui.data_mut(|data| data.remove::<egui::Id>(asked_id));
                 }
-                right -= 40.0;
+                let end_label = if several { "End all" } else { "End" };
+                let end_w = cached_no_wrap_galley(ui.painter(), end_label, ui_font(Weight::Medium, 12.0), p.foreground)
+                    .size()
+                    .x
+                    .ceil()
+                    + 22.0;
+                right = (row.right() - end_w).min(right - ui_row(40.0));
             } else {
                 let tip = match (count, entry.has_children) {
                     (1, false) => "End this process",
@@ -1628,8 +1940,18 @@ fn stuck_agent_card(
             hairline(ui, p);
             let size = Vec2::new(ui.available_width(), ui_row(38.0));
             let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+            if !ui.is_rect_visible(row) {
+                continue;
+            }
             let id = confirm_id.with(&sub.task_id);
-            let resp = opening_row(ui, p, row, id, &sub.title, CornerRadius::same(5));
+            let sub_radius = CornerRadius::same(if p.win2k || p.macos9 || p.nextstep {
+                0
+            } else if p.winxp {
+                3
+            } else {
+                5
+            });
+            let resp = opening_row(ui, p, row, id, &sub.title, sub_radius);
             if resp.clicked() {
                 action = Some(CleanupAction::Open(agent.agent_id.clone(), Some(sub.clone())));
             }
@@ -1654,7 +1976,7 @@ fn stuck_agent_card(
                 ui.painter(),
                 left,
                 cy,
-                at.x - idle_w - 12.0 - left,
+                (at.x - idle_w - 12.0 - left).max(0.0),
                 &sub.title,
                 ui_font(Weight::Regular, 13.0),
                 p.foreground,
@@ -1665,6 +1987,7 @@ fn stuck_agent_card(
             hairline(ui, p);
             egui::Frame::new().inner_margin(Margin::same(10)).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(6.0);
                     ui.set_min_height(ui_row(CONTROL_HEIGHT));
                     ui.label(muted(p, format!("End {}?", plural(agent.subagents.len(), "subagent"))));
                     if let Some(end) = confirm_removal(ui, p, "End") {
@@ -2448,6 +2771,29 @@ mod tests {
                     .toast_text()
                     .is_some_and(|t| t.contains("Could not compress aliases"))
             );
+        }
+
+        #[test]
+        fn alias_list_caches_layout_and_virtualizes_visible_rows() {
+            let mut page = Page::new();
+            let mut map = serde_json::Map::new();
+            for i in 0..400 {
+                map.insert(format!("cmd-{i:03}"), json!(format!("Run task number {i} for {{args}}")));
+            }
+            page.answer(
+                "read",
+                json!({ "status": "ready", "revision": "10", "values": { "aliases": map } }),
+            );
+            ALIAS_LAYOUT_BUILDS.set(0);
+            page.draw();
+            assert_eq!(ALIAS_LAYOUT_BUILDS.get(), 1);
+            let drawn = ALIAS_VISIBLE_ROWS_DRAWN.get();
+            assert!(drawn > 0 && drawn < 40, "expected only visible rows drawn, got {drawn}");
+            page.draw();
+            assert_eq!(ALIAS_LAYOUT_BUILDS.get(), 1, "unchanged inputs must hit alias layout cache");
+            page.state.aliases.filter = "cmd-01".into();
+            page.draw();
+            assert_eq!(ALIAS_LAYOUT_BUILDS.get(), 2, "filter change must rebuild alias layout cache");
         }
     }
 }

@@ -1,13 +1,13 @@
 use super::details::has_diff;
 use super::scroll::scrolling_body;
-use super::{RowContext, has_known_detail, show_tool_detail};
+use super::{RowContext, has_known_detail, show_tool_detail, themed_radius};
 use crate::icons::Icon;
 use crate::protocol::{AgentPermissionRequest, PermissionAction, PermissionAnswer};
 use crate::state::{TimelineRow, TimelineRowKind};
 use crate::theme::ui_font;
 use crate::ui::question::{short_title, show_question};
 use crate::ui::widgets::{ButtonKind, TextButton, paint_icon, tooltip, wrapped_galley};
-use egui::{CornerRadius, Margin, Pos2, Sense, Stroke, Ui, Vec2};
+use egui::{Margin, Pos2, Sense, Stroke, Ui, Vec2};
 use fastframe_fonts::Weight;
 
 /// The id of a permission request and its answer.
@@ -76,7 +76,7 @@ pub(super) fn show_permission(
     egui::Frame::new()
         .fill(p.surface1)
         .stroke(Stroke::new(1.0, p.border_accent))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(themed_radius(p, 8))
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             let width = ui.available_width();
@@ -97,7 +97,7 @@ pub(super) fn show_permission(
                 );
                 ui.painter().layout_job(job)
             } else {
-                wrapped_galley(ui, &title, font, p.foreground, width - 24.0)
+                wrapped_galley(ui, &title, font, p.foreground, (width - 24.0).max(1.0))
             };
             let first_row = galley.rows.first().map_or(20.0, |row| row.size.y);
             let size = Vec2::new(width, galley.size().y);
@@ -108,29 +108,33 @@ pub(super) fn show_permission(
                 icon,
                 icon_at,
                 16.0,
-                p.status_warning,
+                p.status_text(p.status_warning, p.surface1),
             );
             ui.painter()
                 .galley(rect.min + Vec2::new(24.0, 0.0), galley, p.foreground);
 
-            if let Some(text) = request.description.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(text) = request.description.as_deref().filter(|s| !s.trim().is_empty()) {
                 ui.add_space(4.0);
                 let font = ui_font(Weight::Regular, 13.0);
-                let galley = wrapped_galley(ui, text, font, p.foreground_muted, width);
+                let galley = wrapped_galley(ui, text, font, p.foreground_muted, width.max(1.0));
                 ui.add(egui::Label::new(galley).selectable(true));
             }
             if let Some(plan) = request.plan() {
                 ui.add_space(8.0);
-                crate::ui::detail_render::show_markdown_block(ui, plan, ctx.detail_style());
+                let card_p = p.on_card();
+                let plan_style = super::DetailStyle { p: &card_p, ..ctx.detail_style() };
+                crate::ui::detail_render::show_markdown_block(ui, plan, plan_style);
             } else if let Some(detail) = request.detail.as_ref().filter(|detail| !has_diff(detail))
                 && has_known_detail(Some(detail), None)
             {
                 // The sections bring a margin of 12 px, which the card has already.
                 ui.add_space(4.0);
+                let card_p = p.on_card();
+                let card_style = super::DetailStyle { p: &card_p, ..ctx.detail_style() };
                 let area = ui.available_rect_before_wrap();
                 let mut body = ui.new_child(egui::UiBuilder::new().max_rect(area.expand2(Vec2::new(12.0, 0.0))));
                 scrolling_body(&mut body, &format!("permission/{}", request.id), |ui| {
-                    show_tool_detail(ui, Some(detail), None, ctx.detail_style());
+                    show_tool_detail(ui, Some(detail), None, card_style);
                 });
                 ui.advance_cursor_after_rect(body.min_rect().intersect(area));
                 ui.add_space(-6.0);
@@ -139,7 +143,7 @@ pub(super) fn show_permission(
                 egui::Frame::new()
                     .fill(p.surface0)
                     .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(CornerRadius::same(6))
+                    .corner_radius(themed_radius(p, 6))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         scrolling_body(ui, &format!("permission/{}", request.id), |ui| {
@@ -152,14 +156,17 @@ pub(super) fn show_permission(
             let first = key.take();
             let allow = choices.iter().position(|c| c.kind == ButtonKind::Primary && c.behavior == "allow");
             let deny = choices.iter().position(|c| c.behavior == "deny");
+            let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+            let allow_shortcut = if mac { "Opt+Enter" } else { "Alt+Enter" };
+            let deny_shortcut = if mac { "Opt+Shift+Backspace" } else { "Alt+Shift+Backspace" };
             let row = ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(8.0);
                 for (index, choice) in choices.iter().enumerate() {
                     let mut resp = TextButton::new(choice.kind, choice.label).show(ui, p);
                     if first.is_some() && allow == Some(index) {
-                        resp = tooltip(resp, p, choice.label, Some("Alt+Enter"));
+                        resp = tooltip(resp, p, choice.label, Some(allow_shortcut));
                     } else if first.is_some() && deny == Some(index) {
-                        resp = tooltip(resp, p, choice.label, Some("Alt+Shift+Backspace"));
+                        resp = tooltip(resp, p, choice.label, Some(deny_shortcut));
                     }
                     if resp.clicked() {
                         decision = Some((request.id.clone(), choice.answer()));

@@ -5,8 +5,9 @@ use crate::toast::{Kind, Toast};
 use crate::ui::glass;
 use crate::ui::widgets::{
     ButtonKind, CONTROL_HEIGHT, IconButton, TextButton, Tone, cached_no_wrap_galley, elided_galley,
-    frame_render_metrics, key_cap, label_at, lines_galley, paint_focus_ring, paint_hover,
-    paint_icon, paint_meter, paint_spinner, paint_waiting_ring, row_galley_top,
+    frame_ctx_uid, frame_render_metrics, hover_fill, key_cap, label_at, lines_galley,
+    paint_focus_ring, paint_hover, paint_icon, paint_meter, paint_spinner, paint_waiting_ring,
+    row_galley_top, selected_fill,
 };
 use crate::{motion, win2k, winxp};
 use egui::accesskit::{Live, Role};
@@ -32,7 +33,9 @@ const MAX_TOAST_MARKDOWN_BYTES: usize = 4096;
 /// Upper bound on visible characters rendered inside a single toast text block.
 const MAX_TOAST_VISIBLE_CHARS: usize = 600;
 /// Most shaped toast markdown galleys retained in the per-thread cache.
-const TOAST_GALLEY_CACHE_CAP: usize = 16;
+const TOAST_GALLEY_CACHE_CAP: usize = 64;
+/// Most shaped plain multi-line elided galleys retained in the per-thread cache.
+const PLAIN_LINES_GALLEY_CACHE_CAP: usize = 64;
 /// The disc of the icon with the space after it.
 pub(super) const MARK: f32 = 31.0;
 /// The space between two groups of a toast.
@@ -68,11 +71,26 @@ struct ToastGalleyKey {
     code_fill: u32,
     code_fg: u32,
     link_color: u32,
-    win2k: bool,
+    link_underline: u32,
+    square_code: bool,
     max_width_q: u32,
     max_rows: usize,
     ppp_bits: u32,
     atlas_resets: u32,
+    ctx_uid: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlainLinesGalleyKey {
+    text: String,
+    weight: u8,
+    size_bits: u32,
+    color: u32,
+    max_width_q: u32,
+    max_rows: usize,
+    ppp_bits: u32,
+    atlas_resets: u32,
+    ctx_uid: u64,
 }
 
 #[derive(Default)]
@@ -86,7 +104,13 @@ struct ToastGalleyCache {
 
 impl ToastGalleyCache {
     fn get(&mut self, key: &ToastGalleyKey) -> Option<Arc<Galley>> {
-        let hit = self.entries.iter().find(|(k, _)| k == key).map(|(_, g)| Arc::clone(g));
+        let pos = self.entries.iter().position(|(k, _)| k == key);
+        let hit = pos.map(|idx| {
+            let entry = self.entries.remove(idx).expect("valid cache index");
+            let galley = Arc::clone(&entry.1);
+            self.entries.push_back(entry);
+            galley
+        });
         #[cfg(test)]
         if hit.is_some() {
             self.hits += 1;
@@ -104,8 +128,44 @@ impl ToastGalleyCache {
     }
 }
 
+#[derive(Default)]
+struct PlainLinesGalleyCache {
+    entries: VecDeque<(PlainLinesGalleyKey, Arc<Galley>)>,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl PlainLinesGalleyCache {
+    fn get(&mut self, key: &PlainLinesGalleyKey) -> Option<Arc<Galley>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key);
+        let hit = pos.map(|idx| {
+            let entry = self.entries.remove(idx).expect("valid cache index");
+            let galley = Arc::clone(&entry.1);
+            self.entries.push_back(entry);
+            galley
+        });
+        #[cfg(test)]
+        if hit.is_some() {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
+        }
+        hit
+    }
+
+    fn insert(&mut self, key: PlainLinesGalleyKey, galley: Arc<Galley>) {
+        if self.entries.len() >= PLAIN_LINES_GALLEY_CACHE_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, galley));
+    }
+}
+
 thread_local! {
     static TOAST_GALLEY_CACHE: RefCell<ToastGalleyCache> = RefCell::default();
+    static PLAIN_LINES_GALLEY_CACHE: RefCell<PlainLinesGalleyCache> = RefCell::default();
 }
 
 fn color_bits(color: Color32) -> u32 {
@@ -428,7 +488,13 @@ fn toast_plain_label(toast: &Toast) -> String {
         return title;
     }
     let detail = plain_markdown_text(&toast.detail);
-    if detail.is_empty() { title } else { format!("{title}: {detail}") }
+    if detail.is_empty() {
+        title
+    } else if title.is_empty() {
+        detail
+    } else {
+        format!("{title}: {detail}")
+    }
 }
 
 /// Collapses multi-line block markdown into a single line while preserving inline markers
@@ -507,7 +573,7 @@ pub(crate) fn compact_markdown_preview(input: &str, max_bytes: usize) -> String 
         flush_fence(&mut out, &mut fence_buf);
     }
     let mut summary = crate::display::single_line_summary(&out, max_bytes);
-    if is_cut && !summary.ends_with('…') {
+    if is_cut && !summary.is_empty() && !summary.ends_with('…') {
         summary.push('…');
     }
     summary
@@ -563,8 +629,9 @@ fn toast_layout_job(
     let px = ui_px(size);
     let lh = Some(crate::markdown::line_height(px, 1.4));
     let code_fill = toast_code_fill(p);
-    let code_corner = CornerRadius::same(if p.win2k { 0 } else { 3 });
+    let code_corner = CornerRadius::same(if p.win2k || p.nextstep { 0 } else { 3 });
     let link_color = p.accent_text();
+    let link_underline = p.dimmed(link_color, 0.5);
     let mut job = LayoutJob::default();
     for span in spans {
         let s = span.style;
@@ -589,7 +656,7 @@ fn toast_layout_job(
             line_height: lh,
             italics: s.italic,
             strikethrough: if s.strike { Stroke::new(1.0, color) } else { Stroke::NONE },
-            underline: if s.link { Stroke::new(1.0, link_color.gamma_multiply(0.5)) } else { Stroke::NONE },
+            underline: if s.link { Stroke::new(1.0, link_underline) } else { Stroke::NONE },
             ..Default::default()
         };
         if s.code {
@@ -604,6 +671,43 @@ fn toast_layout_job(
     job.wrap.max_width = max_width;
     job.wrap.max_rows = max_rows;
     job
+}
+
+/// Cached plain-text wrapped galley cut after `max_rows` lines.
+pub(super) fn cached_lines_galley(
+    ui: &Ui,
+    text: &str,
+    weight: Weight,
+    size: f32,
+    color: Color32,
+    max_width: f32,
+    max_rows: usize,
+) -> Arc<Galley> {
+    let (ppp_bits, atlas_resets) = frame_render_metrics(ui.ctx());
+    let ctx_uid = frame_ctx_uid();
+    let max_width_q = if max_width.is_finite() {
+        (max_width.max(0.0) * 2.0).round() as u32
+    } else {
+        u32::MAX
+    };
+    let layout_width = if max_width_q == u32::MAX { f32::INFINITY } else { max_width_q as f32 * 0.5 };
+    let key = PlainLinesGalleyKey {
+        text: text.to_owned(),
+        weight: weight_id(weight),
+        size_bits: ui_px(size).to_bits(),
+        color: color_bits(color),
+        max_width_q,
+        max_rows,
+        ppp_bits,
+        atlas_resets,
+        ctx_uid,
+    };
+    if let Some(hit) = PLAIN_LINES_GALLEY_CACHE.with_borrow_mut(|cache| cache.get(&key)) {
+        return hit;
+    }
+    let galley = lines_galley(ui, text, ui_font(weight, size), color, layout_width, max_rows);
+    PLAIN_LINES_GALLEY_CACHE.with_borrow_mut(|cache| cache.insert(key, Arc::clone(&galley)));
+    galley
 }
 
 /// `text` with its inline markdown styled and its blocks joined, in at most `rows` lines.
@@ -638,9 +742,17 @@ fn toast_markdown_galley(
         return None;
     }
     if !has_toast_markdown(text) {
-        return Some(lines_galley(ui, text, ui_font(base_weight, size), base_color, max_width, max_rows));
+        return Some(cached_lines_galley(ui, text, base_weight, size, base_color, max_width, max_rows));
     }
     let (ppp_bits, atlas_resets) = frame_render_metrics(ui.ctx());
+    let ctx_uid = frame_ctx_uid();
+    let link_color = p.accent_text();
+    let max_width_q = if max_width.is_finite() {
+        (max_width.max(0.0) * 2.0).round() as u32
+    } else {
+        u32::MAX
+    };
+    let layout_width = if max_width_q == u32::MAX { f32::INFINITY } else { max_width_q as f32 * 0.5 };
     let key = ToastGalleyKey {
         text: text.to_owned(),
         base_weight: weight_id(base_weight),
@@ -650,16 +762,14 @@ fn toast_markdown_galley(
         bold_color: color_bits(bold_color),
         code_fill: color_bits(toast_code_fill(p)),
         code_fg: color_bits(p.foreground),
-        link_color: color_bits(p.accent_text()),
-        win2k: p.win2k,
-        max_width_q: if max_width.is_finite() {
-            (max_width.max(0.0) * 2.0).round() as u32
-        } else {
-            u32::MAX
-        },
+        link_color: color_bits(link_color),
+        link_underline: color_bits(p.dimmed(link_color, 0.5)),
+        square_code: p.win2k || p.nextstep,
+        max_width_q,
         max_rows,
         ppp_bits,
         atlas_resets,
+        ctx_uid,
     };
     if let Some(hit) = TOAST_GALLEY_CACHE.with_borrow_mut(|cache| cache.get(&key)) {
         return Some(hit);
@@ -668,7 +778,7 @@ fn toast_markdown_galley(
     if spans.is_empty() {
         return None;
     }
-    let job = toast_layout_job(&spans, p, base_weight, bold_weight, size, base_color, bold_color, max_width, max_rows);
+    let job = toast_layout_job(&spans, p, base_weight, bold_weight, size, base_color, bold_color, layout_width, max_rows);
     let mut galley = elided_galley(ui.painter(), job);
     crate::markdown::align_filled_rows(&mut galley);
     TOAST_GALLEY_CACHE.with_borrow_mut(|cache| cache.insert(key, Arc::clone(&galley)));
@@ -706,6 +816,7 @@ pub(super) fn show_toast(ctx: &egui::Context, state: &mut AppState, anchor: Pos2
     }
     if !toast.held && now >= toast.until {
         state.toast = None;
+        state.toast_undo = None;
         state.sweep.bulk.offer.clear();
         return;
     }
@@ -717,9 +828,11 @@ pub(super) fn show_toast(ctx: &egui::Context, state: &mut AppState, anchor: Pos2
         (1.0, 1.0)
     };
     if opacity.min(content) < 1.0 {
+        crate::render_cache::mark_dynamic_animation();
         ctx.request_repaint();
     } else if !toast.held {
-        ctx.request_repaint_after(Duration::from_secs_f32((remaining - FADE).max(0.0)));
+        let wait = if motion::is_on() { (remaining - FADE).max(0.0) } else { remaining.max(0.0) };
+        ctx.request_repaint_after(Duration::from_secs_f32(wait));
     }
     let p = state.palette;
     let anim_time = state.anim_time();
@@ -728,7 +841,7 @@ pub(super) fn show_toast(ctx: &egui::Context, state: &mut AppState, anchor: Pos2
     };
     let is_problem = matches!(toast.kind, Kind::Warning | Kind::Failed);
     let (icon, tone) = look(toast.kind);
-    let actionable = toast.open_manager.is_some();
+    let actionable = toast.open_manager.is_some() || toast.open_alert.is_some();
     let (mut undo, mut dismiss, mut open) = (false, false, false);
     egui::Area::new(toast_area())
         .order(if is_behind { egui::Order::Middle } else { egui::Order::Tooltip })
@@ -740,9 +853,17 @@ pub(super) fn show_toast(ctx: &egui::Context, state: &mut AppState, anchor: Pos2
             let right = if undoable || is_problem { 7 } else { 14 };
             let card = show_card(ui, &p, is_problem.then_some(tone), right, |ui| {
                 ui.set_opacity(opacity * (0.3 + 0.7 * content));
+                let button = TextButton::new(ButtonKind::Secondary, "Undo");
+                let undo_width = if undoable { button.width(ui) } else { 0.0 };
+                let buttons = match (undoable, is_problem) {
+                    (true, _) => TOAST_GAP + undo_width,
+                    (_, true) => 6.0 + 24.0,
+                    _ => 0.0,
+                };
                 // Its icon, its buttons and the space beside it take the rest.
-                let half = anchor.x.min(ctx.content_rect().right() - anchor.x);
-                let room = (2.0 * half - 110.0).clamp(160.0, TOAST_WIDTH);
+                let half = (anchor.x - ctx.content_rect().left()).min(ctx.content_rect().right() - anchor.x);
+                let overhead = (f32::from(TOAST_LEFT) + MARK + buttons + f32::from(right) + 16.0).max(110.0);
+                let room = (2.0 * half - overhead).min(TOAST_WIDTH).max(80.0);
                 let title = toast_markdown_galley(
                     ui,
                     &p,
@@ -767,7 +888,8 @@ pub(super) fn show_toast(ctx: &egui::Context, state: &mut AppState, anchor: Pos2
                     room,
                     if actionable { TOAST_ACTION_DETAIL_MAX_LINES } else { TOAST_DETAIL_MAX_LINES },
                 );
-                let done = toast.share.map(|share| format!("{}%", (share * 100.0).round()));
+                let share = toast.share.map(|share| if share.is_nan() { 0.0 } else { share.clamp(0.0, 1.0) });
+                let done = share.map(|share| format!("{}%", (share * 100.0).round()));
                 // As wide as the last one, or the toast would grow while it counts.
                 let percent = |text: &str| cached_no_wrap_galley(ui.painter(), text, ui_font(Weight::Regular, 12.5), p.foreground_muted);
                 let count = done.as_deref().map(|text| (percent(text), percent("100%").size().x));
@@ -775,38 +897,45 @@ pub(super) fn show_toast(ctx: &egui::Context, state: &mut AppState, anchor: Pos2
                 let is_classic = p.classic_controls();
                 let bar_height = if is_classic { 8.0 } else { 4.0 };
 
-                let row = title.as_ref().and_then(|g| g.rows.first()).map_or(18.0, |row| row.size.y);
+                let row = title
+                    .as_ref()
+                    .or(detail.as_ref())
+                    .and_then(|g| g.rows.first())
+                    .map_or_else(|| ui_row(18.0), |row| row.size.y);
                 let mut text = title.as_ref().map_or(Vec2::ZERO, |g| g.size());
                 if let Some(detail) = &detail {
-                    let gap = if title.is_some() { 1.0 } else { 0.0 };
+                    let gap = if title.is_some() { 2.0 } else { 0.0 };
                     text = Vec2::new(text.x.max(detail.size().x), text.y + gap + detail.size().y);
                 }
                 if let Some((_, width)) = &count {
                     text = Vec2::new((text.x + TOAST_GAP + width).max(220.0), text.y + 5.0 + bar_height);
                 }
-                let button = TextButton::new(ButtonKind::Secondary, "Undo");
-                let undo_width = if undoable { button.width(ui) } else { 0.0 };
-                let buttons = match (undoable, is_problem) {
-                    (true, _) => TOAST_GAP + undo_width,
-                    (_, true) => 6.0 + 24.0,
-                    _ => 0.0,
-                };
-                let height = if undoable { text.y.max(ui_row(CONTROL_HEIGHT) - 6.0) } else { text.y };
+                let content_h = if text.y > 0.0 { text.y } else { 22.0 };
+                let height = if undoable { content_h.max(ui_row(CONTROL_HEIGHT) - 6.0) } else { content_h };
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(MARK + text.x + buttons, height), Sense::hover());
-                if actionable {
-                    let hit = rect + egui::Margin { left: TOAST_LEFT, right, top: TOAST_PAD, bottom: TOAST_PAD };
-                    let action = ui.interact(hit, ui.scope_id().with("open_manager"), Sense::click());
-                    let action = action.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    action.widget_info(|| egui::WidgetInfo::labeled(
-                        Role::Button, ui.is_enabled(), format!("Open Manager chat. {}", toast_plain_label(toast)),
-                    ));
-                    paint_hover(ui, &p, action.id, hit, toast_radius(&p), action.contains_pointer());
-                    paint_focus_ring(ui, &p, hit.shrink(3.0), &action);
-                    open = action.clicked();
-                }
                 let left = rect.left() + MARK;
                 let mut top = (rect.center().y - text.y * 0.5).round();
                 let first = top + row * 0.5;
+                let dismiss_center = Pos2::new(rect.right() - 12.0, first);
+                let dismiss_rect = Rect::from_center_size(dismiss_center, Vec2::splat(24.0));
+                let over_dismiss = is_problem && !undoable && ui.rect_contains_pointer(dismiss_rect);
+                if actionable {
+                    let hit = rect + egui::Margin { left: TOAST_LEFT, right, top: TOAST_PAD, bottom: TOAST_PAD };
+                    let action = ui.interact(hit, ui.scope_id().with("open_manager"), Sense::click());
+                    crate::render_cache::record_widget(&action);
+                    action.widget_info(|| egui::WidgetInfo::labeled(
+                        Role::Button, ui.is_enabled(), format!("{}. {}", if toast.open_alert.is_some() { "Open bug report or agent chat" } else { "Open Manager chat" }, toast_plain_label(toast)),
+                    ));
+                    let hot = (action.contains_pointer() && !over_dismiss) || action.has_focus();
+                    let pressed = action.is_pointer_button_down_on() && action.contains_pointer() && !over_dismiss;
+                    paint_card_interaction(ui, &p, action.id, hit.shrink(1.0), hot, pressed);
+                    paint_focus_ring(ui, &p, hit.shrink(3.0), &action);
+                    let action = if over_dismiss { action } else { action.on_hover_cursor(egui::CursorIcon::PointingHand) };
+                    open = action.clicked() && !over_dismiss;
+                    if is_problem && !undoable && action.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        dismiss = true;
+                    }
+                }
 
                 paint_mark(ui, &p, Pos2::new(rect.left() + 11.0, first), toast.kind, icon, anim_time);
                 let mut show_text = |pos, galley| {
@@ -823,10 +952,12 @@ pub(super) fn show_toast(ctx: &egui::Context, state: &mut AppState, anchor: Pos2
                     top += end;
                 }
                 if let Some(detail) = detail {
-                    let gap = if had_title { 1.0 } else { 0.0 };
+                    let gap = if had_title { 2.0 } else { 0.0 };
+                    let end = detail.size().y;
                     show_text(Pos2::new(left, top + gap), detail);
+                    top += gap + end;
                 }
-                if let Some(((count, width), share)) = count.zip(toast.share) {
+                if let Some(((count, width), share)) = count.zip(share) {
                     let at = Pos2::new(left + text.x - width, row_galley_top(ui.painter(), first, &count));
                     ui.painter().galley(at, count, p.foreground_muted);
                     let bar = Rect::from_min_size(Pos2::new(left, top + 5.0), Vec2::new(text.x, bar_height));
@@ -840,9 +971,8 @@ pub(super) fn show_toast(ctx: &egui::Context, state: &mut AppState, anchor: Pos2
                     let mut place = ui.new_child(egui::UiBuilder::new().max_rect(at));
                     undo = button.show(&mut place, &p).clicked();
                 } else if is_problem {
-                    let at = Pos2::new(rect.right() - 12.0, first);
                     let id = ui.scope_id().with("dismiss");
-                    dismiss = IconButton::new(Icon::X, "Dismiss").small().show_at(ui, &p, at, id).clicked();
+                    dismiss |= IconButton::new(Icon::X, "Dismiss").small().show_at(ui, &p, dismiss_center, id).clicked();
                 }
             });
             // Read out when it appears, a problem at once.
@@ -852,12 +982,18 @@ pub(super) fn show_toast(ctx: &egui::Context, state: &mut AppState, anchor: Pos2
                 node.set_label(toast_plain_label(toast));
             });
         });
-    if open {
-        if let Some(target) = state.toast.take().and_then(|toast| toast.open_manager) {
-            state.open_manager_notice(target);
-        }
-    } else if dismiss {
+    if dismiss {
         state.toast = None;
+        state.toast_undo = None;
+        state.sweep.bulk.offer.clear();
+    } else if open {
+        if let Some(toast) = state.toast.take() {
+            if let Some(target) = toast.open_alert {
+                state.open_alert(target, None, ctx);
+            } else if let Some(target) = toast.open_manager {
+                state.open_manager_notice(target);
+            }
+        }
     }
     if undo {
         if bulk_undo {
@@ -870,7 +1006,35 @@ pub(super) fn show_toast(ctx: &egui::Context, state: &mut AppState, anchor: Pos2
 }
 
 pub(super) fn toast_radius(p: &Palette) -> CornerRadius {
-    CornerRadius::same(if p.classic_controls() { 6 } else { 10 })
+    if p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.macos9 {
+        CornerRadius::same(crate::macos9::RADIUS)
+    } else if p.winxp {
+        CornerRadius::same(6)
+    } else {
+        CornerRadius::same(10)
+    }
+}
+
+/// Paints hover, focus, and pressed states inside a clickable toast or update notice card.
+pub(super) fn paint_card_interaction(
+    ui: &Ui,
+    p: &Palette,
+    id: egui::Id,
+    inner: Rect,
+    hot: bool,
+    pressed: bool,
+) {
+    let radius = toast_radius(p);
+    if pressed && p.high_contrast {
+        ui.painter().rect_filled(inner, radius, selected_fill(p));
+        return;
+    }
+    paint_hover(ui, p, id, inner, radius, hot);
+    if pressed && !p.win2k && !p.winxp {
+        ui.painter().rect_filled(inner, radius, hover_fill(p));
+    }
 }
 
 fn look(kind: Kind) -> (Icon, Tone) {
@@ -905,11 +1069,16 @@ pub(super) fn card_frame(ui: &Ui, p: &Palette, problem: Option<Tone>) -> egui::F
     let surface = if p.dark || p.glass.is_some() { p.surface2 } else { p.surface0 };
     let (fill, edge) = if p.win2k {
         // Behind a menu it would lose the look that Windows 2000 gives to the topmost layer.
-        (win2k::INFO, Color32::BLACK)
+        (win2k::INFO, p.foreground)
     } else if p.winxp {
         (winxp::INFO, winxp::BORDER_DARK)
-    } else if let Some(tone) = problem.filter(|_| !p.macos9) {
-        (surface, surface.blend(tone.fill(p).gamma_multiply(0.4)))
+    } else if let Some(tone) = problem.filter(|_| !p.macos9 && !p.nextstep) {
+        let edge = if p.eink {
+            tone.color(p)
+        } else {
+            surface.blend(p.dimmed(tone.fill(p), 0.4))
+        };
+        (surface, edge)
     } else {
         (surface, surface.blend(p.border_accent))
     };
@@ -917,7 +1086,7 @@ pub(super) fn card_frame(ui: &Ui, p: &Palette, problem: Option<Tone>) -> egui::F
         .fill(fill)
         .stroke(Stroke::new(1.0, edge))
         .corner_radius(toast_radius(p))
-        .shadow(ui.visuals().popup_shadow)
+        .shadow(p.shadow(ui.visuals().popup_shadow))
 }
 
 /// The shine of the glass themes on the card of a toast.
@@ -941,6 +1110,9 @@ fn show_card(ui: &mut Ui, p: &Palette, problem: Option<Tone>, right: i8, content
 fn paint_disc(ui: &Ui, p: &Palette, center: Pos2, tone: Tone) {
     if !p.classic_controls() {
         ui.painter().circle_filled(center, 11.0, tone.badge_fill(p));
+        if p.high_contrast {
+            ui.painter().circle_stroke(center, 11.0, Stroke::new(1.0, tone.color(p)));
+        }
     }
 }
 
@@ -950,24 +1122,44 @@ pub(super) fn show_chord_indicator(ctx: &egui::Context, state: &AppState, anchor
         return;
     };
     let p = state.palette;
+    let is_behind = egui::Popup::is_any_open(ctx);
     let toast = ctx.memory(|m| m.area_rect(toast_area())).filter(|_| state.toast.is_some());
-    let pos = toast.map_or(anchor, |toast| Pos2::new(anchor.x, toast.top() - 8.0));
+    let mut pos = toast.map_or(anchor, |toast| Pos2::new(anchor.x, toast.top() - 8.0));
+    pos.y = pos.y.max(ctx.content_rect().top() + 48.0);
     egui::Area::new(egui::Id::unique("paseo_chord_indicator"))
-        .order(egui::Order::Tooltip)
+        .order(if is_behind { egui::Order::Middle } else { egui::Order::Tooltip })
         .interactable(false)
         .pivot(Align2::CENTER_BOTTOM)
         .fixed_pos(pos)
         .show(ctx, |ui| {
-            show_card(ui, &p, None, 14, |ui| {
-                ui.horizontal(|ui| {
+            let card = show_card(ui, &p, None, 14, |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let (mark, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                    let (mark, _) = ui.allocate_exact_size(Vec2::splat(ui_row(22.0)), Sense::hover());
                     paint_disc(ui, &p, mark.center(), Tone::Info);
                     let size = if p.classic_controls() { 16.0 } else { 14.0 };
                     paint_icon(ui, Icon::KeyRound, mark.center(), size, Tone::Info.color(&p));
                     key_cap(ui, &p, &keys);
-                    ui.label(egui::RichText::new("Waiting for the next key").font(ui_font(Weight::Medium, 13.0)).color(p.foreground));
+                    let prompt = cached_no_wrap_galley(
+                        ui.painter(),
+                        "Waiting for next key…",
+                        ui_font(Weight::Medium, 13.0),
+                        p.foreground,
+                    );
+                    let cancel = cached_no_wrap_galley(
+                        ui.painter(),
+                        "Esc to cancel",
+                        ui_font(Weight::Regular, 12.0),
+                        p.foreground_muted,
+                    );
+                    ui.add(egui::Label::new(prompt).selectable(false));
+                    ui.add(egui::Label::new(cancel).selectable(false));
                 });
+            });
+            ctx.accesskit_node_builder(card.id, |node| {
+                node.set_role(Role::Status);
+                node.set_live(Live::Polite);
+                node.set_label(format!("{keys}. Waiting for next key. Esc to cancel"));
             });
         });
 }
@@ -1010,6 +1202,23 @@ mod tests {
         let spoken = spoken.collect();
         out.drop_without_applying_deltas();
         Seen { texts, spoken }
+    }
+
+    #[test]
+    fn bug_toast_click_opens_its_report_and_dismisses_the_card() {
+        let (ctx, mut state) = test_ctx_and_state();
+        state.plugin_alert("bug:42".into(), crate::alerts::AlertTarget::BugReport("42".into()),
+            "A bug report stopped".into(), "Connection failed".into(), false);
+        frame(&ctx, &mut state, vec![]);
+        frame(&ctx, &mut state, vec![]);
+        let pos = ctx.memory(|m| m.area_rect(toast_area())).unwrap().center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, &mut state, vec![egui::Event::PointerMoved(pos), click(true)]);
+        frame(&ctx, &mut state, vec![click(false)]);
+        assert!(state.toast.is_none());
+        assert_eq!(state.bug_reports.open_case.as_deref(), Some("42"));
     }
 
     #[test]
@@ -1370,5 +1579,208 @@ And even more text repeated many times.\n\n".repeat(10);
         frame_at(&ctx, &mut state, 160.0, vec![]);
         let (hits4, misses4) = TOAST_GALLEY_CACHE.with_borrow(|c| (c.hits, c.misses));
         assert_eq!((hits4, misses4), (1, 3));
+    }
+
+    #[test]
+    fn plain_lines_galley_cache_hits_invalidates_and_stays_bounded() {
+        let (ctx, mut state) = test_ctx_and_state();
+        PLAIN_LINES_GALLEY_CACHE.with_borrow_mut(|c| {
+            c.entries.clear();
+            c.hits = 0;
+            c.misses = 0;
+        });
+        state.show_toast(Toast::done("Copied link").detail("Ready to paste"));
+        frame_at(&ctx, &mut state, 450.0, vec![]);
+        let (hits1, misses1) = PLAIN_LINES_GALLEY_CACHE.with_borrow(|c| (c.hits, c.misses));
+        assert_eq!((hits1, misses1), (0, 2));
+
+        // Second frame hits for both title and detail.
+        frame_at(&ctx, &mut state, 450.0, vec![]);
+        let (hits2, misses2) = PLAIN_LINES_GALLEY_CACHE.with_borrow(|c| (c.hits, c.misses));
+        assert_eq!((hits2, misses2), (2, 2));
+
+        // Theme change invalidates cached plain galleys.
+        state.palette = Palette::for_theme(crate::theme::ThemeKind::Light);
+        frame_at(&ctx, &mut state, 450.0, vec![]);
+        let (hits3, misses3) = PLAIN_LINES_GALLEY_CACHE.with_borrow(|c| (c.hits, c.misses));
+        assert_eq!((hits3, misses3), (2, 4));
+
+        // Eviction respects the cache bound.
+        for i in 0..(PLAIN_LINES_GALLEY_CACHE_CAP + 12) {
+            state.show_toast(Toast::note(format!("Toast number {i}")));
+            frame_at(&ctx, &mut state, 450.0, vec![]);
+        }
+        let len = PLAIN_LINES_GALLEY_CACHE.with_borrow(|c| c.entries.len());
+        assert_eq!(len, PLAIN_LINES_GALLEY_CACHE_CAP);
+    }
+
+    #[test]
+    fn progress_bar_renders_below_detail_without_overlapping() {
+        let (ctx, mut state) = test_ctx_and_state();
+        state.show_toast(Toast::working("Uploading bundle").detail("Part 2 of 4").share(0.5));
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0)));
+        let run = |state: &mut AppState| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+                show_toast(ui.ctx(), state, Pos2::new(450.0, 500.0), Align2::CENTER_BOTTOM);
+            });
+            let shapes = std::mem::take(&mut out.shapes);
+            out.drop_without_applying_deltas();
+            shapes
+        };
+        run(&mut state);
+        let shapes = run(&mut state);
+        let detail_rect = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Part 2 of 4" => Some(text.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("detail text");
+        let bar_rect = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if (r.rect.height() - 4.0).abs() < 0.5 && r.rect.width() >= 100.0 => Some(r.rect),
+                _ => None,
+            })
+            .expect("progress meter bar");
+        assert!(
+            bar_rect.top() >= detail_rect.bottom(),
+            "meter {bar_rect:?} overlaps detail {detail_rect:?}"
+        );
+    }
+
+    #[test]
+    fn detail_only_toast_spoken_label_has_no_leading_colon() {
+        let (ctx, mut state) = test_ctx_and_state();
+        ctx.enable_accesskit();
+        state.show_toast(Toast::warning("").detail("the daemon is busy."));
+        frame(&ctx, &mut state, vec![]);
+        let seen = frame(&ctx, &mut state, vec![]);
+        assert!(
+            seen.spoken.contains(&(Role::Alert, Some(Live::Assertive), "The daemon is busy".into())),
+            "{:?}",
+            seen.spoken
+        );
+    }
+
+    #[test]
+    fn expiring_undo_toast_clears_toast_undo() {
+        let (ctx, mut state) = test_ctx_and_state();
+        state.show_toast(Toast::done("Archived workspace"));
+        state.toast_undo = Some("ws-1".into());
+        frame(&ctx, &mut state, vec![]);
+        run_out(&mut state);
+        frame(&ctx, &mut state, vec![]);
+        assert!(state.toast.is_none());
+        assert_eq!(state.toast_undo, None);
+    }
+
+    #[test]
+    fn actionable_problem_toast_dismiss_button_dismisses_without_opening_manager() {
+        use crate::client::TurnOutcome;
+        use crate::state::ActiveView;
+
+        let (ctx, mut state) = test_ctx_and_state();
+        let agent = "agent-0";
+        state.config.manager_pinned = true;
+        state.config.manager_name = "Office".into();
+        state.manager.agent_id = Some(agent.into());
+        state.active_view = ActiveView::Settings;
+        let input = egui::RawInput { focused: true, ..Default::default() };
+        ctx.run_ui(input, |ui| {
+            state.manager_turn_ended(ui.ctx(), agent, TurnOutcome::Failed("timed out".into()));
+        })
+        .drop_without_applying_deltas();
+
+        frame(&ctx, &mut state, vec![]);
+        let seen = frame(&ctx, &mut state, vec![]);
+        let title = seen.at("Office stopped with an error");
+        let place = ctx.memory(|m| m.area_rect(toast_area())).unwrap();
+        let close = Pos2::new(place.right() - 19.0, title.center().y);
+        let click = |pressed| egui::Event::PointerButton {
+            pos: close,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, &mut state, vec![egui::Event::PointerMoved(close), click(true)]);
+        frame(&ctx, &mut state, vec![click(false)]);
+        assert!(state.toast.is_none());
+        assert_eq!(state.active_view, ActiveView::Settings, "dismiss must not open Manager");
+    }
+
+    #[test]
+    fn chord_indicator_renders_above_toast_and_announces_status() {
+        let (ctx, mut state) = test_ctx_and_state();
+        ctx.enable_accesskit();
+        state.show_toast(Toast::note("Saved"));
+        state.chord_state.pending = Some(crate::keybindings::PendingChord {
+            stroke: crate::keybindings::KeyStroke::new(crate::keybindings::KeyMods::default(), egui::Key::K),
+            started_at: 0.0,
+        });
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0)));
+        let run = |state: &mut AppState| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+                show_toast(ui.ctx(), state, Pos2::new(450.0, 500.0), Align2::CENTER_BOTTOM);
+                show_chord_indicator(ui.ctx(), state, Pos2::new(450.0, 500.0));
+            });
+            let nodes = out.platform_output.accesskit_update.take().map(|u| u.nodes).unwrap_or_default();
+            let spoken: Vec<_> = nodes
+                .iter()
+                .filter_map(|(_, n)| Some((n.role(), n.live(), n.label()?.to_owned())))
+                .collect();
+            out.drop_without_applying_deltas();
+            spoken
+        };
+        run(&mut state);
+        let spoken = run(&mut state);
+        let toast = ctx.memory(|m| m.area_rect(toast_area())).expect("toast rect");
+        let chord = ctx
+            .memory(|m| m.area_rect(egui::Id::unique("paseo_chord_indicator")))
+            .expect("chord indicator rect");
+        assert!(chord.bottom() <= toast.top() - 7.0, "chord {chord:?} should sit above toast {toast:?}");
+        assert!(
+            spoken.iter().any(|(role, live, label)| {
+                *role == Role::Status
+                    && *live == Some(Live::Polite)
+                    && label.contains("Waiting for next key")
+                    && label.contains("Esc to cancel")
+            }),
+            "{spoken:?}"
+        );
+    }
+
+    #[test]
+    fn card_frame_and_radius_adapt_to_all_theme_families() {
+        use crate::theme::ThemeKind;
+        let (ctx, _) = test_ctx_and_state();
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0)));
+        ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+            let win2k = Palette::for_theme(ThemeKind::Windows2000);
+            assert_eq!(toast_radius(&win2k), CornerRadius::ZERO);
+            assert_eq!(card_frame(ui, &win2k, Some(Tone::Danger)).stroke.color, win2k.foreground);
+
+            let nextstep = Palette::for_theme(ThemeKind::NextStep);
+            assert_eq!(toast_radius(&nextstep), CornerRadius::ZERO);
+            assert_eq!(
+                card_frame(ui, &nextstep, Some(Tone::Danger)).stroke.color,
+                nextstep.surface0.blend(nextstep.border_accent)
+            );
+
+            let macos9 = Palette::for_theme(ThemeKind::MacOs9);
+            assert_eq!(toast_radius(&macos9), CornerRadius::same(crate::macos9::RADIUS));
+
+            let eink = Palette::for_theme(ThemeKind::EInk);
+            let eink_frame = card_frame(ui, &eink, Some(Tone::Danger));
+            assert_eq!(eink_frame.shadow, egui::Shadow::NONE);
+            assert_eq!(eink_frame.stroke.color, Tone::Danger.color(&eink));
+
+            for hc_kind in [ThemeKind::HighContrastDark, ThemeKind::HighContrastLight] {
+                let hc = Palette::for_theme(hc_kind);
+                let hc_frame = card_frame(ui, &hc, Some(Tone::Danger));
+                assert_eq!(hc_frame.stroke.color, Tone::Danger.fill(&hc));
+            }
+        })
+        .drop_without_applying_deltas();
     }
 }

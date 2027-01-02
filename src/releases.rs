@@ -15,6 +15,14 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use crate::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(all(not(target_arch = "wasm32"), any(windows, test)))]
+use hexu_updates_replacement_api::{
+    BackupCandidate, BackupSlot, DEFAULT_NUMBERED_SLOT_COUNT, ReplacementEvent, ReplacementState,
+    RetryDecision, SlotProbe, StepEffect,
+};
+use hexu_updates_selection_api::{
+    AssetLookupOutcome, NextAssetAction, PackageFeed, ReleaseCandidate, ReleaseChannel,
+};
 
 /// The tag that this build was released with. Only the release workflow sets it, so that a build of
 /// one's own is never replaced.
@@ -24,18 +32,23 @@ const STAND_IN: &str = "HEXU_UI_GITHUB";
 const REPO: &str = "hexuai/hexu-ui";
 const PACKAGES: &str = "hexuai/hexu";
 
-fn packaged(asset: &str) -> bool {
-    matches!(asset, "hexu-ui-linux-x64.AppImage" | "hexu-ui-linux-x64.flatpak" | "hexu-ui-macos.dmg")
+#[cfg(not(target_arch = "wasm32"))]
+fn download_root_for_feed(base: &str, tag: &str, feed: PackageFeed) -> String {
+    match feed {
+        PackageFeed::PackagesRepo if tag.starts_with("hexu-ui-v") => {
+            let tag = tag.replacen("hexu-ui-v", "hexu-packages-v", 1);
+            format!("{base}/{PACKAGES}/releases/download/{tag}")
+        }
+        PackageFeed::PackagesRepo | PackageFeed::LegacyUiRepo => {
+            format!("{base}/{REPO}/releases/download/{tag}")
+        }
+    }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), test))]
 fn download_root(base: &str, tag: &str, asset: &str) -> String {
-    if packaged(asset) {
-        let tag = tag.replacen("hexu-ui-v", "hexu-packages-v", 1);
-        format!("{base}/{PACKAGES}/releases/download/{tag}")
-    } else {
-        format!("{base}/{REPO}/releases/download/{tag}")
-    }
+    let feed = crate::core_services::updates_selection().package_feed(asset);
+    download_root_for_feed(base, tag, feed)
 }
 
 const FIRST_CHECK: Duration = Duration::from_secs(10);
@@ -390,36 +403,149 @@ pub(crate) mod win_attrs {
     }
 }
 
+#[cfg(all(not(target_arch = "wasm32"), any(windows, test)))]
+fn slot_path(program: &Path, slot: BackupSlot) -> PathBuf {
+    let name = program.file_name().unwrap_or_default().to_string_lossy();
+    match slot {
+        BackupSlot::Numbered(index) => program.with_file_name(format!(".{name}.{index}.old")),
+        BackupSlot::Legacy => program.with_file_name(format!("{name}.old")),
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(windows, test)))]
+pub(crate) fn select_backup_slot_with(program: &Path, mut reclaimable: impl FnMut(&Path) -> bool) -> Option<PathBuf> {
+    let mut probes = [SlotProbe { slot: BackupSlot::Numbered(0), reclaimable: false }; DEFAULT_NUMBERED_SLOT_COUNT as usize];
+    let mut found = false;
+    for (idx, probe) in probes.iter_mut().enumerate() {
+        let slot = BackupSlot::Numbered(idx as u32);
+        let ok = !found && reclaimable(&slot_path(program, slot));
+        found |= ok;
+        *probe = SlotProbe { slot, reclaimable: ok };
+    }
+    crate::core_services::updates_replacement()
+        .select_backup_slot(&probes)
+        .map(|slot| slot_path(program, slot))
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(windows, test)))]
+pub(crate) fn select_recovery_backup_with(program: &Path, mut modified_at: impl FnMut(&Path) -> Option<u128>) -> Option<PathBuf> {
+    const N: usize = DEFAULT_NUMBERED_SLOT_COUNT as usize;
+    let mut candidates = [BackupCandidate { slot: BackupSlot::Legacy, readable: false, modified_at: 0 }; N + 1];
+    for i in 0..N {
+        let slot = BackupSlot::Numbered(i as u32);
+        let mtime = modified_at(&slot_path(program, slot));
+        candidates[i] = BackupCandidate { slot, readable: mtime.is_some(), modified_at: mtime.unwrap_or(0) };
+    }
+    let mtime = modified_at(&slot_path(program, BackupSlot::Legacy));
+    candidates[N] = BackupCandidate { slot: BackupSlot::Legacy, readable: mtime.is_some(), modified_at: mtime.unwrap_or(0) };
+    crate::core_services::updates_replacement()
+        .select_recovery_backup(&candidates)
+        .map(|slot| slot_path(program, slot))
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(windows, test)))]
+pub(crate) fn rename_with_retry(
+    mut rename_op: impl FnMut() -> std::io::Result<()>,
+    mut sleep_op: impl FnMut(Duration),
+    mut elapsed_ms: impl FnMut() -> u64,
+) -> std::io::Result<()> {
+    let policy = crate::core_services::updates_replacement();
+    loop {
+        match rename_op() {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let code = error.raw_os_error().and_then(|c| u32::try_from(c).ok()).unwrap_or(0);
+                match policy.retry_decision(code, elapsed_ms()) {
+                    RetryDecision::Retry { delay_ms } => sleep_op(Duration::from_millis(delay_ms)),
+                    RetryDecision::SurfaceError => return Err(error),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(windows, test)))]
+pub(crate) trait ReplacementHost {
+    fn target_exists(&mut self) -> std::io::Result<bool>;
+    fn allocate_slot(&mut self) -> Option<PathBuf>;
+    fn hard_link(&mut self, backup: &Path) -> std::io::Result<()>;
+    fn rename_staged_to_target(&mut self) -> std::io::Result<()>;
+    fn rename_target_to_backup(&mut self, backup: &Path) -> std::io::Result<()>;
+    fn rename_backup_to_target(&mut self, backup: &Path) -> std::io::Result<()>;
+    fn remove_backup(&mut self, backup: &Path);
+    fn hide_backup(&mut self, backup: &Path);
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(windows, test)))]
+pub(crate) fn execute_replacement(old: &Path, host: &mut impl ReplacementHost) -> std::io::Result<()> {
+    let policy = crate::core_services::updates_replacement();
+    let (mut state, mut aside, mut last_err, mut restore_err) = (ReplacementState::Start, None, None, None);
+    while !state.is_terminal() {
+        let event = match policy.effect(state) {
+            StepEffect::ProbeTargetAndAllocateSlot if !host.target_exists()? => ReplacementEvent::TargetAbsent,
+            StepEffect::ProbeTargetAndAllocateSlot => {
+                aside = Some(host.allocate_slot().ok_or_else(|| std::io::Error::other("too many old versions still run"))?);
+                ReplacementEvent::SlotAllocated
+            }
+            StepEffect::TryHardLink => {
+                if host.hard_link(aside.as_deref().unwrap()).is_ok() { ReplacementEvent::HardLinkOk } else { ReplacementEvent::HardLinkErr }
+            }
+            StepEffect::RenameStagedToTarget => match host.rename_staged_to_target() {
+                Ok(()) => ReplacementEvent::InstallOk,
+                Err(err) => { last_err = Some(err); ReplacementEvent::InstallErr }
+            },
+            StepEffect::RenameTargetToBackup => match host.rename_target_to_backup(aside.as_deref().unwrap()) {
+                Ok(()) => ReplacementEvent::MoveOriginalOk,
+                Err(err) => { last_err = Some(err); ReplacementEvent::MoveOriginalErr }
+            },
+            StepEffect::RenameBackupToTarget => match host.rename_backup_to_target(aside.as_deref().unwrap()) {
+                Ok(()) => ReplacementEvent::RestoreOk,
+                Err(err) => { restore_err = Some(err); ReplacementEvent::RestoreErr }
+            },
+            _ => unreachable!("non-terminal state yielded terminal effect"),
+        };
+        state = policy.transition(state, event);
+    }
+    match policy.effect(state) {
+        StepEffect::FinishOk => { if let Some(b) = aside.as_deref() { host.hide_backup(b); } Ok(()) }
+        StepEffect::RemoveBackupAndFail => {
+            if let Some(b) = aside.as_deref() { host.remove_backup(b); }
+            Err(last_err.unwrap_or_else(|| std::io::Error::other("executable replacement failed")))
+        }
+        StepEffect::FailOriginalIntact | StepEffect::FailRestored => {
+            Err(last_err.unwrap_or_else(|| std::io::Error::other("executable replacement failed")))
+        }
+        StepEffect::FailBackupRetained => {
+            if let (Some(b), Some(err)) = (aside.as_deref(), restore_err) {
+                log::error!("{} is now {}: {err}", old.display(), b.display());
+            }
+            Err(last_err.unwrap_or_else(|| std::io::Error::other("executable replacement failed")))
+        }
+        _ => unreachable!("terminal state yielded non-terminal effect"),
+    }
+}
+
 /// Windows neither overwrites nor deletes the only name of a running program. It does replace one of
 /// several names, so the old program gets a second one first and `old` always names a whole program.
 #[cfg(windows)]
 fn swap(old: &Path, new: &Path) -> std::io::Result<()> {
+    struct WinHost<'a> { old: &'a Path, new: &'a Path }
+    impl ReplacementHost for WinHost<'_> {
+        fn target_exists(&mut self) -> std::io::Result<bool> { self.old.try_exists() }
+        fn allocate_slot(&mut self) -> Option<PathBuf> {
+            select_backup_slot_with(self.old, |f| !f.exists() || std::fs::remove_file(f).is_ok())
+        }
+        fn hard_link(&mut self, backup: &Path) -> std::io::Result<()> { std::fs::hard_link(self.old, backup) }
+        fn rename_staged_to_target(&mut self) -> std::io::Result<()> { rename_scanned(self.new, self.old) }
+        fn rename_target_to_backup(&mut self, backup: &Path) -> std::io::Result<()> { rename_scanned(self.old, backup) }
+        fn rename_backup_to_target(&mut self, backup: &Path) -> std::io::Result<()> { rename_scanned(backup, self.old) }
+        fn remove_backup(&mut self, backup: &Path) { let _ = std::fs::remove_file(backup); }
+        fn hide_backup(&mut self, backup: &Path) { win_attrs::hide_temp(backup); }
+    }
     recover_executable(old)?;
     // Before it has its name, so that the program is never hidden.
     win_attrs::show_normal(new);
-    if !old.try_exists()? {
-        return rename_scanned(new, old);
-    }
-    let free = set_aside(old).find(|file| !file.exists() || std::fs::remove_file(file).is_ok());
-    let aside = free.ok_or_else(|| std::io::Error::other("too many old versions still run"))?;
-    if std::fs::hard_link(old, &aside).is_ok() {
-        if let Err(error) = rename_scanned(new, old) {
-            let _ = std::fs::remove_file(&aside);
-            return Err(error);
-        }
-    } else {
-        // FAT has no second names. If this process ends between the two renames, the next start of
-        // another window or `hexu update` brings the old program back.
-        rename_scanned(old, &aside)?;
-        if let Err(error) = rename_scanned(new, old) {
-            if let Err(restore_error) = rename_scanned(&aside, old) {
-                log::error!("{} is now {}: {restore_error}", old.display(), aside.display());
-            }
-            return Err(error);
-        }
-    }
-    win_attrs::hide_temp(&aside);
-    Ok(())
+    execute_replacement(old, &mut WinHost { old, new })
 }
 
 /// Brings back the latest replaced program if an interrupted update left none at `program`.
@@ -428,8 +554,16 @@ fn recover_executable(program: &Path) -> std::io::Result<()> {
     if program.try_exists()? {
         return Ok(());
     }
-    let latest = set_aside(program).filter_map(|old| Some((old.metadata().ok()?.modified().ok()?, old))).max();
-    if let Some((_, backup)) = latest {
+    let latest = select_recovery_backup_with(program, |old| {
+        old.metadata()
+            .ok()?
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_nanos())
+    });
+    if let Some(backup) = latest {
         rename_scanned(&backup, program)?;
         win_attrs::show_normal(program);
     }
@@ -483,14 +617,13 @@ pub(crate) fn tidy_after_hexu(program: &Path) {
 
 /// The names that replaced builds of `program` get. Each window that still runs one keeps its name.
 /// The last one is that of `hexu` up to 1.1.10.
-#[cfg(any(windows, test))]
+#[cfg(all(not(target_arch = "wasm32"), any(windows, test)))]
 fn set_aside(program: &Path) -> impl Iterator<Item = PathBuf> {
-    let name = program.file_name().unwrap_or_default().to_string_lossy().into_owned();
-    let hexu = format!("{name}.old");
-    (0..10)
-        .map(move |count| format!(".{name}.{count}.old"))
-        .chain(std::iter::once(hexu))
-        .map(move |old| program.with_file_name(old))
+    let program = program.to_owned();
+    (0..DEFAULT_NUMBERED_SLOT_COUNT)
+        .map(BackupSlot::Numbered)
+        .chain(std::iter::once(BackupSlot::Legacy))
+        .map(move |slot| slot_path(&program, slot))
 }
 
 /// Removes old executables set aside beside `program`, retrying briefly when an antivirus scanner
@@ -530,15 +663,12 @@ fn cleanup_old(program: &Path) {
 /// Renames a file that a virus scanner may have open for a moment, since it is new or just ran.
 #[cfg(windows)]
 pub(crate) fn rename_scanned(from: &Path, to: &Path) -> std::io::Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match std::fs::rename(from, to) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            done => return done,
-        }
-    }
+    let started = Instant::now();
+    rename_with_retry(
+        || std::fs::rename(from, to),
+        std::thread::sleep,
+        || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    )
 }
 
 /// Updates `opt/hexu/hexu-ui-macos.json` if it tracks `app`, so that `hexu update` knows its release.
@@ -746,6 +876,7 @@ struct ApiAsset {
 struct ApiCache {
     etag: Option<String>,
     releases: Vec<ApiRelease>,
+    packages: Option<Box<ApiCache>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -794,19 +925,19 @@ fn header_str<'a>(headers: &'a ureq::http::HeaderMap, name: &str) -> Option<&'a 
 /// Picks the newest non-draft, non-prerelease UI release containing `asset`, supporting both
 /// `hexu-ui-v*` and full `v*-hexu-*` tags and excluding `hexu-v*` CLI releases.
 fn select_latest_ui_tag(releases: &[ApiRelease], asset: &str) -> Option<String> {
-    let mut best: Option<&str> = None;
-    for release in releases {
-        if release.draft || release.prerelease || !is_ui_tag(&release.tag_name) {
-            continue;
-        }
-        if !release.assets.iter().any(|entry| entry.name == asset) {
-            continue;
-        }
-        if best.is_none_or(|current| is_newer(&release.tag_name, current)) {
-            best = Some(&release.tag_name);
-        }
-    }
-    best.map(str::to_owned)
+    let candidates: Vec<ReleaseCandidate<'_>> = releases
+        .iter()
+        .map(|release| ReleaseCandidate {
+            tag: &release.tag_name,
+            draft: release.draft,
+            prerelease: release.prerelease,
+            has_required_asset: is_ui_tag(&release.tag_name)
+                && release.assets.iter().any(|entry| entry.name == asset),
+        })
+        .collect();
+    crate::core_services::updates_selection()
+        .select_release(&candidates, ReleaseChannel::Stable)
+        .map(str::to_owned)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -945,44 +1076,113 @@ fn latest_ui_fallback(base: &str) -> Result<String> {
         .ok_or_else(|| format!("{base}/{REPO}/releases/latest: no compatible hexu release"))
 }
 
+fn select_latest_package_tag(releases: &[ApiRelease], asset: &str) -> Option<String> {
+    let normalized: Vec<(String, bool, bool, bool)> = releases
+        .iter()
+        .filter_map(|release| {
+            let version = release.tag_name.strip_prefix("hexu-packages-v")?;
+            let valid = is_valid_tag(&release.tag_name)
+                && release.assets.iter().any(|entry| entry.name == asset);
+            Some((
+                format!("hexu-ui-v{version}"),
+                release.draft,
+                release.prerelease,
+                valid,
+            ))
+        })
+        .collect();
+    let candidates: Vec<ReleaseCandidate<'_>> = normalized
+        .iter()
+        .map(|(tag, draft, prerelease, has_required_asset)| ReleaseCandidate {
+            tag: tag.as_str(),
+            draft: *draft,
+            prerelease: *prerelease,
+            has_required_asset: *has_required_asset,
+        })
+        .collect();
+    crate::core_services::updates_selection()
+        .select_release(&candidates, ReleaseChannel::Stable)
+        .map(str::to_owned)
+}
+
+fn merge_feed_tags(pkg_tag: Option<String>, ui_tag: Option<String>) -> Option<String> {
+    let mut candidates: Vec<ReleaseCandidate<'_>> = Vec::with_capacity(2);
+    if let Some(tag) = pkg_tag.as_deref() {
+        candidates.push(release_candidate(tag));
+    }
+    if let Some(tag) = ui_tag.as_deref() {
+        candidates.push(release_candidate(tag));
+    }
+    crate::core_services::updates_selection()
+        .select_release(&candidates, ReleaseChannel::Stable)
+        .map(str::to_owned)
+}
+
 fn lookup_tag_for_asset(
     base: &str,
     asset: &str,
     cache: &mut ApiCache,
 ) -> std::result::Result<AssetLookup, ApiError> {
-    if packaged(asset) {
-        let releases = fetch_releases_list_cached(PACKAGES, base, RELEASES_PER_PAGE, cache)?;
-        // Keep the embedded UI tag for version comparisons and rollback records.
-        let tag = releases.iter()
-            .filter(|r| !r.draft && !r.prerelease && is_valid_tag(&r.tag_name))
-            .filter(|r| r.assets.iter().any(|entry| entry.name == asset))
-            .filter_map(|r| r.tag_name.strip_prefix("hexu-packages-v"))
-            .max_by_key(|version| version_numbers(version))
-            .ok_or_else(|| ApiError {
-                message: format!("No published package for {asset}"),
-                retry_after: None,
-                rate_limited: false,
-            })?;
-        return Ok(AssetLookup { tag: format!("hexu-ui-v{tag}"), degraded: None });
-    }
+    let selection = crate::core_services::updates_selection();
+    let feed = selection.package_feed(asset);
+    let pkg_tag = if feed == PackageFeed::PackagesRepo {
+        let packages_cache = cache.packages.get_or_insert_default();
+        match fetch_releases_list_cached(PACKAGES, base, RELEASES_PER_PAGE, packages_cache) {
+            Ok(releases) => {
+                // Keep the embedded UI tag for version comparisons and rollback records.
+                let found = select_latest_package_tag(releases, asset);
+                if found.is_some() {
+                    if selection.next_asset_source(feed, AssetLookupOutcome::Found)
+                        == NextAssetAction::UseResult
+                    {
+                        found
+                    } else {
+                        None
+                    }
+                } else if selection.next_asset_source(feed, AssetLookupOutcome::NotFound)
+                    != NextAssetAction::FallbackLegacyUi
+                {
+                    return Err(ApiError {
+                        message: format!("No published package for {asset}"),
+                        retry_after: None,
+                        rate_limited: false,
+                    });
+                } else {
+                    None
+                }
+            }
+            Err(err) => {
+                let _ = selection.next_asset_source(feed, AssetLookupOutcome::TransientError);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
     match fetch_releases_list_cached(REPO, base, RELEASES_PER_PAGE, cache) {
         Ok(releases) => {
-            if let Some(tag) = select_latest_ui_tag(releases, asset) {
-                return Ok(AssetLookup { tag, degraded: None });
+            let ui_tag = select_latest_ui_tag(releases, asset);
+            if let Some(tag) = merge_feed_tags(pkg_tag, ui_tag) {
+                Ok(AssetLookup { tag, degraded: None })
+            } else {
+                latest_ui_fallback(base)
+                    .map(|tag| AssetLookup { tag, degraded: None })
+                    .map_err(|message| ApiError {
+                        message,
+                        retry_after: None,
+                        rate_limited: false,
+                    })
             }
-            latest_ui_fallback(base)
-                .map(|tag| AssetLookup { tag, degraded: None })
-                .map_err(|message| ApiError {
-                    message,
-                    retry_after: None,
-                    rate_limited: false,
-                })
         }
         Err(api_err) => {
-            log::debug!("releases API lookup failed ({}); falling back to /releases/latest", api_err.message);
-            match latest_ui_fallback(base) {
-                Ok(tag) => Ok(AssetLookup { tag, degraded: Some(api_err) }),
-                Err(_) => Err(api_err),
+            if let Some(tag) = pkg_tag {
+                Ok(AssetLookup { tag, degraded: Some(api_err) })
+            } else {
+                log::debug!("releases API lookup failed ({}); falling back to /releases/latest", api_err.message);
+                match latest_ui_fallback(base) {
+                    Ok(tag) => Ok(AssetLookup { tag, degraded: Some(api_err) }),
+                    Err(_) => Err(api_err),
+                }
             }
         }
     }
@@ -1000,47 +1200,95 @@ pub fn latest_tag_for_asset(base: &str, asset: &str) -> Result<String> {
 
 /// Prefer the independent CLI track. macOS builds can still be on a combined release.
 pub(crate) fn latest_cli(base: &str, assets: &[&'static str]) -> Result<(String, &'static str)> {
-    let mut best: Option<(String, &'static str)> = None;
-    for release in fetch_releases_list(base, 100)? {
-        let tag = release.tag_name;
-        if release.draft || release.prerelease || !is_valid_tag(&tag) {
-            continue;
-        }
-        let Some(&asset) = assets.iter().find(|&&name| release.assets.iter().any(|a| a.name == name)) else {
-            continue;
-        };
-        let dedicated = tag.starts_with("hexu-v");
-        if !dedicated && !(asset.starts_with("hexu-darwin-") && tag.starts_with('v') && tag.contains("-hexu-")) {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(old, _)| {
-            let previous = old.starts_with("hexu-v");
-            if dedicated == previous { is_newer(&tag, old) } else { dedicated }
-        }) {
-            best = Some((tag, asset));
-        }
-    }
-    best.ok_or_else(|| "No compatible hexu release found.".to_owned())
+    let releases = fetch_releases_list(base, 100)?;
+    let matched: Vec<(&ApiRelease, &'static str)> = releases
+        .iter()
+        .filter_map(|release| {
+            let &asset = assets
+                .iter()
+                .find(|&&name| release.assets.iter().any(|a| a.name == name))?;
+            let dedicated = release.tag_name.starts_with("hexu-v");
+            if !dedicated
+                && !(asset.starts_with("hexu-darwin-")
+                    && is_combined_hexu_tag(&release.tag_name))
+            {
+                return None;
+            }
+            Some((release, asset))
+        })
+        .collect();
+    let candidates: Vec<ReleaseCandidate<'_>> = matched
+        .iter()
+        .map(|(release, _)| ReleaseCandidate {
+            tag: &release.tag_name,
+            draft: release.draft,
+            prerelease: release.prerelease,
+            has_required_asset: true,
+        })
+        .collect();
+    let best_tag = crate::core_services::updates_selection()
+        .select_release(&candidates, ReleaseChannel::Stable)
+        .ok_or_else(|| "No compatible hexu release found.".to_owned())?;
+    let &(_, asset) = matched
+        .iter()
+        .find(|(release, _)| release.tag_name == best_tag)
+        .ok_or_else(|| "No compatible hexu release found.".to_owned())?;
+    Ok((best_tag.to_owned(), asset))
 }
 
-fn version_numbers(tag: &str) -> Vec<u64> {
-    tag.split(|c: char| !c.is_ascii_digit())
-        .filter_map(|number| number.parse().ok())
-        .collect()
+fn release_candidate(tag: &str) -> ReleaseCandidate<'_> {
+    ReleaseCandidate {
+        tag,
+        draft: false,
+        prerelease: false,
+        has_required_asset: true,
+    }
 }
 
 fn is_combined_hexu_tag(tag: &str) -> bool {
     tag.starts_with('v') && tag.contains("-hexu-")
 }
 
+fn same_release_rank(a: &str, b: &str) -> bool {
+    let canonical = |s: &str| {
+        s.starts_with("hexu-v") || s.starts_with("hexu-ui-v") || s.starts_with("hexu-server-v")
+    };
+    if canonical(a) != canonical(b) {
+        return false;
+    }
+    let mut ra = a.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(str::parse::<u64>);
+    let mut rb = b.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(str::parse::<u64>);
+    loop {
+        match (ra.next(), rb.next()) {
+            (Some(Ok(x)), Some(Ok(y))) if x == y => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 /// Compares two release tags for hexu-ui updates. Dedicated `hexu-ui-v*` tags (independent hexu-ui semver)
 /// sort ahead of full `v*-hexu-*` tags so `v0.23.0-hexu-12 -> hexu-ui-v1.0.0 -> hexu-ui-v1.0.1` is
 /// strictly monotonic and never collides with daemon release tags.
 pub fn is_newer(tag: &str, than: &str) -> bool {
-    let key = |tag: &str| -> (u8, Vec<u64>) {
-        (u8::from(tag.starts_with("hexu-ui-v")), version_numbers(tag))
-    };
-    key(tag) > key(than)
+    if tag == than {
+        return false;
+    }
+    let candidates = [release_candidate(tag), release_candidate(than)];
+    if crate::core_services::updates_selection()
+        .select_release(&candidates, ReleaseChannel::Stable)
+        != Some(tag)
+    {
+        return false;
+    }
+    tag.as_bytes() > than.as_bytes() || !same_release_rank(tag, than)
+}
+
+fn is_version_newer(candidate: &str, baseline: &str) -> bool {
+    crate::core_services::updates_selection()
+        .select_release(&[release_candidate(baseline)], ReleaseChannel::Stable)
+        .is_some()
+        && is_newer(candidate, baseline)
 }
 
 /// Whether published release `tag` is strictly newer than a running build identified by
@@ -1048,12 +1296,10 @@ pub fn is_newer(tag: &str, than: &str) -> bool {
 /// a dedicated `hexu-ui-v*` tag, compare version numbers against `own_pkg_version` so a combined
 /// build never replaces itself with the same or an older `hexu-ui-v*` release.
 pub fn is_update_available(tag: &str, own_tag: &str, own_pkg_version: &str) -> bool {
-    if is_combined_hexu_tag(own_tag) && tag.starts_with("hexu-ui-v") {
-        let own_numbers = version_numbers(own_pkg_version);
-        if own_numbers.is_empty() {
-            return false;
-        }
-        return version_numbers(tag) > own_numbers;
+    if is_combined_hexu_tag(own_tag)
+        && let Some(tag_ver) = tag.strip_prefix("hexu-ui-v")
+    {
+        return is_version_newer(tag_ver, own_pkg_version);
     }
     is_newer(tag, own_tag)
 }
@@ -1061,12 +1307,13 @@ pub fn is_update_available(tag: &str, own_tag: &str, own_pkg_version: &str) -> b
 /// Whether a running build identified by `own_tag` and `own_pkg_version` (`CARGO_PKG_VERSION`)
 /// is strictly newer than `other_tag`.
 pub fn is_build_newer(own_tag: &str, own_pkg_version: &str, other_tag: &str) -> bool {
-    if is_combined_hexu_tag(own_tag) && other_tag.starts_with("hexu-ui-v") {
-        let own_numbers = version_numbers(own_pkg_version);
-        if own_numbers.is_empty() {
-            return false;
-        }
-        return own_numbers > version_numbers(other_tag);
+    if is_combined_hexu_tag(own_tag)
+        && let Some(other_ver) = other_tag.strip_prefix("hexu-ui-v")
+    {
+        return is_version_newer(own_pkg_version, other_ver)
+            && crate::core_services::updates_selection()
+                .select_release(&[release_candidate(own_pkg_version)], ReleaseChannel::Stable)
+                .is_some();
     }
     is_newer(own_tag, other_tag)
 }
@@ -1095,23 +1342,36 @@ fn parse_checksum(text: &str, asset: &str, manifest: bool) -> Option<String> {
     None
 }
 
-#[cfg(target_arch = "wasm32")]
-fn fetch_expected_sha256(_base: &str, _tag: &str, _asset: &str) -> Result<String> {
-    Err("Release downloads are unavailable in the browser.".to_owned())
-}
-
 #[cfg(not(target_arch = "wasm32"))]
-fn fetch_expected_sha256(base: &str, tag: &str, asset: &str) -> Result<String> {
+fn fetch_expected_sha256_from(
+    base: &str,
+    tag: &str,
+    asset: &str,
+    feed: PackageFeed,
+) -> std::result::Result<String, (AssetLookupOutcome, String)> {
     let meta = api_agent(base, 10);
-    let url = format!("{}/{asset}.sha256", download_root(base, tag, asset));
-    let response = meta.get(&url).call().map_err(failed(&url))?;
+    let root = download_root_for_feed(base, tag, feed);
+    let url = format!("{root}/{asset}.sha256");
+    let response = meta
+        .get(&url)
+        .call()
+        .map_err(|err| (AssetLookupOutcome::TransientError, failed(&url)(err)))?;
     let status = response.status().as_u16();
     if status == 404 {
-        let sums_url = format!("{}/SHA256SUMS", download_root(base, tag, asset));
-        let sums_resp = meta.get(&sums_url).call().map_err(failed(&sums_url))?;
+        let sums_url = format!("{root}/SHA256SUMS");
+        let sums_resp = meta
+            .get(&sums_url)
+            .call()
+            .map_err(|err| (AssetLookupOutcome::TransientError, failed(&sums_url)(err)))?;
         let sums_status = sums_resp.status().as_u16();
+        if sums_status == 404 {
+            return Err((AssetLookupOutcome::NotFound, format!("{url}: HTTP {status}")));
+        }
         if sums_status >= 400 {
-            return Err(format!("{url}: HTTP {status}"));
+            return Err((
+                AssetLookupOutcome::TransientError,
+                format!("{url}: HTTP {status}"),
+            ));
         }
         let mut text = String::new();
         sums_resp
@@ -1120,12 +1380,19 @@ fn fetch_expected_sha256(base: &str, tag: &str, asset: &str) -> Result<String> {
             .limit(1 << 16)
             .reader()
             .read_to_string(&mut text)
-            .map_err(failed(&sums_url))?;
-        return parse_checksum(&text, asset, true)
-            .ok_or_else(|| format!("{sums_url}: missing valid SHA-256 sum for {asset}"));
+            .map_err(|err| (AssetLookupOutcome::TransientError, failed(&sums_url)(err)))?;
+        return parse_checksum(&text, asset, true).ok_or_else(|| {
+            (
+                AssetLookupOutcome::IntegrityError,
+                format!("{sums_url}: missing valid SHA-256 sum for {asset}"),
+            )
+        });
     }
     if status >= 400 {
-        return Err(format!("{url}: HTTP {status}"));
+        return Err((
+            AssetLookupOutcome::TransientError,
+            format!("{url}: HTTP {status}"),
+        ));
     }
     let mut sum = String::new();
     response
@@ -1134,9 +1401,35 @@ fn fetch_expected_sha256(base: &str, tag: &str, asset: &str) -> Result<String> {
         .limit(1024)
         .reader()
         .read_to_string(&mut sum)
-        .map_err(failed(&url))?;
-    parse_checksum(&sum, asset, false)
-        .ok_or_else(|| format!("{url}: invalid SHA-256 checksum for {asset}"))
+        .map_err(|err| (AssetLookupOutcome::TransientError, failed(&url)(err)))?;
+    parse_checksum(&sum, asset, false).ok_or_else(|| {
+        (
+            AssetLookupOutcome::IntegrityError,
+            format!("{url}: invalid SHA-256 checksum for {asset}"),
+        )
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_expected_sha256_with_feed(base: &str, tag: &str, asset: &str) -> Result<(String, PackageFeed)> {
+    let selection = crate::core_services::updates_selection();
+    let feed = if tag.starts_with("hexu-ui-v") {
+        selection.package_feed(asset)
+    } else {
+        PackageFeed::LegacyUiRepo
+    };
+    match fetch_expected_sha256_from(base, tag, asset, feed) {
+        Ok(sum) => Ok((sum, feed)),
+        Err((outcome, err)) => {
+            if selection.next_asset_source(feed, outcome) == NextAssetAction::FallbackLegacyUi {
+                fetch_expected_sha256_from(base, tag, asset, PackageFeed::LegacyUiRepo)
+                    .map(|sum| (sum, PackageFeed::LegacyUiRepo))
+                    .map_err(|(_, legacy_err)| legacy_err)
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 /// Writes a file of the release `tag` to the new file `to`, compares it with its published sum,
@@ -1149,7 +1442,7 @@ pub(crate) fn download(_base: &str, _tag: &str, _asset: &str, _to: &Path) -> Res
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn download(base: &str, tag: &str, asset: &str, to: &Path) -> Result<String> {
     // Fetch and validate the expected checksum before creating `to` or downloading the payload.
-    let expected = fetch_expected_sha256(base, tag, asset)?;
+    let (expected, feed) = fetch_expected_sha256_with_feed(base, tag, asset)?;
     let _ = std::fs::remove_file(to);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -1159,7 +1452,7 @@ pub(crate) fn download(base: &str, tag: &str, asset: &str, to: &Path) -> Result<
         win_attrs::FILE_ATTRIBUTE_HIDDEN | win_attrs::FILE_ATTRIBUTE_TEMPORARY,
     );
     let mut out = options.open(to).map_err(failed(to.display()))?;
-    let url = format!("{}/{asset}", download_root(base, tag, asset));
+    let url = format!("{}/{asset}", download_root_for_feed(base, tag, feed));
     let done = (|| {
         let response = agent(base, 10).get(&url).call().map_err(failed(&url))?;
         let mut body = response.into_body().into_with_config().limit(MAX_DOWNLOAD).reader();
@@ -2401,6 +2694,62 @@ pub(crate) mod tests {
         let (base, seen) = serve_custom("hexu-installer-v9.0.0", Some(body.to_string().into_bytes()), vec![]);
         assert_eq!(latest_tag_for_asset(&base, asset).unwrap(), "hexu-ui-v1.2.3-2");
         assert!(seen.lock().unwrap()[0].starts_with("/repos/hexuai/hexu/releases?"));
+    }
+
+    #[test]
+    fn lookup_tag_for_asset_merges_packages_and_ui_feeds_so_newer_ui_beats_stale_packages() {
+        let asset = "hexu-ui-linux-x64.AppImage";
+        let serve_feeds = |pkg_json: serde_json::Value, ui_json: serde_json::Value| {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+            let base = format!("http://{}", listener.local_addr().expect("an address"));
+            let pkg_body = pkg_json.to_string().into_bytes();
+            let ui_body = ui_json.to_string().into_bytes();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().take(4) {
+                    let mut stream = stream.expect("a connection");
+                    let mut lines = BufReader::new(stream.try_clone().expect("a copy")).lines();
+                    let line = lines.next().expect("req").expect("text");
+                    let path = line.split(' ').nth(1).expect("path").to_owned();
+                    while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+                    let body = if path.starts_with(&format!("/repos/{PACKAGES}/releases")) {
+                        &pkg_body[..]
+                    } else if path.starts_with(&format!("/repos/{REPO}/releases")) {
+                        &ui_body[..]
+                    } else {
+                        &[][..]
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(body);
+                }
+            });
+            base
+        };
+
+        // Strictly newer hexu-ui-v* in UI_REPO must beat a stale hexu-packages-v* in PACKAGES_REPO.
+        let base_ui_newer = serve_feeds(
+            serde_json::json!([
+                {"tag_name": "hexu-packages-v1.1.18", "draft": false, "prerelease": false, "assets": [{"name": asset}]}
+            ]),
+            serde_json::json!([
+                {"tag_name": "hexu-ui-v1.2.0", "draft": false, "prerelease": false, "assets": [{"name": asset}]}
+            ]),
+        );
+        assert_eq!(latest_tag_for_asset(&base_ui_newer, asset).unwrap(), "hexu-ui-v1.2.0");
+
+        // Strictly newer hexu-packages-v* in PACKAGES_REPO still beats an older hexu-ui-v* in UI_REPO.
+        let base_pkg_newer = serve_feeds(
+            serde_json::json!([
+                {"tag_name": "hexu-packages-v1.3.0", "draft": false, "prerelease": false, "assets": [{"name": asset}]}
+            ]),
+            serde_json::json!([
+                {"tag_name": "hexu-ui-v1.2.0", "draft": false, "prerelease": false, "assets": [{"name": asset}]}
+            ]),
+        );
+        assert_eq!(latest_tag_for_asset(&base_pkg_newer, asset).unwrap(), "hexu-ui-v1.3.0");
     }
 
     #[test]

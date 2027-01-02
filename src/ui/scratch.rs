@@ -14,15 +14,17 @@ use crate::ui::processes::{
 };
 use crate::ui::units::project_label;
 use crate::ui::widgets::{
-    IconButton, Tone, copy_icon, empty_state, lines_tooltip, mark_copied, muted, paint_cached_text,
-    paint_disclosure, paint_hover, paint_icon, paint_meter, paint_project_icon, paint_spinner, paint_truncated_text,
-    paint_vertical_rule, truncated_galley, tooltip,
+    FxHasher, IconButton, Tone, copy_icon, empty_state, keep_animated, lines_tooltip, mark_copied,
+    muted, notice, paint_cached_text, paint_disclosure, paint_focus_ring, paint_hover, paint_icon,
+    paint_meter, paint_path, paint_project_icon, paint_spinner, paint_truncated_text,
+    paint_vertical_rule, pointer_in, row_galley_top, tooltip, truncated_galley,
 };
 use egui::emath::GuiRounding as _;
-use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Ui, Vec2};
+use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use fastframe_fonts::Weight;
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::hash::{Hash as _, Hasher as _};
 use std::path::Path;
 
 const ACTION_W: f32 = 36.0;
@@ -61,10 +63,72 @@ pub struct ScratchPage {
     grouped_bytes: u128,
     rows: Vec<Row>,
     built_from: Option<u64>,
+    built_key: u64,
+    #[cfg(test)]
+    builds: usize,
+}
+
+fn cache_key(
+    state: &AppState,
+    listing: &Listing,
+    filter: &str,
+    toggled: &HashSet<String>,
+) -> u64 {
+    let mut h = FxHasher::default();
+    state.scratch.revision.hash(&mut h);
+    filter.trim().hash(&mut h);
+    toggled.len().hash(&mut h);
+    let mut toggled_xor = 0u64;
+    let mut toggled_sum = 0u64;
+    for key in toggled {
+        let mut kh = FxHasher::default();
+        key.hash(&mut kh);
+        let v = kh.finish();
+        toggled_xor ^= v;
+        toggled_sum = toggled_sum.wrapping_add(v);
+    }
+    toggled_xor.hash(&mut h);
+    toggled_sum.hash(&mut h);
+    for group in &listing.groups {
+        match &group.owner {
+            Owner::Workspace(id) => {
+                if let Some(ws) = state.workspaces.get(id) {
+                    0u8.hash(&mut h);
+                    ws.title_across_projects().hash(&mut h);
+                    ws.name_beside_title().hash(&mut h);
+                    ws.directory().hash(&mut h);
+                } else if listing.workspaces.contains_key(id) {
+                    1u8.hash(&mut h);
+                } else {
+                    2u8.hash(&mut h);
+                    if let Some(folder) = group
+                        .entries
+                        .first()
+                        .and_then(|&at| listing.entries.get(at))
+                        .and_then(|entry| entry.folder.as_deref())
+                    {
+                        project_label(state, folder).hash(&mut h);
+                    }
+                }
+            }
+            Owner::Folder(folder) => {
+                3u8.hash(&mut h);
+                project_label(state, folder).hash(&mut h);
+            }
+            Owner::Unknown => {
+                4u8.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
 }
 
 pub fn folder_name(folder: &str) -> String {
-    folder.rsplit('/').next().unwrap_or(folder).to_owned()
+    let trimmed = folder.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return folder.to_owned();
+    }
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).to_owned()
 }
 
 /// Names a workspace, archived or not.
@@ -142,7 +206,10 @@ fn build_groups(state: &AppState, listing: &Listing, query: &str) -> Vec<Group> 
                 let link = entry.link.as_ref();
                 let agent = link.and_then(|link| listing.agents.get(&link.agent));
                 matches(&entry.path)
-                    || link.is_some_and(|link| matches(&link.action))
+                    || link.is_some_and(|link| {
+                        matches(&link.action)
+                            || link.subagent.as_deref().is_some_and(matches)
+                    })
                     || agent.is_some_and(|agent| matches(&agent.title))
             };
             group.entries = source.entries.iter().copied().filter(is_match).collect();
@@ -164,12 +231,23 @@ impl ScratchPage {
         self.built_from = None;
     }
 
+    fn is_fresh(&self, state: &AppState, filter: &str, toggled: &HashSet<String>) -> bool {
+        let Some(listing) = state.scratch.listing() else {
+            return false;
+        };
+        self.built_from == Some(state.scratch.revision)
+            && self.built_key == cache_key(state, listing, filter, toggled)
+    }
+
     fn ensure_fresh(&mut self, state: &AppState, filter: &str, toggled: &HashSet<String>) {
         let revision = state.scratch.revision;
-        let Some(listing) = state.scratch.listing().filter(|_| self.built_from != Some(revision))
-        else {
+        let Some(listing) = state.scratch.listing() else {
             return;
         };
+        let key = cache_key(state, listing, filter, toggled);
+        if self.built_from == Some(revision) && self.built_key == key {
+            return;
+        }
         let query = filter.trim().to_lowercase();
         self.groups = build_groups(state, listing, &query);
         self.grouped_bytes = self.groups.iter().map(|g| u128::from(g.bytes)).sum();
@@ -182,6 +260,11 @@ impl ScratchPage {
             }
         }
         self.built_from = Some(revision);
+        self.built_key = key;
+        #[cfg(test)]
+        {
+            self.builds += 1;
+        }
     }
 }
 
@@ -208,7 +291,7 @@ pub fn prepare_scratch(
     filter: &str,
     toggled: &HashSet<String>,
 ) {
-    if page.built_from != Some(state.scratch.revision) && state.scratch.listing().is_some() {
+    if !page.is_fresh(state, filter, toggled) && state.scratch.listing().is_some() {
         let mut unseen = ui.new_child(egui::UiBuilder::new().id_salt("scratch").invisible());
         show_scratch(&mut unseen, state, p, page, filter, toggled);
     }
@@ -224,22 +307,32 @@ pub fn show_scratch(
 ) -> Option<Action> {
     page.ensure_fresh(state, filter, toggled);
     let Some(listing) = state.scratch.listing() else {
-        ui.add_space(80.0);
-        let size = Vec2::new(ui.available_width(), 20.0);
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        paint_spinner(ui.painter(), rect.center(), 8.0, p.foreground_muted, state.anim_time());
-        ui.ctx().request_repaint();
+        ui.add_space((ui.available_height() * 0.36 - 20.0).clamp(24.0, 160.0));
+        ui.vertical_centered(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+            paint_spinner(ui.painter(), rect.center(), 8.0, p.foreground_muted, state.anim_time());
+            if crate::motion::effect(crate::motion::Effect::StatusMotion) {
+                keep_animated();
+            }
+            ui.add_space(8.0);
+            ui.label(muted(p, "Scanning scratch files…"));
+        });
         return None;
     };
     if let Some(problem) = listing.problem {
-        ui.label(muted(p, problem));
+        notice(ui, p, Icon::TriangleAlert, Tone::Warning, problem);
         ui.add_space(6.0);
     }
     if page.rows.is_empty() {
         let (title, detail) = if filter.trim().is_empty() {
-            ("No scratch files", "What agents leave in /tmp, /var/tmp, ~/.cache and scratch folders shows up here.")
+            let detail = if cfg!(windows) {
+                "What agents leave in temp, cache, and scratch folders shows up here."
+            } else {
+                "What agents leave in /tmp, /var/tmp, ~/.cache, and scratch folders shows up here."
+            };
+            ("No scratch files", detail)
         } else {
-            ("No matching files", "Try a file, a workspace or a command.")
+            ("No matching files", "Try a file, workspace, or command.")
         };
         empty_state(ui, p, Icon::Folder, title, detail, None);
         return None;
@@ -252,16 +345,24 @@ pub fn show_scratch(
         let (all, slot) = ui.allocate_exact_size(size, Sense::hover());
         // There can be thousands of rows, so only those in view are touched.
         let view = ui.clip_rect();
+        if view.bottom() < all.top() || view.top() > all.bottom() {
+            return;
+        }
         let row_at = |y: f32| ((y - all.top()) / height).max(0.0) as usize;
+        let classic = p.win2k || p.macos9 || p.nextstep;
+        let end_radius = if classic { 0 } else if p.winxp { 3 } else { 7 };
         for at in row_at(view.top())..count.min(row_at(view.bottom()) + 1) {
             let top = all.top() + height * at as f32;
             let rect = Rect::from_min_size(Pos2::new(all.left(), top), Vec2::new(all.width(), height));
-            let corners = (if at == 0 { 7 } else { 0 }, if at + 1 == count { 7 } else { 0 });
+            let corners = (
+                if at == 0 { end_radius } else { 0 },
+                if at + 1 == count { end_radius } else { 0 },
+            );
             let picked = match page.rows[at] {
                 Row::Group { at, open } => {
                     show_group(
                         ui, state, p, rect, corners, &page.groups[at], page.grouped_bytes, open,
-                        slot.id,
+                        slot.id, at > 0,
                     )
                 }
                 Row::Entry(at) => {
@@ -290,22 +391,33 @@ fn show_group(
     grouped_bytes: u128,
     open: bool,
     list: egui::Id,
+    draw_top_rule: bool,
 ) -> Option<Action> {
     let id = list.with(&group.key);
-    let resp = ui.interact(rect, id, Sense::click());
-    let hovered = resp.has_focus() || ui.rect_contains_pointer(rect);
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    crate::render_cache::record_widget(&resp);
+    let open_id = id.with("open");
+    let open_focused = ui.memory(|m| m.has_focus(open_id));
+    let hovered = resp.has_focus() || open_focused || pointer_in(ui, rect);
     let cy = rect.center().y;
     let mut action = resp.clicked().then(|| Action::Toggle(group.key.clone()));
-    if corners.0 == 0 {
-        ui.painter().hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, p.border));
+    if draw_top_rule {
+        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.border));
     }
     flow::opens(&resp);
     paint_hover(ui, p, id, rect, rounded(corners), hovered);
+    paint_focus_ring(ui, p, rect, &resp);
+    let mut open_hovered = false;
     if hovered {
         if let Some(workspace) = &group.workspace {
             let center = Pos2::new(rect.right() - ACTION_W * 0.5, cy);
-            let button = IconButton::new(Icon::ArrowRight, "Open workspace").small();
-            if button.show_at(ui, p, center, id.with("open")).clicked() {
+            let open_resp = IconButton::new(Icon::ArrowRight, "Open workspace")
+                .small()
+                .show_at(ui, p, center, open_id);
+            open_hovered = open_resp.hovered();
+            if open_resp.clicked() {
                 action = Some(Action::OpenWorkspace(workspace.clone()));
             }
         }
@@ -323,17 +435,20 @@ fn show_group(
         paint_project_icon(ui, icon_at, 16.0, image, fallback);
     }
     let font = ui_font(Weight::Medium, 12.0);
+    let name_left = left + 38.0;
     let mut right = rect.right() - ACTION_W;
-    let size = Pos2::new(right, cy);
-    paint_cached_text(
-        ui.painter(),
-        size,
-        Align2::RIGHT_CENTER,
-        format_memory(group.bytes),
-        font,
-        p.foreground,
-    );
-    right -= ui_row(SIZE_W);
+    if right - name_left >= ui_row(88.0) {
+        let size = Pos2::new(right, cy);
+        paint_cached_text(
+            ui.painter(),
+            size,
+            Align2::RIGHT_CENTER,
+            format_memory(group.bytes),
+            font,
+            p.foreground,
+        );
+        right -= ui_row(SIZE_W);
+    }
     if rect.width() >= ui_row(480.0) {
         let count = match group.entries.len() {
             1 => "1 entry".to_owned(),
@@ -351,6 +466,7 @@ fn show_group(
         );
         right -= ui_row(COUNT_W);
     }
+    let mut meter_hovered = false;
     if rect.width() >= ui_row(660.0) && grouped_bytes > 0 {
         let share = group.bytes as f32 / grouped_bytes as f32;
         let label = if share > 0.0 && share < 0.01 {
@@ -370,19 +486,53 @@ fn show_group(
         let start = Pos2::new(right - ui_row(44.0) - width, cy - 2.5);
         let track = Rect::from_min_size(start, Vec2::new(width, 5.0));
         paint_meter(ui, p, track, share, p.meter());
-        if ui.rect_contains_pointer(Rect::from_min_max(
-            Pos2::new(start.x, rect.top()),
-            Pos2::new(right, rect.bottom()),
-        )) {
+        if !open_hovered
+            && ui.rect_contains_pointer(Rect::from_min_max(
+                Pos2::new(start.x, rect.top()),
+                Pos2::new(right, rect.bottom()),
+            ))
+        {
+            meter_hovered = true;
             tooltip(resp.clone(), p, "Share of measured bytes across matching groups", None);
         }
         right = start.x - ui_row(16.0);
     }
     let names = (group.title.as_str(), group.detail.as_str());
-    paint_name(ui, p, left + 38.0, cy, right, names, Weight::Medium);
+    let name_right = right.max(name_left);
+    paint_name(ui, p, name_left, cy, name_right, names, Weight::Medium);
+    if !open_hovered && !meter_hovered && hovered {
+        let title_w = crate::ui::widgets::cached_no_wrap_galley(
+            ui.painter(),
+            &group.title,
+            ui_font(Weight::Medium, 13.0),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x;
+        let detail_w = if group.detail.is_empty() {
+            0.0
+        } else {
+            8.0 + crate::ui::widgets::cached_no_wrap_galley(
+                ui.painter(),
+                &group.detail,
+                ui_font(Weight::Regular, 12.0),
+                Color32::PLACEHOLDER,
+            )
+            .size()
+            .x
+        };
+        if title_w + detail_w > (name_right - name_left) {
+            let tip = if group.detail.is_empty() {
+                group.title.clone()
+            } else {
+                format!("{} · {}", group.title, group.detail)
+            };
+            tooltip(resp.clone(), p, &tip, None);
+        }
+    }
     resp.widget_info(|| {
         let role = egui::Role::DisclosureTriangle;
-        egui::WidgetInfo::labeled(role, ui.is_enabled(), &group.title)
+        egui::WidgetInfo::selected(role, ui.is_enabled(), open, &group.title)
     });
     action
 }
@@ -443,27 +593,54 @@ fn show_entry(
     let agent = agent.filter(|id| state.agents.contains_key(*id));
     let sense = if agent.is_some() { Sense::click() } else { Sense::hover() };
     let resp = ui.interact(rect, id, sense);
+    if agent.is_some() {
+        crate::render_cache::record_widget(&resp);
+    }
+    let resp = if agent.is_some() {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
     let cy = rect.center().y;
-    let action = agent.filter(|_| resp.clicked()).map(|id| Action::Open(id.clone()));
-    let hovered = resp.has_focus() || ui.rect_contains_pointer(rect);
+    let copy_id = id.with("copy");
+    let copy_focused = ui.memory(|m| m.has_focus(copy_id));
+    let hovered = resp.has_focus() || copy_focused || pointer_in(ui, rect);
     paint_hover(ui, p, id, rect, rounded(corners), hovered);
+    if agent.is_some() {
+        paint_focus_ring(ui, p, rect, &resp);
+    }
+    let mut copy_hovered = false;
+    let mut copy_clicked = false;
     if hovered {
         let center = Pos2::new(rect.right() - ACTION_W * 0.5, cy);
         let copy = copy_icon(ui, id, "Copy path").small();
-        if copy.show_at(ui, p, center, id.with("copy")).clicked() {
+        let copy_resp = copy.show_at(ui, p, center, copy_id);
+        copy_hovered = copy_resp.hovered();
+        if copy_resp.clicked() {
+            copy_clicked = true;
             write_clipboard_text(ui.ctx(), &entry.on_disk());
             mark_copied(ui, id);
         }
     }
-    let now = jiff::Timestamp::now().as_second();
+    let action = (!copy_clicked)
+        .then(|| agent.filter(|_| resp.clicked()).map(|id| Action::Open(id.clone())))
+        .flatten();
+    let now = if state.frame_now_secs > 0 {
+        state.frame_now_secs
+    } else {
+        jiff::Timestamp::now().as_second()
+    };
     let font = ui_font(Weight::Regular, 12.0);
+    let left = rect.left() + FIRST_CHEVRON_X + 38.0;
     let mut right = rect.right() - ACTION_W;
     let figure = |right: f32, text: String, color: Color32| {
         let at = Pos2::new(right, cy);
         paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, text, font.clone(), color);
     };
-    figure(right, entry.bytes.map_or_else(String::new, format_memory), p.foreground_muted);
-    right -= ui_row(SIZE_W);
+    if right - left >= ui_row(88.0) {
+        figure(right, entry.bytes.map_or_else(String::new, format_memory), p.foreground_muted);
+        right -= ui_row(SIZE_W);
+    }
     if rect.width() >= ui_row(480.0) {
         figure(right, relative_time(entry.born, now), p.foreground_extra_muted);
         right -= ui_row(AGE_W);
@@ -480,37 +657,69 @@ fn show_entry(
             ui.painter(),
             &pill_text,
             ui_font(Weight::Medium, 10.5),
-            color,
-            120.0,
+            Color32::PLACEHOLDER,
+            ui_row(120.0),
         );
         let pw = (galley.size().x + 10.0).ceil();
-        let prect = Rect::from_min_size(
-            Pos2::new(right - pw, (cy - 8.5).round_to_pixels(ui.pixels_per_point())),
-            Vec2::new(pw, 17.0),
-        );
-        ui.painter()
-            .rect_filled(prect, CornerRadius::same(4), fill);
-        ui.painter()
-            .galley(prect.center() - galley.size() * 0.5, galley, color);
-        right -= pw + 8.0;
+        if right - left >= pw + ui_row(80.0) {
+            let ph = (galley.size().y + 4.0).ceil().max(ui_row(17.0));
+            let prect = Rect::from_min_size(
+                Pos2::new(right - pw, (cy - ph * 0.5).round_to_pixels(ui.pixels_per_point())),
+                Vec2::new(pw, ph),
+            );
+            let badge_radius = if p.win2k || p.macos9 || p.nextstep {
+                CornerRadius::ZERO
+            } else if p.winxp {
+                CornerRadius::same(4)
+            } else {
+                CornerRadius::same(5)
+            };
+            if p.win2k || p.high_contrast {
+                ui.painter().rect(
+                    prect,
+                    badge_radius,
+                    fill,
+                    Stroke::new(1.0, p.border),
+                    StrokeKind::Inside,
+                );
+            } else {
+                ui.painter().rect_filled(prect, badge_radius, fill);
+            }
+            let text_x = prect.center().x - galley.size().x * 0.5;
+            let text_y = row_galley_top(ui.painter(), prect.center().y, &galley);
+            ui.painter().galley(Pos2::new(text_x, text_y), galley, color);
+            right -= pw + 8.0;
+        }
     }
     let action_text = entry.link.as_ref().map_or("", |link| link.action.as_str());
     let guide = (rect.left() + FIRST_CHEVRON_X).floor();
     paint_vertical_rule(ui, guide, rect.y_range(), p.tree_guide);
-    let left = rect.left() + FIRST_CHEVRON_X + 38.0;
-    // A long name leaves room for what made it.
-    let share = if action_text.is_empty() { 1.0 } else { NAME_SHARE };
+    // A long name leaves room for what made it, unless the column is too narrow for both.
+    let total_room = (right - left).max(0.0);
+    let show_action = !action_text.is_empty() && total_room >= ui_row(220.0);
+    let share = if show_action { NAME_SHARE } else { 1.0 };
     let font = ui_font(Weight::Regular, 13.0);
-    let max = (right - left) * share;
-    let width = paint_truncated_text(ui.painter(), left, cy, max, &entry.shown, font, p.foreground);
-    let left = left + width + 8.0;
-    let color = p.foreground_extra_muted;
-    paint_truncated_text(ui.painter(), left, cy, right - left, action_text, ui_mono(12.0), color);
+    let max = total_room * share;
+    let (width, _) = paint_path(ui.painter(), left, cy, max, &entry.shown, font, p.foreground);
+    let action_left = left + width + 8.0;
+    let action_room = (right - action_left).max(0.0);
+    if show_action && action_room >= ui_row(60.0) {
+        paint_truncated_text(
+            ui.painter(),
+            action_left,
+            cy,
+            action_room,
+            action_text,
+            ui_mono(12.0),
+            p.foreground_extra_muted,
+        );
+    }
     resp.widget_info(|| {
         let role = if agent.is_some() { egui::Role::Button } else { egui::Role::Label };
         egui::WidgetInfo::labeled(role, ui.is_enabled(), &entry.shown)
     });
-    if ui.rect_contains_pointer(rect) {
+    crate::render_cache::record_tooltip_rect(rect);
+    if pointer_in(ui, rect) && !copy_hovered {
         lines_tooltip(resp, p, &describe(listing, entry, now));
     }
     action
@@ -664,5 +873,86 @@ mod tests {
         let lines = describe(listing, &listing.entries[4], 7200);
         assert_eq!(lines[2].0, "No agent’s commands name it");
         assert_eq!(time_ago(7180, 7200), "just now");
+    }
+
+    #[test]
+    fn scratch_page_cache_hits_and_keys_filter_and_toggled_inputs() {
+        let state = state();
+        let mut page = ScratchPage::default();
+        let empty = HashSet::new();
+        page.ensure_fresh(&state, "", &empty);
+        assert_eq!(page.builds, 1);
+
+        // Identical inputs hit the cache without rebuilding.
+        page.ensure_fresh(&state, "", &empty);
+        assert_eq!(page.builds, 1);
+
+        // Changing the filter or toggled set invalidates automatically even without `invalidate()`.
+        page.ensure_fresh(&state, "make b", &empty);
+        assert_eq!(page.builds, 2);
+        assert_eq!(page.grouped_bytes, 30);
+
+        let toggled = HashSet::from(["scratch w2".to_owned()]);
+        page.ensure_fresh(&state, "make b", &toggled);
+        assert_eq!(page.builds, 3);
+        page.ensure_fresh(&state, "make b", &toggled);
+        assert_eq!(page.builds, 3);
+    }
+
+    #[test]
+    fn folder_name_trims_trailing_slashes_and_handles_backslashes() {
+        assert_eq!(folder_name("/w/app"), "app");
+        assert_eq!(folder_name("/w/app/"), "app");
+        assert_eq!(folder_name(r"C:\Users\me\repo\"), "repo");
+        assert_eq!(folder_name("/"), "/");
+    }
+
+    #[test]
+    fn scratch_page_cache_keys_workspace_title_changes() {
+        let mut state = state();
+        let mut page = ScratchPage::default();
+        let empty = HashSet::new();
+        page.ensure_fresh(&state, "", &empty);
+        assert_eq!(page.builds, 1);
+
+        state.workspaces.get_mut("w2").unwrap().title = Some("Renamed work".into());
+        page.ensure_fresh(&state, "", &empty);
+        assert_eq!(page.builds, 2);
+        assert!(page.groups.iter().any(|g| g.title == "Renamed work"));
+    }
+
+    #[test]
+    fn filter_matches_subagent_name_and_narrow_widths_render_cleanly() {
+        let mut state = state();
+        let mut entry = linked("/tmp/sub-artifact.log", 42, "one", "pytest");
+        entry.link.as_mut().unwrap().subagent = Some("verifier".into());
+        let listing = Listing {
+            entries: vec![entry],
+            agents: [("one".to_owned(), AgentName {
+                title: "Main".into(),
+                cwd: "/w/app".into(),
+                workspace: Some("w1".into()),
+            })]
+            .into(),
+            ..Listing::default()
+        };
+        state.scratch.set(listing, &[]);
+        assert_eq!(summary(&state, "verifier"), [("Work w1".to_owned(), 42, vec![0])]);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fastframe_fonts::FontSetup::default().definitions());
+        let p = state.palette;
+        let mut page = ScratchPage::default();
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(220.0, 400.0))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(200.0);
+                let _ = show_scratch(ui, &state, &p, &mut page, "verifier", &HashSet::new());
+            },
+        )
+        .drop_without_applying_deltas();
     }
 }

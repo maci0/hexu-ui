@@ -7,10 +7,10 @@ use crate::theme::{Palette, ui_font, ui_row};
 use crate::ui::schedules;
 use crate::ui::subagents::{Mark, pill};
 use crate::ui::widgets::{
-    IconButton, MenuRow, cached_no_wrap_galley, confirm_removal, menu_caption, menu_row, menu_separator, paint_spinner,
-    paint_truncated_text, tooltip,
+    IconButton, MenuRow, cached_no_wrap_galley, confirm_removal, menu_caption, menu_row,
+    menu_separator, paint_hover, paint_spinner, paint_truncated_text, tooltip,
 };
-use egui::{Align, Color32, CornerRadius, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align, Color32, CornerRadius, Layout, Pos2, Rect, Sense, Ui, Vec2};
 use fastframe_fonts::Weight;
 
 const HEARTBEAT_ROW_HEIGHT: f32 = 48.0;
@@ -237,14 +237,6 @@ pub(super) fn show_heartbeat_pill(
     }
 
     let resp = pill(ui, state, p, &[(Mark::Icon(Icon::Activity), label.clone())], open);
-    if resp.has_focus() && !p.win2k {
-        ui.painter().rect_stroke(
-            resp.rect,
-            CornerRadius::same((resp.rect.height() * 0.5) as u8),
-            Stroke::new(1.0, p.border_focus),
-            StrokeKind::Inside,
-        );
-    }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &label));
 
     if resp.clicked()
@@ -268,22 +260,28 @@ pub(super) fn show_heartbeat_pill(
         .align(egui::RectAlign::TOP_START)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            let titles = heartbeats.iter().map(|(schedule, _)| {
+            let titles = heartbeats.iter().take(24).map(|(schedule, _)| {
                 let font = ui_font(Weight::Medium, 13.0);
                 cached_no_wrap_galley(ui.painter(), &schedule.display_title(), font, Color32::PLACEHOLDER).size().x
             });
             // The margins of a row and the room for its buttons.
             let widest = titles.fold(0.0, f32::max) + 20.0 + ui_row(ROW_BUTTONS);
-            ui.set_width(widest.clamp(380.0, 520.0));
+            let viewport_max = (ui.ctx().viewport_rect().width() - 24.0).max(220.0);
+            let min_w = ui_row(380.0).min(viewport_max);
+            let max_w = 520.0_f32.min(viewport_max).max(min_w);
+            ui.set_width(widest.clamp(min_w, max_w));
             ui.spacing_mut().item_spacing.y = 0.0;
             menu_caption(ui, p, "Heartbeats");
 
-            let height = (heartbeats.len() as f32 * ui_row(HEARTBEAT_ROW_HEIGHT)).min(300.0);
+            let row_h = ui_row(HEARTBEAT_ROW_HEIGHT);
+            let max_h = (ui.ctx().viewport_rect().height() - 140.0).clamp(row_h, 300.0);
+            let height = (heartbeats.len() as f32 * row_h).min(max_h);
             egui::ScrollArea::vertical()
+                .id_salt("composer_heartbeat_rows")
                 .max_height(height)
                 .min_scrolled_height(height)
-                .show(ui, |ui| {
-                    for &(schedule, derived) in &heartbeats {
+                .show_rows(ui, row_h, heartbeats.len(), |ui, visible| {
+                    for &(schedule, derived) in &heartbeats[visible] {
                         let row_act = ui
                             .push_id(&schedule.id, |ui| {
                                 show_heartbeat_row(
@@ -358,11 +356,22 @@ fn show_heartbeat_row(
 ) -> Option<PillAction> {
     let id = &schedule.id;
     let is_pending = state.schedules.pending_actions.contains(id);
+    if !connected && confirming_delete.as_deref() == Some(id.as_str()) {
+        *confirming_delete = None;
+    }
     let is_confirming = confirming_delete.as_deref() == Some(id.as_str());
     let paused = derived == ScheduleDerivedState::Paused;
 
     let size = Vec2::new(ui.available_width(), ui_row(HEARTBEAT_ROW_HEIGHT));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let row_radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(2)
+    } else {
+        CornerRadius::same(6)
+    };
+    paint_hover(ui, p, resp.id, rect, row_radius, resp.hovered());
 
     let controls_width = if is_confirming {
         ui_row(140.0)
@@ -433,7 +442,9 @@ fn show_heartbeat_row(
             p.foreground_muted,
             state.anim_time(),
         );
-        controls.ctx().request_repaint();
+        if crate::motion::is_on() {
+            controls.ctx().request_repaint();
+        }
         return None;
     }
 

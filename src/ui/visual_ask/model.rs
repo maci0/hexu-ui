@@ -86,7 +86,7 @@ impl VisualAskKind {
     }
 }
 
-/// Incoming Visual Ask prompt streamed from the `paseo-visual-ask` plugin.
+/// Incoming Visual Ask prompt streamed from the `visual-ask` plugin.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VisualAskRequest {
@@ -284,6 +284,8 @@ pub struct AnnotatorState {
     pub drag_start: Option<NormPoint>,
     pub drag_current: Option<NormPoint>,
     pub selected_pin: Option<usize>,
+    pub confirm_clear: bool,
+    pub confirm_remove_pin: Option<usize>,
     pub image_slot: AsyncImageSlot,
     pub source_loaded: bool,
 }
@@ -302,7 +304,7 @@ impl AnnotatorState {
             image_path: None,
             image_base64: None,
             render_annotated_png: false,
-            caption: "Checkout summary header — circle anything misaligned or drop numbered pins.".to_owned(),
+            caption: "Checkout summary header: circle anything misaligned or drop numbered pins.".to_owned(),
             entries: vec![
                 AnnotationEntry::Box(BoxAnnotation {
                     color: INK_SWATCHES[3].hex.to_owned(),
@@ -319,7 +321,9 @@ impl AnnotatorState {
             active_stroke: None,
             drag_start: None,
             drag_current: None,
-            selected_pin: Some(0),
+            selected_pin: Some(1),
+            confirm_clear: false,
+            confirm_remove_pin: None,
             image_slot: AsyncImageSlot::None,
             source_loaded: true,
         }
@@ -363,6 +367,8 @@ impl AnnotatorState {
             drag_start: None,
             drag_current: None,
             selected_pin: None,
+            confirm_clear: false,
+            confirm_remove_pin: None,
             image_slot: AsyncImageSlot::None,
             source_loaded: !has_source,
         }
@@ -387,6 +393,8 @@ impl AnnotatorState {
     pub fn undo(&mut self) {
         if self.entries.pop().is_some() {
             self.selected_pin = self.entries.iter().rposition(|e| matches!(e, AnnotationEntry::Pin(_)));
+            self.confirm_clear = false;
+            self.confirm_remove_pin = None;
         }
     }
 
@@ -396,6 +404,8 @@ impl AnnotatorState {
         self.drag_start = None;
         self.drag_current = None;
         self.selected_pin = None;
+        self.confirm_clear = false;
+        self.confirm_remove_pin = None;
     }
 
     pub fn to_response_json(&self) -> Value {
@@ -592,11 +602,17 @@ impl NudgerState {
                 .iter()
                 .filter_map(|v| serde_json::from_value::<NudgerToken>(v.clone()).ok())
                 .map(|mut t| {
-                    if t.max <= t.min {
+                    if !t.min.is_finite() {
+                        t.min = 0.0;
+                    }
+                    if !t.max.is_finite() || t.max <= t.min {
                         t.max = t.min + 100.0;
                     }
-                    if t.step <= 0.0 {
+                    if !t.step.is_finite() || t.step <= 0.0 {
                         t.step = 1.0;
+                    }
+                    if !t.value.is_finite() {
+                        t.value = t.min;
                     }
                     t.value = t.value.clamp(t.min, t.max);
                     t.default_value = t.value;
@@ -704,11 +720,15 @@ impl TradeoffState {
         if let Some(v) = params.get("rightLabel").and_then(Value::as_str) { state.right_label = v.to_owned(); }
         if let Some(v) = params.get("topLabel").and_then(Value::as_str) { state.top_label = v.to_owned(); }
         if let Some(v) = params.get("bottomLabel").and_then(Value::as_str) { state.bottom_label = v.to_owned(); }
-        if let Some(v) = params.get("x").and_then(Value::as_f64) {
+        if let Some(v) = params.get("x").and_then(Value::as_f64)
+            && v.is_finite()
+        {
             state.x = (v as f32).clamp(0.0, 1.0);
             state.default_x = state.x;
         }
-        if let Some(v) = params.get("y").and_then(Value::as_f64) {
+        if let Some(v) = params.get("y").and_then(Value::as_f64)
+            && v.is_finite()
+        {
             state.y = (v as f32).clamp(0.0, 1.0);
             state.default_y = state.y;
         }
@@ -717,8 +737,8 @@ impl TradeoffState {
                 .iter()
                 .filter_map(|v| serde_json::from_value::<TradeoffAnchor>(v.clone()).ok())
                 .map(|mut a| {
-                    a.x = a.x.clamp(0.0, 1.0);
-                    a.y = a.y.clamp(0.0, 1.0);
+                    a.x = if a.x.is_finite() { a.x.clamp(0.0, 1.0) } else { 0.5 };
+                    a.y = if a.y.is_finite() { a.y.clamp(0.0, 1.0) } else { 0.5 };
                     a
                 })
                 .collect();
@@ -796,10 +816,10 @@ impl AbPickerMode {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Swipe => "Swipe Diff",
-            Self::SideBySide => "Side by Side",
+            Self::Swipe => "Swipe diff",
+            Self::SideBySide => "Side by side",
             Self::Variants => "Variants",
-            Self::Unknown => "Swipe Diff",
+            Self::Unknown => "Swipe diff",
         }
     }
 }
@@ -999,7 +1019,7 @@ impl SketchpadState {
             nodes: vec![
                 SketchNode { id: "agent".into(), label: "Coding Agent".into(), x: 0.16, y: 0.34, crossed_out: false, sticky_note: "Calls visual_ask".into() },
                 SketchNode { id: "broker".into(), label: "Plugin Broker".into(), x: 0.48, y: 0.28, crossed_out: false, sticky_note: String::new() },
-                SketchNode { id: "hexu-ui".into(), label: "hexu Native".into(), x: 0.80, y: 0.34, crossed_out: false, sticky_note: "60-360 FPS".into() },
+                SketchNode { id: "hexu-ui".into(), label: "Hexu Native".into(), x: 0.80, y: 0.34, crossed_out: false, sticky_note: "60-360 FPS".into() },
                 SketchNode { id: "cache".into(), label: "Legacy Polling".into(), x: 0.48, y: 0.74, crossed_out: true, sticky_note: "Replaced by push sub".into() },
             ],
             edges: vec![
@@ -1037,6 +1057,13 @@ impl SketchpadState {
                     .map(|e| {
                         e.iter()
                             .filter_map(|v| serde_json::from_value::<SketchEdge>(v.clone()).ok())
+                            .filter(|edge| {
+                                !edge.from.is_empty()
+                                    && !edge.to.is_empty()
+                                    && edge.from != edge.to
+                                    && state.nodes.iter().any(|n| n.id == edge.from)
+                                    && state.nodes.iter().any(|n| n.id == edge.to)
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
@@ -1060,6 +1087,13 @@ impl SketchpadState {
             self.nodes = snap.nodes;
             self.edges = snap.edges;
             self.connect_from = None;
+            if self
+                .selected_node
+                .as_ref()
+                .is_some_and(|id| !self.nodes.iter().any(|n| n.id == *id))
+            {
+                self.selected_node = self.nodes.first().map(|n| n.id.clone());
+            }
             true
         } else {
             false
@@ -1085,6 +1119,9 @@ impl SketchpadState {
 
     pub fn connect_nodes(&mut self, from: &str, to: &str) -> bool {
         if from == to {
+            return false;
+        }
+        if !self.nodes.iter().any(|n| n.id == from) || !self.nodes.iter().any(|n| n.id == to) {
             return false;
         }
         if self.edges.iter().any(|e| e.from == from && e.to == to) {
@@ -1160,7 +1197,7 @@ impl PriorityBoardState {
             ],
             items: vec![
                 PriorityItem { id: "fix_race".into(), title: "Fix WS reconnect race".into(), tag: "bug".into(), column: "do_now".into() },
-                PriorityItem { id: "wire_tests".into(), title: "Add TP3 wire tests".into(), tag: "tests".into(), column: "do_now".into() },
+                PriorityItem { id: "wire_tests".into(), title: "Add wire protocol tests".into(), tag: "tests".into(), column: "do_now".into() },
                 PriorityItem { id: "glass_blur".into(), title: "Tune Liquid Glass blur".into(), tag: "ui".into(), column: "next".into() },
                 PriorityItem { id: "bench_doc".into(), title: "Update bench numbers".into(), tag: "docs".into(), column: "next".into() },
                 PriorityItem { id: "legacy_shim".into(), title: "Drop old Node shim".into(), tag: "cleanup".into(), column: "skip".into() },
@@ -1198,6 +1235,12 @@ impl PriorityBoardState {
             if !parsed.is_empty() {
                 state.selected_item = Some(parsed[0].id.clone());
                 state.items = parsed;
+            }
+        } else if let Some(default_col) = state.columns.first().map(|c| c.id.clone()) {
+            for item in &mut state.items {
+                if !state.columns.iter().any(|c| c.id == item.column) {
+                    item.column = default_col.clone();
+                }
             }
         }
         state
@@ -1335,10 +1378,10 @@ impl MotionCurveState {
         if let Some(arr) = params.get("bezier").and_then(Value::as_array)
             && arr.len() == 4
             && let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
-                arr[0].as_f64(),
-                arr[1].as_f64(),
-                arr[2].as_f64(),
-                arr[3].as_f64(),
+                arr[0].as_f64().filter(|v| v.is_finite()),
+                arr[1].as_f64().filter(|v| v.is_finite()),
+                arr[2].as_f64().filter(|v| v.is_finite()),
+                arr[3].as_f64().filter(|v| v.is_finite()),
             )
         {
             state.bezier = [
@@ -1510,6 +1553,7 @@ pub struct VisualAskSession {
     pub widget: WidgetState,
     pub is_playground: bool,
     pub submitting: bool,
+    pub dirty: bool,
 }
 
 impl VisualAskSession {
@@ -1529,6 +1573,7 @@ impl VisualAskSession {
             widget,
             is_playground: false,
             submitting: false,
+            dirty: false,
         }
     }
 
@@ -1542,6 +1587,7 @@ impl VisualAskSession {
             widget: WidgetState::sample(kind),
             is_playground: true,
             submitting: false,
+            dirty: false,
         }
     }
 }

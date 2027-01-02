@@ -53,8 +53,8 @@ impl Token {
     ];
 
     pub const fn color(self, p: &Palette) -> Color32 {
-        if p.macos9 && matches!(self, Self::Keyword | Self::Function) {
-            return crate::macos9::ACCENT;
+        if p.macos9 {
+            return self.macos9_color(p);
         }
         if p.high_contrast {
             return crate::high_contrast::token(self, p);
@@ -86,14 +86,31 @@ impl Token {
             Self::Comment => return p.foreground_extra_muted,
             Self::Added => return p.diff_add_text,
             Self::Removed => return p.diff_del_text,
-            Self::Keyword => (0xFF_7B_72, 0xCF_22_2E),
+            Self::Keyword => (0xFF_82_79, 0xBE_1B_27),
             Self::Text => (0xA5_D6_FF, 0x0A_30_69),
             Self::Constant => (0x79_C0_FF, 0x05_50_AE),
-            Self::Function => (0xD2_A8_FF, 0x82_50_DF),
+            Self::Function => (0xD2_A8_FF, 0x6E_3C_CC),
             Self::Class => (0xFF_A6_57, 0x95_38_00),
             Self::Tag => (0x7E_E7_87, 0x11_63_29),
         };
         rgb(if p.dark { dark } else { light })
+    }
+
+    /// Deep Platinum-friendly hues that keep >= 4.5:1 contrast on `#DDDDDD` panels
+    /// while preserving distinct keyword vs. function colours.
+    const fn macos9_color(self, p: &Palette) -> Color32 {
+        rgb(match self {
+            Self::Plain => return p.foreground,
+            Self::Comment => return p.foreground_extra_muted,
+            Self::Added => return p.diff_add_text,
+            Self::Removed => return p.diff_del_text,
+            Self::Keyword => 0x9E_14_22,
+            Self::Text => 0x0A_30_69,
+            Self::Constant => 0x05_46_9E,
+            Self::Function => return crate::macos9::ACCENT,
+            Self::Class => 0x82_30_00,
+            Self::Tag => 0x0E_56_22,
+        })
     }
 
     /// The colours of Visual C++ 6, whose code is mostly black.
@@ -223,18 +240,39 @@ fn find_syntax(lang: &str) -> Option<&'static SyntaxReference> {
             return cached;
         }
         let lower = trimmed.to_ascii_lowercase();
-        let token = match lower.as_str() {
-            // Covers plain JavaScript and its JSX as well, in the same colours.
-            "js" | "jsx" | "mjs" | "cjs" | "javascript" => "tsx",
-            "python3" => "py",
-            "shell" | "console" => "sh",
-            "containerfile" => "dockerfile",
-            "jsonc" | "json5" => "json",
-            "golang" => "go",
-            "csharp" => "cs",
-            other => other,
-        };
-        let found = syntax_set().find_syntax_by_token(token);
+        fn syntax_alias(name: &str) -> &str {
+            match name {
+                // Covers plain JavaScript and its JSX as well, in the same colours.
+                "js" | "jsx" | "mjs" | "cjs" | "javascript" => "tsx",
+                "mts" | "cts" => "ts",
+                "python3" | "python2" | "py3" | "starlark" | "bzl" | "bazel" => "py",
+                "shell" | "shellscript" | "console" | "dotenv" | "env" | "ash" | "dash"
+                | "ksh" | "bash-session" | "sh-session" => "sh",
+                "just" | "justfile" => "Makefile",
+                "containerfile" => "dockerfile",
+                "jsonc" | "json5" | "jsonl" | "ndjson" => "json",
+                "golang" => "go",
+                "csharp" | "c#" => "cs",
+                "patch" => "diff",
+                "pgsql" | "postgresql" | "mysql" | "sqlite" | "plsql" => "sql",
+                "mdx" => "md",
+                other => other,
+            }
+        }
+        let token = syntax_alias(lower.as_str());
+        let found = syntax_set().find_syntax_by_token(token).or_else(|| {
+            // Handle Pandoc `{.rust}` / `.rust`, HTML `language-rust`, and fenced metadata like `rust,no_run` or `ts:app.ts`.
+            let stripped = lower
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+                .trim_start_matches('.');
+            let stripped = stripped
+                .strip_prefix("language-")
+                .or_else(|| stripped.strip_prefix("lang-"))
+                .unwrap_or(stripped);
+            let base = stripped.split([':', ',', ' ']).next().filter(|s| !s.is_empty())?;
+            syntax_set().find_syntax_by_token(syntax_alias(base))
+        });
         let mut map = cache.borrow_mut();
         if map.len() >= 128 {
             map.clear();
@@ -267,7 +305,7 @@ pub struct DiffColors {
 }
 
 /// The font of `token` in a theme that is `weighted`. A bold letter is as wide as a regular one.
-fn token_font(font: &egui::FontId, token: Token, weighted: bool) -> egui::FontId {
+pub(crate) fn token_font(font: &egui::FontId, token: Token, weighted: bool) -> egui::FontId {
     if weighted && crate::eink::is_bold(token) { mono_font::face(font.size, true, false) } else { font.clone() }
 }
 
@@ -505,6 +543,9 @@ impl Store {
     }
 
     fn put(&mut self, grammar: &'static str, code: Box<str>, tokens: Arc<Tokens>) {
+        if code.len() > KEPT_CODE {
+            return;
+        }
         self.bytes += code.len();
         if self.bytes > KEPT_CODE {
             self.bytes = code.len();
@@ -572,9 +613,14 @@ pub fn append_line(
     };
     let mut end = 0;
     for span in spans {
-        append(&line[end..span.range.start], Token::Plain);
-        append(&line[span.range.clone()], span.token);
-        end = span.range.end;
+        let start = span.range.start.max(end).min(line.len());
+        let stop = span.range.end.min(line.len());
+        if start >= stop || !line.is_char_boundary(start) || !line.is_char_boundary(stop) {
+            continue;
+        }
+        append(&line[end..start], Token::Plain);
+        append(&line[start..stop], span.token);
+        end = stop;
     }
     append(&line[end..], Token::Plain);
 }
@@ -823,10 +869,94 @@ mod tests {
     fn tokens_are_readable_in_every_theme() {
         for kind in ThemeKind::ALL {
             let p = Palette::for_theme(kind);
-            for token in Token::ALL {
-                let ratio = contrast(token.color(&p), p.surface1);
-                assert!(ratio >= 4.5, "{kind:?} {token:?}: {ratio}");
+            let min = p.least_contrast();
+            // Code blocks and previews paint raw tokens on surface0, surface1, and block_fill.
+            // High Contrast themes also guarantee 7:1 on surface2.
+            let mut surfaces = vec![p.surface0, p.surface1, p.block_fill()];
+            if p.high_contrast {
+                surfaces.push(p.on_card().surface2);
+            }
+            for surface in surfaces {
+                for token in Token::ALL {
+                    let ratio = contrast(token.color(&p), surface);
+                    assert!(
+                        ratio >= min,
+                        "{kind:?} {token:?} on {surface:?}: {ratio:.2} < {min}"
+                    );
+                }
+            }
+            // Dedicated syntax hues also meet AA on surface2 across all themes.
+            let s2 = p.on_card().surface2;
+            for token in [
+                Token::Plain,
+                Token::Keyword,
+                Token::Text,
+                Token::Constant,
+                Token::Function,
+                Token::Class,
+                Token::Tag,
+            ] {
+                let ratio = contrast(token.color(&p), s2);
+                assert!(
+                    ratio >= min,
+                    "{kind:?} {token:?} on surface2 {s2:?}: {ratio:.2} < {min}"
+                );
             }
         }
+        let macos9 = Palette::for_theme(ThemeKind::MacOs9);
+        assert_ne!(
+            Token::Keyword.color(&macos9),
+            Token::Function.color(&macos9),
+            "Mac OS 9 keywords and functions should remain visually distinct"
+        );
+    }
+
+    #[test]
+    fn language_aliases_and_fence_metadata_resolve() {
+        assert!(has_syntax("mts"));
+        assert!(has_syntax("cts"));
+        assert!(has_syntax("jsonl"));
+        assert!(has_syntax("ndjson"));
+        assert!(has_syntax("dotenv"));
+        assert!(has_syntax("shellscript"));
+        assert!(has_syntax("justfile"));
+        assert!(has_syntax("starlark"));
+        assert!(has_syntax("bazel"));
+        assert!(has_syntax("patch"));
+        assert!(has_syntax("pgsql"));
+        assert!(has_syntax("sqlite"));
+        assert!(has_syntax("mdx"));
+        assert!(has_syntax("py3"));
+        assert!(has_syntax("c#"));
+        assert!(has_syntax("rust,no_run"));
+        assert!(has_syntax("ts:src/app.ts"));
+        assert!(has_syntax("{.rust}"));
+        assert!(has_syntax("{.language-rust}"));
+        assert!(has_syntax("language-ts"));
+        assert!(has_syntax(".ts"));
+        assert!(!has_syntax("no_such_lang,meta"));
+    }
+
+    #[test]
+    fn oversized_code_does_not_evict_cached_tokens() {
+        let mut store = Store::default();
+        store.put("Rust", "fn kept() {}".into(), Arc::default());
+        let huge = "x".repeat(KEPT_CODE + 16);
+        store.put("Rust", huge.clone().into(), Arc::default());
+        assert!(store.get("Rust", "fn kept() {}").is_some());
+        assert!(store.get("Rust", &huge).is_none());
+    }
+
+    #[test]
+    fn append_line_ignores_out_of_bounds_or_non_boundary_spans() {
+        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let line = "éx";
+        let spans = [
+            Span { range: 1..2, token: Token::Keyword }, // mid-UTF-8 char
+            Span { range: 0..100, token: Token::Function }, // past end
+        ];
+        let mut job = LayoutJob::default();
+        append_line(&mut job, line, &spans, &TextFormat::default(), &p);
+        assert_eq!(job.text, line);
     }
 }

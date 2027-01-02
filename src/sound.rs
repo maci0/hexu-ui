@@ -212,6 +212,12 @@ impl Voice {
                 let body = sine(self.phase + 0.30 * self.fast * sine(self.second));
                 (1.41, 1.0, body * self.slow * rise(0.01) * 0.9)
             }
+            Tone::Pad(SoundStyle::Epic) => {
+                let bloom = rise(3.2) * (left / 2.6).min(1.0);
+                let brass = sine(self.phase + 0.16 * bloom * sine(self.second));
+                let edge = sine(2.0 * self.phase) + 0.46 * sine(3.0 * self.phase);
+                (1.004, 1.0, (brass + 0.48 * sine(self.second) + 0.42 * bloom * edge) * bloom)
+            }
             Tone::Pad(SoundStyle::Orbit) => {
                 let swell = rise(1.15) * (left / 2.6).min(1.0);
                 let bow = 0.76 + 0.24 * sine(0.19 * t + self.hz * 0.013);
@@ -485,11 +491,15 @@ impl Synth {
             }
         }
         self.chord = Some(now);
-        if !matches!(style, SoundStyle::Orbit | SoundStyle::Focus | SoundStyle::Classic) {
+        if !matches!(style, SoundStyle::Orbit | SoundStyle::Focus | SoundStyle::Classic | SoundStyle::Epic) {
             return;
         }
         for (i, midi) in key.chord_at(clock).into_iter().enumerate() {
-            let pan = [0.0, -0.5, 0.5, 0.15][i];
+            let pan = if style == SoundStyle::Epic {
+                [0.0, -0.74, 0.74, -0.32][i]
+            } else {
+                [0.0, -0.5, 0.5, 0.15][i]
+            };
             let bed = match style {
                 SoundStyle::Classic => 0.42,
                 SoundStyle::Focus => 0.38,
@@ -676,6 +686,31 @@ impl Synth {
                         self.add(Voice::new(Tone::Pulse, pitch(3) * 2.0, 0.089, -pan, off, 0.17));
                     }
                 }
+                SoundStyle::Epic => {
+                    // Each eight-beat chord adds a layer until the final downbeat.
+                    let movement = key.chord_index(at) % 4;
+                    if n == 0 {
+                        self.add(Voice::new(Tone::Swell, pitch(0), 0.22, 0.0, wait, 4.8));
+                    }
+                    if matches!(n, 0 | 3 | 5 | 12) {
+                        let (i, side) = match n {
+                            0 => (3, -0.85),
+                            3 => (2, -0.28),
+                            5 => (1, 0.38),
+                            _ => (2, 0.88),
+                        };
+                        self.add(Voice::new(Tone::Chime, pitch(i), 0.086, side, wait, 2.8));
+                    }
+                    if movement >= 1 && matches!(n, 0 | 6 | 10) {
+                        let i = if n == 6 { 2 } else { 1 };
+                        self.add(Voice::new(Tone::Strings, pitch(i), 0.23, -pan, wait, 3.6));
+                    }
+                    if (movement == 2 && matches!(n, 8 | 12 | 14 | 15)) || (movement == 3 && n == 0) {
+                        let impact = if n == 0 { 0.36 } else { 0.15 };
+                        self.add(Voice::new(Tone::Kick, pitch(0), impact, 0.0, wait, 0.9));
+                        self.add(Voice::new(Tone::HandDrum, pitch(0) * 2.0, impact, pan, wait, 1.2));
+                    }
+                }
                 SoundStyle::Orbit if n.is_multiple_of(4) => {
                     let low = pitch([0, 1, 2, 1][n / 4]);
                     self.add(Voice::new(Tone::Swell, low * 0.5, 0.098, pan, wait, 3.4));
@@ -811,6 +846,8 @@ impl Synth {
                     (Tone::Steelpan, if note.hz < 350.0 { note.hz * 2.0 } else { note.hz }, 0.46)
                 }
                 SoundStyle::Reggae if !is_alert => (Tone::Organ, note.hz, 0.49),
+                SoundStyle::Epic if note.touch == Touch::Run => (Tone::HandDrum, note.hz, 0.9),
+                SoundStyle::Epic if !is_alert => (Tone::Chime, note.hz, 0.68),
                 SoundStyle::Orbit if note.touch == Touch::Run => (Tone::Swell, note.hz * 0.5, 0.76),
                 SoundStyle::Orbit if !is_alert => {
                     let hz = if note.hz > 540.0 { note.hz * 0.5 } else { note.hz };
@@ -829,7 +866,7 @@ impl Synth {
         };
         let target_gain = score.gain
             * match score.style {
-                SoundStyle::Orbit => 0.61,
+                SoundStyle::Orbit | SoundStyle::Epic => 0.61,
                 SoundStyle::Focus => 1.17,
                 SoundStyle::Drive => 0.91,
                 SoundStyle::Reggae => 0.72,
@@ -1191,6 +1228,7 @@ mod tests {
     #[test]
     fn each_rhythm_section_uses_its_own_instruments() {
         for (style, instruments) in [
+            (SoundStyle::Epic, [Tone::Chime, Tone::Swell, Tone::Pad(SoundStyle::Epic)]),
             (SoundStyle::Drive, [Tone::SynthBass, Tone::Kick, Tone::Clap]),
             (SoundStyle::Orbit, [Tone::Strings, Tone::Swell, Tone::Pad(SoundStyle::Orbit)]),
             (SoundStyle::Reggae, [Tone::Chank, Tone::Organ, Tone::Steelpan]),
@@ -1203,6 +1241,27 @@ mod tests {
             synth.sequence(0.0, 3.0, &part);
             for instrument in instruments {
                 assert!(synth.voices.iter().any(|v| v.tone == instrument), "{style:?} needs {instrument:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn epic_builds_to_a_centered_impact_in_each_mood() {
+        for mood in Mood::ALL {
+            let style = SoundStyle::Epic;
+            let part = Score { mood, style, ..score(1, 1.0, vec![]) };
+            let key = mood.key_for(style);
+            for movement in 0..4 {
+                let mut synth = Synth::new();
+                let at = movement as f64 * key.chord_secs();
+                synth.sequence(at - 0.001, at + 0.001, &part);
+                let has = |tone| synth.voices.iter().any(|v| v.tone == tone);
+                assert_eq!(has(Tone::Strings), movement > 0);
+                assert_eq!(has(Tone::Kick), movement == 3);
+                if movement == 3 {
+                    let kick = synth.voices.iter().find(|v| v.tone == Tone::Kick).unwrap();
+                    assert!((kick.left - kick.right).abs() < 1e-6);
+                }
             }
         }
     }

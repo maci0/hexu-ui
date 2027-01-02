@@ -5,7 +5,9 @@ use crate::theme::{Palette, ui_mono};
 use super::provider_row;
 use crate::icons::Icon;
 use crate::ui::settings::row_rule;
-use crate::ui::widgets::{ButtonKind, TextButton, Tone, card, command_box, loading_mark, muted, notice, radio_row};
+use crate::ui::widgets::{
+    ButtonKind, TextButton, Tone, card, command_box, copy_button, loading_mark, muted, notice, radio_row,
+};
 use egui::{RichText, Ui};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -173,7 +175,13 @@ impl Installer {
                 provider_row(ui, p, agent.id, (&title, &self.progress), |ui| loading_mark(ui, p));
             });
             ui.add_space(12.0);
-            ui.label(muted(p, "You can go on with the setup while the installation runs."));
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    "You can go on with the setup while the installation runs.",
+                ))
+                .wrap(),
+            );
             return false;
         }
         card(ui, p, |ui| {
@@ -202,12 +210,12 @@ impl Installer {
             ui.add_space(12.0);
         }
         if let Some(note) = note {
-            ui.label(muted(p, note));
+            ui.add(egui::Label::new(muted(p, note)).wrap());
             ui.add_space(12.0);
         }
         let mut scan = false;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
             scan = TextButton::new(ButtonKind::Secondary, "Scan again").show(ui, p).clicked();
             let label = if self.details { "Hide details" } else { "Installation details" };
             self.details ^= TextButton::new(ButtonKind::Ghost, label).show(ui, p).clicked();
@@ -217,16 +225,31 @@ impl Installer {
             // The one that is selected now.
             let agent = AGENTS[self.selected];
             card(ui, p, |ui| {
-                ui.label(muted(p, "Setup verifies the download before it installs the tool for your user. To install it by hand, run:"));
+                ui.add(
+                    egui::Label::new(muted(
+                        p,
+                        "Setup verifies the download before it installs the tool for your user. To install it by hand, run:",
+                    ))
+                    .wrap(),
+                );
                 ui.add_space(8.0);
                 command_box(ui, p, &agent.command());
                 ui.add_space(10.0);
                 if agent.package.is_some() {
-                    ui.label(muted(p, "It needs Node.js with npm. Setup runs npm with the verified file in place of the package name. If the tool is missing afterwards, check that your user programs folder is on PATH."));
+                    ui.add(
+                        egui::Label::new(muted(
+                            p,
+                            "It needs Node.js with npm. Setup runs npm with the verified file in place of the package name. If the tool is missing afterwards, check that your user programs folder is on PATH.",
+                        ))
+                        .wrap(),
+                    );
                     ui.add_space(10.0);
                 }
                 if let Ok((_, sha)) = agent.artifact() {
-                    ui.label(muted(p, "SHA-256 of the download"));
+                    ui.horizontal(|ui| {
+                        ui.label(muted(p, "SHA-256 of the download"));
+                        copy_button(ui, p, "Copy SHA-256", sha);
+                    });
                     ui.add_space(2.0);
                     ui.add(egui::Label::new(RichText::new(sha).font(ui_mono(12.0)).color(p.foreground)).wrap());
                 }

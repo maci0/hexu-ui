@@ -20,7 +20,8 @@ pub fn paint_call_icon(
     if running {
         paint_spinner(ui.painter(), at, 5.5, p.dot_running, anim_time);
     } else if failed {
-        paint_icon(ui, Icon::CircleX, at, 16.0, p.status_danger);
+        let danger = p.status_text(p.status_danger, ui.stack().bg_color());
+        paint_icon(ui, Icon::CircleX, at, 16.0, danger);
     } else {
         paint_icon(ui, icon, at, 16.0, p.foreground_muted);
     }

@@ -636,7 +636,7 @@ fn option_menu_toggle_row(
         crate::ui::mode_rates::option_choice_hint(provider, model_id, key, key, control.label());
     let desc = control.description();
     let state_word = if enabled { "On" } else { "Off" };
-    let switch_w = if p.has_classic_font() { 16.0 } else { 28.0 };
+    let switch_w = if p.classic_controls() { 16.0 } else { 28.0 };
     let width = if ui.is_sizing_pass() {
         264.0
     } else {
@@ -671,9 +671,10 @@ fn option_menu_toggle_row(
         None => menu_row_height(),
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let hot = resp.hovered() || resp.has_focus();
     let row_bg = ui.stack().bg_color().blend(crate::ui::widgets::hover_fill(p));
-    let radius = if p.win2k {
+    let radius = if p.win2k || p.macos9 || p.nextstep {
         CornerRadius::ZERO
     } else if p.winxp {
         CornerRadius::same(2)
@@ -682,6 +683,18 @@ fn option_menu_toggle_row(
     };
     if p.classic_controls() && hot {
         ui.painter().rect_filled(rect, radius, p.surface_selected);
+        if resp.has_focus() {
+            if p.win2k {
+                crate::win2k::paint_focus(ui.painter(), rect.shrink(1.0), p.on_selection().foreground);
+            } else {
+                ui.painter().rect_stroke(
+                    rect,
+                    radius,
+                    Stroke::new(1.0, p.border_focus),
+                    StrokeKind::Inside,
+                );
+            }
+        }
     } else {
         paint_hover(ui, p, resp.id, rect, radius, hot);
         if resp.has_focus() {
@@ -758,10 +771,19 @@ fn option_menu_toggle_row(
         state_galley,
         state_color,
     );
-    if p.win2k || p.macos9 || p.winxp {
+    if p.classic_controls() {
         let center = switch_rect.center();
         if p.macos9 {
             crate::macos9::choice(
+                ui.painter(),
+                center,
+                enabled,
+                false,
+                hot,
+                resp.is_pointer_button_down_on(),
+            );
+        } else if p.nextstep {
+            crate::nextstep::choice(
                 ui.painter(),
                 center,
                 enabled,
@@ -952,10 +974,10 @@ pub(in crate::ui) fn option_toggle_pill(
     let text_w = if label.is_empty() {
         0.0
     } else {
-        let galley = ui
-            .painter()
-            .layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE);
-        galley.size().x.min(max_text_width)
+        cached_no_wrap_galley(ui.painter(), label, font.clone(), Color32::PLACEHOLDER)
+            .size()
+            .x
+            .min(max_text_width)
     };
     let width = if label.is_empty() {
         (2.0 * PAD + 14.0).ceil()
@@ -963,6 +985,7 @@ pub(in crate::ui) fn option_toggle_pill(
         (PAD + ICON_SLOT + text_w + END_PAD).ceil()
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ui_row(CONTROL_HEIGHT)), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), active, &pill.tooltip)
     });
@@ -971,8 +994,13 @@ pub(in crate::ui) fn option_toggle_pill(
     let radius = CornerRadius::same((rect.height() * 0.5) as u8);
     if p.macos9 {
         crate::macos9::button(ui.painter(), rect, &resp, false, active);
+    } else if p.nextstep {
+        crate::nextstep::button(ui.painter(), rect, &resp, false, active);
     } else if p.win2k {
         crate::ui::widgets::paint_tool_button(ui, rect, hot, active, active);
+        if resp.has_focus() {
+            crate::win2k::paint_focus(ui.painter(), rect.shrink(2.0), p.on_own_surface().foreground);
+        }
     } else if p.winxp {
         crate::winxp::paint_button(
             ui.painter(),
@@ -991,7 +1019,9 @@ pub(in crate::ui) fn option_toggle_pill(
             radius,
             Stroke::new(
                 1.0,
-                if hot {
+                if resp.has_focus() {
+                    p.border_focus
+                } else if hot {
                     p.hover_border()
                 } else {
                     accent.gamma_multiply(0.45)
@@ -1010,6 +1040,9 @@ pub(in crate::ui) fn option_toggle_pill(
             );
         }
     }
+    if p.high_contrast && !ui.is_enabled() {
+        crate::high_contrast::paint_unavailable(ui.painter(), p, rect);
+    }
     let cy = rect.center().y;
     let tint = if p.macos9 && resp.is_pointer_button_down_on() && resp.hovered() {
         crate::macos9::PAPER
@@ -1019,7 +1052,7 @@ pub(in crate::ui) fn option_toggle_pill(
                 p.status_text(tint, p.surface1.blend(tint.gamma_multiply(0.14)))
             }
             Some(tint) => p.status_text(tint, p.surface1),
-            None if active || hot || p.win2k => p.foreground,
+            None if active || hot || p.win2k || p.nextstep => p.foreground,
             None => p.foreground_muted,
         }
     };
@@ -1976,5 +2009,39 @@ mod tests {
             }),
             "Options pill must stay hidden when provider has no extra controls"
         );
+    }
+
+    #[test]
+    fn option_controls_render_cleanly_in_every_theme() {
+        let (ctx, _) = crate::ui::tests::test_ctx_and_state();
+        let control: AgentOptionControl = serde_json::from_value(json!({
+            "type": "toggle",
+            "key": "ultracode",
+            "label": "Ultracode",
+            "description": "Plan workflows for substantive tasks",
+            "icon": "Workflow"
+        }))
+        .unwrap();
+        let opts = json!({ "ultracode": true }).as_object().unwrap().clone();
+        for kind in crate::theme::ThemeKind::ALL {
+            let p = Palette::for_theme(kind);
+            let pill = option_control_pill(&p, "claude", "claude-opus-5-5", &control, &opts).unwrap();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 200.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(300.0);
+                    option_toggle_pill(ui, &p, &pill, 160.0, true);
+                    option_menu_toggle_row(ui, &p, "claude", "claude-opus-5-5", &control, true);
+                },
+            );
+            out.textures_delta.clear();
+            assert!(
+                out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Ultracode")),
+                "missing Ultracode text in theme {kind:?}"
+            );
+        }
     }
 }

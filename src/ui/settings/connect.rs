@@ -298,6 +298,7 @@ fn show_link(
     let mono = FieldStyle { mono: true, ..Default::default() };
     let hint = "Pairing link or ws:// address";
     let field = text_field(ui, p, "connect_link", link, hint, ui.available_width(), mono);
+    field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), "Pairing link or address"));
     if ui.data_mut(|d| d.remove_temp::<bool>(focus_id())).is_some() {
         field.request_focus();
         field.scroll_to_me(Some(Align::Center));
@@ -321,29 +322,49 @@ fn show_link(
         ui.add_space(8.0);
         notice(ui, p, Icon::TriangleAlert, Tone::Warning, &warning);
     }
+    let mut name_submitted = false;
+    let mut password_submitted = false;
+    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
     if is_ready {
-        let half = ((ui.available_width() - 12.0) * 0.5).floor();
         ui.add_space(12.0);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            ui.vertical(|ui| {
-                ui.set_width(half);
-                field_label(ui, p, "Name (optional)");
-                let hint = repair.as_ref().map_or("Such as Studio Mac", |host| host.label.as_str());
-                text_field(ui, p, "connect_name", &mut lan.manual_label, hint, half, FieldStyle::default());
+        let name_hint = repair.as_ref().map_or("Such as Studio Mac", |host| host.label.as_str());
+        let masked = FieldStyle { password: true, ..Default::default() };
+        if ui.available_width() >= ui_row(360.0) {
+            let half = ((ui.available_width() - 12.0) * 0.5).floor();
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.vertical(|ui| {
+                    ui.set_width(half);
+                    field_label(ui, p, "Name (optional)");
+                    let resp = text_field(ui, p, "connect_name", &mut lan.manual_label, name_hint, half, FieldStyle::default());
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), "Name (optional)"));
+                    name_submitted = resp.lost_focus() && enter_pressed;
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(half);
+                    field_label(ui, p, "Password");
+                    let resp = text_field(ui, p, "connect_password", password, "Only if it has one", half, masked);
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), "Password"));
+                    password_submitted = resp.lost_focus() && enter_pressed;
+                });
             });
-            ui.vertical(|ui| {
-                ui.set_width(half);
-                field_label(ui, p, "Password");
-                let masked = FieldStyle { password: true, ..Default::default() };
-                text_field(ui, p, "connect_password", password, "Only if it has one", half, masked);
-            });
-        });
+        } else {
+            let width = ui.available_width();
+            field_label(ui, p, "Name (optional)");
+            let name_resp = text_field(ui, p, "connect_name", &mut lan.manual_label, name_hint, width, FieldStyle::default());
+            name_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), "Name (optional)"));
+            name_submitted = name_resp.lost_focus() && enter_pressed;
+            ui.add_space(10.0);
+            field_label(ui, p, "Password");
+            let pw_resp = text_field(ui, p, "connect_password", password, "Only if it has one", width, masked);
+            pw_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), "Password"));
+            password_submitted = pw_resp.lost_focus() && enter_pressed;
+        }
     }
     ui.add_space(14.0);
-    let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
+    let submitted = (field.lost_focus() && enter_pressed) || name_submitted || password_submitted;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
         let connect = TextButton::new(ButtonKind::Primary, "Connect").icon(Icon::Plug).enabled(is_ready).show(ui, p);
         let save = is_ready
             && repair.is_none()
@@ -458,10 +479,12 @@ fn show_pin(
     lan: &mut LanPairingState,
     action: &mut SettingsAction,
 ) {
-    field_label(ui, p, &format!("PIN shown on {}", started.peer_label));
+    let pin_label = format!("PIN shown on {}", started.peer_label);
+    field_label(ui, p, &pin_label);
     let mono = FieldStyle { mono: true, ..Default::default() };
-    let width = 220.0_f32.min(ui.available_width());
+    let width = ui_row(220.0).min(ui.available_width());
     let field = text_field(ui, p, "lan_pairing_pin", &mut lan.pin_draft, "123 456", width, mono);
+    field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), pin_label.clone()));
     let is_new = ui.data_mut(|d| {
         let asked = d.get_temp_mut_or_default::<String>(Id::unique("lan-pin-asked"));
         let is_new = *asked != started.pairing_id;
@@ -490,8 +513,8 @@ fn show_pin(
     let digits = lan.pin_draft.chars().filter(char::is_ascii_digit).count();
     let is_complete = digits >= 6 && !lan.submitting_pin;
     let is_entered = field.changed() && digits == 6 || field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
         let label = if lan.submitting_pin { "Pairing" } else { "Pair" };
         let button = busy_button(TextButton::new(ButtonKind::Primary, label), lan.submitting_pin);
         let clicked = ui.add_enabled_ui(is_complete, |ui| button.show(ui, p).clicked()).inner;

@@ -16,12 +16,19 @@ pub(super) fn show(ui: &mut Ui, config: &mut AppConfig, p: &Palette) -> bool {
             setting_row(ui, p, title, detail, |ui| changed |= toggle_switch(ui, p, &mut config.vsync, title));
         });
         row_rule(ui, p);
+        let title = "Adaptive Sync";
+        let detail = "Request variable refresh rate (VRR) on supported Windows DirectX 12 surfaces. Enable VRR in your display and system settings. Tearing may occur when VRR is inactive.";
+        ping_row(ui, "settings.adaptive_sync", |ui| {
+            setting_row(ui, p, title, detail, |ui| changed |= toggle_switch(ui, p, &mut config.adaptive_sync, title));
+        });
+        row_rule(ui, p);
         changed |= ping_row(ui, "settings.max_fps", |ui| super::show_max_fps_rows(ui, p, config));
         let refresh_hz = ui
             .input(|i| i.viewport().monitor_refresh_rate)
             .filter(|rate| rate.is_finite() && *rate > 0.0)
             .map(|rate| rate.round() as u32);
-        if let Some(hint) = super::vsync_cap_hint(config.vsync, config.effective_max_fps(), refresh_hz) {
+        let fixed_sync = config.vsync && !(cfg!(windows) && config.adaptive_sync);
+        if let Some(hint) = super::vsync_cap_hint(fixed_sync, config.effective_max_fps(), refresh_hz) {
             ui.add_space(10.0);
             notice(ui, p, Icon::Info, Tone::Neutral, &hint);
         }

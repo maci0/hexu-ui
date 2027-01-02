@@ -17,7 +17,7 @@ Outputs: unsigned `ios/build/Build/Products/Release-{iphonesimulator,iphoneos}/h
 
 ## Verify & TestFlight
 
-- Unit tests: `cargo test --locked`. Live daemon (>=1 active agent): `HEXU_UI_TEST_URL=<ws-or-pairing-url> cargo test read_only_daemon -- --ignored`.
+- Unit tests: `cargo test --locked`. Live daemon (>=1 active agent): `HEXU_UI_TEST_URL=<ws-or-pairing-url> cargo test --locked read_only_daemon -- --ignored`.
 - Fixture (`cargo run --locked --example fixture` in another terminal): run the `hexu` scheme tests in Xcode (ARM64 simulator); Android emulator: `adb reverse tcp:17677 tcp:17677`, connect `ws://127.0.0.1:17677/ws`, open **Mobile test**, send **Hello**, verify under **You**.
-- Android smoke (fixture running, APK installed): `ANDROID_SERIAL=emulator-5554 node android/smoke.mjs` (`adb devices` serial; restarts hexu-ui, port 17677).
+- Android smoke (fixture running, APK installed): `ANDROID_SERIAL=emulator-5554 node android/smoke.mjs` (`adb devices` serial; restarts the hexu app, port 17677).
 - **TestFlight:** Sign into Xcode with Apple Developer team for `ai.hexu.mobile`, `DEVELOPMENT_TEAM=<team-id> ./ios/testflight.sh`.

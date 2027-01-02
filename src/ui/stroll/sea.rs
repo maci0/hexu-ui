@@ -7,6 +7,7 @@ use std::f32::consts::PI;
 /// Seconds a leap takes, and from one visit of the dolphins to the next.
 const LEAP: f32 = 1.5;
 const VISIT: f32 = 34.0;
+const MOST_LEAPS: usize = 12;
 
 #[derive(Clone, Copy)]
 struct Leap {
@@ -33,6 +34,9 @@ impl Dolphins {
         let seed = self.visits.wrapping_mul(977);
         let dir = if chance(seed) < 0.5 { 1.0 } else { -1.0 };
         for i in 0..2 + seed % 2 {
+            if self.leaps.len() >= MOST_LEAPS {
+                self.leaps.remove(0);
+            }
             let i = i as f32;
             self.leaps.push(Leap { x: x - dir * i * 46.0, dir, born: t + i * 0.32, near: 0.3 + 0.16 * i, splashes: 0 });
         }
@@ -164,5 +168,14 @@ mod tests {
         assert!(jumped >= 2);
         assert_eq!(splashes, jumped * 2);
         assert!(dolphins.leaps.is_empty());
+    }
+
+    #[test]
+    fn dolphin_leaps_stay_bounded_on_repeated_calls() {
+        let mut dolphins = Dolphins::default();
+        for i in 0..20 {
+            dolphins.call(400.0 + i as f32 * 10.0, 1.0);
+        }
+        assert!(dolphins.leaps.len() <= MOST_LEAPS);
     }
 }

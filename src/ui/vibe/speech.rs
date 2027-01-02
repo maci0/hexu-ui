@@ -5,12 +5,14 @@ use super::sky::{self, ink};
 use super::{Colors, ON_VINYL};
 use crate::dictation::DictationController;
 use crate::motion;
-use crate::theme::ui_font;
+use crate::theme::{ui_font, ui_px};
+use crate::ui::widgets::frame_render_metrics;
 use egui::emath::{Rot2, TSTransform};
 use egui::epaint::TextShape;
-use egui::{Align2, Color32, Painter, Pos2, Rect, Vec2, pos2, vec2};
+use egui::{Align2, Color32, Galley, Painter, Pos2, Rect, Vec2, pos2, vec2};
 use fastframe_fonts::Weight;
 use std::f32::consts::PI;
+use std::sync::Arc;
 
 /// Seconds a word takes to the middle.
 const FLIGHT: f64 = 0.68;
@@ -31,6 +33,8 @@ struct Word {
     text: String,
     /// In points, or 0 until it is measured.
     width: f32,
+    /// Cached shaped galley while visible; cleared when scrolled off or font changes.
+    galley: Option<Arc<Galley>>,
     born: f64,
     /// Its middle, which glides when the line gets longer.
     at: Option<Pos2>,
@@ -42,6 +46,8 @@ struct Flight {
     text: String,
     from: Pos2,
     start: f64,
+    /// Cached shaped galley carried over from `Word` or built once per flight font key.
+    galley: Option<Arc<Galley>>,
 }
 
 #[derive(Default)]
@@ -59,17 +65,24 @@ pub(super) struct Speech {
     /// Nothing flies, since motion is off or there is no record.
     is_still: bool,
     size: f32,
+    /// Key for cached word measurements and galleys: `(ui_px(size), ppp, atlas_gen)`.
+    font_key: (u32, u32, u32),
+    /// Key for cached flying word galleys: `(ui_px(size), ppp, atlas_gen)`.
+    flight_font_key: (u32, u32, u32),
     /// How much the label glows, from 0 to 1.
     pub heat: f32,
     struck: Option<f64>,
     last: f64,
+    #[cfg(test)]
+    galley_hits: usize,
+    #[cfg(test)]
+    flight_galley_hits: usize,
 }
 
 /// Whether two words differ in no more than their marks and capitals.
 fn is_same(a: &str, b: &str) -> bool {
-    let letters =
-        |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
-    letters(a) == letters(b)
+    let letters = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase);
+    letters(a).eq(letters(b))
 }
 
 /// Where a word is after the part `t` of its way, how far it has turned, and what is left of the way.
@@ -115,9 +128,18 @@ impl Speech {
                     if !is_same(&word.text, said) {
                         word.born = now;
                     }
-                    (word.text, word.width) = (said.to_owned(), 0.0);
+                    word.text = said.to_owned();
+                    word.width = 0.0;
+                    word.galley = None;
                 }
-                None => self.words.push(Word { text: said.to_owned(), width: 0.0, born: now, at: None, seen: 1.0 }),
+                None => self.words.push(Word {
+                    text: said.to_owned(),
+                    width: 0.0,
+                    galley: None,
+                    born: now,
+                    at: None,
+                    seen: 1.0,
+                }),
             }
             count += 1;
         }
@@ -137,6 +159,10 @@ impl Speech {
         let gap = (SPREAD / count.max(1) as f64).min(0.045);
         let mut start = now;
         let mut end: Option<Pos2> = None;
+        let carry_galley = self.flight_font_key == self.font_key || self.flights.is_empty();
+        if self.flights.is_empty() {
+            self.flight_font_key = self.font_key;
+        }
         for word in self.words.drain(..) {
             // A word of this very frame was not set yet, and leaves from beside the one before it.
             let half =
@@ -144,7 +170,8 @@ impl Speech {
             let beside = |end: Pos2| end + vec2(self.size * 0.28 + half, 0.0);
             let Some(from) = word.at.or(end.map(beside)).filter(|_| word.seen > 0.3) else { continue };
             end = Some(from + vec2(half, 0.0));
-            self.flights.push(Flight { text: word.text, from, start });
+            let galley = carry_galley.then_some(word.galley).flatten();
+            self.flights.push(Flight { text: word.text, from, start, galley });
             start += gap;
         }
     }
@@ -237,10 +264,14 @@ impl Speech {
 
     /// Sets the words in centred lines, with the last `rows` in sight.
     pub fn show(&mut self, painter: &Painter, area: Rect, size: f32, rows: usize, c: &Colors, dt: f32, now: f64) {
-        if self.size != size {
+        let (ppp_bits, atlas_gen) = frame_render_metrics(painter.ctx());
+        let font_key = (ui_px(size).to_bits(), ppp_bits, atlas_gen);
+        if self.size != size || self.font_key != font_key {
             self.size = size;
+            self.font_key = font_key;
             for word in &mut self.words {
                 word.width = 0.0;
+                word.galley = None;
             }
         }
         let font = ui_font(Weight::SemiBold, size);
@@ -250,7 +281,9 @@ impl Speech {
         let mut wide = 0.0;
         for (i, word) in self.words.iter_mut().enumerate() {
             if word.width == 0.0 {
-                word.width = painter.layout_no_wrap(word.text.clone(), font.clone(), c.text).size().x;
+                let galley = painter.layout_no_wrap(word.text.clone(), font.clone(), Color32::PLACEHOLDER);
+                word.width = galley.size().x;
+                word.galley = Some(galley);
             }
             if wide > 0.0 && wide + space + word.width > area.width() {
                 lines.push((i, wide));
@@ -277,13 +310,27 @@ impl Speech {
                 behind = *at - target;
                 word.seen += (f32::from(n >= hidden) - word.seen) * ease;
                 if word.seen < 0.02 {
+                    word.galley = None;
                     continue;
                 }
                 // A new word rises into its place in the colour of the label.
                 let age = if self.is_still { 1.0 } else { (now - word.born) as f32 };
                 let come = (age / 0.18).clamp(0.0, 1.0);
-                let color = c.text.lerp_to_gamma(c.label, 0.9 * (1.0 - age / 0.7).clamp(0.0, 1.0));
-                let galley = painter.layout_no_wrap(word.text.clone(), font.clone(), Color32::PLACEHOLDER);
+                let color = c.text.lerp_to_gamma(c.accent, 0.9 * (1.0 - age / 0.7).clamp(0.0, 1.0));
+                let galley = match &word.galley {
+                    Some(cached) => {
+                        #[cfg(test)]
+                        {
+                            self.galley_hits += 1;
+                        }
+                        Arc::clone(cached)
+                    }
+                    None => {
+                        let built = painter.layout_no_wrap(word.text.clone(), font.clone(), Color32::PLACEHOLDER);
+                        word.galley = Some(Arc::clone(&built));
+                        built
+                    }
+                };
                 let pos = *at - galley.size() * 0.5 + vec2(0.0, 9.0 * (1.0 - come).powi(2));
                 painter.galley(pos, galley, color.gamma_multiply(come * word.seen));
             }
@@ -292,19 +339,41 @@ impl Speech {
     }
 
     /// The words on their way, above the record, which is its middle, its radius and that of its label.
-    pub fn paint(&self, painter: &Painter, sky: &sky::Sky, record: (Pos2, f32, f32), c: &Colors, dark: bool, now: f64) {
+    pub fn paint(&mut self, painter: &Painter, sky: &sky::Sky, record: (Pos2, f32, f32), c: &Colors, dark: bool, now: f64) {
         let (center, radius, label) = record;
         let Some(mut light) = sky.light() else { return };
         // The glow of the label also covers what is on it.
         if self.heat > 0.0 {
             light.glow(center, vec2(label, label) * (1.2 + self.heat), ink(true, c.label, 0.55 * self.heat));
         }
-        let font = ui_font(Weight::SemiBold, self.size.max(1.0));
+        let size = self.size.max(1.0);
+        let (ppp_bits, atlas_gen) = frame_render_metrics(painter.ctx());
+        let flight_key = (ui_px(size).to_bits(), ppp_bits, atlas_gen);
+        if self.flight_font_key != flight_key {
+            self.flight_font_key = flight_key;
+            for flight in &mut self.flights {
+                flight.galley = None;
+            }
+        }
+        let font = ui_font(Weight::SemiBold, size);
         let mut words = Vec::with_capacity(self.flights.len());
-        for flight in &self.flights {
+        for flight in &mut self.flights {
             let t = ((now - flight.start) / FLIGHT).clamp(0.0, 1.0) as f32;
             let (at, turn, left) = path(flight.from, center, t);
-            let galley = painter.layout_no_wrap(flight.text.clone(), font.clone(), Color32::PLACEHOLDER);
+            let galley = match &flight.galley {
+                Some(cached) => {
+                    #[cfg(test)]
+                    {
+                        self.flight_galley_hits += 1;
+                    }
+                    Arc::clone(cached)
+                }
+                None => {
+                    let built = painter.layout_no_wrap(flight.text.clone(), font.clone(), Color32::PLACEHOLDER);
+                    flight.galley = Some(Arc::clone(&built));
+                    built
+                }
+            };
             let size = galley.size();
             // It swells before it goes, and is small when it arrives.
             let scale = (0.16 + 0.84 * left) * (1.0 + 0.1 * (PI * (t * 4.0).min(1.0)).sin());
@@ -457,5 +526,90 @@ mod tests {
         assert!(speech.lit(now + 0.02, groove, label, radius) > 0.9);
         assert_eq!(speech.lit(now + 2.0, groove, label, radius), 0.0);
         assert!(speech.ring(11.0, label, radius).is_none());
+    }
+
+    #[test]
+    fn word_galley_cache_hits_and_evicts_hidden_lines() {
+        let ctx = egui::Context::default();
+        let mut speech = Speech::default();
+        speech.say("one two three four five six seven eight nine ten", 1.0);
+        let p = crate::theme::Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let c = Colors::new(crate::band::Mood::Aurora, &p);
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(120.0, 120.0));
+        let mut run_frame = |size: f32, now: f64, dt: f32| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                speech.show(ui.painter(), area, size, 1, &c, dt, now);
+            });
+            out.textures_delta.clear();
+        };
+        // First frame measures words and caches galleys for visible words.
+        run_frame(24.0, 1.0, 0.016);
+        let hits_after_first = speech.galley_hits;
+        assert!(hits_after_first > 0);
+        // Second frame hits cached galleys without rebuilding.
+        run_frame(24.0, 1.1, 0.016);
+        assert!(speech.galley_hits > hits_after_first);
+        // After hidden lines fade out, their galleys are dropped while visible lines keep theirs.
+        for i in 0..40 {
+            run_frame(24.0, 1.2 + f64::from(i) * 0.05, 0.05);
+        }
+        assert!(speech.words.iter().any(|w| w.galley.is_none()), "offscreen words should evict galleys");
+        assert!(speech.words.iter().any(|w| w.galley.is_some()), "visible words should retain galleys");
+        // Changing font size invalidates and re-measures cleanly.
+        let before_resize = speech.galley_hits;
+        run_frame(28.0, 4.0, 0.016);
+        assert!(speech.galley_hits > before_resize);
+    }
+
+    #[test]
+    fn flying_word_galley_cache_reuses_word_galleys_and_invalidates_on_resize() {
+        let ctx = egui::Context::default();
+        let mut sky = sky::Sky::default();
+        let mut speech = Speech::default();
+        speech.say("fix the build", 1.0);
+        let p = crate::theme::Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let c = Colors::new(crate::band::Mood::Aurora, &p);
+        let area = Rect::from_min_size(pos2(200.0, 620.0), vec2(400.0, 120.0));
+        let record_geom = (pos2(640.0, 320.0), 240.0, 48.0);
+        let mut run_show = |size: f32, now: f64| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let rec = sky::Record {
+                    center: record_geom.0,
+                    radius: record_geom.1,
+                    label: record_geom.2,
+                    large: true,
+                    edge: c.label,
+                    text: c.text,
+                    mood: c.mood,
+                    dark: p.dark,
+                    heat: 0.0,
+                    ring: None,
+                };
+                sky.paint(ui.painter(), rec, &[], now, 0.0);
+                speech.show(ui.painter(), area, size, 2, &c, 0.016, now);
+            });
+            out.textures_delta.clear();
+        };
+        let mut run_paint = |now: f64| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                speech.paint(ui.painter(), &sky, record_geom, &c, p.dark, now);
+            });
+            out.textures_delta.clear();
+        };
+
+        run_show(24.0, 1.0);
+        speech.launch(1.1);
+        assert_eq!(speech.flights.len(), 3);
+        // Carried-over word galleys hit immediately on the first flight frame.
+        run_paint(1.15);
+        assert_eq!(speech.flight_galley_hits, 3);
+        run_paint(1.20);
+        assert_eq!(speech.flight_galley_hits, 6);
+        // Changing font size invalidates flight galleys, rebuilds once, then hits again.
+        speech.size = 28.0;
+        run_paint(1.25);
+        assert_eq!(speech.flight_galley_hits, 6);
+        run_paint(1.30);
+        assert_eq!(speech.flight_galley_hits, 9);
     }
 }

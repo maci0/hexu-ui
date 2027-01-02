@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::widgets::{context_menu, has_open_menu};
+use crate::ui::widgets::{context_menu, has_open_menu, menu_separator};
 
 #[derive(Clone, Copy, Debug, Hash)]
 pub(super) enum ChatTarget {
@@ -24,7 +24,9 @@ pub(super) fn show(
     let mut action = None;
     context_menu(response, |ui| {
         let spydr = &state.spydr;
-        let task = &spydr.tasks()[&id];
+        let Some(task) = spydr.tasks().get(&id) else {
+            return;
+        };
         let p = &state.palette;
         let row = |ui: &mut Ui, icon, label, danger| {
             menu_row(
@@ -53,6 +55,16 @@ pub(super) fn show(
                 action = Some(Action::Fold(id));
             }
         }
+        let can_stop = !task.status.is_terminal()
+            && task.status != Status::AwaitingApproval
+            && (!spydr.is_held(id) || spydr.calls(id).any(|call| !call.is_queued()));
+        let has_lifecycle = task.status == Status::AwaitingApproval
+            || task.status == Status::Failed
+            || task.paused
+            || can_stop;
+        if has_lifecycle {
+            menu_separator(ui, p);
+        }
         if task.status == Status::AwaitingApproval {
             if row(ui, Icon::Check, "Approve", false) {
                 action = Some(Action::Approve(id));
@@ -67,13 +79,10 @@ pub(super) fn show(
         if task.paused && row(ui, Icon::Play, "Resume task", false) {
             action = Some(Action::Pause(id, false));
         }
-        if !task.status.is_terminal()
-            && task.status != Status::AwaitingApproval
-            && (!spydr.is_held(id) || spydr.calls(id).any(|call| !call.is_queued()))
-            && row(ui, Icon::CircleStop, "Stop task", true)
-        {
+        if can_stop && row(ui, Icon::CircleStop, "Stop task", true) {
             action = Some(Action::Inspect(id, Some(Asking::Stop)));
         }
+        menu_separator(ui, p);
         if row(ui, Icon::Copy, "Copy task title", false) {
             ui.ctx().copy_text(task.title.clone());
         }

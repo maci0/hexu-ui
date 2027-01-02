@@ -15,6 +15,9 @@ use url::Url;
 pub mod bundled;
 
 mod catalog;
+mod provenance;
+#[cfg(not(target_arch = "wasm32"))]
+mod legacy_index;
 use catalog::{HOME_ROOTS, ROOTS};
 pub(crate) use catalog::SKILL_FILES;
 
@@ -25,16 +28,29 @@ pub struct Source {
     pub source_type: String,
     pub source_url: String,
     pub updated_at: String,
-    skill_path: String,
+    pub skill_path: String,
+    pub installed_at: String,
+    pub commit: String,
+    pub computed_hash: String,
+    pub skill_name: String,
     skill_folder_hash: String,
     source_base_url: String,
     well_known_digest: String,
     #[serde(alias = "ref")]
-    source_ref: String,
+    pub source_ref: String,
 }
 
 impl Source {
     pub fn url(&self) -> Option<Url> {
+        if matches!(self.source_type.as_str(), "github" | "Skillfish") {
+            let mut url = https_url(&format!("https://github.com/{}", self.source))?;
+            if !self.skill_path.is_empty() {
+                let revision = if !self.commit.is_empty() { &self.commit }
+                    else if !self.source_ref.is_empty() { &self.source_ref } else { "HEAD" };
+                url.path_segments_mut().ok()?.push("blob").push(revision).extend(self.skill_path.split('/'));
+            }
+            return Some(url);
+        }
         https_url(&self.source_url)
     }
 }
@@ -122,6 +138,7 @@ pub enum Action {
     Update(Update),
     Unlink(BrokenLink),
     Consolidate(Consolidation),
+    ConsolidateAll(std::sync::Arc<[Consolidation]>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -145,6 +162,8 @@ pub struct Inventory {
     pub consolidations_ready: bool,
     pub unique_name_count: usize,
     pub unavailable_count: usize,
+    pub current_count: usize,
+    pub tracked_count: usize,
     pub update_count: usize,
 }
 
@@ -153,21 +172,30 @@ impl Inventory {
         let mut unique = 0usize;
         let mut updates = 0usize;
         let mut unavailable = 0usize;
+        self.current_count = 0;
+        self.tracked_count = 0;
         let mut previous: Option<&str> = None;
         for skill in &self.skills {
             if previous != Some(skill.name.as_str()) {
                 unique += 1;
                 previous = Some(skill.name.as_str());
             }
+            self.tracked_count += usize::from(skill.update.is_some());
             match skill.status {
                 Status::Update => updates += 1,
                 Status::Unavailable => unavailable += 1,
+                Status::Current => self.current_count += 1,
                 _ => {}
             }
         }
         self.unique_name_count = unique;
         self.update_count = updates;
         self.unavailable_count = unavailable;
+    }
+
+    pub fn copy_for(&self, skill: &Skill) -> Option<&Consolidation> {
+        let index = self.consolidations.binary_search_by(|copy| copy.path.cmp(&skill.directory)).ok()?;
+        self.consolidations.get(index)
     }
 
     pub fn update_count(&self) -> usize {
@@ -318,8 +346,17 @@ impl UsageStats {
     }
 }
 
+pub struct DuplicateGroup {
+    pub skills: std::ops::Range<usize>,
+    pub identical: usize,
+    pub targets: HashSet<PathBuf>,
+}
+
 #[derive(Default)]
 pub struct Library {
+    pub duplicate_query: String,
+    pub duplicate_groups: Vec<DuplicateGroup>,
+    pub matching_copies: usize,
     pub inventory: Inventory,
     pub query: String,
     pub filter: Filter,
@@ -387,6 +424,10 @@ impl Library {
                 text.push_str(&source.source);
                 text.push('\n');
                 text.push_str(&source.source_type);
+                for field in [&source.skill_path, &source.source_ref, &source.commit] {
+                    text.push('\n');
+                    text.push_str(field);
+                }
             }
             for location in &skill.locations {
                 text.push('\n');
@@ -394,6 +435,37 @@ impl Library {
             }
             self.search_haystacks.push(text.to_lowercase());
         }
+    }
+
+    // The inventory is sorted by name. Rebuild only on a scan or search edit.
+    pub fn filter_duplicates(&mut self) {
+        let query = self.duplicate_query.trim().to_lowercase();
+        self.duplicate_groups.clear();
+        self.matching_copies = 0;
+        let mut start = 0;
+        for group in self.inventory.skills.chunk_by(|a, b| a.name == b.name) {
+            let range = start..start + group.len();
+            start = range.end;
+            if group.len() < 2 || (!query.is_empty()
+                && !range.clone().any(|i| self.search_haystack(i).contains(&query))) {
+                continue;
+            }
+            let mut targets = HashSet::new();
+            let mut identical = 0;
+            for copy in group.iter().filter_map(|skill| self.inventory.copy_for(skill)) {
+                targets.insert(copy.target.clone());
+                identical += 1;
+            }
+            self.matching_copies += identical;
+            self.duplicate_groups.push(DuplicateGroup { skills: range, identical, targets });
+        }
+    }
+
+    pub fn matching_links(&self) -> std::sync::Arc<[Consolidation]> {
+        self.duplicate_groups.iter()
+            .flat_map(|group| &self.inventory.skills[group.skills.clone()])
+            .filter_map(|skill| self.inventory.copy_for(skill).cloned())
+            .collect()
     }
 
     pub fn sync(&mut self, ctx: &egui::Context, workspace: Option<PathBuf>) {
@@ -425,6 +497,7 @@ impl Library {
         if updated {
             self.usage_stats = None;
             self.rebuild_search_index();
+            self.filter_duplicates();
         }
         if !self.applying && (!self.loaded || self.workspace != workspace) {
             self.pending = None;
@@ -432,6 +505,7 @@ impl Library {
             self.inventory = Inventory::default();
             self.usage_stats = None;
             self.search_haystacks.clear();
+            self.filter_duplicates();
             self.refresh(ctx, false);
         }
     }
@@ -448,7 +522,7 @@ impl Library {
 
     pub fn apply(&mut self, ctx: &egui::Context, action: Action) {
         if !self.busy() {
-            self.start(ctx, true, Some(action), false);
+            self.start(ctx, matches!(action, Action::Update(_)), Some(action), false);
         }
     }
 
@@ -673,6 +747,11 @@ impl Library {
     ) {
         let need_consolidations =
             force_consolidations || self.filter == Filter::Hygiene || action.is_some();
+        // A local hygiene scan must not discard the last remote comparison.
+        let previous: HashMap<_, _> = self.inventory.skills.iter()
+            .filter(|s| !check && matches!(s.status, Status::Current | Status::Update | Status::Unavailable))
+            .map(|s| (s.file.clone(), (s.source.clone(), s.status)))
+            .collect();
         self.loaded = true;
         self.checking = check;
         self.applying = action.is_some();
@@ -685,10 +764,20 @@ impl Library {
             let notice = action.as_ref().map(apply_action);
             let mut inventory = scan_inner(workspace.as_deref(), need_consolidations);
             save_disk_cache_if_dirty();
-            if check && matches!(action, None | Some(Action::Update(_))) {
-                check_updates(&mut inventory.skills);
-                inventory.recompute_stats();
+            for skill in &mut inventory.skills {
+                if skill.source.is_none() {
+                    skill.source = provenance::local_source(&skill.directory);
+                }
+                if let Some((source, status)) = previous.get(&skill.file)
+                    && *source == skill.source
+                {
+                    skill.status = *status;
+                }
             }
+            if check {
+                check_updates(&mut inventory.skills);
+            }
+            inventory.recompute_stats();
             inventory.notice = notice;
             let _ = tx.send(ScanUpdate {
                 inventory,
@@ -713,6 +802,23 @@ fn apply_action(action: &Action) -> String {
             ),
             Err(error) => format!("Couldn’t link {} · {error}", copy.path.display()),
         },
+        Action::ConsolidateAll(copies) => {
+            let mut succeeded = 0;
+            let mut first_failure = None;
+            for copy in copies.iter() {
+                match consolidate(copy) {
+                    Ok(()) => succeeded += 1,
+                    Err(error) => {
+                        first_failure.get_or_insert_with(|| format!("{} · {error}", copy.path.display()));
+                    }
+                }
+            }
+            let summary = format!("Linked {succeeded} of {} identical copies.", copies.len());
+            match first_failure {
+                Some(error) => format!("{summary} Couldn’t link {error}"),
+                None => summary,
+            }
+        }
         Action::Update(update) => run_update(update),
     }
 }
@@ -1313,6 +1419,7 @@ struct CacheKey {
     home: Option<PathBuf>,
     codex: Option<PathBuf>,
     xdg_config: Option<PathBuf>,
+    global_lock: Option<PathBuf>,
     workspace: Option<PathBuf>,
 }
 
@@ -1908,13 +2015,19 @@ fn run_command_with_timeout(command: &mut Command, timeout: Duration) -> io::Res
     Ok(std::process::Output { status, stdout, stderr })
 }
 
+fn global_lock_path(home: &Path) -> PathBuf {
+    crate::host::folder("XDG_STATE_HOME")
+        .map(|dir| dir.join("skills/.skill-lock.json"))
+        .unwrap_or_else(|| home.join(".agents/.skill-lock.json"))
+}
+
 fn run_update(update: &Update) -> String {
     let mut warnings = Vec::new();
-    let lock_path = update.directory.join(if update.project {
-        "skills-lock.json"
+    let lock_path = if update.project {
+        update.directory.join("skills-lock.json")
     } else {
-        ".agents/.skill-lock.json"
-    });
+        global_lock_path(&update.directory)
+    };
     let lock = read_lock(&lock_path, &mut warnings);
     if !lock
         .get(&update.name)
@@ -2551,6 +2664,7 @@ fn scan_inner(workspace: Option<&Path>, need_consolidations: bool) -> Inventory 
         home: home.clone(),
         codex: codex.clone(),
         xdg_config: xdg_config.clone(),
+        global_lock: home.as_deref().map(global_lock_path),
         workspace: workspace.map(Path::to_owned),
     };
 
@@ -2646,7 +2760,7 @@ fn scan_inner(workspace: Option<&Path>, need_consolidations: bool) -> Inventory 
     let user_lock = home
         .as_ref()
         .map(|home| {
-            let path = home.join(".agents/.skill-lock.json");
+            let path = global_lock_path(home);
             lock_stamps.push((path.clone(), stamp_path(&path)));
             read_lock_cached(&path, &mut inventory.warnings, now_secs)
         })
@@ -2747,9 +2861,6 @@ fn scan_inner(workspace: Option<&Path>, need_consolidations: bool) -> Inventory 
             &user_lock
         };
         let source = lock.get(&id);
-        if source.is_some() {
-            seen.insert((entry.project, id.clone()));
-        }
         let directory = entry.directory;
         let file = entry.file;
         let file_stamp = entry.file_stamp;
@@ -2848,6 +2959,7 @@ fn scan_inner(workspace: Option<&Path>, need_consolidations: bool) -> Inventory 
                 && !source.source.is_empty()
                 && matches_managed(base, &id, managed, &skill.directory, &skill.file)
             {
+                seen.insert((entry.project, id.clone()));
                 skill.update = Some(Update {
                     name: id,
                     tracked: source.clone(),
@@ -2856,23 +2968,15 @@ fn scan_inner(workspace: Option<&Path>, need_consolidations: bool) -> Inventory 
                     project: entry.project,
                 });
                 skill.source = Some(source.clone());
-            } else if skill.source.is_none() {
-                skill.source = Some(source.clone());
             }
         }
     }
 
-    for (remaining, root, project, lockfile) in [
-        (
-            user_lock,
-            home.as_deref(),
-            false,
-            ".agents/.skill-lock.json",
-        ),
-        (project_lock, workspace, true, "skills-lock.json"),
+    for (remaining, project, path) in [
+        (user_lock, false, key.global_lock.clone()),
+        (project_lock, true, workspace.map(|root| root.join("skills-lock.json"))),
     ] {
-        if let Some(root) = root {
-            let path = root.join(lockfile);
+        if let Some(path) = path {
             inventory.unmatched.extend(
                 remaining
                     .into_keys()
@@ -3497,6 +3601,7 @@ enum Target<'a> {
         endpoint: String,
         folder: &'a str,
         installed: &'a str,
+        pinned_tree: Option<String>,
     },
     Index {
         base: Url,
@@ -3506,7 +3611,7 @@ enum Target<'a> {
 
 fn target(source: &Source) -> Option<Target<'_>> {
     match source.source_type.as_str() {
-        "github" if is_hex(&source.skill_folder_hash, 40) => {
+        "github" if is_hex(&source.skill_folder_hash, 40) || is_hex(&source.commit, 40) => {
             let (owner, repo) = source.source.split_once('/')?;
             let valid = |part: &str| {
                 !part.is_empty()
@@ -3538,14 +3643,23 @@ fn target(source: &Source) -> Option<Target<'_>> {
                 },
             );
             endpoint.set_query(Some("recursive=1"));
+            // Project locks record the commit plus a content hash, not a Git tree ID.
+            let pinned_tree = (!is_hex(&source.skill_folder_hash, 40)).then(|| {
+                format!("https://api.github.com/repos/{owner}/{repo}/git/trees/{}?recursive=1", source.commit)
+            });
             Some(Target::Github {
+                pinned_tree,
                 endpoint: endpoint.into(),
                 folder,
                 installed: &source.skill_folder_hash,
             })
         }
         "well-known" if valid_digest(&source.well_known_digest) => {
-            let base = https_url(&source.source_base_url)?;
+            let base = https_url(if source.source_base_url.is_empty() {
+                &source.source_url
+            } else {
+                &source.source_base_url
+            })?;
             Some(Target::Index {
                 base,
                 installed: &source.well_known_digest,
@@ -3570,6 +3684,20 @@ fn fetch_json(agent: &ureq::Agent, url: &str) -> Option<Value> {
     }
     let mut response = request.call().ok()?;
     let status = response.status().as_u16();
+    if matches!(status, 403 | 429)
+        && let Some(path) = url.strip_prefix("https://api.github.com/repos/")
+        && path.contains("/git/trees/")
+        && let Some(gh) = crate::host::find("gh")
+    {
+        // Public API requests share a small per-IP quota. Let gh use its normal
+        // GitHub account without reading or forwarding credentials ourselves.
+        let mut command = crate::host::command(gh, &[("GH_PROMPT_DISABLED", "1")]);
+        command.args(["api", "--hostname", "github.com", &format!("repos/{path}")]);
+        let out = run_command_with_timeout(&mut command, Duration::from_secs(12)).ok()?;
+        if out.status.success() && out.stdout.len() <= 12_000_000 {
+            return serde_json::from_slice(&out.stdout).ok();
+        }
+    }
     if status == 304 {
         return cached.map(|(_, value)| value);
     }
@@ -3664,7 +3792,10 @@ fn check_updates(skills: &mut [Skill]) {
             continue;
         };
         match target(source) {
-            Some(Target::Github { endpoint, .. }) => push_url(endpoint),
+            Some(Target::Github { endpoint, pinned_tree, .. }) => {
+                push_url(endpoint);
+                if let Some(url) = pinned_tree { push_url(url); }
+            }
             Some(Target::Index { base, .. }) => {
                 let root = base.as_str().trim_end_matches('/');
                 push_url(format!("{root}/.well-known/agent-skills/index.json"));
@@ -3674,86 +3805,63 @@ fn check_updates(skills: &mut [Skill]) {
         }
     }
 
-    let mut responses: HashMap<String, Option<Value>> = HashMap::with_capacity(unique_urls.len());
-    if unique_urls.len() <= 1 {
-        for url in unique_urls {
-            let value = fetch_json(&agent, &url);
-            responses.insert(url, value);
-        }
-    } else {
-        let next = AtomicUsize::new(0);
-        let threads = unique_urls.len().min(6);
-        let batches: Vec<Vec<(String, Option<Value>)>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..threads)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut out = Vec::new();
-                        loop {
-                            let idx = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(url) = unique_urls.get(idx) else {
-                                break;
-                            };
-                            out.push((url.clone(), fetch_json(&agent, url)));
-                        }
-                        out
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .filter_map(|handle| handle.join().ok())
-                .collect()
-        });
-        for batch in batches {
-            for (url, value) in batch {
-                responses.insert(url, value);
-            }
-        }
-    }
+    let responses: HashMap<_, _> = parallel(&unique_urls, |url| {
+        (url.clone(), fetch_json(&agent, url))
+    }).into_iter().map(|(_, result)| result).collect();
 
-    for skill in skills {
-        let Some(source) = skill.source.as_ref() else {
-            continue;
-        };
-        let Some(target) = target(source) else {
-            continue;
-        };
-        let (latest, installed) = match target {
-            Target::Github {
-                endpoint,
-                folder,
-                installed,
-            } => (
-                responses
-                    .get(&endpoint)
-                    .and_then(Option::as_ref)
-                    .and_then(|tree| tree_revision(tree, folder)),
-                installed,
-            ),
+    let results = parallel(skills, |skill| {
+        let source = skill.source.as_ref()?;
+        match target(source)? {
+            Target::Github { endpoint, folder, installed, pinned_tree } => {
+                let revision = |url: &str| tree_revision(responses.get(url)?.as_ref()?, folder);
+                let installed = match pinned_tree {
+                    Some(url) => match revision(&url) {
+                        Some(tree) => tree,
+                        None => return Some(Status::Unavailable),
+                    },
+                    None => installed,
+                };
+                Some(compare(revision(&endpoint), installed))
+            }
             Target::Index { base, installed } => {
                 let root = base.as_str().trim_end_matches('/');
-                let latest = [
-                    ".well-known/agent-skills/index.json",
-                    ".well-known/skills/index.json",
-                ]
-                .into_iter()
-                .find_map(|path| {
-                    let endpoint = format!("{root}/{path}");
+                let name = if source.skill_name.is_empty() {
+                    skill.update.as_ref().map_or(skill.name.as_str(), |update| &update.name)
+                } else { &source.skill_name };
+                let latest = ["agent-skills", "skills"].into_iter().find_map(|path| {
+                    let endpoint = format!("{root}/.well-known/{path}/index.json");
                     let url = Url::parse(&endpoint).ok()?;
-                    responses
-                        .get(&endpoint)
-                        .and_then(Option::as_ref)
-                        .and_then(|index| {
-                            index_revision(index, &skill.name, &source.source_url, &url)
-                        })
-                        .map(str::to_owned)
+                    let index = responses.get(&endpoint)?.as_ref()?;
+                    index_revision(index, name, &source.source_url, &url).map(str::to_owned)
+                        .or_else(|| legacy_index::revision(&agent, index, name, &url))
                 });
-                skill.status = compare(latest.as_deref(), installed);
-                continue;
+                Some(compare(latest.as_deref(), installed))
             }
-        };
-        skill.status = compare(latest, installed);
+        }
+    });
+    for (i, status) in results {
+        if let Some(status) = status {
+            skills[i].status = status;
+        }
     }
+}
+
+// Limit both index requests and legacy per-skill comparisons to six workers.
+#[cfg(not(target_arch = "wasm32"))]
+fn parallel<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<(usize, R)> {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..items.len().min(6)).map(|_| scope.spawn(|| {
+            let mut out = Vec::new();
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                out.push((i, run(item)));
+            }
+            out
+        })).collect();
+        handles.into_iter().flat_map(|worker| worker.join().expect("skill check")).collect()
+    })
 }
 
 fn compare(latest: Option<&str>, installed: &str) -> Status {
@@ -4099,6 +4207,65 @@ mod tests {
         assert!(exchange(&folder, &root.join("missing")).is_err());
         assert!(fs::read_link(&folder).is_ok());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bulk_links_only_reviewed_matches_and_keeps_changed_copies() {
+        let root = std::env::temp_dir().canonicalize().unwrap()
+            .join(crate::client::next_req_id("bulk-skills"));
+        for name in ["one", "two", "other"] {
+            for agent in [".agents", ".claude", ".codex"] {
+                let dir = root.join(agent).join("skills").join(name);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("SKILL.md"), format!("---\nname: test-bulk-{name}\n---\n")).unwrap();
+            }
+        }
+        let mut library = Library { inventory: scan(Some(&root)), ..Default::default() };
+        library.rebuild_search_index();
+        library.duplicate_query = "test-bulk-o".into();
+        library.filter_duplicates();
+        assert_eq!(library.matching_copies, 4);
+        let reviewed = library.matching_links();
+        assert!(reviewed.iter().all(|copy| copy.path.starts_with(&root)));
+        let changed = root.join(".codex/skills/one");
+        fs::write(changed.join("edit"), "new work").unwrap();
+        let result = apply_action(&Action::ConsolidateAll(reviewed));
+        assert!(result.contains("Linked 3 of 4"), "{result}");
+        assert_eq!(fs::read_to_string(changed.join("edit")).unwrap(), "new work");
+        assert_eq!(fs::read_link(root.join(".claude/skills/one")).unwrap(), root.join(".agents/skills/one"));
+        assert!(!root.join(".codex/skills/two").is_symlink());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn project_locks_compare_the_pinned_tree_and_only_claim_managed_installs() {
+        let root = std::env::temp_dir().canonicalize().unwrap()
+            .join(crate::client::next_req_id("lock-skills"));
+        let commit = "a".repeat(40);
+        let entry = json!({
+            "source": "org/repo", "sourceType": "github", "commit": commit,
+            "skillPath": "skills/demo/SKILL.md", "computedHash": "b".repeat(64),
+            "ref": "next", "installedAt": "2026-02-01"
+        });
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("skills-lock.json"), json!({"skills":{"demo":entry}}).to_string()).unwrap();
+        for dir in [".agents/skills/demo", ".codex/skills/demo"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("SKILL.md"), "demo").unwrap();
+        }
+        let inventory = scan(Some(&root));
+        let selected = |dir: &str| inventory.skills.iter().find(|s| s.directory == root.join(dir)).unwrap();
+        let managed = selected(".agents/skills/demo");
+        assert!(managed.update.is_some());
+        let source = managed.source.as_ref().unwrap();
+        assert_eq!(source.revision(), Some(("Commit", commit.as_str())));
+        assert!(source.url().unwrap().path().ends_with("/skills/demo/SKILL.md"));
+        let Some(Target::Github { endpoint, pinned_tree: Some(pinned), .. }) = target(source) else { panic!() };
+        assert!(endpoint.contains("/trees/next?"));
+        assert!(pinned.contains(&commit));
+        assert!(selected(".codex/skills/demo").source.is_none());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

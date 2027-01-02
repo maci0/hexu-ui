@@ -1,3 +1,4 @@
+use super::themed_radius;
 use crate::display::plural;
 use crate::icons::Icon;
 use crate::protocol::WorkspaceDescriptor;
@@ -5,10 +6,10 @@ use crate::state::{ActiveView, AppState, ConnectionState};
 use crate::theme::{Palette, ui_font, ui_row};
 use crate::ui::settings;
 use crate::ui::widgets::{
-    ButtonKind, TextButton, empty_state, hairline, paint_hover, paint_icon, paint_status_indicator,
-    paint_truncated_text, tooltip,
+    ButtonKind, TextButton, cached_no_wrap_galley, empty_state, hairline, paint_focus_ring,
+    paint_hover, paint_icon, paint_status_indicator, paint_truncated_text, tooltip,
 };
-use egui::{Align, CornerRadius, Layout, Pos2, Sense, Ui, Vec2};
+use egui::{Align, Layout, Pos2, Sense, Ui, Vec2};
 use fastframe_fonts::Weight;
 
 fn latest_four(ids: &[String], mut updated: impl FnMut(&str) -> Option<i64>) -> [Option<&str>; 4] {
@@ -30,7 +31,8 @@ fn recent_agents(ui: &mut Ui, state: &mut AppState, p: &Palette, workspace: &str
     let recent = latest_four(ids, |id| state.agents[id].updated_secs);
     let mut selected = None;
     let mut reopen = false;
-    let width = (ui.available_width() - 40.0).min(420.0);
+    let anim_time = state.anim_time();
+    let width = (ui.available_width() - 40.0).min(420.0).max(1.0);
     let height = ui_row(108.0 + 38.0 * count.min(recent.len()) as f32);
     ui.add_space(((ui.available_height() - height) * 0.45).max(0.0));
     ui.vertical_centered(|ui| {
@@ -44,19 +46,38 @@ fn recent_agents(ui: &mut Ui, state: &mut AppState, p: &Palette, workspace: &str
                 let (rect, response) = ui.allocate_exact_size(
                     Vec2::new(width, ui_row(38.0)), Sense::click(),
                 );
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                 let hot = response.hovered() || response.has_focus();
-                paint_hover(ui, p, response.id, rect, CornerRadius::same(6), hot);
+                paint_hover(ui, p, response.id, rect, themed_radius(p, 6), hot);
+                paint_focus_ring(ui, p, rect, &response);
                 let cy = rect.center().y;
                 paint_status_indicator(ui.painter(), Pos2::new(rect.left() + 14.0, cy),
-                    state.agent_status(id), p, ui.input(|i| i.time));
-                paint_truncated_text(ui.painter(), rect.left() + 30.0, cy, width - 62.0,
-                    title, ui_font(Weight::Medium, 13.0), p.foreground);
+                    state.agent_status(id), p, anim_time);
+                let title_font = ui_font(Weight::Medium, 13.0);
+                let title_room = (width - 62.0).max(0.0);
+                let title_full_w =
+                    cached_no_wrap_galley(ui.painter(), title, title_font.clone(), p.foreground)
+                        .size()
+                        .x;
+                paint_truncated_text(
+                    ui.painter(),
+                    rect.left() + 30.0,
+                    cy,
+                    title_room,
+                    title,
+                    title_font,
+                    p.foreground,
+                );
                 paint_icon(ui, Icon::ChevronRight, Pos2::new(rect.right() - 15.0, cy),
                     14.0, if hot { p.foreground } else { p.foreground_muted });
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
-                if tooltip(response, p, title, None).clicked() {
+                let response = if title_full_w > title_room + 0.5 {
+                    tooltip(response, p, title, None)
+                } else {
+                    response
+                };
+                if response.clicked() {
                     selected = Some(id.to_owned());
-                    return;
                 }
             }
             ui.add_space(8.0);

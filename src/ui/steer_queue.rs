@@ -4,14 +4,41 @@ use crate::client::steer_queue::{
     QueueAction, QueueItem, QueueItemState, QueueReply, QueueRequest,
 };
 use crate::client::{UiCommand, next_req_id};
+use crate::icons::Icon;
 use crate::state::{AppState, ConnectionState};
-use crate::theme::Palette;
-use egui::{RichText, Ui};
+use crate::theme::{Palette, ui_font, ui_row};
+use egui::{Align, CornerRadius, Key, Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2};
+use fastframe_fonts::Weight;
 
-use super::widgets::{ButtonKind, TextButton, confirm_removal};
+use super::composer::composer_column;
+use super::widgets::{
+    ButtonKind, IconButton, TextButton, Tone, badge, confirm_removal, field_fill, hairline,
+    key_hints, loading_mark, muted, notice, paint_hairline, paint_selection, paint_spinner,
+    paint_truncated_text, selected_fill, text_tooltip, tooltip,
+};
 
 const REFRESH: f64 = 2.0;
 const TIMEOUT: f64 = 10.0;
+
+fn card_radius(p: &Palette) -> CornerRadius {
+    if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(12)
+    }
+}
+
+fn control_radius(p: &Palette) -> CornerRadius {
+    if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(3)
+    } else {
+        CornerRadius::same(6)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct SteerQueue {
@@ -22,6 +49,7 @@ pub(crate) struct SteerQueue {
     pending: Option<(String, f64, bool)>,
     next_refresh: Option<f64>,
     edit: Option<(String, String)>,
+    focus_edit: bool,
     confirm_delete: Option<String>,
     error: Option<String>,
 }
@@ -123,127 +151,344 @@ impl SteerQueue {
         })
     }
 
-    fn row_action(&mut self, ui: &mut Ui, p: &Palette, index: usize) -> Option<QueueAction> {
-        let item = &self.items[index];
-        let id = &item.id;
-        ui.horizontal(|ui| {
-            let mut action = None;
-            if item.state == QueueItemState::Dispatching {
-                ui.label("Sending");
-            } else {
-                if item.editable {
-                    if TextButton::new(ButtonKind::Secondary, "Edit")
-                        .show(ui, p)
-                        .clicked()
-                    {
-                        self.edit = Some((id.clone(), item.text.clone()));
-                    }
+    fn row_action(&mut self, ui: &mut Ui, p: &Palette, index: usize, row_height: f32) -> Option<QueueAction> {
+        let id = self.items[index].id.clone();
+        let text = self.items[index].text.clone();
+        let editable = self.items[index].editable;
+        let held = self.items[index].held;
+        let state = self.items[index].state;
+        let prev_id = index.checked_sub(1).map(|i| self.items[i].id.clone());
+        let has_next = index + 1 < self.items.len();
+        let next_before = self.items.get(index + 2).map(|item| item.id.clone());
+
+        let is_editing = self.edit.as_ref().is_some_and(|(edit_id, _)| edit_id == &id);
+        let is_confirming = self.confirm_delete.as_deref() == Some(id.as_str());
+        let is_selected = is_editing || is_confirming;
+        let row_p = &p.when_selected(is_selected);
+
+        let width = ui.available_width();
+        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(width, row_height), Sense::hover());
+        if index > 0 {
+            paint_hairline(ui, p, row_rect.with_max_y(row_rect.top() + 1.0));
+        }
+        if is_selected {
+            paint_selection(
+                ui.painter(),
+                p,
+                row_rect.shrink2(Vec2::new(0.0, 2.0)),
+                control_radius(p).nw,
+                selected_fill(p),
+            );
+        }
+
+        let mut action = None;
+        let controls_area = row_rect.shrink2(Vec2::new(4.0, 0.0));
+        let mut controls = ui.new_child(
+            UiBuilder::new()
+                .max_rect(controls_area)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        controls.set_clip_rect(controls.clip_rect().intersect(controls_area));
+        controls.spacing_mut().item_spacing.x = 4.0;
+        let can_reorder = self.items.len() > 1;
+        if state == QueueItemState::Dispatching {
+            badge(&mut controls, p, Tone::Info, "Sending");
+            let (spin_rect, _) = controls.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+            paint_spinner(
+                controls.painter(),
+                spin_rect.center(),
+                5.0,
+                p.status_text(p.dot_running, p.surface1),
+                controls.input(|i| i.time),
+            );
+        } else {
+            if IconButton::new(Icon::Trash, "Delete queued message")
+                .small()
+                .danger()
+                .tooltip_palette(p)
+                .show(&mut controls, row_p)
+                .clicked()
+            {
+                self.confirm_delete = Some(id.clone());
+                self.edit = None;
+                self.focus_edit = false;
+                self.error = None;
+            }
+            if can_reorder {
+                let down_clicked = controls
+                    .add_enabled_ui(has_next, |ui| {
+                        IconButton::new(Icon::ArrowDown, "Move down")
+                            .small()
+                            .tooltip_palette(p)
+                            .show(ui, row_p)
+                            .clicked()
+                    })
+                    .inner;
+                if has_next && down_clicked {
+                    self.error = None;
+                    action = Some(QueueAction::Move {
+                        id: id.clone(),
+                        before: next_before,
+                    });
                 }
-                let before = index.checked_sub(1).map(|i| self.items[i].id.clone());
-                if let Some(before) = before
-                    && TextButton::new(ButtonKind::Secondary, "Up")
-                        .show(ui, p)
-                        .clicked()
+                let up_clicked = controls
+                    .add_enabled_ui(prev_id.is_some(), |ui| {
+                        IconButton::new(Icon::ArrowUp, "Move up")
+                            .small()
+                            .tooltip_palette(p)
+                            .show(ui, row_p)
+                            .clicked()
+                    })
+                    .inner;
+                if let Some(before) = prev_id
+                    && up_clicked
                 {
+                    self.error = None;
                     action = Some(QueueAction::Move {
                         id: id.clone(),
                         before: Some(before),
                     });
                 }
-                if index + 1 < self.items.len()
-                    && TextButton::new(ButtonKind::Secondary, "Down")
-                        .show(ui, p)
-                        .clicked()
-                {
-                    action = Some(QueueAction::Move {
-                        id: id.clone(),
-                        before: self.items.get(index + 2).map(|item| item.id.clone()),
-                    });
-                }
-                if TextButton::new(ButtonKind::Secondary, "Delete")
-                    .show(ui, p)
-                    .clicked()
-                {
-                    self.confirm_delete = Some(id.clone());
-                }
-                if item.held {
-                    ui.label("Held");
-                }
             }
-            let preview = item
-                .text
-                .lines()
-                .next()
-                .filter(|line| !line.is_empty())
-                .unwrap_or("Attachment");
-            ui.add(egui::Label::new(preview).truncate())
-                .on_hover_text(preview);
-            action
-        })
-        .inner
-    }
-
-    fn render(&mut self, ui: &mut Ui, p: &Palette) -> Option<QueueAction> {
-        if let Some(error) = &self.error {
-            ui.label(error);
-        }
-        if self.items.is_empty() {
-            return None;
-        }
-        ui.label(RichText::new(format!("Queued messages ({})", self.items.len())).strong());
-        let mut action = None;
-        let mutating = self.pending.as_ref().is_some_and(|pending| pending.2);
-        ui.add_enabled_ui(!mutating, |ui| {
-            let row_height = ui.spacing().interact_size.y.max(24.0);
-            egui::ScrollArea::vertical()
-                .id_salt("steer_queue_rows")
-                .max_height(112.0)
-                .show_rows(ui, row_height, self.items.len(), |ui, rows| {
-                    for index in rows {
-                        let id = ui.id().with(&self.items[index].id);
-                        ui.push_id(id, |ui| {
-                            ui.set_min_height(row_height);
-                            action = self.row_action(ui, p, index).or(action.take());
-                        });
-                    }
-                });
-            if let Some(id) = self.confirm_delete.clone() {
-                ui.horizontal(|ui| {
-                    ui.label("Delete queued message?");
-                    if let Some(delete) = confirm_removal(ui, p, "Delete") {
-                        self.confirm_delete = None;
-                        if delete {
-                            action = Some(QueueAction::Delete { id });
-                        }
-                    }
-                });
-            } else if let Some((id, text)) = &mut self.edit {
-                ui.add(
-                    egui::TextEdit::multiline(text)
-                        .desired_rows(2)
-                        .hint_text("Queued message"),
+            if editable {
+                let edit_tip = if is_editing {
+                    "Focus edit field"
+                } else {
+                    "Edit queued message"
+                };
+                let edit_resp = tooltip(
+                    TextButton::new(ButtonKind::Secondary, "Edit").show(&mut controls, p),
+                    p,
+                    edit_tip,
+                    None,
                 );
-                let mut cancel = false;
-                ui.horizontal(|ui| {
-                    if TextButton::new(ButtonKind::Secondary, "Save")
-                        .show(ui, p)
-                        .clicked()
-                    {
-                        action = Some(QueueAction::Edit {
-                            id: id.clone(),
-                            text: text.clone(),
-                        });
+                if edit_resp.clicked() {
+                    if !is_editing {
+                        self.edit = Some((id.clone(), text.clone()));
                     }
-                    cancel = TextButton::new(ButtonKind::Secondary, "Cancel")
-                        .show(ui, p)
-                        .clicked();
-                });
-                if cancel {
-                    self.edit = None;
+                    self.focus_edit = true;
+                    self.confirm_delete = None;
                     self.error = None;
                 }
             }
-        });
+            if held && row_rect.width() >= ui_row(220.0) {
+                badge(&mut controls, p, Tone::Warning, "Held");
+            }
+        }
+
+        let controls_left = controls.min_rect().left();
+        let preview_left = row_rect.left() + 4.0;
+        let preview_right = (controls_left - 8.0).max(preview_left);
+        let preview_rect = Rect::from_min_max(
+            Pos2::new(preview_left, row_rect.top()),
+            Pos2::new(preview_right, row_rect.bottom()),
+        );
+        let preview = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("Attachment");
+        if preview_rect.width() >= 16.0 {
+            let text_color = if text.trim().is_empty() {
+                row_p.foreground_muted
+            } else {
+                row_p.foreground
+            };
+            paint_truncated_text(
+                ui.painter(),
+                preview_rect.left(),
+                row_rect.center().y,
+                preview_rect.width(),
+                preview,
+                ui_font(Weight::Regular, 13.0),
+                text_color,
+            );
+            let tip_resp = ui.interact(preview_rect, ui.scope_id().with("preview"), Sense::hover());
+            let full_tip = if text.trim().is_empty() {
+                preview
+            } else {
+                text.trim()
+            };
+            text_tooltip(tip_resp, p, full_tip, ui_font(Weight::Regular, 12.0));
+        }
+        action
+    }
+
+    fn has_visible_content(&self) -> bool {
+        self.error.is_some() || !self.items.is_empty()
+    }
+
+    fn render(&mut self, ui: &mut Ui, p: &Palette) -> Option<QueueAction> {
+        if !self.has_visible_content() {
+            return None;
+        }
+        let mut action = None;
+        egui::Frame::new()
+            .fill(p.surface1)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(card_radius(p))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 6.0;
+                if let Some(error) = self.error.clone() {
+                    let mut dismiss = false;
+                    let notice_w = (ui.available_width() - 24.0).max(0.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if notice_w >= 24.0 {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(notice_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    notice(ui, p, Icon::CircleAlert, Tone::Danger, &error);
+                                },
+                            );
+                        }
+                        if IconButton::new(Icon::X, "Dismiss error")
+                            .tiny()
+                            .show(ui, p)
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                    if dismiss {
+                        self.error = None;
+                    }
+                }
+                if self.items.is_empty() {
+                    return;
+                }
+                let mutating = self.pending.as_ref().is_some_and(|pending| pending.2);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(format!("Queued messages ({})", self.items.len()))
+                            .font(ui_font(Weight::SemiBold, 13.0))
+                            .color(p.foreground),
+                    );
+                    if mutating {
+                        loading_mark(ui, p);
+                    }
+                });
+                ui.add_enabled_ui(!mutating, |ui| {
+                    let row_height = ui.spacing().interact_size.y.max(ui_row(30.0));
+                    egui::ScrollArea::vertical()
+                        .id_salt(("steer_queue_rows", &self.agent_id))
+                        .max_height(ui_row(128.0))
+                        .show_rows(ui, row_height, self.items.len(), |ui, rows| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for index in rows {
+                                let id = ui.scope_id().with(&self.items[index].id);
+                                ui.push_id(id, |ui| {
+                                    action = self
+                                        .row_action(ui, p, index, row_height)
+                                        .or(action.take());
+                                });
+                            }
+                        });
+                    if let Some(id) = self.confirm_delete.clone() {
+                        hairline(ui, p);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                            ui.label(muted(p, "Delete queued message?"));
+                            if let Some(delete) = confirm_removal(ui, p, "Delete") {
+                                self.confirm_delete = None;
+                                if delete {
+                                    action = Some(QueueAction::Delete { id });
+                                }
+                            }
+                        });
+                    } else if let Some((id, text)) = &mut self.edit {
+                        hairline(ui, p);
+                        let edit_id = ui.make_persistent_id(("steer_queue_edit", &id));
+                        let frame_id = ui.make_persistent_id(("steer_queue_edit_frame", &id));
+                        let focused = ui.memory(|m| m.has_focus(edit_id));
+                        let prev_rect = ui.data(|d| d.get_temp::<Rect>(frame_id));
+                        let hovered = prev_rect.is_some_and(|r| ui.rect_contains_pointer(r));
+                        let stroke = Stroke::new(
+                            1.0,
+                            if focused {
+                                p.border_focus
+                            } else if hovered {
+                                p.border_accent
+                            } else {
+                                p.border
+                            },
+                        );
+                        let frame_resp = egui::Frame::new()
+                            .fill(field_fill(p))
+                            .stroke(stroke)
+                            .corner_radius(control_radius(p))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("steer_queue_edit_scroll", &id))
+                                    .max_height(ui_row(120.0))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(text)
+                                                .id(edit_id)
+                                                .frame(egui::Frame::NONE)
+                                                .font(ui_font(Weight::Regular, 13.0))
+                                                .text_color(p.foreground)
+                                                .desired_width(f32::INFINITY)
+                                                .desired_rows(2)
+                                                .hint_text(
+                                                    RichText::new("Edit queued message…")
+                                                        .color(p.foreground_extra_muted),
+                                                ),
+                                        )
+                                    })
+                                    .inner
+                            });
+                        ui.data_mut(|d| d.insert_temp(frame_id, frame_resp.response.rect));
+                        let resp = frame_resp.inner;
+                        if self.focus_edit {
+                            resp.request_focus();
+                            self.focus_edit = false;
+                        }
+                        let filled = !text.trim().is_empty();
+                        let mut cancel = resp.has_focus()
+                            && !egui::Popup::is_any_open(ui.ctx())
+                            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+                        let save_hotkey = filled
+                            && resp.has_focus()
+                            && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+                        let mut save = save_hotkey;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                            save |= TextButton::new(ButtonKind::Primary, "Save")
+                                .enabled(filled)
+                                .show(ui, p)
+                                .clicked();
+                            cancel |= TextButton::new(ButtonKind::Secondary, "Cancel")
+                                .show(ui, p)
+                                .clicked();
+                            ui.add_space(4.0);
+                            let save_key = if cfg!(target_os = "macos") {
+                                "⌘Enter"
+                            } else {
+                                "Ctrl+Enter"
+                            };
+                            key_hints(ui, p, &[(save_key, "save"), ("Esc", "cancel")]);
+                        });
+                        if save {
+                            action = Some(QueueAction::Edit {
+                                id: id.clone(),
+                                text: text.clone(),
+                            });
+                        } else if cancel {
+                            self.edit = None;
+                            self.focus_edit = false;
+                            self.error = None;
+                        }
+                    }
+                });
+            });
+        ui.add_space(4.0);
         action
     }
 }
@@ -277,7 +522,23 @@ pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
             queue.error = Some("The daemon did not confirm the change.".into());
         }
     }
-    let action = queue.render(ui, &state.palette);
+    let action = if state.steer_queue.has_visible_content() {
+        let column = composer_column(ui, state);
+        let p = state.palette;
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(column)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_width(column.width());
+                state.steer_queue.render(ui, &p)
+            },
+        )
+        .inner
+    } else {
+        None
+    };
+    let queue = &mut state.steer_queue;
     if let Some(action) = action {
         let command = queue.request(action, now);
         state.send_cmd(command);
@@ -395,5 +656,104 @@ mod tests {
         });
         assert!(queue.edit.is_none());
         assert!(queue.next_refresh.is_none());
+    }
+
+    #[test]
+    fn steer_queue_skips_leading_blank_lines_and_virtualizes_long_lists() {
+        let ctx = egui::Context::default();
+        let palette = Palette::for_theme(crate::theme::ThemeKind::Light);
+        let mut items = vec![QueueItem {
+            id: "leading-blank".into(),
+            text: "\n\nFirst real line\nSecond line".into(),
+            state: QueueItemState::Queued,
+            editable: true,
+            held: false,
+        }];
+        for i in 1..200 {
+            items.push(QueueItem {
+                id: format!("item-{i}"),
+                text: format!("Queued message {i}"),
+                state: QueueItemState::Queued,
+                editable: true,
+                held: false,
+            });
+        }
+        let mut queue = SteerQueue {
+            agent_id: "agent".into(),
+            items,
+            loaded: true,
+            ..Default::default()
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 320.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = queue.render(ui, &palette);
+            },
+        );
+        out.textures_delta.clear();
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("First real line")));
+        assert!(!texts.iter().any(|t| t == "Attachment"));
+        assert!(!texts.iter().any(|t| t.contains("Queued message 199")));
+    }
+
+    #[test]
+    fn selected_row_preview_has_readable_contrast_in_classic_themes() {
+        for kind in [
+            crate::theme::ThemeKind::Windows2000,
+            crate::theme::ThemeKind::WinXp,
+            crate::theme::ThemeKind::MacOs9,
+        ] {
+            let p = Palette::for_theme(kind);
+            let mut queue = SteerQueue {
+                agent_id: "agent".into(),
+                items: vec![QueueItem {
+                    id: "m1".into(),
+                    text: "Follow up on tests".into(),
+                    state: QueueItemState::Queued,
+                    editable: true,
+                    held: false,
+                }],
+                loaded: true,
+                confirm_delete: Some("m1".into()),
+                ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 240.0));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = queue.render(ui, &p);
+                },
+            );
+            out.textures_delta.clear();
+            let bg = p.surface1.blend(selected_fill(&p));
+            let preview_color = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Follow up on tests" => {
+                        t.galley.job.sections.first().map(|sec| sec.format.color)
+                    }
+                    _ => None,
+                })
+                .expect("preview text should render");
+            let ratio = crate::theme::contrast(preview_color, bg);
+            assert!(ratio >= 4.5, "{kind:?}: contrast {ratio:.1} too low");
+        }
     }
 }

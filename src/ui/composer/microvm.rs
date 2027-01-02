@@ -158,14 +158,15 @@ pub(super) fn menu(ui: &mut Ui, state: &mut AppState, response: Option<Response>
         .gap(if p.win2k { 0.0 } else { 4.0 })
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_width(ui_row(236.0) - egui::Frame::menu(ui.style()).total_margin().sum().x);
+            let max_w = (ui.ctx().viewport_rect().width() - 24.0).max(160.0);
+            ui.set_width(ui_row(236.0).min(max_w) - egui::Frame::menu(ui.style()).total_margin().sum().x);
             ui.spacing_mut().item_spacing.y = 0.0;
             let (label, icon, supported, action) = lifecycle(&machine.status, ram, machine.branchable);
             let first = ui.add_enabled_ui(available && supported, |ui| item(ui, &p, icon, label)).inner;
             if first.clicked() {
                 pick.action = Some(action);
             }
-            let page = ui.add_enabled_ui(has_page, |ui| item(ui, &p, Icon::Server, "Open microVM page")).inner;
+            let page = ui.add_enabled_ui(has_page, |ui| item(ui, &p, Icon::Server, "Open MicroVM page")).inner;
             pick.open_page = page.clicked();
             menu_separator(ui, &p);
             let settings = item(ui, &p, Icon::Settings, "MicroVM settings");

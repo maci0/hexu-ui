@@ -16,15 +16,21 @@ pub struct Shader {
 }
 
 impl Shader {
-    /// `None` for OpenGL, which may not have all that the shaders use.
+    /// `None` for OpenGL, which may not have all that the shaders use, or when `size` is invalid
+    /// for a uniform buffer binding.
     pub fn new(render: &RenderState, label: &'static str, code: &str, size: usize) -> Option<Self> {
         if render.adapter.get_info().backend == wgpu::Backend::Gl {
+            return None;
+        }
+        let max_uniform = u64::from(render.device.limits().max_uniform_buffer_binding_size);
+        let size = u64::try_from(size).ok()?;
+        if size == 0 || !size.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) || size > max_uniform {
             return None;
         }
         let device = &render.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
-            source: wgpu::ShaderSource::Wgsl([include_str!("../../vendor/egui-wgpu/src/egui.wgsl"), code].concat().into()),
+            source: wgpu::ShaderSource::Wgsl([include_str!("../../vendor/egui-wgpu/src/egui.wgsl"), "\n", code].concat().into()),
         });
         let uniform = |size| wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
@@ -45,7 +51,6 @@ impl Shader {
         };
         let sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
         let (vertex, fragment) = (wgpu::ShaderStages::VERTEX, wgpu::ShaderStages::FRAGMENT);
-        let size = size as u64;
         let numbers = group(&[(vertex, uniform(size))]);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
@@ -130,18 +135,31 @@ impl Shader {
         (numbers, binding)
     }
 
-    /// `bytes` must be a multiple of four.
+    /// Uploads `bytes` into a new GPU buffer, zero-padding the tail to 4-byte alignment if needed.
     pub fn filled(&self, bytes: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-        let buffer = buffer(&self.render.device, self.label, bytes.len() as u64, usage);
-        self.render.queue.write_buffer(&buffer, 0, bytes);
-        buffer
+        const ALIGN: usize = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+        let buf = buffer(&self.render.device, self.label, bytes.len() as u64, usage);
+        let rem = bytes.len() % ALIGN;
+        let aligned = bytes.len() - rem;
+        if aligned > 0 {
+            self.render.queue.write_buffer(&buf, 0, &bytes[..aligned]);
+        }
+        if rem > 0 {
+            let mut tail = [0u8; ALIGN];
+            tail[..rem].copy_from_slice(&bytes[aligned..]);
+            self.render.queue.write_buffer(&buf, aligned as u64, &tail);
+        }
+        buf
     }
 }
 
 pub fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    let aligned = size
+        .max(wgpu::COPY_BUFFER_ALIGNMENT)
+        .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size,
+        size: aligned,
         usage: usage | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -173,7 +191,13 @@ pub mod offscreen {
         };
         let (device, queue) = runtime.block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         let target_format = wgpu::TextureFormat::Rgba8Unorm;
-        let renderer = egui_wgpu::Renderer::new(&device, target_format, egui_wgpu::RendererOptions::default());
+        let is_cpu = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+        let renderer = egui_wgpu::Renderer::new_with_software(
+            &device,
+            target_format,
+            egui_wgpu::RendererOptions::default(),
+            is_cpu,
+        );
         let renderer = Arc::new(egui::mutex::RwLock::new(renderer));
         Some(RenderState { adapter, available_adapters: Vec::new(), instance, device, queue, target_format, renderer })
     }
@@ -186,14 +210,40 @@ pub mod offscreen {
 
     /// The pixels of a frame that has lost `share` of its colour, as on the way to Zen Mode.
     pub fn pixels_in_zen(ctx: &egui::Context, render: &RenderState, out: egui::FullOutput, size: Vec2, share: f32) -> Vec<u8> {
+        struct ResetGreyscale;
+        impl Drop for ResetGreyscale {
+            fn drop(&mut self) {
+                egui_wgpu::set_greyscale(0.0);
+            }
+        }
         let _shades = SHADES.write().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetGreyscale;
+        let share = if share.is_finite() { share.clamp(0.0, 1.0) } else { 0.0 };
         egui_wgpu::set_greyscale(share);
-        let pixels = drawn(ctx, render, out, size, wgpu::Color::BLACK);
-        egui_wgpu::set_greyscale(0.0);
-        pixels
+        drawn(ctx, render, out, size, wgpu::Color::BLACK)
     }
 
     fn drawn(ctx: &egui::Context, render: &RenderState, mut out: egui::FullOutput, size: Vec2, ground: wgpu::Color) -> Vec<u8> {
+        if !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+            return Vec::new();
+        }
+        let max_dim = render.device.limits().max_texture_dimension_2d;
+        let [width_f, height_f] = [f64::from(size.x).round(), f64::from(size.y).round()];
+        if width_f < 1.0 || height_f < 1.0 || width_f > f64::from(max_dim) || height_f > f64::from(max_dim) {
+            return Vec::new();
+        }
+        let [width, height] = [width_f as u32, height_f as u32];
+        let Some(row) = width
+            .checked_mul(4)
+            .and_then(|bytes| bytes.checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
+        else {
+            return Vec::new();
+        };
+        let ppp = if out.pixels_per_point.is_finite() && out.pixels_per_point > 0.0 {
+            out.pixels_per_point
+        } else {
+            1.0
+        };
         let RenderState { device, queue, renderer, .. } = render;
         let mut renderer = renderer.write();
         for (id, deltas) in out.textures_delta.set.drain() {
@@ -201,9 +251,8 @@ pub mod offscreen {
                 renderer.update_texture(device, queue, id, &delta);
             }
         }
-        let jobs = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        let [width, height] = [size.x as u32, size.y as u32];
-        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [width, height], pixels_per_point: out.pixels_per_point };
+        let jobs = ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [width, height], pixels_per_point: ppp };
         let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -231,10 +280,9 @@ pub mod offscreen {
             .forget_lifetime();
         renderer.render(&mut pass, &jobs, &screen);
         drop(pass);
-        let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let pixels = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: u64::from(row * height),
+            size: u64::from(row) * u64::from(height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -244,26 +292,138 @@ pub mod offscreen {
         for id in out.textures_delta.free.drain() {
             renderer.free_texture(&id);
         }
-        pixels.slice(..).map_async(wgpu::MapMode::Read, |done| done.expect("the picture"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        pixels.slice(..).map_async(wgpu::MapMode::Read, move |done| {
+            let _ = tx.send(done);
+        });
         device.poll(wgpu::PollType::wait_indefinitely()).expect("the GPU");
-        let bytes = pixels.slice(..).get_mapped_range().expect("the picture");
-        bytes.chunks_exact(row as usize).flat_map(|line| &line[..width as usize * 4]).copied().collect()
+        rx.recv().expect("map_async callback").expect("the picture");
+        let copied = {
+            let bytes = pixels.slice(..).get_mapped_range().expect("the picture");
+            bytes
+                .chunks_exact(row as usize)
+                .flat_map(|line| &line[..width as usize * 4])
+                .copied()
+                .collect()
+        };
+        pixels.unmap();
+        copied
     }
 
     /// Compares two pictures, prints how far they are apart and saves both in the folder `HEXU_UI_SHOTS`.
     /// Returns the mean difference and how many values are off by more than 3.
     pub fn compare(name: &str, ours: &[u8], theirs: &[u8], size: Vec2) -> (f64, usize) {
+        assert_eq!(ours.len(), theirs.len(), "{name}: image buffer sizes differ");
         let far = ours.iter().zip(theirs).map(|(a, b)| a.abs_diff(*b));
         let (most, sum) = far.clone().fold((0, 0_u64), |(most, sum), n| (most.max(n), sum + u64::from(n)));
         let off = far.filter(|n| *n > 3).count();
-        let mean = sum as f64 / ours.len() as f64;
+        let mean = if ours.is_empty() { 0.0 } else { sum as f64 / ours.len() as f64 };
         eprintln!("{name}: mean {mean:.4}, most {most}, {off} of {} values are off by more than 3", ours.len());
-        if let Some(folder) = std::env::var_os("HEXU_UI_SHOTS") {
-            for (kind, pixels) in [("ours", ours), ("theirs", theirs)] {
-                let path = std::path::Path::new(&folder).join(format!("{name}-{kind}.png"));
-                image::save_buffer(path, pixels, size.x as u32, size.y as u32, image::ColorType::Rgba8).unwrap();
+        if let Some(folder) = std::env::var_os("HEXU_UI_SHOTS")
+            && !ours.is_empty()
+            && size.is_finite()
+            && size.x > 0.0
+            && size.y > 0.0
+        {
+            let (w, h) = (size.x.round() as u32, size.y.round() as u32);
+            if w > 0 && h > 0 && usize::try_from(u64::from(w) * u64::from(h) * 4).ok() == Some(ours.len()) {
+                for (kind, pixels) in [("ours", ours), ("theirs", theirs)] {
+                    let path = std::path::Path::new(&folder).join(format!("{name}-{kind}.png"));
+                    image::save_buffer(path, pixels, w, h, image::ColorType::Rgba8).unwrap();
+                }
             }
         }
         (mean, off)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui_wgpu;
+    use std::sync::Arc;
+
+    const MINIMAL_VS: &str = r#"
+@group(2) @binding(0) var<uniform> u_frame: vec4<f32>;
+
+@vertex
+fn vs_test(@builtin(vertex_index) idx: u32) -> VertexOutput {
+    var out: VertexOutput;
+    out.tex_coord = vec2<f32>(0.0, 0.0);
+    out.color = u_frame;
+    out.position = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    return out;
+}
+"#;
+
+    #[test]
+    fn shader_validates_uniform_size_aligns_buffers_and_selects_pipelines() {
+        let Some(render) = offscreen::render_state() else { return };
+        let max_uniform = render.device.limits().max_uniform_buffer_binding_size as usize;
+
+        assert!(Shader::new(&render, "zero", MINIMAL_VS, 0).is_none());
+        assert!(Shader::new(&render, "unaligned", MINIMAL_VS, 3).is_none());
+        assert!(Shader::new(&render, "unaligned_6", MINIMAL_VS, 6).is_none());
+        if let Some(over) = max_uniform.checked_add(4) {
+            assert!(Shader::new(&render, "too_big", MINIMAL_VS, over).is_none());
+        }
+
+        let shader = Shader::new(&render, "test_gamma", MINIMAL_VS, 16).expect("valid gamma shader");
+        let _main = shader.pipeline("vs_test", &[]);
+        assert!(shader.fast_pipeline("vs_test", &[]).is_some(), "non-sRGB target supports fast pipeline");
+        let (uniform_buf, _bg) = shader.numbers();
+        assert_eq!(uniform_buf.size(), 16);
+
+        // `filled` and `buffer` round up to 4-byte alignment without panicking on empty or unaligned inputs.
+        assert_eq!(shader.filled(&[], wgpu::BufferUsages::VERTEX).size(), 4);
+        assert_eq!(shader.filled(&[1, 2, 3], wgpu::BufferUsages::VERTEX).size(), 4);
+        assert_eq!(shader.filled(&[1, 2, 3, 4, 5], wgpu::BufferUsages::VERTEX).size(), 8);
+        assert_eq!(buffer(&render.device, "zero_buf", 0, wgpu::BufferUsages::VERTEX).size(), 4);
+
+        // sRGB targets must fall back to the linear framebuffer shader and disable fast_pipeline.
+        let srgb_renderer = egui_wgpu::Renderer::new(
+            &render.device,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            egui_wgpu::RendererOptions::default(),
+        );
+        let srgb_render = RenderState {
+            adapter: render.adapter.clone(),
+            available_adapters: Vec::new(),
+            instance: render.instance.clone(),
+            device: render.device.clone(),
+            queue: render.queue.clone(),
+            target_format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            renderer: Arc::new(egui::mutex::RwLock::new(srgb_renderer)),
+        };
+        let srgb_shader = Shader::new(&srgb_render, "test_srgb", MINIMAL_VS, 16).expect("valid sRGB shader");
+        let _linear = srgb_shader.pipeline("vs_test", &[]);
+        assert!(srgb_shader.fast_pipeline("vs_test", &[]).is_none(), "sRGB target must not use gamma fast pipeline");
+    }
+
+    #[test]
+    fn offscreen_guards_degenerate_sizes_and_empty_compare() {
+        assert_eq!(offscreen::compare("empty", &[], &[], egui::Vec2::ZERO), (0.0, 0));
+        assert_eq!(offscreen::compare("diff", &[10, 20, 30, 255], &[10, 25, 30, 255], egui::vec2(1.0, 1.0)), (1.25, 1));
+
+        let Some(render) = offscreen::render_state() else { return };
+        let ctx = egui::Context::default();
+        let over = render.device.limits().max_texture_dimension_2d as f32 + 1.0;
+        for bad in [
+            egui::Vec2::ZERO,
+            egui::vec2(-8.0, 8.0),
+            egui::vec2(f32::NAN, 8.0),
+            egui::vec2(over, 8.0),
+            egui::vec2(8.0, over),
+        ] {
+            let pixels = offscreen::pixels(&ctx, &render, egui::FullOutput::default(), bad, wgpu::Color::BLACK);
+            assert!(pixels.is_empty());
+        }
+        // `FullOutput::default()` has `pixels_per_point == 0.0`; `offscreen::pixels` must safely fall back to 1.0.
+        let cleared = offscreen::pixels(&ctx, &render, egui::FullOutput::default(), egui::vec2(4.0, 4.0), wgpu::Color::WHITE);
+        assert_eq!(cleared.len(), 4 * 4 * 4);
+        assert!(cleared.iter().all(|&b| b == 255));
+        // Non-finite Zen desaturation share must not panic or poison subsequent renders.
+        let zen_nan = offscreen::pixels_in_zen(&ctx, &render, egui::FullOutput::default(), egui::vec2(4.0, 4.0), f32::NAN);
+        assert_eq!(zen_nan.len(), 4 * 4 * 4);
     }
 }

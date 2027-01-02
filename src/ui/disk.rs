@@ -10,13 +10,15 @@ use crate::scratch::{self, Owner, PLACES, Place, Progress, Scratch};
 use crate::sidebar_tree::normalize_folder_path;
 use crate::state::{AppState, ConnectionState};
 use crate::theme::{Palette, ui_font, ui_row};
+use crate::toast::Toast;
 use crate::ui::explorer::{MARGIN, show_loading, show_waiting, tab_scroll};
 use crate::ui::processes::format_memory;
 use crate::ui::scratch::{describe as describe_entry, progress_text, time_ago};
 use crate::ui::widgets::{
-    MenuRow, Tone, context_menu, empty_state, lines_tooltip, menu_row, middle_elided_galley,
-    paint_cached_text, paint_file_icon, paint_hover, paint_icon, paint_meter, paint_selection,
-    paint_truncated_text, row_galley_top, selected_fill, text_tooltip, tooltip,
+    MenuRow, Tone, context_menu, empty_state, hairline, has_open_menu, lines_tooltip, menu_row,
+    middle_elided_galley, paint_cached_text, paint_file_icon, paint_focus_ring, paint_hover,
+    paint_icon, paint_meter, paint_selection, paint_spinner, paint_truncated_text, row_galley_top,
+    selected_fill, tooltip,
 };
 use crate::worktrees::Listing;
 use egui::emath::GuiRounding as _;
@@ -32,6 +34,20 @@ const FILE_HEIGHT: f32 = 28.0;
 const LISTED: usize = 5;
 const WORKTREES: &str = "Worktrees";
 
+fn row_radius_px(p: &Palette, modern: u8) -> u8 {
+    if p.macos9 || p.win2k || p.nextstep {
+        0
+    } else if p.winxp {
+        modern.min(4)
+    } else {
+        modern
+    }
+}
+
+fn row_radius(p: &Palette, modern: u8) -> CornerRadius {
+    CornerRadius::same(row_radius_px(p, modern))
+}
+
 /// The files of the selected workspace, looked up once per listing: there can be thousands.
 #[derive(Default)]
 pub struct DiskTab {
@@ -39,6 +55,8 @@ pub struct DiskTab {
     places: Vec<Place>,
     /// The sections that list everything.
     open: HashSet<&'static str>,
+    #[cfg(test)]
+    rebuilds: usize,
 }
 
 #[derive(PartialEq)]
@@ -63,6 +81,10 @@ impl DiskTab {
             folder: folder.to_owned(),
         });
         self.places = scratch.listing().map_or_else(Vec::new, |listing| places(listing, workspace, folder));
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
     }
 }
 
@@ -86,7 +108,7 @@ enum Action {
 pub fn show_disk_tab(ui: &mut Ui, state: &mut AppState) {
     let p = state.palette;
     if state.selected_directory().is_none() {
-        let hint = "Open a workspace to see what it takes on the disk.";
+        let hint = "Open a workspace to see its disk usage.";
         empty_state(ui, &p, Icon::HardDrive, "No workspace open", hint, None);
         return;
     }
@@ -123,21 +145,53 @@ pub fn show_disk_tab(ui: &mut Ui, state: &mut AppState) {
     let area = egui::ScrollArea::vertical().auto_shrink([false, false]);
     tab_scroll(ui, &format!("disk/{}", listing.current), area, |ui, area| {
         area.show(ui, |ui| {
+            ui.add_space(4.0);
+            let mut has_section = false;
             if !listing.rows.is_empty() {
                 action = show_worktrees(ui, state, &p, listing, &mut tab.open);
+                has_section = true;
             }
             for place in &tab.places {
                 let Some(files) = files else { break };
+                if has_section {
+                    ui.add_space(6.0);
+                    hairline(ui, &p);
+                    ui.add_space(2.0);
+                }
                 action = show_files(ui, state, &p, files, place, &mut tab.open).or(action.take());
+                has_section = true;
             }
             if let Some(status) = &status {
+                if has_section {
+                    ui.add_space(6.0);
+                    hairline(ui, &p);
+                    ui.add_space(2.0);
+                }
+                let is_problem = files.is_some_and(|f| f.problem.is_some());
                 let size = Vec2::new(ui.available_width(), ui_row(HEADING_HEIGHT));
-                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                let (left, font) = (rect.left() + 2.0 * MARGIN, ui_font(Weight::Regular, 12.0));
-                let width = rect.width() - 4.0 * MARGIN;
-                let color = p.foreground_extra_muted;
-                paint_truncated_text(ui.painter(), left, rect.center().y, width, status, font, color);
+                let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+                let cy = rect.center().y;
+                let mark_x = rect.left() + 2.0 * MARGIN + 7.0;
+                let warning = p.status_text(Tone::Warning.color(&p), p.surface_sidebar);
+                if is_problem {
+                    paint_icon(ui, Icon::TriangleAlert, Pos2::new(mark_x, cy), 14.0, warning);
+                } else {
+                    paint_spinner(ui.painter(), Pos2::new(mark_x, cy), 4.5, p.foreground_muted, ui.input(|i| i.time));
+                    if crate::motion::is_on() {
+                        ui.ctx().request_repaint();
+                    }
+                }
+                let left = rect.left() + 2.0 * MARGIN + 20.0;
+                let font = ui_font(Weight::Regular, 12.0);
+                let width = (rect.right() - 2.0 * MARGIN - left).max(0.0);
+                let color = if is_problem { warning } else { p.foreground_extra_muted };
+                paint_truncated_text(ui.painter(), left, cy, width, status, font, color);
+                resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), status)
+                });
+                tooltip(resp, &p, status, None);
             }
+            ui.add_space(6.0);
         })
     });
     state.disk_tab = tab;
@@ -160,23 +214,31 @@ struct Heading<'a> {
 fn show_heading(ui: &mut Ui, p: &Palette, heading: &Heading) {
     let size = Vec2::new(ui.available_width(), ui_row(HEADING_HEIGHT));
     let (slot, resp) = ui.allocate_exact_size(size, Sense::hover());
-    let rect = slot.shrink2(Vec2::new(2.0 * MARGIN, 0.0));
+    let pad = (2.0 * MARGIN).min(slot.width() * 0.5);
+    let rect = slot.shrink2(Vec2::new(pad, 0.0));
     let cy = rect.center().y;
     let painter = ui.painter();
     let mut right = rect.right();
-    if heading.bytes > 0 {
+    if heading.bytes > 0 && rect.width() > 24.0 {
         let (at, font) = (Pos2::new(right, cy), ui_font(Weight::Medium, 12.0));
         let text = format_memory(heading.bytes);
         right -= paint_cached_text(painter, at, Align2::RIGHT_CENTER, text, font, p.foreground).width() + 12.0;
     }
-    let (at, font) = (Pos2::new(rect.left(), cy), ui_font(Weight::Medium, 12.0));
-    let title = paint_cached_text(painter, at, Align2::LEFT_CENTER, heading.title, font, p.foreground_muted);
-    let (left, font) = (title.right() + 6.0, ui_font(Weight::Regular, 12.0));
+    let title_w = paint_truncated_text(
+        painter,
+        rect.left(),
+        cy,
+        (right - rect.left()).max(0.0),
+        heading.title,
+        ui_font(Weight::Medium, 12.0),
+        p.foreground_muted,
+    );
+    let (left, font) = (rect.left() + title_w + 6.0, ui_font(Weight::Regular, 12.0));
     let color = p.foreground_extra_muted;
     let measuring = (heading.left > 0).then(|| format!("measuring {}", heading.left));
     let parts = [Some(heading.count.as_str()).filter(|count| !count.is_empty()), measuring.as_deref()];
     let text = parts.into_iter().flatten().collect::<Vec<_>>().join(" \u{b7} ");
-    paint_truncated_text(painter, left, cy, right - left, &text, font, color);
+    paint_truncated_text(painter, left, cy, (right - left).max(0.0), &text, font, color);
     tooltip(resp, p, heading.tip, None);
 }
 
@@ -199,24 +261,51 @@ fn show_rows(
     let (all, _) = ui.allocate_exact_size(size, Sense::hover());
     let view = ui.clip_rect();
     let row_at = |y: f32| ((y - all.top()) / height).max(0.0) as usize;
-    for at in row_at(view.top())..listed.min(row_at(view.bottom()) + 1) {
-        let min = Pos2::new(all.left(), all.top() + height * at as f32);
-        show(ui, at, Rect::from_min_size(min, Vec2::new(all.width(), height)).shrink2(Vec2::new(MARGIN, 0.0)));
+    if listed > 0 && all.top() <= view.bottom() && all.bottom() >= view.top() && all.width() > 2.0 * MARGIN {
+        let first = row_at(view.top()).min(listed);
+        let last = (row_at(view.bottom()) + 1).min(listed);
+        for at in first..last {
+            let min = Pos2::new(all.left(), all.top() + height * at as f32);
+            show(
+                ui,
+                at,
+                Rect::from_min_size(min, Vec2::new(all.width(), height))
+                    .shrink2(Vec2::new(MARGIN, 0.0)),
+            );
+        }
     }
     if !is_long {
         return;
     }
     let size = Vec2::new(ui.available_width(), ui_row(FILE_HEIGHT));
     let (slot, resp) = ui.allocate_exact_size(size, Sense::click());
-    let rect = slot.shrink2(Vec2::new(MARGIN, 0.0));
+    let rect = slot.shrink2(Vec2::new(MARGIN.min(slot.width() * 0.5), 0.0));
     let hot = resp.hovered() || resp.has_focus();
-    paint_hover(ui, p, resp.id, rect, CornerRadius::same(6), hot);
+    paint_hover(ui, p, resp.id, rect, row_radius(p, 6), hot);
+    paint_focus_ring(ui, p, rect, &resp);
     let text = if is_open { "Show fewer".to_owned() } else { format!("{} more", count - listed) };
-    let at = Pos2::new(rect.left() + 32.0, rect.center().y);
     let color = if hot { p.foreground } else { p.foreground_muted };
+    let chevron = if is_open { Icon::ChevronUp } else { Icon::ChevronDown };
+    paint_icon(ui, chevron, Pos2::new(rect.left() + 16.0, rect.center().y), 14.0, color);
     let font = ui_font(Weight::Regular, 12.0);
-    paint_cached_text(ui.painter(), at, Align2::LEFT_CENTER, &text, font, color);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, true, format!("{section}, {text}")));
+    let label_left = rect.left() + 32.0;
+    paint_truncated_text(
+        ui.painter(),
+        label_left,
+        rect.center().y,
+        (rect.right() - 8.0 - label_left).max(0.0),
+        &text,
+        font,
+        color,
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::DisclosureTriangle,
+            ui.is_enabled(),
+            is_open,
+            format!("{section}, {text}"),
+        )
+    });
     if resp.clicked() && !open.remove(section) {
         open.insert(section);
     }
@@ -227,6 +316,7 @@ fn copy_path_menu(resp: &Response, p: &Palette, path: &str) {
         let row = MenuRow { icon: Some(Icon::Copy), label: "Copy path", ..Default::default() };
         if menu_row(ui, p, row).clicked() {
             write_clipboard_text(ui.ctx(), path);
+            crate::browser::request_toast(ui.ctx(), Toast::done("Copied path"));
         }
     });
 }
@@ -298,11 +388,14 @@ fn show_worktree(
     let resp = ui.interact(slot, id, Sense::click());
     let rect = slot.shrink2(Vec2::new(0.0, 1.0));
     if is_current {
-        paint_selection(ui.painter(), p, rect, 6, selected_fill(p));
+        paint_selection(ui.painter(), p, rect, row_radius_px(p, 6), selected_fill(p));
     }
-    let hot = opens.is_some() && (resp.hovered() || resp.has_focus());
-    paint_hover(ui, p, id, rect, CornerRadius::same(6), hot);
-    let p = &p.when_selected(is_current);
+    let base = p;
+    let hot = (opens.is_some() && (resp.hovered() || resp.has_focus()))
+        || (!is_current && has_open_menu(ui, &resp));
+    paint_hover(ui, base, id, rect, row_radius(base, 6), hot);
+    paint_focus_ring(ui, base, rect, &resp);
+    let p = &base.when_selected(is_current);
 
     let name = if worktree.branch.is_empty() { &worktree.name } else { &worktree.branch };
     let (figure, bytes) = match state.worktrees.size(&worktree.path) {
@@ -321,13 +414,22 @@ fn show_worktree(
     paint_icon(ui, icon, Pos2::new(rect.left() + 16.0, first), 16.0, p.foreground_muted);
     let color = if bytes > 0 { p.foreground } else { p.foreground_extra_muted };
     let (at, font) = (Pos2::new(right, first), ui_font(Weight::Medium, 12.0));
-    let taken = paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, &figure, font, color).width();
+    let taken = if figure.is_empty() {
+        0.0
+    } else {
+        paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, &figure, font, color).width()
+    };
     let color = if worktree.exists { p.foreground } else { p.foreground_muted };
     let font = ui_font(Weight::Medium, 13.0);
-    paint_truncated_text(ui.painter(), left, first, right - taken - 12.0 - left, name, font, color);
-    let color = if worktree.exists { p.foreground_muted } else { Tone::Warning.color(p) };
+    let name_right = if taken > 0.0 { right - taken - 12.0 } else { right };
+    paint_truncated_text(ui.painter(), left, first, (name_right - left).max(0.0), name, font, color);
+    let color = if worktree.exists {
+        p.foreground_muted
+    } else {
+        p.status_text(Tone::Warning.color(p), p.surface_sidebar)
+    };
     let font = ui_font(Weight::Regular, 12.0);
-    paint_truncated_text(ui.painter(), left, second, right - left, &detail, font, color);
+    paint_truncated_text(ui.painter(), left, second, (right - left).max(0.0), &detail, font, color);
     if bytes > 0 {
         let top = (rect.bottom() - 8.0).round_to_pixels(ui.pixels_per_point());
         let bar = Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, top + 3.0));
@@ -335,24 +437,33 @@ fn show_worktree(
     }
 
     resp.widget_info(|| {
-        let label = format!("{name}, {figure}, {detail}");
+        let label = [name, figure.as_str(), detail.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
         egui::WidgetInfo::labeled(egui::Role::Button, opens.is_some(), label)
     });
-    copy_path_menu(&resp, p, &worktree.path);
+    copy_path_menu(&resp, base, &worktree.path);
     let action = opens.filter(|_| resp.clicked()).map(|link| match link {
         WorktreeLink::Workspace { id, .. } => Action::OpenWorkspace(id.clone()),
         WorktreeLink::Agent { id, .. } | WorktreeLink::Subagent { parent_agent_id: id, .. } => {
             Action::OpenAgent(id.clone())
         }
     });
-    if resp.hovered() {
-        let mut tip = home_relative(Path::new(&worktree.path));
+    if resp.hovered() && !has_open_menu(ui, &resp) {
+        let path = home_relative(Path::new(&worktree.path));
+        let mut lines = Vec::with_capacity(2);
         if let Some(link) = opens {
-            tip = format!("Open {}\n{tip}", link.badge_label());
-        } else if !worktree.exists {
-            tip += "\n`git worktree prune` removes the entry";
+            lines.push((format!("Open {}", link.badge_label()), false));
+            lines.push((path, true));
+        } else {
+            lines.push((path, true));
+            if !worktree.exists {
+                lines.push(("Run git worktree prune to remove this entry".to_owned(), false));
+            }
         }
-        text_tooltip(resp, p, &tip, ui_font(Weight::Regular, 11.5));
+        lines_tooltip(resp, base, &lines);
     }
     action
 }
@@ -392,10 +503,15 @@ fn show_file(
     let agent = entry.link.as_ref().map(|link| &link.agent).filter(|id| state.agents.contains_key(*id));
     let id = ui.scope_id().with(&entry.path);
     let resp = ui.interact(rect, id, Sense::click());
-    let hot = agent.is_some() && (resp.hovered() || resp.has_focus());
-    paint_hover(ui, p, id, rect, CornerRadius::same(6), hot);
+    let hot = (agent.is_some() && (resp.hovered() || resp.has_focus())) || has_open_menu(ui, &resp);
+    paint_hover(ui, p, id, rect, row_radius(p, 6), hot);
+    paint_focus_ring(ui, p, rect, &resp);
     let cy = rect.center().y;
-    let name = entry.shown[place.len()..].trim_start_matches('/');
+    let name = entry
+        .shown
+        .strip_prefix(place)
+        .unwrap_or(&entry.shown)
+        .trim_start_matches('/');
     let icon_at = Pos2::new(rect.left() + 16.0, cy);
     if entry.is_dir {
         paint_icon(ui, Icon::Folder, icon_at, 16.0, p.foreground_muted);
@@ -404,23 +520,32 @@ fn show_file(
     }
     let figure = entry.bytes.map_or_else(String::new, format_memory);
     let age = relative_time(entry.born, state.frame_now_secs);
+    let left = rect.left() + 32.0;
     let mut right = rect.right() - 8.0;
     for (text, color, width) in [(&figure, p.foreground, 58.0), (&age, p.foreground_extra_muted, 34.0)] {
+        let col_w = ui_row(width);
+        if right - left < col_w + 40.0 {
+            break;
+        }
         let font = ui_font(Weight::Regular, 12.0);
-        paint_cached_text(ui.painter(), Pos2::new(right, cy), Align2::RIGHT_CENTER, text, font, color);
-        right -= ui_row(width);
+        let painted = paint_cached_text(ui.painter(), Pos2::new(right, cy), Align2::RIGHT_CENTER, text, font, color).width();
+        right -= (painted + 8.0).max(col_w);
     }
-    let left = rect.left() + 32.0;
     let font = ui_font(Weight::Regular, 13.0);
-    let galley = middle_elided_galley(ui.painter(), name, font, p.foreground, right - left);
+    let galley = middle_elided_galley(ui.painter(), name, font, p.foreground, (right - left).max(0.0));
     let at = Pos2::new(left, row_galley_top(ui.painter(), cy, &galley));
     ui.painter().galley(at, galley, p.foreground);
     resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, agent.is_some(), format!("{}, {figure}", entry.shown))
+        let label = if figure.is_empty() {
+            entry.shown.clone()
+        } else {
+            format!("{}, {figure}", entry.shown)
+        };
+        egui::WidgetInfo::labeled(egui::Role::Button, agent.is_some(), label)
     });
     copy_path_menu(&resp, p, &entry.on_disk());
     let action = agent.filter(|_| resp.clicked()).map(|id| Action::OpenAgent(id.clone()));
-    if resp.hovered() {
+    if resp.hovered() && !has_open_menu(ui, &resp) {
         lines_tooltip(resp, p, &describe_entry(files, entry, state.frame_now_secs));
     }
     action
@@ -659,5 +784,75 @@ mod tests {
             state.poll_worktrees(&ctx);
             assert!(!state.worktrees.is_reading());
         }
+    }
+
+    #[test]
+    fn disk_tab_cache_hits_on_steady_inputs_and_rebuilds_on_change() {
+        let mut state = state();
+        let agent = AgentName { workspace: Some("one".into()), ..AgentName::default() };
+        let files = scratch::Listing {
+            entries: vec![linked("/tmp/build-cache", 4 << 20, "mine", "build")],
+            agents: [("mine".to_owned(), agent)].into(),
+            workspaces: [("one".to_owned(), WorkspaceName::default())].into(),
+            ..scratch::Listing::default()
+        };
+        state.scratch.set(files.clone(), &[]);
+
+        let mut tab = DiskTab::default();
+        tab.ensure_fresh(&state.scratch, Some("one"), "/w/one");
+        assert_eq!(tab.rebuilds, 1);
+        assert_eq!(tab.places.len(), 1);
+
+        // Steady state: repeated calls reuse cached places with zero rebuilds.
+        for _ in 0..5 {
+            tab.ensure_fresh(&state.scratch, Some("one"), "/w/one");
+        }
+        assert_eq!(tab.rebuilds, 1);
+
+        // Changing workspace, folder, or scratch revision triggers a rebuild.
+        tab.ensure_fresh(&state.scratch, Some("two"), "/w/one");
+        assert_eq!(tab.rebuilds, 2);
+        tab.ensure_fresh(&state.scratch, Some("two"), "/w/two");
+        assert_eq!(tab.rebuilds, 3);
+        state.scratch.set(files, &[]);
+        tab.ensure_fresh(&state.scratch, Some("two"), "/w/two");
+        assert_eq!(tab.rebuilds, 4);
+    }
+
+    #[test]
+    fn show_rows_skips_offscreen_sections_and_virtualizes_large_lists() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(crate::theme::ThemeKind::Light);
+        let mut open = HashSet::from(["first", "second"]);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 200.0));
+        let mut first_painted = 0usize;
+        let mut second_painted = 0usize;
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        show_rows(ui, &p, "first", &mut open, FILE_HEIGHT, 500, |_, _, _| {
+                            first_painted += 1;
+                        });
+                        show_rows(ui, &p, "second", &mut open, FILE_HEIGHT, 500, |_, _, _| {
+                            second_painted += 1;
+                        });
+                    });
+                });
+        });
+        out.textures_delta.clear();
+        assert!(
+            first_painted > 0 && first_painted <= 12,
+            "expected O(visible) rows painted in first section, got {first_painted}"
+        );
+        assert_eq!(
+            second_painted, 0,
+            "section completely below viewport must paint zero rows"
+        );
     }
 }

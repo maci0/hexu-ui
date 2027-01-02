@@ -27,7 +27,10 @@ macro_rules! voice {
     };
 }
 
-pub fn ambience() -> Sample {
+pub fn ambience(theme: Theme) -> Sample {
+    if theme == Theme::Atlantis {
+        return Sample::new(clip!("atlantis"), 0.0, 0.32, 1.0).looping();
+    }
     Sample::new(clip!("murmur"), 0.0, 0.32, 1.0).looping()
 }
 
@@ -78,9 +81,20 @@ pub(super) enum Cue {
     Secret(Secret),
 }
 
+macro_rules! battle_voice {
+    ($theme:expr, $side:expr, $standard:literal, $reef:literal) => {
+        if $theme == Theme::Atlantis {
+            voice!($side, concat!("reef-", $reef))
+        } else {
+            voice!($side, $standard)
+        }
+    };
+}
+
 fn reaction(theme: Theme, side: usize) -> Clip {
     match theme {
         Theme::Gladiators => voice!(side, "gladiator"),
+        Theme::Atlantis => voice!(side, "reef"),
         Theme::Pirates => voice!(side, "pirate"),
         Theme::Samurai => voice!(side, "samurai"),
         Theme::Space => voice!(side, "space"),
@@ -92,6 +106,7 @@ macro_rules! emote {
     ($theme:expr, $side:expr, $line:literal) => {
         match $theme {
             Theme::Gladiators => voice!($side, $line),
+            Theme::Atlantis => voice!($side, concat!("reef-", $line)),
             Theme::Pirates => voice!($side, concat!("pirate-", $line)),
             Theme::Samurai => voice!($side, concat!("samurai-", $line)),
             Theme::Space => voice!($side, concat!("space-", $line)),
@@ -104,7 +119,7 @@ macro_rules! themed {
     ($theme:expr, $sound:literal) => {
         match $theme {
             Theme::Gladiators => clip!(concat!("gladiator-", $sound)),
-            Theme::Pirates => clip!(concat!("pirate-", $sound)),
+            Theme::Pirates | Theme::Atlantis => clip!(concat!("pirate-", $sound)),
             Theme::Samurai => clip!(concat!("samurai-", $sound)),
             Theme::Space => clip!(concat!("space-", $sound)),
             Theme::Western => clip!(concat!("western-", $sound)),
@@ -185,6 +200,7 @@ impl Takes {
             Cue::Land => {
                 let sound = match theme {
                     Theme::Gladiators => clip!("land"),
+                    Theme::Atlantis => clip!("bubbles"),
                     Theme::Pirates => clip!("deck"),
                     Theme::Samurai => clip!("tatami"),
                     Theme::Space => clip!("hull"),
@@ -205,6 +221,7 @@ impl Takes {
             Cue::Pet => {
                 let pet = match theme {
                     Theme::Gladiators => clip!("purr"),
+                    Theme::Atlantis => clip!("splash"),
                     Theme::Pirates => clip!("bubbles"),
                     Theme::Samurai => clip!("dragon"),
                     Theme::Space => clip!("alien"),
@@ -219,7 +236,7 @@ impl Takes {
             Cue::Escape => {
                 let sound = match theme {
                     Theme::Gladiators => clip!("roar"),
-                    Theme::Pirates => clip!("pirate-breach"),
+                    Theme::Pirates | Theme::Atlantis => clip!("pirate-breach"),
                     Theme::Samurai => clip!("samurai-breach"),
                     Theme::Space => clip!("space-breach"),
                     Theme::Western => clip!("western-breach"),
@@ -234,7 +251,7 @@ impl Takes {
             Cue::Judge(_) => {
                 let sound = match theme {
                     Theme::Gladiators => clip!("gavel"),
-                    Theme::Pirates => clip!("pirate-judge"),
+                    Theme::Pirates | Theme::Atlantis => clip!("pirate-judge"),
                     Theme::Samurai => clip!("samurai-judge"),
                     Theme::Space => clip!("space-judge"),
                     Theme::Western => clip!("western-judge"),
@@ -247,7 +264,7 @@ impl Takes {
             Cue::Coin(side) => {
                 let sound = match theme {
                     Theme::Gladiators => clip!("coin"),
-                    Theme::Pirates => clip!("doubloon"),
+                    Theme::Pirates | Theme::Atlantis => clip!("doubloon"),
                     Theme::Samurai => clip!("koban"),
                     Theme::Space => clip!("credit"),
                     Theme::Western => clip!("dollar"),
@@ -257,7 +274,7 @@ impl Takes {
             Cue::Jackpot => {
                 let payout = match theme {
                     Theme::Gladiators => clip!("payout"),
-                    Theme::Pirates => clip!("pirate-jackpot"),
+                    Theme::Pirates | Theme::Atlantis => clip!("pirate-jackpot"),
                     Theme::Samurai => clip!("samurai-jackpot"),
                     Theme::Space => clip!("space-jackpot"),
                     Theme::Western => clip!("western-jackpot"),
@@ -273,7 +290,7 @@ impl Takes {
             Cue::Star => {
                 let sound = match theme {
                     Theme::Gladiators => clip!("star"),
-                    Theme::Pirates => clip!("pirate-sky"),
+                    Theme::Pirates | Theme::Atlantis => clip!("pirate-sky"),
                     Theme::Samurai => clip!("samurai-sky"),
                     Theme::Space => clip!("space-sky"),
                     Theme::Western => clip!("western-sky"),
@@ -334,7 +351,7 @@ impl Frame {
         }
     }
 
-    pub fn play(self, fight: &Fight, wet: bool, mut emit: impl FnMut(Sample)) {
+    pub fn play(self, fight: &Fight, theme: Theme, wet: bool, mut emit: impl FnMut(Sample)) {
         let mut play = |clip, pan, gain, pitch| emit(Sample::new(clip, pan, gain, pitch));
         let banner = fight.banner().map(|(banner, _)| banner);
         if banner != self.banner
@@ -377,12 +394,12 @@ impl Frame {
                     play(clip!("boo"), 0.0, 0.9, 1.0);
                 }
             }
-            Phase::Fighting => self.spar(fight, &mut play),
+            Phase::Fighting => self.spar(fight, theme, &mut play),
             // Still mode jumps straight to the result banner, skipping the blows.
             Phase::Finale(winner) if !fight.is_over() => {
                 let pan = side_of(winner) * 0.35;
                 if self.since < 1.15 && fight.since >= 1.15 {
-                    play(voice!(winner, "last"), pan, 0.95, 1.0);
+                    play(battle_voice!(theme, winner, "last", "sputter"), pan, 0.95, 1.0);
                     play(clip!("charge"), pan, 0.75, 1.0);
                 }
                 for i in self.finish_landed..fight.finish_landed {
@@ -401,7 +418,7 @@ impl Frame {
         }
     }
 
-    fn spar(&self, fight: &Fight, play: &mut impl FnMut(Clip, f32, f32, f32)) {
+    fn spar(&self, fight: &Fight, theme: Theme, play: &mut impl FnMut(Clip, f32, f32, f32)) {
         let Some(act) = &fight.act else { return };
         let side = act.who;
         let pan = side_of(side) * 0.35;
@@ -417,13 +434,13 @@ impl Frame {
         }
         if self.move_time.is_none() {
             let sound = match act.art {
-                Art::Skyfall => voice!(side, "thunder"),
-                Art::Uppercut => voice!(side, "inferno"),
-                Art::Flurry => voice!(side, "flurry"),
-                Art::Beam => voice!(side, "cannon"),
-                Art::Rave => voice!(side, "cyclone"),
-                Art::Sever => voice!(side, "splitter"),
-                Art::Stumble => [voice!(side, "hurt"), voice!(side, "dizzy")][fight.seed as usize % 2],
+                Art::Skyfall => battle_voice!(theme, side, "thunder", "laugh"),
+                Art::Uppercut => battle_voice!(theme, side, "inferno", "sputter"),
+                Art::Flurry => battle_voice!(theme, side, "flurry", "chuckle"),
+                Art::Beam => battle_voice!(theme, side, "cannon", "reply"),
+                Art::Rave => battle_voice!(theme, side, "cyclone", "dizzy"),
+                Art::Sever => battle_voice!(theme, side, "splitter", "scoff"),
+                Art::Stumble => [battle_voice!(theme, side, "hurt", "yelp"), battle_voice!(theme, side, "dizzy", "dizzy")][fight.seed as usize % 2],
                 Art::Heal => clip!("shades"),
                 Art::Charge | Art::Struggle => clip!("charge"),
                 Art::Blitz => clip!("zip"),
@@ -433,8 +450,8 @@ impl Frame {
             let source = if act.art.is_mutual() { 0.0 } else { pan };
             play(sound, source, 0.9, 1.0);
             match act.art {
-                Art::Combo if fight.seed.is_multiple_of(3) => play(voice!(side, "attack"), pan, 0.9, 1.0),
-                Art::Charge if !fight.deliberating => play(voice!(side, "charge"), pan, 0.85, 1.0),
+                Art::Combo if fight.seed.is_multiple_of(3) => play(battle_voice!(theme, side, "attack", "sputter"), pan, 0.9, 1.0),
+                Art::Charge if !fight.deliberating => play(battle_voice!(theme, side, "charge", "reply"), pan, 0.85, 1.0),
                 _ => {}
             }
         }
@@ -470,7 +487,7 @@ impl Frame {
                 if blow.heavy && (act.art.is_technique() || act.art.is_mutual()) {
                     play(clip!("applause"), 0.0, 0.9, pitch);
                 } else if act.art == Art::Combo && blow.heavy && fight.seed.is_multiple_of(4) {
-                    play(voice!(1 - side, "hurt"), target, 0.85, 1.0);
+                    play(battle_voice!(theme, 1 - side, "hurt", "yelp"), target, 0.85, 1.0);
                 }
             }
         }
@@ -522,6 +539,20 @@ mod tests {
 
     fn click(fight: &mut Fight, prop: Prop) {
         fight.click(prop, 90.0, 30.0, Theme::Gladiators).unwrap();
+    }
+
+    #[test]
+    fn atlantis_uses_creature_calls_for_both_attackers() {
+        for side in 0..2 {
+            let mut fight = Fight::new(3);
+            fight.go_to(Phase::Fighting);
+            let before = Frame::capture(&fight);
+            fight.begin(Art::Beam, side, false);
+            let mut clips = Vec::new();
+            before.play(&fight, Theme::Atlantis, true, |sample| clips.push(sample.pcm));
+            assert!(clips.contains(&voice!(side, "reef-reply")));
+            assert!(!clips.contains(&voice!(side, "cannon")));
+        }
     }
 
     #[test]
@@ -666,7 +697,7 @@ mod tests {
     fn the_lobby_and_battles_play_at_least_three_hundred_distinct_recordings() {
         use Prop::*;
 
-        let mut heard = HashSet::from([ambience().pcm]);
+        let mut heard = HashSet::from([ambience(Theme::Gladiators).pcm]);
         for (theme, _) in Theme::ALL {
             let mut fight = Fight::lobby();
             for (prop, count) in [
@@ -697,7 +728,7 @@ mod tests {
                 fight.begin(art, side, art == Art::Cut);
                 // Exercise the combo attack call and the stumble's hurt reaction.
                 fight.seed = if art == Art::Combo { 3 } else { 2 };
-                before.play(&fight, false, |s| {
+                before.play(&fight, Theme::Gladiators, false, |s| {
                     heard.insert(s.pcm);
                 });
                 heard.extend(watch(&mut fight, Ruling::Winner(side), false));
@@ -734,7 +765,7 @@ mod tests {
         for _ in 0..600 {
             let before = Frame::capture(fight);
             fight.advance(1.0 / 30.0, bout, activity.each_mut());
-            before.play(fight, wet, |sample| clips.push(sample.pcm));
+            before.play(fight, if wet { Theme::Pirates } else { Theme::Gladiators }, wet, |sample| clips.push(sample.pcm));
         }
         clips
     }
@@ -781,9 +812,9 @@ mod tests {
         let before = Frame::capture(&fight);
         fight.still(Bout { corners: [Corner::Done; 2], ruling: Ruling::Winner(0) });
         let mut clips = Vec::new();
-        before.play(&fight, false, |sample| clips.push(sample.pcm));
+        before.play(&fight, Theme::Gladiators, false, |sample| clips.push(sample.pcm));
         assert!(clips == [clip!("victory"), clip!("cheer")]);
-        Frame::capture(&fight).play(&fight, false, |_| panic!("repeated the result"));
+        Frame::capture(&fight).play(&fight, Theme::Gladiators, false, |_| panic!("repeated the result"));
     }
 
     #[test]
@@ -796,7 +827,7 @@ mod tests {
                 let before = Frame::capture(&fight);
                 fight.begin(art, side, false);
                 let mut clips = Vec::new();
-                before.play(&fight, false, |sample| clips.push(sample.pcm));
+                before.play(&fight, Theme::Gladiators, false, |sample| clips.push(sample.pcm));
                 assert_eq!(clips.len(), 1);
                 clips[0]
             });
@@ -807,8 +838,8 @@ mod tests {
         fight.act.as_mut().unwrap().t = 0.32;
         fight.play();
         let mut hit = Vec::new();
-        before.play(&fight, false, |sample| hit.push(sample.pcm));
+        before.play(&fight, Theme::Gladiators, false, |sample| hit.push(sample.pcm));
         assert!(hit == [clip!("block")]);
-        Frame::capture(&fight).play(&fight, false, |_| panic!("repeated a frozen hit"));
+        Frame::capture(&fight).play(&fight, Theme::Gladiators, false, |_| panic!("repeated a frozen hit"));
     }
 }

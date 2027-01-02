@@ -275,6 +275,8 @@ pub struct Stage {
     fling: Vec2,
     /// Tasks that are lifted towards the pointer, or sink back.
     lifted: Vec<TaskId>,
+    /// Whether any node is dimmed or fading back after hover.
+    dimmed: bool,
     still: Still,
     /// What the last click was on.
     clicked: Option<TaskId>,
@@ -372,7 +374,13 @@ impl Stage {
         let mut action = None;
         let menu_open = egui::Popup::is_any_open(ui.ctx());
         let mut visible = Vec::new();
+        let focused_id = ui.memory(|m| m.focused());
         for (slot, Node { id, rect, .. }) in nodes.rows.iter().enumerate() {
+            let is_visible = scene.view.intersects(rect.expand(12.0 * camera.zoom));
+            let node_id = ui.scope_id().with(("click", *id));
+            if !is_visible && scene.selected != Some(*id) && focused_id != Some(node_id) && !menu_open {
+                continue;
+            }
             let card = &scene.cards[id];
             let is_queen = *id == scene.root;
             // The boxes around two cells of the comb share their corners. Only the cell under the
@@ -382,7 +390,9 @@ impl Stage {
             } else {
                 *rect
             };
-            let node = ui.interact(own, ui.scope_id().with(("click", *id)), Sense::click());
+            let node = ui.interact(own, node_id, Sense::click());
+            crate::render_cache::record_widget(&node);
+            crate::render_cache::record_tooltip_rect(own);
             node.widget_info(|| {
                 let label = if is_queen {
                     format!("Queen, {}, {}, {}", scene.tasks[id].title, card.role.label(), card.text)
@@ -418,15 +428,20 @@ impl Stage {
             } else {
                 node
             };
-            if scene.view.intersects(rect.expand(12.0 * camera.zoom)) {
+            if is_visible {
                 visible.push((slot, node));
             }
         }
         let near = near(scene, hovered);
-        for node in &mut nodes.rows {
-            let is_near = near.as_ref().is_none_or(|near| near.contains(&node.id));
-            let target = if is_near { 1.0 } else { 0.55 };
-            node.clear = if is_live { flow::toward(ui.scope_id().with(("clear", node.id)), target, 0.01) } else { target };
+        if near.is_some() || self.dimmed {
+            let mut any_dimmed = false;
+            for node in &mut nodes.rows {
+                let is_near = near.as_ref().is_none_or(|near| near.contains(&node.id));
+                let target = if is_near { 1.0 } else { 0.55 };
+                node.clear = if is_live { flow::toward(ui.scope_id().with(("clear", node.id)), target, 0.01) } else { target };
+                any_dimmed |= node.clear < 0.999;
+            }
+            self.dimmed = near.is_some() || any_dimmed;
         }
         if let Some(id) = hovered.filter(|id| !self.lifted.contains(id)) {
             self.lifted.push(id);
@@ -448,7 +463,13 @@ impl Stage {
         }
 
         let painter = ui.painter().clone();
-        painter.rect_filled(scene.view, crate::ui::CARD_RADIUS, scene.look.p.surface0);
+        let card_radius = if scene.replay_time.is_some() {
+            let r = crate::ui::CARD_RADIUS as u8;
+            CornerRadius { nw: 0, ne: 0, sw: r, se: r }
+        } else {
+            CornerRadius::same(crate::ui::CARD_RADIUS as u8)
+        };
+        painter.rect_filled(scene.view, card_radius, scene.look.p.surface0);
         let sight = Sight {
             scene,
             nodes: &nodes,
@@ -524,7 +545,7 @@ impl Stage {
     /// Lays the run out again when it changed.
     fn place(&mut self, scene: &Scene<'_>, folded: &HashSet<TaskId>) {
         use std::hash::{Hash, Hasher};
-        let mut hasher = std::hash::DefaultHasher::new();
+        let mut hasher = crate::ui::widgets::FxHasher::default();
         (scene.root, scene.mode).hash(&mut hasher);
         for id in scene.cards.keys() {
             (id, folded.contains(id), &scene.tasks[id].children).hash(&mut hasher);
@@ -605,12 +626,17 @@ impl Stage {
             self.fling *= (-DRAG * dt).exp();
             motion::next_frame(ui.ctx());
         }
-        // A task under the pointer must not stop the wheel, but a panel on top does.
-        crate::pane::wheel(free, true);
-        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|at| free.contains(*at));
-        if let Some(at) = pointer.filter(|_| resp.contains_pointer()) {
-            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-            camera.zoom_at(free, at, pinch * (scroll * 0.0024).exp());
+        // A task under the pointer must not stop the wheel, but a panel, menu, or modal on top does.
+        let overlay_open = egui::Popup::is_any_open(ui.ctx()) || ui.ctx().memory(|m| m.top_modal_layer().is_some());
+        if !overlay_open {
+            crate::pane::wheel(free, true);
+            let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|at| free.contains(*at));
+            if let Some(at) = pointer.filter(|_| resp.contains_pointer()) {
+                let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+                if scroll != 0.0 || (pinch - 1.0).abs() > 1e-6 {
+                    camera.zoom_at(free, at, pinch * (scroll * 0.0024).exp());
+                }
+            }
         }
         if camera != before {
             // Drag follows pointer directly without lag.
@@ -626,6 +652,7 @@ impl Stage {
     fn watch(&mut self, scene: &Scene<'_>, time: f64) -> bool {
         // What is there when the page opens did not just happen.
         let is_first = self.seen.is_empty();
+        self.seen.retain(|id, _| scene.tasks.contains_key(id));
         let long_ago = time - 1_000.0;
         let mut is_alive = false;
         for (id, card) in scene.cards {
@@ -706,6 +733,9 @@ impl Stage {
                 continue;
             }
             let resp = ui.interact(rect, ui.scope_id().with(("bee", bee.task, bee.role as usize, seat(bee.who))), Sense::click());
+            crate::render_cache::record_widget(&resp);
+            crate::render_cache::record_tooltip_rect(rect);
+            crate::ui::widgets::paint_focus_ring(ui, &scene.look.p, rect, &resp);
             let task = &scene.tasks[&bee.task];
             let name = bee.role.label();
             resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, format!("Open the chat of the {name} on {}", task.title)));
@@ -715,8 +745,10 @@ impl Stage {
             if resp.clicked() {
                 action = task_menu::open_chat(state, bee.task, task_menu::ChatTarget::Active(bee.role, seat(bee.who)));
             }
-            let hint = if bee.mood == Mood::Asks { "Click to answer it" } else { "Click to open its chat" };
-            lines_tooltip(resp, &scene.look.p, &[(format!("{name} on {}", task.title), false), (hint.to_owned(), false)]);
+            if resp.contains_pointer() {
+                let hint = if bee.mood == Mood::Asks { "Click to answer it" } else { "Click to open its chat" };
+                lines_tooltip(resp, &scene.look.p, &[(format!("{name} on {}", task.title), false), (hint.to_owned(), false)]);
+            }
         }
         action
     }
@@ -765,12 +797,27 @@ impl Stage {
         }
         painter.add(Shape::mesh(dots.mesh));
         let frame = Rect::from_min_max(on_map(seen.min), on_map(seen.max)).intersect(map.shrink(2.0));
-        painter.rect_stroke(frame, 3.0, Stroke::new(1.0, look.p.foreground.gamma_multiply(0.7)), StrokeKind::Inside);
+        let frame_radius = if look.p.classic_controls() { 0 } else { 3 };
+        painter.rect(
+            frame,
+            CornerRadius::same(frame_radius),
+            look.p.foreground.gamma_multiply(0.08),
+            Stroke::new(1.0, look.p.foreground.gamma_multiply(0.7)),
+            StrokeKind::Inside,
+        );
         let resp = ui.interact(map, ui.scope_id().with("map"), Sense::click_and_drag());
+        crate::render_cache::record_widget(&resp);
         resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, "Center task map"));
-        if resp.hovered() || resp.has_focus() {
-            painter.rect_stroke(map, 12.0, Stroke::new(2.0, look.p.border_focus), StrokeKind::Inside);
+        if resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        let radius = plate_radius(&look.p);
+        if resp.hovered() && !resp.has_focus() {
+            painter.rect_stroke(map, CornerRadius::same(radius), Stroke::new(1.0, look.p.border_focus), StrokeKind::Inside);
+        }
+        crate::ui::widgets::paint_focus_ring(ui, &look.p, map, &resp);
         if resp.clicked() && resp.interact_pointer_pos().is_none() {
             self.hold(Camera { target: bounds.center(), zoom: camera.zoom });
         }
@@ -1249,9 +1296,14 @@ impl Sight<'_> {
                 continue;
             };
             let half = Vec2::new(rect.width() * 0.92, rect.height() * if self.scene.mode == Mode::Web { 0.86 } else { 1.45 });
+            let has_rays = *id == self.scene.root && matches!(card.status, Status::AwaitingApproval | Status::Closed);
+            let reach = if has_rays { half.max(Vec2::splat(rect.width() * 1.35)) } else { half };
+            if !self.scene.view.intersects(Rect::from_center_size(rect.center(), reach * 2.0)) {
+                continue;
+            }
             let tint = if card.status == Status::Closed { look.coat.honey } else { card.tint };
             canvas.sprite(GLOW, rect.center(), half, 0.0, look.light(tint, strength * clear));
-            if *id == self.scene.root && matches!(card.status, Status::AwaitingApproval | Status::Closed) {
+            if has_rays {
                 let half = Vec2::splat(rect.width() * 1.35);
                 canvas.sprite(RAYS, rect.center(), half, 0.0, look.light(look.coat.honey, 0.85 * clear));
             }
@@ -1271,27 +1323,31 @@ impl Sight<'_> {
             if let Some(parent) = parent.filter(|_| !card.spiders.is_empty() && self.has_door(*id, homes)) {
                 // Work goes down, in drops that swell in the middle of the door.
                 let (from, to) = (parent.rect.center(), node.rect.center());
-                for i in 0..3_u16 {
-                    let way = ((self.time * 0.55) as f32 + f32::from(i) / 3.0 + chance(*id)).fract();
-                    let fade = (PI * way).sin().max(0.0) * node.clear;
-                    let at = from.lerp(to, 0.5 + 0.22 * (way - 0.5));
-                    canvas.glow(at, 9.0 * size, look.light(look.coat.honey, fade));
-                    canvas.glow(at, 4.0 * size, look.light(look.core, fade * 0.9));
+                if self.scene.view.intersects(Rect::from_two_pos(from, to).expand(12.0 * size)) {
+                    for i in 0..3_u16 {
+                        let way = ((self.time * 0.55) as f32 + f32::from(i) / 3.0 + chance(*id)).fract();
+                        let fade = (PI * way).sin().max(0.0) * node.clear;
+                        let at = from.lerp(to, 0.5 + 0.22 * (way - 0.5));
+                        canvas.glow(at, 9.0 * size, look.light(look.coat.honey, fade));
+                        canvas.glow(at, 4.0 * size, look.light(look.core, fade * 0.9));
+                    }
                 }
             }
             let since = seen.get(id).map_or(f64::INFINITY, |(_, since)| self.time - since);
             if let Some(parent) = parent.filter(|_| card.status == Status::Closed && since < COMET) {
                 // The result goes back up in an arc over the comb.
                 let arc = Thread::over(node.rect.center(), parent.rect.center());
-                let head = ease((since / COMET) as f32);
-                let tail = (0..=14_u16).map(|i| {
-                    let part = f32::from(i) / 14.0;
-                    let way = (head - 0.34 * (1.0 - part)).max(0.0);
-                    (arc.at(way), (1.0 + 5.0 * part) * size, look.light(look.coat.honey, part * part))
-                });
-                canvas.line(tail);
-                canvas.glow(arc.at(head), 30.0 * size, look.light(look.coat.honey, 0.9));
-                canvas.glow(arc.at(head), 10.0 * size, look.light(look.core, 1.0));
+                if self.scene.view.intersects(Rect::from_points(&arc.0).expand(32.0 * size)) {
+                    let head = ease((since / COMET) as f32);
+                    let tail = (0..=14_u16).map(|i| {
+                        let part = f32::from(i) / 14.0;
+                        let way = (head - 0.34 * (1.0 - part)).max(0.0);
+                        (arc.at(way), (1.0 + 5.0 * part) * size, look.light(look.coat.honey, part * part))
+                    });
+                    canvas.line(tail);
+                    canvas.glow(arc.at(head), 30.0 * size, look.light(look.coat.honey, 0.9));
+                    canvas.glow(arc.at(head), 10.0 * size, look.light(look.core, 1.0));
+                }
             }
             if card.status.is_terminal() || card.status == Status::AwaitingApproval {
                 let tint = if card.status == Status::Closed { look.coat.honey } else { card.tint };
@@ -1312,11 +1368,14 @@ impl Sight<'_> {
         if !(0.0..1.0).contains(&part) {
             return;
         }
+        let reach = rect.width().min(rect.height() * 1.4);
+        if !self.scene.view.intersects(rect.expand(reach + 10.0)) {
+            return;
+        }
         let look = self.scene.look;
         let part = part as f32;
         let out = 1.0 - (1.0 - part).powi(3);
         let fade = (1.0 - part).powi(2);
-        let reach = rect.width().min(rect.height() * 1.4);
         let half = rect.size() * 0.5 + Vec2::splat(reach * (0.08 + 0.36 * out));
         let width = 1.0 + 3.0 * fade;
         let color = look.light(tint, fade);
@@ -1338,6 +1397,9 @@ impl Sight<'_> {
     fn draw_lines(&self, painter: &Painter) {
         for node in self.nodes.rows.iter().filter(|node| !self.is_covered(node)) {
             if let Some(Thread(points)) = self.thread(node) {
+                if !self.scene.view.intersects(Rect::from_points(&points).expand(2.0)) {
+                    continue;
+                }
                 let stroke = Stroke::new(1.0, self.scene.cards[&node.id].tint.gamma_multiply(0.6));
                 let curve = egui::epaint::CubicBezierShape::from_points_stroke(points, false, Color32::TRANSPARENT, stroke);
                 painter.add(curve);
@@ -1556,7 +1618,7 @@ impl Sight<'_> {
         job.wrap.max_rows = 1;
         painter.galley(pos2(left, rect.top() + 10.0 * zoom), elided_galley(painter, job), bright);
         let name = if is_root { std::borrow::Cow::Owned(format!("Queen · {}", card.role.label())) } else { card.role.label().into() };
-        let name = cached_no_wrap_galley(painter, &name, ui_font(Weight::Medium, size(10.5)), role_ink);
+        let name = truncated_galley(painter, &name, ui_font(Weight::Medium, size(10.5)), role_ink, (right - left).max(20.0));
         painter.galley(pos2(left, rect.top() + 29.5 * zoom), name, role_ink);
 
         let y = rect.bottom() - 18.0 * zoom;
@@ -1761,8 +1823,22 @@ pub fn paint_empty(ui: &Ui, look: &Look, view: Rect, texture: Option<TextureId>,
     }
 }
 
+pub const fn plate_radius(p: &Palette) -> u8 {
+    if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        12
+    }
+}
+
 pub fn plate(painter: &Painter, p: &Palette, rect: Rect, border: Color32) {
-    painter.rect(rect, CornerRadius::same(12), p.surface1, Stroke::new(1.0, border), StrokeKind::Inside);
+    let radius = plate_radius(p);
+    painter.rect(rect, CornerRadius::same(radius), p.surface1, Stroke::new(1.0, border), StrokeKind::Inside);
+    if let Some(g) = p.glass {
+        super::super::glass::paint_glass_overlay_chrome(painter, rect, f32::from(radius), g, 0.78);
+    }
 }
 
 #[cfg(test)]
@@ -1832,6 +1908,40 @@ mod tests {
         };
         assert_eq!(vertices(-200.0), 0);
         assert!(vertices(400.0) > 0);
+    }
+
+    #[test]
+    fn offscreen_glows_emit_no_vertices() {
+        let (_, mut state) = crate::ui::tests::test_ctx_and_state();
+        let (mut spydr, root, first) = run();
+        spydr.offer(first[0], "Ready");
+        state.spydr = spydr;
+        let p = state.palette;
+        let look = Look::new(p);
+        let mut view = std::mem::take(&mut state.spydr.view);
+        let page = super::super::Page { state: &state, p, look, texture: None, view: &mut view };
+        let cards = page.cards(root, state.spydr.tasks(), None, None);
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 200.0));
+        let scene = Scene {
+            tasks: state.spydr.tasks(), root, cards: &cards, selected: None, mode: Mode::Web,
+            look: &look, texture: None, view: area, free: area, replay_time: None,
+        };
+        let glow_vertices = |pos: Pos2| {
+            let mut nodes = Nodes::new(&cards);
+            for &id in cards.keys() {
+                let at = if id == first[0] { pos } else { pos2(-2000.0, -2000.0) };
+                nodes.push(id, at, Rect::from_center_size(at, CELL));
+            }
+            let sight = Sight {
+                scene: &scene, nodes: &nodes, focus: None, zoom: 1.0, camera: Camera { target: Pos2::ZERO, zoom: 1.0 },
+                time: 0.0, moves: false, outline: Outline::cell(),
+            };
+            let mut canvas = Canvas::new(TextureId::default());
+            sight.draw_glows(&mut canvas);
+            canvas.mesh.vertices.len()
+        };
+        assert_eq!(glow_vertices(pos2(-2000.0, -2000.0)), 0);
+        assert!(glow_vertices(pos2(100.0, 100.0)) > 0);
     }
 
     #[test]

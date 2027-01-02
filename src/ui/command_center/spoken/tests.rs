@@ -90,9 +90,34 @@ fn common_commands_are_understood() {
         ("switch to the billing API workspace", vec![Step::Workspace("ws-2".into())]),
         ("Go to the Hexo docs workspace.", vec![Step::Workspace("ws-1".into())]),
         ("open release notes", vec![Step::Agent("b".into())]),
+        ("Hey Hexu, open the settings", run(Command::Settings)),
+        ("switch to anti gravity light theme", vec![Step::Theme(ThemeKind::AntigravityLight)]),
+        ("switch to eink theme", vec![Step::Theme(ThemeKind::EInk)]),
     ] {
         assert_eq!(steps(&state, text), Some(expected), "{text}");
     }
+    assert_eq!(
+        plan(&state, "set the terminal theme to Tokyo Night").unwrap().label,
+        "Terminal theme: Tokyo Night",
+    );
+    assert_eq!(
+        plan(&state, "open bug report settings").unwrap().label,
+        "Settings: bug reports",
+    );
+}
+
+#[test]
+fn maximize_and_restore_pane_labels_stay_natural() {
+    let (_, mut state) = fixture();
+    state.split_active(crate::tabs_layout::SplitAxis::Horizontal, None);
+    assert_eq!(
+        plan(&state, "maximize this pane").unwrap().label,
+        "Maximize active pane",
+    );
+    assert_eq!(
+        plan(&state, "restore the split layout").unwrap().label,
+        "Restore split layout",
+    );
 }
 
 #[test]
@@ -204,6 +229,16 @@ fn a_switch_that_is_already_right_stays() {
         let text = if on { "show the sidebar" } else { "hide the sidebar" };
         plan(&state, text).unwrap().run(&ctx, &mut state).unwrap();
         assert_eq!(is_on(Command::ToggleSidebar, &state), on);
+    }
+    for pinned in [true, true, false, false] {
+        let text = if pinned { "pin this workspace" } else { "unpin this workspace" };
+        let planned = plan(&state, text).expect(text);
+        assert_eq!(
+            planned.label,
+            if pinned { "Pin current workspace" } else { "Unpin current workspace" }
+        );
+        planned.run(&ctx, &mut state).unwrap();
+        assert_eq!(state.workspace_is_pinned("ws-1"), pinned);
     }
 }
 

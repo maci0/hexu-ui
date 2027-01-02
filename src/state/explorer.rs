@@ -59,16 +59,6 @@ pub fn normalize_explorer_entry_path(parent_dir: &str, entry_path: &str, entry_n
     }
 }
 
-fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
-    for (ba, bb) in a.bytes().zip(b.bytes()) {
-        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
-        if ord != std::cmp::Ordering::Equal {
-            return ord;
-        }
-    }
-    a.len().cmp(&b.len())
-}
-
 fn hash_dir_entries(entries: &[FileEntry]) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -327,10 +317,9 @@ impl FileTreeStore {
         for entry in &mut entries {
             entry.path = normalize_explorer_entry_path(&key, &entry.path, &entry.name);
         }
+        let files = crate::core_services::files_presentation();
         entries.sort_by(|a, b| {
-            let da = a.kind == "directory";
-            let db = b.kind == "directory";
-            db.cmp(&da).then_with(|| cmp_ascii_case_insensitive(&a.name, &b.name))
+            files.compare_entries(a.kind == "directory", &a.name, b.kind == "directory", &b.name)
         });
         let entries_key = hash_dir_entries(&entries);
         let stamp = self.next_access();

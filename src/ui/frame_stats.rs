@@ -4,9 +4,10 @@ use crate::diff_cache::format_file_size;
 use crate::frame_stats::{FRAMES, Frame, FrameStats, SECONDS, percentiles};
 use crate::{motion, perf};
 use crate::state::{AppState, ConnectionState};
-use crate::theme::{Palette, ui_font, ui_mono, ui_px};
+use crate::theme::{Palette, ui_font, ui_mono, ui_px, ui_row};
 use crate::ui::widgets::{
-    hairline, paint_cached_text, row_galley_top, segmented_control, toggle_switch, truncated_galley,
+    Tone, cached_no_wrap_galley, hairline, paint_cached_text, paint_truncated_text, row_galley_top,
+    segmented_control, toggle_switch, truncated_galley,
 };
 use egui::emath::GuiRounding as _;
 use egui::{Align2, Color32, CornerRadius, Mesh, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
@@ -55,12 +56,14 @@ pub(crate) fn hud_display_key(ema_us: f32, fps: f64) -> u64 {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct HudBankKey {
+    ctx_uid: u64,
     ppp_bits: u32,
     atlas_bits: u32,
     atlas_size: [usize; 2],
     font_size_bits: u32,
     screen_bits: [u32; 4],
     anchor: Option<(u32, u32)>,
+    square_pill: bool,
     fill: Color32,
     border: Color32,
     fg: Color32,
@@ -105,6 +108,7 @@ impl HudBank {
 pub struct HudPatchState {
     pub display_key: u64,
     pub pill_rect: Rect,
+    bank_key: Option<HudBankKey>,
     text_y0: f32,
     label_len: u8,
     label_bytes: [u8; 48],
@@ -118,6 +122,7 @@ impl Default for HudPatchState {
         Self {
             display_key: u64::MAX,
             pill_rect: Rect::NOTHING,
+            bank_key: None,
             text_y0: 0.0,
             label_len: 0,
             label_bytes: [0; 48],
@@ -132,22 +137,23 @@ thread_local! {
     static HUD_BANK: std::cell::RefCell<Option<HudBank>> = const { std::cell::RefCell::new(None) };
 }
 
-fn ensure_hud_bank<'a>(
-    guard: &'a mut Option<HudBank>,
+fn hud_bank_key(
     ctx: &egui::Context,
     p: Palette,
     screen: Rect,
     ppp_bits: u32,
     atlas_bits: u32,
-) -> &'a mut HudBank {
+) -> (egui::FontId, HudBankKey) {
     let font = ui_mono(10.0);
-    let bank_key = HudBankKey {
+    let key = HudBankKey {
+        ctx_uid: crate::icon_atlas::ctx_uid(ctx),
         ppp_bits,
         atlas_bits,
         // Glyph UVs are normalized to the atlas size at tessellation time.
         atlas_size: ctx.fonts(|f| f.font_image_resolution()),
         font_size_bits: font.size.to_bits(),
         anchor: status_counter_anchor().map(|pos| (pos.x.to_bits(), pos.y.to_bits())),
+        square_pill: p.win2k || p.macos9 || p.nextstep,
         screen_bits: [
             screen.min.x.to_bits(),
             screen.min.y.to_bits(),
@@ -158,6 +164,18 @@ fn ensure_hud_bank<'a>(
         border: p.border,
         fg: p.foreground_extra_muted,
     };
+    (font, key)
+}
+
+fn ensure_hud_bank<'a>(
+    guard: &'a mut Option<HudBank>,
+    ctx: &egui::Context,
+    p: Palette,
+    screen: Rect,
+    ppp_bits: u32,
+    atlas_bits: u32,
+) -> &'a mut HudBank {
+    let (font, bank_key) = hud_bank_key(ctx, p, screen, ppp_bits, atlas_bits);
     let ppp = f32::from_bits(ppp_bits);
     let needs_rebuild = guard.as_ref().is_none_or(|b| b.key != bank_key);
     if needs_rebuild {
@@ -219,12 +237,17 @@ fn ensure_hud_bank<'a>(
             }
         }
         let pill_rect = counter_rect(screen, ppp);
+        let pill_radius = if bank_key.square_pill {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(5)
+        };
         let prims = ctx.tessellate(
             vec![egui::epaint::ClippedShape::new(
                 screen,
                 if bank_key.anchor.is_some() { Shape::Noop } else { Shape::Rect(egui::epaint::RectShape::new(
                     pill_rect,
-                    CornerRadius::same(5),
+                    pill_radius,
                     p.surface1,
                     Stroke::new(1.0, p.border),
                     egui::StrokeKind::Inside,
@@ -264,7 +287,8 @@ fn fill_hud_mesh_into(
     let bytes = label.as_bytes();
     // Patches digits bit-exactly in place when the label keeps its length and every changed byte is
     // a same-advance 4-vertex ASCII glyph (e.g. "812.3k" -> "812.4k").
-    if bytes.len() == patch.label_len as usize
+    if patch.bank_key == Some(bank.key)
+        && bytes.len() == patch.label_len as usize
         && bytes.len() <= 48
         && !dst.vertices.is_empty()
         && patch.pill_rect.is_positive()
@@ -402,6 +426,7 @@ fn fill_hud_mesh_into(
     }
     patch.display_key = display_key;
     patch.pill_rect = pill_rect;
+    patch.bank_key = Some(bank.key);
     patch.text_y0 = text_y0;
     let copy_len = bytes.len().min(48);
     patch.label_len = copy_len as u8;
@@ -464,7 +489,12 @@ pub fn update_hud_mesh_in_place(
     dst_mesh: &mut Mesh,
 ) -> Rect {
     let display_key = hud_display_key(ema_us, fps);
-    if patch.display_key == display_key && !dst_mesh.is_empty() && patch.pill_rect.is_positive() {
+    let (_, bank_key) = hud_bank_key(ctx, p, screen, ppp_bits, atlas_bits);
+    if patch.display_key == display_key
+        && patch.bank_key == Some(bank_key)
+        && !dst_mesh.is_empty()
+        && patch.pill_rect.is_positive()
+    {
         return patch.pill_rect;
     }
     let ppp = f32::from_bits(ppp_bits);
@@ -507,16 +537,18 @@ pub fn show_frame_counter(ctx: &egui::Context, state: &mut AppState) {
         g.entry(layer).add(screen, shape);
     });
     let popup_id = layer.id.with("quick settings");
+    let was_open = egui::Popup::is_id_open(ctx, popup_id);
     let counter = egui::Area::new(layer.id)
         .order(layer.order)
         .fixed_pos(rect.min)
         .fade_in(false)
         .show(ctx, |ui| {
             let (rect, response) = ui.allocate_exact_size(rect.size(), Sense::click());
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Frame timing settings")
             });
-            let outline = if response.has_focus() {
+            let outline = if response.has_focus() || was_open {
                 Some(p.border_focus)
             } else if response.hovered() {
                 Some(p.border_accent)
@@ -524,16 +556,29 @@ pub fn show_frame_counter(ctx: &egui::Context, state: &mut AppState) {
                 None
             };
             if let Some(color) = outline {
-                ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, color), egui::StrokeKind::Inside);
+                let radius = if status_counter_anchor().is_some() || p.win2k || p.macos9 || p.nextstep {
+                    CornerRadius::ZERO
+                } else {
+                    CornerRadius::same(5)
+                };
+                let stroke_w = if p.high_contrast && response.has_focus() { 2.0 } else { 1.0 };
+                ui.painter().rect_stroke(rect, radius, Stroke::new(stroke_w, color), egui::StrokeKind::Inside);
             }
             response
         })
         .inner;
     let clicked = counter.clicked();
-    let was_open = egui::Popup::is_id_open(ctx, popup_id);
     if was_open || clicked {
         let palette = state.palette;
         let width = ui_px(280.0).min((ctx.content_rect().width() - 24.0).max(0.0));
+        let popup_radius = if palette.win2k || palette.macos9 || palette.nextstep {
+            0.0
+        } else if palette.winxp {
+            4.0
+        } else {
+            8.0
+        };
+        let popup_shadow = palette.shadow(ctx.style().visuals.popup_shadow);
         egui::Popup::from_toggle_button_response(&counter)
             .id(popup_id)
             .align(egui::RectAlign::TOP_END)
@@ -545,7 +590,8 @@ pub fn show_frame_counter(ctx: &egui::Context, state: &mut AppState) {
                 egui::Frame::new()
                     .fill(palette.surface1)
                     .stroke(Stroke::new(1.0, palette.border))
-                    .corner_radius(8.0)
+                    .corner_radius(popup_radius)
+                    .shadow(popup_shadow)
                     .inner_margin(10),
             )
             .show(|ui| {
@@ -566,25 +612,33 @@ fn show_quick_settings(ui: &mut Ui, state: &mut AppState) {
     let p = state.palette;
     let was_capped = state.config.effective_max_fps();
     let mut vsync_changed = false;
+    let mut adaptive_sync_changed = false;
     let mut motion_changed = false;
     for (label, value, changed) in [
         ("VSync", &mut state.config.vsync, &mut vsync_changed),
+        ("Adaptive Sync", &mut state.config.adaptive_sync, &mut adaptive_sync_changed),
         ("Motion", &mut state.config.animate_interface, &mut motion_changed),
     ] {
         ui.horizontal(|ui| {
+            ui.set_min_height(ui_row(24.0));
             ui.label(egui::RichText::new(label).color(p.foreground).font(ui_font(Weight::Medium, 12.0)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 *changed = toggle_switch(ui, &p, value, label);
             });
         });
     }
+    ui.add_space(4.0);
+    hairline(ui, &p);
+    ui.add_space(4.0);
     ui.label(egui::RichText::new("Max FPS").color(p.foreground).font(ui_font(Weight::Medium, 12.0)));
+    ui.add_space(4.0);
     let mut cap = segmented_control(ui, &p, super::settings::FPS_PRESETS, was_capped).unwrap_or(was_capped);
     if let Some(fps) = cap {
         cap = Some(super::settings::custom_fps_row(ui, &p, fps, ""));
     }
 
-    if vsync_changed {
+    let display_sync_changed = vsync_changed || adaptive_sync_changed;
+    if display_sync_changed {
         state.on_vsync_changed(ui.ctx());
     }
     if cap != was_capped {
@@ -597,7 +651,7 @@ fn show_quick_settings(ui: &mut Ui, state: &mut AppState) {
         state.changes.everything();
         ui.ctx().request_repaint();
     }
-    if vsync_changed || motion_changed || cap != was_capped {
+    if display_sync_changed || motion_changed || cap != was_capped {
         state.config.save();
     }
 }
@@ -662,8 +716,9 @@ fn show_details(ui: &mut Ui, state: &AppState) {
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
-            let column = ui_px(COLUMN);
-            let width = column * 2.0 + GAP;
+            let max_w = (ui.ctx().viewport_rect().width() - 32.0).max(200.0);
+            let width = (ui_px(COLUMN) * 2.0 + GAP).min(max_w);
+            let column = ((width - GAP) * 0.5).max(80.0);
             ui.set_width(width);
             ui.spacing_mut().item_spacing = Vec2::new(GAP, 8.0);
 
@@ -747,26 +802,33 @@ fn show_wire_strip(ui: &mut Ui, state: &AppState, width: f32, span: &str) {
         ConnectionState::Connecting(_) => ("Connecting".to_owned(), p.foreground_muted, p.foreground_muted),
         ConnectionState::Disconnected(_) => ("Offline".to_owned(), p.foreground_extra_muted, p.foreground_extra_muted),
     };
-    let badge_font = ui_font(Weight::Medium, 10.5);
-    let badge_galley = ui.painter().layout_no_wrap(badge_label, badge_font, badge_fg);
-    let pill_w = 18.0 + badge_galley.size().x + 8.0;
-    let pill_rect = Rect::from_min_size(
-        Pos2::new(hdr.left(), hdr.center().y - header_h * 0.44),
-        Vec2::new(pill_w, header_h * 0.88),
-    );
     let pill_fill = if is_tp && matches!(state.connection, ConnectionState::Connected(_)) {
-        p.accent_bright.gamma_multiply(if p.dark { 0.14 } else { 0.10 })
+        p.accent_tint(if p.dark { 0.14 } else { 0.10 })
     } else {
         p.surface1
     };
     let pill_border = if is_tp && matches!(state.connection, ConnectionState::Connected(_)) {
-        p.accent_bright.gamma_multiply(0.45)
+        p.accent_tint(0.45)
     } else {
         p.border
     };
+    let badge_fg = p.status_text(badge_fg, p.surface1.blend(pill_fill));
+    let badge_font = ui_font(Weight::Medium, 10.5);
+    let badge_galley = cached_no_wrap_galley(ui.painter(), &badge_label, badge_font, badge_fg);
+    let pill_w = 18.0 + badge_galley.size().x + 8.0;
+    let pill_rect = Rect::from_min_size(
+        Pos2::new(hdr.left(), hdr.center().y - header_h * 0.44),
+        Vec2::new(pill_w, header_h * 0.88),
+    )
+    .round_to_pixels(ui.pixels_per_point());
+    let pill_radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same((pill_rect.height() * 0.5).round() as u8)
+    };
     ui.painter().rect(
         pill_rect,
-        CornerRadius::same((pill_rect.height() * 0.5) as u8),
+        pill_radius,
         pill_fill,
         Stroke::new(1.0, pill_border),
         egui::StrokeKind::Inside,
@@ -815,13 +877,14 @@ fn show_wire_strip(ui: &mut Ui, state: &AppState, width: f32, span: &str) {
             format_file_size(wire.tx_wire_bytes),
         )
     };
-    text(
-        ui,
-        hdr.right(),
-        hdr.center().y,
-        Align2::RIGHT_CENTER,
-        &summary,
-        ui_mono(10.5),
+    let room = (hdr.right() - pill_rect.right() - 8.0).max(0.0);
+    let summary_galley = truncated_galley(ui.painter(), &summary, ui_mono(10.5), p.foreground_muted, room);
+    ui.painter().galley(
+        Pos2::new(
+            hdr.right() - summary_galley.size().x,
+            row_galley_top(ui.painter(), hdr.center().y, &summary_galley),
+        ),
+        summary_galley,
         p.foreground_muted,
     );
 
@@ -859,73 +922,90 @@ impl Graph<'_> {
         let size = Vec2::new(width, head + plot + foot);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let [_, usual, _, largest] = percentiles(self.values.iter().copied());
-        let top = if self.cut_spikes {
-            largest.min(usual * 3.0)
-        } else {
-            largest
-        };
+        let top = graph_top(usual, largest, self.cut_spikes);
         let latest = self.values.last().map(|v| (self.format)(*v));
 
         let y = rect.top() + head * 0.5 - 1.0;
-        let title = ui_font(Weight::Medium, 11.0);
-        text(
-            ui,
+        let (latest_text, latest_color) = match latest.as_deref() {
+            Some(text) => (text, p.foreground),
+            None => ("No data", p.foreground_muted),
+        };
+        let latest_rect = paint_cached_text(
+            ui.painter(),
+            Pos2::new(rect.right(), y),
+            Align2::RIGHT_CENTER,
+            latest_text,
+            ui_mono(11.0),
+            latest_color,
+        );
+        paint_truncated_text(
+            ui.painter(),
             rect.left(),
             y,
-            Align2::LEFT_CENTER,
+            (latest_rect.left() - rect.left() - 6.0).max(0.0),
             self.title,
-            title,
-            p.foreground,
-        );
-        let latest = latest.as_deref().unwrap_or("No data");
-        text(
-            ui,
-            rect.right(),
-            y,
-            Align2::RIGHT_CENTER,
-            latest,
-            ui_mono(11.0),
+            ui_font(Weight::Medium, 11.0),
             p.foreground,
         );
 
         let plot = Rect::from_x_y_ranges(rect.x_range(), rect.top() + head..=rect.bottom() - foot);
         let border = Stroke::new(1.0, p.border);
-        ui.painter().hline(plot.x_range(), plot.top(), border);
-        ui.painter().hline(plot.x_range(), plot.bottom(), border);
+        let ppp = ui.pixels_per_point();
+        ui.painter().hline(plot.x_range(), plot.top().round_to_pixels(ppp), border);
+        ui.painter().hline(plot.x_range(), plot.bottom().round_to_pixels(ppp), border);
         let points = graph_points(plot, self.slots, &self.values, top);
-        ui.painter().add(area_under(
-            &points,
-            plot.bottom(),
-            p.meter().gamma_multiply(0.14),
-        ));
-        ui.painter()
-            .add(Shape::line(points, Stroke::new(1.25, p.meter())));
+        if points.len() == 1 {
+            ui.painter().circle_filled(points[0], 1.5, p.meter());
+        } else if points.len() >= 2 {
+            ui.painter().add(area_under(
+                &points,
+                plot.bottom(),
+                p.meter().gamma_multiply(0.14),
+            ));
+            ui.painter()
+                .add(Shape::line(points, Stroke::new(1.25, p.meter())));
+        }
 
         let y = rect.bottom() - foot * 0.5 - 1.0;
         let small = ui_font(Weight::Regular, 10.0);
         let quiet = p.foreground_extra_muted;
-        text(
-            ui,
+        let span_right = if !self.values.is_empty() {
+            let mut scale = format!("max {}", (self.format)(largest));
+            if top < largest {
+                scale = format!("top {}, {scale}", (self.format)(top));
+            }
+            paint_cached_text(
+                ui.painter(),
+                Pos2::new(rect.right(), y),
+                Align2::RIGHT_CENTER,
+                &scale,
+                small.clone(),
+                quiet,
+            )
+            .left()
+                - 6.0
+        } else {
+            rect.right()
+        };
+        paint_truncated_text(
+            ui.painter(),
             rect.left(),
             y,
-            Align2::LEFT_CENTER,
+            (span_right - rect.left()).max(0.0),
             self.span,
-            small.clone(),
-            quiet,
-        );
-        let mut scale = format!("max {}", (self.format)(largest));
-        if top < largest {
-            scale = format!("top {}, {scale}", (self.format)(top));
-        }
-        text(
-            ui,
-            rect.right(),
-            y,
-            Align2::RIGHT_CENTER,
-            &scale,
             small,
             quiet,
         );
+    }
+}
+
+/// Upper plot bound: caps outliers at `3× median` when `cut_spikes` is set, unless the
+/// median is zero (e.g. bursty traffic after an idle period) so spikes still render.
+fn graph_top(usual: f32, largest: f32, cut_spikes: bool) -> f32 {
+    if cut_spikes && usual > 0.0 {
+        largest.min(usual * 3.0)
+    } else {
+        largest
     }
 }
 
@@ -969,53 +1049,61 @@ fn show_percentiles(ui: &mut Ui, p: &Palette, stats: &FrameStats, width: f32) {
     let row = ui_px(ROW);
     let height = row * (rows.len() + 1) as f32;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let cell = width / 5.0;
-    let right = |column: usize| rect.left() + cell * (column + 2) as f32;
+    let label_w = (width * 0.28).max(ui_px(84.0));
+    let cell = (width - label_w) / 4.0;
+    let right = |column: usize| rect.left() + label_w + cell * (column + 1) as f32;
     let small = ui_font(Weight::Regular, 11.0);
 
     let y = rect.top() + row * 0.5;
     let quiet = p.foreground_extra_muted;
-    text(
-        ui,
+    paint_truncated_text(
+        ui.painter(),
         rect.left(),
         y,
-        Align2::LEFT_CENTER,
+        (label_w - 4.0).max(0.0),
         "CPU time",
         small.clone(),
         quiet,
     );
+    let cell_max = (cell - 4.0).max(0.0);
     for (i, name) in ["Median", "95%", "99%", "Max"].into_iter().enumerate() {
-        text(
-            ui,
-            right(i),
-            y,
-            Align2::RIGHT_CENTER,
-            name,
-            small.clone(),
+        let galley = truncated_galley(ui.painter(), name, small.clone(), quiet, cell_max);
+        ui.painter().galley(
+            Pos2::new(
+                right(i) - galley.size().x,
+                row_galley_top(ui.painter(), y, &galley),
+            ),
+            galley,
             quiet,
         );
     }
     for (i, (name, time)) in rows.into_iter().enumerate() {
         let y = y + row * (i + 1) as f32;
-        text(
-            ui,
+        paint_truncated_text(
+            ui.painter(),
             rect.left(),
             y,
-            Align2::LEFT_CENTER,
+            (label_w - 4.0).max(0.0),
             name,
             small.clone(),
             p.foreground_muted,
         );
+        if stats.frames.is_empty() {
+            for col in 0..4 {
+                text(ui, right(col), y, Align2::RIGHT_CENTER, "-", ui_mono(11.0), p.foreground_muted);
+            }
+            continue;
+        }
         let values = percentiles(stats.frames.iter().map(time));
-        for (i, value) in values.into_iter().enumerate() {
+        for (col, value) in values.into_iter().enumerate() {
             let value = time_text(value);
-            text(
-                ui,
-                right(i),
-                y,
-                Align2::RIGHT_CENTER,
-                &value,
-                ui_mono(11.0),
+            let galley = truncated_galley(ui.painter(), &value, ui_mono(11.0), p.foreground, cell_max);
+            ui.painter().galley(
+                Pos2::new(
+                    right(col) - galley.size().x,
+                    row_galley_top(ui.painter(), y, &galley),
+                ),
+                galley,
                 p.foreground,
             );
         }
@@ -1100,7 +1188,7 @@ fn show_facts(ui: &mut Ui, state: &AppState, column: f32) {
             if is_tp && wire.rx_messages > 0 {
                 wire.rx_messages.to_string()
             } else {
-                "—".to_owned()
+                "-".to_owned()
             },
         ),
     ];
@@ -1124,26 +1212,41 @@ fn show_facts(ui: &mut Ui, state: &AppState, column: f32) {
     for (i, (name, value)) in facts.iter().enumerate() {
         let x = rect.left() + (column + GAP) * (i % 2) as f32;
         let y = rect.top() + row * ((i / 2) as f32 + 0.5);
-        label(x, y, name);
         let value_color = if *name == tp_label && is_tp && wire.rx_messages > 0 {
             p.accent_text()
+        } else if *name == "Over 16.7 ms" && slow > 0 {
+            if slow * 4 >= stats.frames.len().max(1) {
+                Tone::Danger.color(p)
+            } else {
+                Tone::Warning.color(p)
+            }
+        } else if value == "-" {
+            p.foreground_muted
         } else {
             p.foreground
         };
-        text(
-            ui,
-            x + column,
-            y,
-            Align2::RIGHT_CENTER,
-            value,
-            ui_mono(11.0),
+        let max_val_w = (column - ui_px(48.0)).max(40.0);
+        let val_galley = truncated_galley(ui.painter(), value, ui_mono(11.0), value_color, max_val_w);
+        let val_left = x + column - val_galley.size().x;
+        ui.painter().galley(
+            Pos2::new(val_left, row_galley_top(ui.painter(), y, &val_galley)),
+            val_galley,
             value_color,
+        );
+        paint_truncated_text(
+            ui.painter(),
+            x,
+            y,
+            (val_left - x - 6.0).max(0.0),
+            name,
+            ui_font(Weight::Regular, 11.0),
+            p.foreground_muted,
         );
     }
     if let Some(gpu) = &stats.gpu {
         let y = rect.bottom() - row * 0.5;
         label(rect.left(), y, "Graphics");
-        let room = width - ui_px(72.0);
+        let room = (width - ui_px(72.0)).max(0.0);
         let galley = truncated_galley(ui.painter(), gpu, ui_mono(11.0), p.foreground, room);
         let at = Pos2::new(rect.right() - galley.size().x, row_galley_top(ui.painter(), y, &galley));
         ui.painter().galley(at, galley, p.foreground);
@@ -1167,7 +1270,7 @@ fn is_local_daemon_connection(state: &AppState, info: &crate::protocol::ServerIn
 
 fn format_hexu_ui_memory(snapshot: &perf::PopupUsageSnapshot) -> String {
     if !snapshot.sampled {
-        "—".into()
+        "-".into()
     } else {
         snapshot
             .hexu_ui
@@ -1177,7 +1280,7 @@ fn format_hexu_ui_memory(snapshot: &perf::PopupUsageSnapshot) -> String {
 
 fn format_hexu_ui_threads(snapshot: &perf::PopupUsageSnapshot) -> String {
     if !snapshot.sampled {
-        "—".into()
+        "-".into()
     } else {
         snapshot
             .hexu_ui
@@ -1194,7 +1297,7 @@ fn format_daemon_memory(
         ConnectionState::Connected(_) if !is_local => "Remote".into(),
         ConnectionState::Connected(_) => {
             if !snapshot.daemon_sampled {
-                "—".into()
+                "-".into()
             } else {
                 snapshot
                     .daemon
@@ -1317,6 +1420,8 @@ mod tests {
         let out = hud_pass(&ctx, &mut state, vec![]);
         hud_click(&ctx, &mut state, hud_control(&out, "VSync"));
         assert!(!state.config.vsync);
+        hud_click(&ctx, &mut state, hud_control(&out, "Adaptive Sync"));
+        assert!(state.config.adaptive_sync);
         hud_click(&ctx, &mut state, hud_control(&out, "Motion"));
         assert!(state.config.animate_interface);
         assert!(motion::is_on());
@@ -1335,6 +1440,7 @@ mod tests {
         let load = || serde_json::from_slice::<crate::config::AppConfig>(&std::fs::read(&path).unwrap()).unwrap();
         let saved = load();
         assert!(!saved.vsync);
+        assert!(saved.adaptive_sync);
         assert!(saved.animate_interface);
         assert_eq!(saved.max_fps, Some(360));
 
@@ -1364,6 +1470,10 @@ mod tests {
         // An idle app has nothing to scale by.
         assert_eq!(graph_points(plot, 5, &[0.0], 0.0), [Pos2::new(110.0, 60.0)]);
         assert!(graph_points(plot, 5, &[], 0.0).is_empty());
+        // Bursty traffic with a zero median must still scale to its peak instead of flattening to zero.
+        assert_eq!(graph_top(0.0, 50_000.0, true), 50_000.0);
+        assert_eq!(graph_top(100.0, 1_000.0, true), 300.0);
+        assert_eq!(graph_top(100.0, 1_000.0, false), 1_000.0);
     }
 
     #[test]
@@ -1480,8 +1590,8 @@ mod tests {
     #[test]
     fn hexu_ui_and_daemon_memory_labels_handle_all_connection_states() {
         let unsampled = perf::PopupUsageSnapshot::default();
-        assert_eq!(format_hexu_ui_memory(&unsampled), "—");
-        assert_eq!(format_hexu_ui_threads(&unsampled), "—");
+        assert_eq!(format_hexu_ui_memory(&unsampled), "-");
+        assert_eq!(format_hexu_ui_threads(&unsampled), "-");
 
         let sampled_known = perf::PopupUsageSnapshot {
             sampled: true,
@@ -1517,7 +1627,7 @@ mod tests {
         assert_eq!(format_daemon_memory(&disconnected, true, &sampled_known), "Offline");
         assert_eq!(format_daemon_memory(&connecting, true, &sampled_known), "Offline");
         assert_eq!(format_daemon_memory(&connected, false, &sampled_known), "Remote");
-        assert_eq!(format_daemon_memory(&connected, true, &unsampled), "—");
+        assert_eq!(format_daemon_memory(&connected, true, &unsampled), "-");
         assert_eq!(format_daemon_memory(&connected, true, &sampled_missing), "Unknown");
         assert_eq!(
             format_daemon_memory(&connected, true, &sampled_known),
@@ -1563,5 +1673,51 @@ mod tests {
         state.daemon_url = "tp3+unix:///home/user/.paseo/tp3.sock".into();
         info.hostname.clear();
         assert!(is_local_daemon_connection(&state, &info));
+    }
+
+    #[test]
+    fn hud_bank_reuses_cached_mesh_and_invalidates_on_theme_or_size_change() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fastframe_fonts::FontSetup::default().definitions());
+        for _ in 0..2 {
+            ctx.run_ui(Default::default(), |_| {}).drop_without_applying_deltas();
+        }
+        let dark = Palette::for_theme(ThemeKind::PaseoDark);
+        let light = Palette::for_theme(ThemeKind::Light);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0));
+        let resized = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        let ppp = 1.0f32.to_bits();
+
+        let (r1, Shape::Mesh(m1)) = build_fast_hud_shape(&ctx, dark, 240.0, 60.0, screen, ppp, 0) else {
+            panic!("expected mesh");
+        };
+        let (r2, Shape::Mesh(m2)) = build_fast_hud_shape(&ctx, dark, 240.0, 60.0, screen, ppp, 0) else {
+            panic!("expected mesh");
+        };
+        assert_eq!(r1, r2);
+        assert!(std::sync::Arc::ptr_eq(&m1, &m2), "identical HUD inputs must reuse cached mesh");
+
+        let (_, Shape::Mesh(m_light)) = build_fast_hud_shape(&ctx, light, 240.0, 60.0, screen, ppp, 0) else {
+            panic!("expected mesh");
+        };
+        assert!(!std::sync::Arc::ptr_eq(&m1, &m_light), "theme change must invalidate HUD bank");
+
+        let mut square_light = light;
+        square_light.macos9 = true;
+        let (_, Shape::Mesh(m_square)) =
+            build_fast_hud_shape(&ctx, square_light, 240.0, 60.0, screen, ppp, 0)
+        else {
+            panic!("expected mesh");
+        };
+        assert!(
+            !std::sync::Arc::ptr_eq(&m_light, &m_square),
+            "square classic pill style must invalidate HUD bank"
+        );
+
+        let mut patch = HudPatchState::default();
+        let mut mesh = Mesh::default();
+        let r_a = update_hud_mesh_in_place(&ctx, dark, 240.0, 60.0, screen, ppp, 0, &mut patch, &mut mesh);
+        let r_b = update_hud_mesh_in_place(&ctx, dark, 240.0, 60.0, resized, ppp, 0, &mut patch, &mut mesh);
+        assert_ne!(r_a, r_b, "screen resize must invalidate HudPatchState even at identical digits");
     }
 }

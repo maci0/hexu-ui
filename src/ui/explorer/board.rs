@@ -7,19 +7,21 @@ use crate::board::{
 };
 use crate::client::UiCommand;
 use crate::config::OwnerAvatarConfig;
+use crate::diff_highlight::active_diff_surface;
 use crate::display::plural;
 use crate::icons::Icon;
 use crate::jrpg_avatar;
 use crate::markdown::{MdStyle, preview_job};
 use crate::state::{self, AppState, ConnectionState};
-use crate::theme::{Palette, ui_font, ui_row};
+use crate::theme::{Palette, ui_font, ui_px, ui_row};
 use crate::toast::Toast;
 use crate::ui::composer::take_enter;
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, IconButton, MenuRow, TextButton, Tone, context_menu, copy_button,
-    elided_galley, empty_state, growing_field_with_id, hairline, hover_fill, menu_row, menu_separator, muted,
-    notice, paint_hover, paint_icon, paint_truncated_text, search_field, segmented_control,
-    tooltip,
+    ButtonKind, CONTROL_HEIGHT, IconButton, MenuRow, TextButton, Tone, cached_no_wrap_galley,
+    context_menu, copy_button, elided_galley, empty_state, frame_render_metrics,
+    growing_field_with_id, hairline, hover_fill, menu_row, menu_separator, muted, notice,
+    paint_cached_text, paint_focus_ring, paint_hover, paint_icon, paint_truncated_text, pointer_in,
+    row_galley_top, search_field, segmented_control, tooltip, truncated_galley,
 };
 use content::{ReferencePicker, attachment_chip, render_extras};
 use egui::{
@@ -38,6 +40,16 @@ const TEXT_LEFT: f32 = MARGIN + AVATAR_SIZE + 10.0;
 const COLLAPSED_POST_MAX_H: f32 = 220.0;
 /// Maximum pinned topic rows shown at once inside the collapsible pinned strip.
 const MAX_VISIBLE_PINS: usize = 6;
+
+fn control_radius(p: &Palette, modern: u8) -> CornerRadius {
+    if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(modern.min(4))
+    } else {
+        CornerRadius::same(modern)
+    }
+}
 
 enum OpenTarget {
     Agent(String),
@@ -76,6 +88,12 @@ pub(in crate::ui) fn close_reply(ctx: &egui::Context, state: &mut AppState, work
 }
 
 pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if state.config.builtin_plugin_uis.uses_builtin_for("hexu-ui-shared-board")
+        && super::shared_board::show(ui, state)
+    {
+        return;
+    }
     let Some(workspace) = state.board.workspace.clone() else {
         if !matches!(state.connection, ConnectionState::Connected(_)) {
             super::show_waiting(ui, p, &state.connection, "Loading board");
@@ -191,16 +209,17 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                 board.avatar_picker_open = !board.avatar_picker_open;
                 board.avatar_error = None;
             }
-            ui.add_space(6.0);
             if board.members_open {
-                ui.label(muted(p, plural(member_count, "member")));
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(muted(p, plural(member_count, "member"))).truncate());
             } else if board.detail.is_none() {
+                ui.add_space(6.0);
                 let count = if found_count == all_root_count {
                     plural(all_root_count, "post")
                 } else {
                     format!("{found_count} of {all_root_count}")
                 };
-                ui.label(muted(p, count));
+                ui.add(egui::Label::new(muted(p, count)).truncate());
             }
         });
     });
@@ -354,10 +373,20 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                         if let Some(model) = &member.model {
                             parts.push(model.clone());
                         }
-                        let label = parts.join("  ·  ");
+                        let label = parts.join(" · ");
                         let (rect, _) = ui.allocate_exact_size(
                             Vec2::new(ui.available_width(), ui_row(60.0)),
                             Sense::hover(),
+                        );
+                        let row_bg = rect.shrink2(Vec2::new(4.0, 1.0));
+                        let row_hot = pointer_in(ui, row_bg);
+                        paint_hover(
+                            ui,
+                            p,
+                            ui.scope_id().with(("board_member", &member.id)),
+                            row_bg,
+                            control_radius(p, 6),
+                            row_hot,
                         );
                         let avatar_rect = Rect::from_center_size(
                             Pos2::new(rect.left() + MARGIN + MEMBER_AVATAR_SIZE * 0.5, rect.center().y),
@@ -377,6 +406,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                                 .max_rect(rect.shrink2(Vec2::new(MARGIN, 0.0)))
                                 .layout(Layout::right_to_left(Align::Center)),
                         );
+                        row.spacing_mut().item_spacing.x = 4.0;
                         row.add_enabled_ui(!draft_busy, |ui| {
                             if TextButton::new(ButtonKind::Secondary, "Mention")
                                 .show(ui, p)
@@ -393,42 +423,76 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                             open = Some(target);
                         }
                         let text_x = avatar_rect.right() + 10.0;
-                        let room = (row.max_rect().right() - row.available_width() - text_x).abs();
-                        let avail_w = (rect.right() - MARGIN - text_x - (rect.width() - 2.0 * MARGIN - row.available_width()) - 6.0).max(40.0);
-                        let _ = room;
-                        let y_name = if member.task.is_some() {
-                            rect.center().y - ui_row(15.0)
+                        let avail_w = (row.available_rect_before_wrap().right() - text_x - 6.0).max(0.0);
+                        let task = member.task.as_deref().map(str::trim).filter(|t| !t.is_empty());
+                        let (y_name, y_label) = if task.is_some() {
+                            (rect.center().y - ui_row(16.0), rect.center().y)
                         } else {
-                            rect.center().y - ui_row(9.0)
+                            (rect.center().y - ui_row(9.0), rect.center().y + ui_row(9.0))
                         };
+                        let name_font = ui_font(Weight::Medium, 13.0);
+                        let label_font = ui_font(Weight::Regular, 11.5);
+                        let task_font = ui_font(Weight::Regular, 11.0);
                         paint_truncated_text(
                             ui.painter(),
                             text_x,
                             y_name,
                             avail_w,
                             &member.name,
-                            ui_font(Weight::Medium, 13.0),
+                            name_font.clone(),
                             p.foreground,
                         );
                         paint_truncated_text(
                             ui.painter(),
                             text_x,
-                            y_name + ui_row(18.0),
+                            y_label,
                             avail_w,
                             &label,
-                            ui_font(Weight::Regular, 11.5),
+                            label_font.clone(),
                             p.foreground_muted,
                         );
-                        if let Some(task) = &member.task {
+                        if let Some(task) = task {
                             paint_truncated_text(
                                 ui.painter(),
                                 text_x,
-                                y_name + ui_row(33.0),
+                                rect.center().y + ui_row(16.0),
                                 avail_w,
                                 task,
-                                ui_font(Weight::Regular, 11.0),
+                                task_font.clone(),
                                 p.foreground_extra_muted,
                             );
+                        }
+                        let text_rect = Rect::from_min_max(
+                            Pos2::new(text_x, rect.top()),
+                            Pos2::new(text_x + avail_w, rect.bottom()),
+                        );
+                        if avail_w > 0.0 && pointer_in(ui, text_rect) {
+                            let is_cut = |s: &str, font| {
+                                cached_no_wrap_galley(ui.painter(), s, font, Color32::PLACEHOLDER)
+                                    .size()
+                                    .x
+                                    > avail_w + 1.0
+                            };
+                            let mut tip_parts = Vec::new();
+                            if is_cut(&member.name, name_font) {
+                                tip_parts.push(member.name.as_str());
+                            }
+                            if is_cut(&label, label_font) {
+                                tip_parts.push(label.as_str());
+                            }
+                            if let Some(task) = task
+                                && is_cut(task, task_font)
+                            {
+                                tip_parts.push(task);
+                            }
+                            if !tip_parts.is_empty() {
+                                let tip_resp = ui.interact(
+                                    text_rect,
+                                    ui.scope_id().with(("board_member_tip", &member.id)),
+                                    Sense::hover(),
+                                );
+                                tooltip(tip_resp, p, &tip_parts.join("\n"), None);
+                            }
                         }
                     }
                 })
@@ -455,7 +519,10 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                 board.detail = None;
             }
             ui.add_space(4.0);
-            ui.label(muted(p, format!("Thread #{}", root_post.display_number())));
+            ui.add(
+                egui::Label::new(muted(p, format!("Thread #{}", root_post.display_number())))
+                    .truncate(),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 copy_button(ui, p, "Copy post", &root_post.text);
                 copy_post_link(ui, p, &workspace, &root_post);
@@ -505,6 +572,15 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                                 6.0,
                             );
                             if root_post.agent_id.is_none() {
+                                if av_resp.hovered() {
+                                    ui.painter().rect_stroke(
+                                        av_rect.expand(1.5),
+                                        control_radius(p, 6),
+                                        Stroke::new(1.5, p.accent_text()),
+                                        StrokeKind::Outside,
+                                    );
+                                }
+                                paint_focus_ring(ui, p, av_rect.expand(1.5), &av_resp);
                                 av_resp.widget_info(|| {
                                     egui::WidgetInfo::labeled(
                                         egui::Role::Button,
@@ -512,32 +588,48 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                                         "Change your avatar",
                                     )
                                 });
-                                if av_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                if tooltip(av_resp, p, "Change your avatar", None)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
                                     action = Some(PostAction::OpenOwnerAvatarPicker);
                                 }
                             }
                             ui.vertical(|ui| {
+                                ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(&root_post.author)
-                                            .font(ui_font(Weight::SemiBold, 14.0))
-                                            .color(p.foreground),
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&root_post.author)
+                                                .font(ui_font(Weight::SemiBold, 14.0))
+                                                .color(p.foreground),
+                                        )
+                                        .truncate(),
                                     );
                                     if board.highlighted_post == Some(root_id) {
-                                        ui.label(RichText::new("Linked message").color(p.accent_text()));
+                                        let accent = p.status_text(p.accent_text(), active_diff_surface(ui, p));
+                                        ui.label(
+                                            RichText::new("Linked message")
+                                                .font(ui_font(Weight::Medium, 11.5))
+                                                .color(accent),
+                                        );
                                     }
                                     if is_pinned {
                                         pin_badge(ui, p);
                                     }
                                 });
                                 let day = root_post.at.map(|(_, day)| day_label(day, today));
-                                let time = [
+                                let time: Vec<String> = [
                                     day.unwrap_or_default(),
                                     root_post.clock.clone(),
                                     format!("#{}", root_post.display_number()),
-                                ];
-                                ui.label(muted(p, time.join("  ·  ")));
+                                ]
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                                ui.label(muted(p, time.join(" · ")));
                                 if !root_post.recipients.is_empty() {
                                     let names = root_post.recipients.iter().map(|id| member_name_from(&members_snapshot, id));
                                     ui.label(muted(p, format!("To {}", names.collect::<Vec<_>>().join(", "))));
@@ -585,6 +677,15 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                                     5.0,
                                 );
                                 if reply.agent_id.is_none() {
+                                    if av_resp.hovered() {
+                                        ui.painter().rect_stroke(
+                                            av_rect.expand(1.5),
+                                            control_radius(p, 5),
+                                            Stroke::new(1.5, p.accent_text()),
+                                            StrokeKind::Outside,
+                                        );
+                                    }
+                                    paint_focus_ring(ui, p, av_rect.expand(1.5), &av_resp);
                                     av_resp.widget_info(|| {
                                         egui::WidgetInfo::labeled(
                                             egui::Role::Button,
@@ -592,21 +693,41 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                                             "Change your avatar",
                                         )
                                     });
-                                    if av_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    if tooltip(av_resp, p, "Change your avatar", None)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
                                         action = Some(PostAction::OpenOwnerAvatarPicker);
                                     }
                                 }
                                 ui.add_space(8.0);
                                 ui.vertical(|ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 3.0;
                                     ui.horizontal(|ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 6.0;
                                         copy_post_link(ui, p, &workspace, reply);
                                         let day = reply.at.filter(|(_, day)| *day != today);
-                                        let day = day.map(|(_, day)| format!("{} ", day_label(day, today))).unwrap_or_default();
-                                        ui.label(muted(p, format!("{day}{}  ·  #{}", reply.clock, reply.display_number())));
+                                        let stamp = match (day, reply.clock.as_str()) {
+                                            (Some((_, day)), clock) if !clock.is_empty() => {
+                                                format!("{} {clock}", day_label(day, today))
+                                            }
+                                            (Some((_, day)), _) => day_label(day, today),
+                                            (None, clock) => clock.to_owned(),
+                                        };
+                                        let meta = if stamp.is_empty() {
+                                            format!("#{}", reply.display_number())
+                                        } else {
+                                            format!("{stamp} · #{}", reply.display_number())
+                                        };
+                                        ui.label(muted(p, meta));
                                         if board.highlighted_post == Some(reply.id) {
-                                            ui.label(RichText::new("Linked message").color(p.accent_text()));
+                                            let accent = p.status_text(p.accent_text(), active_diff_surface(ui, p));
+                                            ui.label(
+                                                RichText::new("Linked message")
+                                                    .font(ui_font(Weight::Medium, 11.5))
+                                                    .color(accent),
+                                            );
                                         }
                                         let name = RichText::new(&reply.author)
                                             .font(ui_font(Weight::SemiBold, 14.0))
@@ -666,6 +787,14 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                 field.request_focus();
             }
             changed = field.changed();
+            if field.lost_focus()
+                && !board.query.is_empty()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            {
+                board.query.clear();
+                changed = true;
+                field.request_focus();
+            }
         });
         if changed {
             board.filter();
@@ -757,6 +886,9 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
                     &match board.oldest_kept() {
                         Some(oldest) => {
                             format!("Posts before #{oldest} are deleted and cannot be searched.")
+                        }
+                        None if board.active_swarm_thread.is_some() => {
+                            "Try a different search or workstream filter.".to_owned()
                         }
                         None => "Try a different search.".to_owned(),
                     },
@@ -896,15 +1028,15 @@ fn owner_avatar_button(
     open: bool,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-    let hot = resp.hovered() || resp.has_focus() || open;
-    if hot {
+    if resp.hovered() || open {
         ui.painter().rect_stroke(
             rect.expand(1.5),
-            CornerRadius::same(6),
+            control_radius(p, 6),
             Stroke::new(1.5, p.accent_text()),
             StrokeKind::Outside,
         );
     }
+    paint_focus_ring(ui, p, rect.expand(1.5), &resp);
     paint_member_avatar(ui, p, rect, None, owner_avatar, owner_rev, 5.0);
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, "Change your avatar")
@@ -935,6 +1067,7 @@ fn owner_avatar_picker(
         .fill(p.surface1)
         .inner_margin(egui::Margin::symmetric(MARGIN as i8, 8))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (preview_rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
                 paint_member_avatar(ui, p, preview_rect, None, owner_avatar, owner_rev, 8.0);
@@ -949,6 +1082,7 @@ fn owner_avatar_picker(
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if IconButton::new(Icon::X, "Close avatar picker")
+                                .small()
                                 .show(ui, p)
                                 .clicked()
                             {
@@ -1001,7 +1135,8 @@ fn owner_avatar_picker(
 
 fn pin_badge(ui: &mut Ui, p: &Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
-    paint_icon(ui, Icon::Pin, rect.center(), 11.0, p.accent_text());
+    let tint = p.status_text(p.accent_text(), active_diff_surface(ui, p));
+    paint_icon(ui, Icon::Pin, rect.center(), 12.0, tint);
 }
 
 fn show_swarm_header(
@@ -1014,26 +1149,35 @@ fn show_swarm_header(
         .fill(p.surface1)
         .inner_margin(egui::Margin::symmetric(MARGIN as i8, 7))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
             let heading = swarm
                 .goal_title
                 .as_deref()
                 .or(swarm.title.as_deref())
-                .unwrap_or("Antigravity Swarm");
+                .unwrap_or("Swarm");
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                paint_icon(ui, Icon::Waypoints, icon_rect.center(), 12.5, p.accent_text());
-                ui.label(
-                    RichText::new(heading)
-                        .font(ui_font(Weight::SemiBold, 12.5))
-                        .color(p.foreground),
+                let tint = p.status_text(p.accent_text(), p.surface1);
+                paint_icon(ui, Icon::Waypoints, icon_rect.center(), 14.0, tint);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(heading)
+                            .font(ui_font(Weight::SemiBold, 12.5))
+                            .color(p.foreground),
+                    )
+                    .truncate(),
                 );
             });
             if let Some(line) = &swarm.goal_line {
-                ui.label(
-                    RichText::new(line)
-                        .font(ui_font(Weight::Regular, 11.5))
-                        .color(p.foreground_muted),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(line)
+                            .font(ui_font(Weight::Regular, 11.5))
+                            .color(p.foreground_muted),
+                    )
+                    .wrap(),
                 );
             }
             if !swarm.threads.is_empty() {
@@ -1059,34 +1203,51 @@ fn show_swarm_header(
 
 fn swarm_filter_pill(ui: &mut Ui, p: &Palette, label: &str, selected: bool) -> bool {
     let font = ui_font(if selected { Weight::SemiBold } else { Weight::Medium }, 11.0);
-    let color = if selected { p.accent_text() } else { p.foreground_muted };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
-    let size = Vec2::new(galley.size().x + 14.0, ui_row(20.0));
+    let max_text_w = (ui.available_width() - 14.0).max(ui_row(48.0));
+    let galley = truncated_galley(ui.painter(), label, font, Color32::PLACEHOLDER, max_text_w);
+    let elided = galley.elided;
+    let size = Vec2::new((galley.size().x + 14.0).ceil(), ui_row(20.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hot = resp.hovered() || resp.has_focus();
     let fill = if selected {
-        p.accent_text().gamma_multiply(0.14)
+        p.accent_tint(if p.dark { 0.22 } else { 0.14 })
     } else if hot {
         p.surface2
     } else {
         p.surface0
     };
-    let border = if selected || resp.has_focus() {
-        p.accent_text()
+    let color = if selected {
+        p.status_text(p.accent_text(), p.surface1.blend(fill))
+    } else if hot {
+        p.foreground
+    } else {
+        p.foreground_muted
+    };
+    let border = if selected {
+        color
+    } else if hot && p.high_contrast {
+        p.foreground
     } else {
         p.border
     };
+    let radius = control_radius(p, 10);
     ui.painter().rect(
         rect,
-        CornerRadius::same(10),
+        radius,
         fill,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
-    ui.painter()
-        .galley(rect.center() - galley.size() * 0.5, galley, color);
+    paint_focus_ring(ui, p, rect, &resp);
+    let at = Pos2::new(
+        (rect.center().x - galley.size().x * 0.5).round(),
+        row_galley_top(ui.painter(), rect.center().y, &galley),
+    );
+    ui.painter().galley_with_override_text_color(at, galley, color);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let resp = if elided { tooltip(resp, p, label, None) } else { resp };
+    resp.clicked()
 }
 
 enum PinnedStripAction {
@@ -1110,29 +1271,38 @@ fn show_pinned_strip(
         .fill(p.surface1)
         .inner_margin(egui::Margin::symmetric(MARGIN as i8, 6))
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 4.0;
             let (hdr_rect, hdr_resp) = ui.allocate_exact_size(
                 Vec2::new(ui.available_width(), ui_row(24.0)),
                 Sense::click(),
             );
             let hot = hdr_resp.hovered() || hdr_resp.has_focus();
-            paint_hover(ui, p, hdr_resp.id, hdr_rect, CornerRadius::same(5), hot);
+            paint_hover(ui, p, hdr_resp.id, hdr_rect, control_radius(p, 5), hot);
+            paint_focus_ring(ui, p, hdr_rect, &hdr_resp);
             paint_icon(
                 ui,
                 Icon::Pin,
                 Pos2::new(hdr_rect.left() + 10.0, hdr_rect.center().y),
                 12.0,
-                p.accent_text(),
+                p.status_text(p.accent_text(), p.surface1),
             );
             let left = hdr_rect.left() + 24.0;
             let title = ui_font(Weight::SemiBold, 12.0);
             let title = paint_truncated_text(
-                ui.painter(), left, hdr_rect.center().y, hdr_rect.width() - 64.0, "Pinned", title, p.foreground,
+                ui.painter(),
+                left,
+                hdr_rect.center().y,
+                (hdr_rect.width() - 64.0).max(0.0),
+                "Pinned",
+                title,
+                p.foreground,
             );
-            ui.painter().text(
+            paint_cached_text(
+                ui.painter(),
                 Pos2::new(left + title + 6.0, hdr_rect.center().y),
                 Align2::LEFT_CENTER,
-                pinned_posts.len(),
+                pinned_posts.len().to_string(),
                 ui_font(Weight::Regular, 12.0),
                 p.foreground_muted,
             );
@@ -1161,21 +1331,19 @@ fn show_pinned_strip(
                         Vec2::new(ui.available_width(), row_h),
                         Sense::click(),
                     );
-                    let row_hot = resp.hovered() || resp.has_focus();
+                    let row_hot = resp.hovered() || resp.has_focus() || pointer_in(ui, rect);
                     let fill = if row_hot { p.surface2 } else { p.surface0 };
                     ui.painter().rect(
                         rect,
-                        CornerRadius::same(6),
+                        control_radius(p, 6),
                         fill,
-                        Stroke::new(
-                            1.0,
-                            if resp.has_focus() { p.accent_text() } else { p.border },
-                        ),
+                        Stroke::new(1.0, p.border),
                         StrokeKind::Inside,
                     );
+                    paint_focus_ring(ui, p, rect, &resp);
 
                     // Unpin button on right
-                    let unpin_size = ui_row(22.0);
+                    let unpin_size = ui_row(24.0);
                     let unpin_rect = Rect::from_center_size(
                         Pos2::new(rect.right() - unpin_size * 0.5 - 6.0, rect.center().y),
                         Vec2::splat(unpin_size),
@@ -1186,11 +1354,12 @@ fn show_pinned_strip(
                             .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
                     );
                     let unpin_clicked = IconButton::new(Icon::PinOff, "Unpin topic")
+                        .small()
                         .show(&mut unpin_ui, p)
                         .clicked();
 
                     let av_rect = Rect::from_center_size(
-                        Pos2::new(rect.left() + 14.0, rect.center().y),
+                        Pos2::new(rect.left() + 16.0, rect.center().y),
                         Vec2::splat(18.0),
                     );
                     paint_member_avatar(
@@ -1205,7 +1374,7 @@ fn show_pinned_strip(
 
                     let text_left = av_rect.right() + 7.0;
                     let text_w = (unpin_rect.left() - text_left - 6.0).max(40.0);
-                    let meta = format!("{}  ·  #{}", post.author, post.display_number());
+                    let meta = format!("{} · #{}", post.author, post.display_number());
                     paint_truncated_text(
                         ui.painter(),
                         text_left,
@@ -1232,7 +1401,7 @@ fn show_pinned_strip(
                     job.wrap.max_width = text_w;
                     job.wrap.max_rows = 1;
                     let galley = elided_galley(ui.painter(), job);
-                    let preview_y = rect.top() + ui_row(20.0);
+                    let preview_y = row_galley_top(ui.painter(), rect.top() + ui_row(28.0), &galley);
                     ui.painter()
                         .galley(Pos2::new(text_left, preview_y), galley, p.foreground);
 
@@ -1295,6 +1464,15 @@ fn show_pinned_strip(
                         }
                     });
                 }
+                if pinned_posts.len() > MAX_VISIBLE_PINS {
+                    ui.label(muted(
+                        p,
+                        format!(
+                            "Showing {MAX_VISIBLE_PINS} of {}",
+                            plural(pinned_posts.len(), "pinned post")
+                        ),
+                    ));
+                }
             }
         });
 }
@@ -1354,7 +1532,7 @@ fn estimate_post_body_height(post: &Post, width: f32, expanded: bool) -> f32 {
     if expanded {
         est
     } else {
-        est.min(ui_row(COLLAPSED_POST_MAX_H) + ui_row(22.0))
+        est.min(ui_row(COLLAPSED_POST_MAX_H) + ui_row(CONTROL_HEIGHT) + ui_row(2.0))
     }
 }
 
@@ -1378,14 +1556,18 @@ fn composer(
     }
     ui.add_enabled_ui(!pending, |ui| {
         if !draft.attachments.is_empty() {
-            egui::ScrollArea::vertical().id_salt("board draft attachments")
+            egui::ScrollArea::vertical().id_salt(("board draft attachments", id_key))
                 .max_height(ui_row(100.0)).auto_shrink([false, true]).show(ui, |ui| {
                     let mut remove = None;
                     for (index, file) in draft.attachments.iter().enumerate() {
                         ui.push_id(index, |ui| {
                             ui.horizontal(|ui| {
+                                let chip_w = (ui.available_width()
+                                    - ui_row(CONTROL_HEIGHT)
+                                    - ui.spacing().item_spacing.x)
+                                    .max(40.0);
                                 ui.scope(|ui| {
-                                    ui.set_max_width(ui.available_width() - ui_row(CONTROL_HEIGHT));
+                                    ui.set_max_width(chip_w);
                                     attachment_chip(ui, p, file, attachment_root);
                                 });
                                 let label = format!("Remove {}", file.name);
@@ -1428,13 +1610,15 @@ fn composer(
     if length > LONGEST_POST - 500 {
         let over = length > LONGEST_POST;
         let color = if over {
-            p.status_danger
+            p.status_text(p.status_danger, active_diff_surface(ui, p))
         } else {
             p.foreground_muted
         };
         let what = if over { "Too long" } else { "Length" };
         ui.label(
-            RichText::new(format!("{what}: {length} of {LONGEST_POST} characters")).color(color),
+            RichText::new(format!("{what}: {length} of {LONGEST_POST} characters"))
+                .font(ui_font(Weight::Regular, 12.0))
+                .color(color),
         );
     }
     let can_post = !pending && draft.staging.is_none();
@@ -1446,7 +1630,7 @@ fn composer(
         ui.horizontal_top(|ui| {
             let button = TextButton::new(ButtonKind::Primary, button_label);
             let button = if pending { button.busy() } else { button };
-            let width = ui.available_width() - ui.spacing().item_spacing.x - button.width(ui);
+            let width = (ui.available_width() - ui.spacing().item_spacing.x - button.width(ui)).max(60.0);
             let field = ui.vertical(|ui| {
                 growing_field_with_id(ui, p, id, &mut draft.text, placeholder, width)
             });
@@ -1555,14 +1739,28 @@ fn post_list(
     let bar = if board.scrolls { crate::win2k::scroll_bar_room() } else { 0.0 };
     let full = ui.available_width() - bar;
     let width = (full - TEXT_LEFT - MARGIN - 4.0).max(40.0);
+    let (ppp_bits, atlas_generation) = frame_render_metrics(ui.ctx());
+    let scale_key = {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = crate::ui::widgets::FxHasher::default();
+        ui_px(13.0).to_bits().hash(&mut h);
+        ui_row(100.0).to_bits().hash(&mut h);
+        atlas_generation.hash(&mut h);
+        let v = h.finish();
+        (v as u32) ^ ((v >> 32) as u32)
+    };
     let key = [
         width.to_bits(),
-        ui_row(100.0).to_bits(),
-        ui.pixels_per_point().to_bits(),
-        u32::from(p.dark),
+        scale_key,
+        ppp_bits,
+        u32::from(p.dark) | (u32::from(p.has_classic_font()) << 1),
     ];
     if board.heights.0 != key {
         board.heights = (key, Default::default());
+    } else if board.heights.1.len() > KEPT_POSTS * 4 {
+        let feed = board.feed.as_ref().unwrap();
+        let live: std::collections::HashSet<u64> = feed.posts.iter().map(|p| p.id).collect();
+        board.heights.1.retain(|(id, _), _| live.contains(id));
     }
     let label_h = ui_row(30.0);
     let head_h = ui_row(22.0);
@@ -1655,12 +1853,15 @@ fn post_list(
                         let text = format!(
                             "The board keeps the last {KEPT_POSTS} posts. Posts before #{oldest} are deleted."
                         );
-                        divider(ui, p, rect, &text, p.foreground_extra_muted, false);
+                        divider(ui, p, rect, &text, p.foreground_extra_muted, false, false);
                     }
                     Row::Day(day) => {
-                        divider(ui, p, rect, &day_label(*day, today), p.foreground_muted, true)
+                        divider(ui, p, rect, &day_label(*day, today), p.foreground_muted, true, false)
                     }
-                    Row::New => divider(ui, p, rect, "New", p.accent_text(), true),
+                    Row::New => {
+                        let accent = p.status_text(p.accent_text(), active_diff_surface(ui, p));
+                        divider(ui, p, rect, "New", accent, true, true)
+                    }
                     Row::Post { index, is_first } => {
                         let feed = board.feed.as_ref().unwrap();
                         let post = &feed.posts[*index];
@@ -1754,7 +1955,7 @@ fn post_list(
             .icon(Icon::ArrowDown)
             .show(&mut over, p);
         over.painter()
-            .set(back, egui::Shape::rect_filled(button.rect, 6, p.surface1));
+            .set(back, egui::Shape::rect_filled(button.rect, control_radius(p, 6), p.surface1));
         if button.clicked() {
             action = None;
             board.jump = true;
@@ -1764,7 +1965,7 @@ fn post_list(
     action
 }
 
-fn divider(ui: &Ui, p: &Palette, rect: Rect, text: &str, color: Color32, has_rule: bool) {
+fn divider(ui: &Ui, p: &Palette, rect: Rect, text: &str, color: Color32, has_rule: bool, accent_rule: bool) {
     let font = ui_font(Weight::Medium, 11.5);
     let room = rect.width() - 2.0 * MARGIN;
     let galley = elided_galley(ui.painter(), {
@@ -1777,7 +1978,7 @@ fn divider(ui: &Ui, p: &Palette, rect: Rect, text: &str, color: Color32, has_rul
     if has_rule {
         let stroke = egui::Stroke::new(
             1.0,
-            if color == p.accent_text() {
+            if accent_rule {
                 color.gamma_multiply(0.5)
             } else {
                 p.border
@@ -1822,18 +2023,15 @@ fn post_row(
     crate::render_cache::record_widget(&resp);
     let pointer_in = ui.rect_contains_pointer(rect);
     let is_hot = resp.hovered() || resp.has_focus() || pointer_in;
-    paint_hover(
-        ui,
-        p,
-        resp.id,
-        rect.shrink2(Vec2::new(2.0, 0.0)),
-        6.into(),
-        is_hot,
-    );
+    let row_bg_rect = rect.shrink2(Vec2::new(2.0, 0.0));
+    paint_hover(ui, p, resp.id, row_bg_rect, control_radius(p, 6), is_hot);
+    paint_focus_ring(ui, p, row_bg_rect, &resp);
 
     let left = rect.left() + TEXT_LEFT;
     let mut top = rect.top() + ui_row(4.0);
     let time = post.clock.clone();
+    let actions_w = ui_row(POST_ACTIONS);
+    let actions_h = ui_row(24.0);
 
     if is_first {
         top += ui_row(4.0);
@@ -1857,10 +2055,19 @@ fn post_row(
                 ui.scope_id().with(("board_owner_avatar", post.id)),
                 Sense::click(),
             );
+            if av_resp.hovered() {
+                ui.painter().rect_stroke(
+                    av_rect.expand(1.5),
+                    control_radius(p, 6),
+                    Stroke::new(1.5, p.accent_text()),
+                    StrokeKind::Outside,
+                );
+            }
+            paint_focus_ring(ui, p, av_rect.expand(1.5), &av_resp);
             av_resp.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, true, "Change your avatar")
             });
-            if av_resp
+            if tooltip(av_resp, p, "Change your avatar", None)
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
@@ -1870,22 +2077,27 @@ fn post_row(
 
         let small = ui_font(Weight::Regular, 11.5);
         let stamp_right = if is_hot {
-            rect.right() - MARGIN - POST_ACTIONS - 6.0
+            rect.right() - MARGIN - actions_w - 6.0
         } else {
             left + width
         };
         let stamp = Pos2::new(stamp_right, cy);
-        let stamp = ui
-            .painter()
-            .text(stamp, Align2::RIGHT_CENTER, &time, small.clone(), p.foreground_muted);
+        let stamp = paint_cached_text(
+            ui.painter(),
+            stamp,
+            Align2::RIGHT_CENTER,
+            &time,
+            small.clone(),
+            p.foreground_muted,
+        );
         let mut room = (stamp.left() - left - 8.0).max(20.0);
         if is_pinned {
             paint_icon(
                 ui,
                 Icon::Pin,
                 Pos2::new(stamp.left() - 10.0, cy),
-                11.0,
-                p.accent_text(),
+                12.0,
+                p.status_text(p.accent_text(), active_diff_surface(ui, p)),
             );
             room = (room - 16.0).max(20.0);
         }
@@ -1916,7 +2128,8 @@ fn post_row(
         top += ui_row(22.0);
     } else if is_hot {
         let at = Pos2::new(rect.left() + MARGIN + AVATAR_SIZE * 0.5, top + ui_row(8.0));
-        ui.painter().text(
+        paint_cached_text(
+            ui.painter(),
             at,
             Align2::CENTER_CENTER,
             &time,
@@ -1958,11 +2171,26 @@ fn post_row(
     let mut measured_body_h = shown_body_h;
 
     if is_long {
+        if !expanded && p.glass.is_none() && !p.eink && !p.high_contrast {
+            let base = active_diff_surface(ui, p);
+            let fade_color = if is_hot { base.blend(hover_fill(p)) } else { base };
+            let fade_h = ui_row(22.0).min(shown_body_h * 0.4);
+            let fade_rect = Rect::from_min_max(
+                Pos2::new(left, top + shown_body_h - fade_h),
+                Pos2::new(left + width, top + shown_body_h),
+            );
+            ui.painter().add(egui::Shape::gradient_rect(
+                fade_rect,
+                egui::Direction::TopDown,
+                [Color32::TRANSPARENT, fade_color],
+            ));
+        }
+        let toggle_h = ui_row(CONTROL_HEIGHT);
         let toggle_top = top + shown_body_h + ui_row(2.0);
         let toggle_label = if expanded { "Show less" } else { "Show more" };
         let toggle_rect = Rect::from_min_size(
             Pos2::new(left, toggle_top),
-            Vec2::new(ui_row(92.0), ui_row(20.0)),
+            Vec2::new(width.min(ui_row(110.0)), toggle_h),
         );
         let mut toggle_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -1975,19 +2203,23 @@ fn post_row(
         {
             action = Some(PostAction::ToggleExpand(post.id));
         }
-        measured_body_h += ui_row(22.0);
+        measured_body_h += toggle_h + ui_row(2.0);
     }
 
     // Hover quick actions (Pin/Unpin + Reply in thread) in top-right of post row, over the text of a
     // post without a header.
     if is_hot {
         let actions_rect = Rect::from_min_size(
-            Pos2::new(rect.right() - MARGIN - POST_ACTIONS, rect.top() + ui_row(4.0) + 1.0),
-            Vec2::new(POST_ACTIONS, 24.0),
+            Pos2::new(rect.right() - MARGIN - actions_w, rect.top() + ui_row(4.0) + 1.0),
+            Vec2::new(actions_w, actions_h),
         );
         if !is_first {
-            let under = ui.stack().bg_color().blend(hover_fill(p));
-            ui.painter().rect_filled(actions_rect.expand2(Vec2::new(4.0, 0.0)), 5.0, under);
+            let under = active_diff_surface(ui, p).blend(hover_fill(p));
+            ui.painter().rect_filled(
+                actions_rect.expand2(Vec2::new(4.0, 0.0)),
+                control_radius(p, 5),
+                under,
+            );
         }
         let mut act_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -2022,7 +2254,8 @@ fn post_row(
             Sense::click(),
         );
         let bar_hot = bar_resp.hovered() || bar_resp.has_focus();
-        paint_hover(ui, p, bar_resp.id, bar_rect, CornerRadius::same(5), bar_hot);
+        paint_hover(ui, p, bar_resp.id, bar_rect, control_radius(p, 5), bar_hot);
+        paint_focus_ring(ui, p, bar_rect, &bar_resp);
 
         let mut x = bar_rect.left() + 4.0;
         for (part_agent, _) in participants {
@@ -2041,7 +2274,11 @@ fn post_row(
             );
             x += MINI_AVATAR_SIZE - 3.0;
         }
-        x += 8.0;
+        if !participants.is_empty() {
+            x += 8.0;
+        } else {
+            x += 2.0;
+        }
         let reply_label = plural(reply_count, "reply");
         paint_truncated_text(
             ui.painter(),
@@ -2050,7 +2287,7 @@ fn post_row(
             (bar_rect.right() - x - 6.0).max(20.0),
             &reply_label,
             ui_font(Weight::Medium, 11.5),
-            p.accent_text(),
+            p.status_text(p.accent_text(), active_diff_surface(ui, p)),
         );
         bar_resp.widget_info(|| {
             egui::WidgetInfo::labeled(
@@ -2779,5 +3016,58 @@ mod tests {
         assert_eq!(page.state.explorer.active_tab, ExplorerTab::Board);
         assert_eq!(page.state.board.unread_count(), 0);
         assert!(!page.has("2 new messages"));
+    }
+
+    #[test]
+    fn long_swarm_workstream_pill_stays_inside_explorer_panel() {
+        let mut page = Page::new(json!([]));
+        let watch = page.state.board.watch();
+        let long_title = "Very long workstream thread name ".repeat(6);
+        let feed: Feed = serde_json::from_value(json!({
+            "posts": [post(1, 2, "Working on it.")],
+            "members": [],
+            "swarm": {
+                "swarmId": "swarm-1",
+                "coordinatorAgentId": "coord",
+                "title": "Swarm",
+                "goalTitle": "Goal",
+                "threads": [{ "id": "t-long", "title": long_title, "tasks": [] }]
+            }
+        }))
+        .unwrap();
+        page.state.board.receive(watch, Ok(feed));
+        page.settle();
+        let tree = page.draw_tree(Vec::new());
+        let pill = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label().is_some_and(|l| l.starts_with("Very long workstream")))
+            .expect("workstream pill node")
+            .1
+            .bounds()
+            .expect("workstream pill bounds");
+        assert!(
+            pill.x1 <= 800.0 - f64::from(MARGIN) + 1.0,
+            "workstream pill overflows panel right edge: {pill:?}"
+        );
+    }
+
+    #[test]
+    fn post_height_cache_invalidates_when_ui_font_size_shrinks_below_default() {
+        let mut page = Page::new(json!([post(1, 2, "Short update.")]));
+        crate::theme::set_ui_font_size(crate::config::DEFAULT_UI_FONT_SIZE);
+        page.settle();
+        let key_default = page.state.board.heights.0;
+        assert!(page.state.board.heights.1.contains_key(&(1, false)));
+
+        // Shrinking below default changes ui_px while leaving ui_row unchanged.
+        crate::theme::set_ui_font_size(crate::config::DEFAULT_UI_FONT_SIZE - 2.0);
+        page.settle();
+        let key_small = page.state.board.heights.0;
+        crate::theme::set_ui_font_size(crate::config::DEFAULT_UI_FONT_SIZE);
+        assert_ne!(
+            key_default, key_small,
+            "shrinking font size below default must invalidate board height cache key"
+        );
     }
 }

@@ -325,6 +325,7 @@ mod tests {
                 label: if large { 57.2 } else { 25.0 },
                 large,
                 edge: Color32::from_rgb(92, 205, 168),
+                text: if dark { Color32::WHITE } else { Color32::BLACK },
                 mood: Mood::Aurora,
                 dark,
                 heat: 0.0,

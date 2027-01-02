@@ -28,6 +28,7 @@ pub(super) fn show_sheet(ui: &mut Ui, state: &mut AppState, p: &Palette, tabs_on
     if !state.show_left_sidebar || state.focus_mode {
         sheet.min.x += 2.0;
     }
+    sheet.max = sheet.max.max(sheet.min);
     paint_sheet(ui.painter(), p, sheet, winxp::WINDOW);
     let spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -53,7 +54,8 @@ pub(super) fn show_sheet(ui: &mut Ui, state: &mut AppState, p: &Palette, tabs_on
     }
     ui.spacing_mut().item_spacing = spacing;
 
-    let page = sheet.shrink(PAD);
+    let mut page = sheet.shrink(PAD);
+    page.max = page.max.max(page.min);
     // A page of controls is grey. The conversation is white in a well of its own.
     let on_page = if state.active_view == ActiveView::Conversation { *p } else { p.on_face() };
     let stack = widgets::painted_fill(on_page.surface0);
@@ -72,6 +74,9 @@ pub(super) fn show_sheet(ui: &mut Ui, state: &mut AppState, p: &Palette, tabs_on
 /// Paints the sheet that the tabs of a classic theme stand on. The active tab covers its
 /// edge, so it comes first. In Windows XP it fades from `top` to the color of the window.
 pub(super) fn paint_sheet(painter: &egui::Painter, p: &Palette, sheet: Rect, top: Color32) {
+    if !sheet.is_positive() {
+        return;
+    }
     if p.win2k {
         win2k::paint_bevel(painter, sheet, win2k::FACE, Edge::Raised);
     } else if p.macos9 {
@@ -91,21 +96,16 @@ pub(super) fn paint_sheet(painter: &egui::Painter, p: &Palette, sheet: Rect, top
     }
 }
 
-/// Paints the rounded card fill using a GPU-retained cached mesh when wgpu retention is active,
-/// falling back to `Shape::rect_filled` on CPU/OpenGL and headless tests.
-pub(super) fn paint_card_fill(painter: &egui::Painter, card: Rect, fill: Color32) {
-    if !pane::is_gpu_used() {
-        painter.rect_filled(card, CARD_RADIUS, fill);
-        return;
-    }
-    type Key = ([u32; 4], Color32, u32, bool);
+type CardFillCacheKey = ([u32; 4], Color32, u32, bool, u32);
+type CardEdgeCacheKey = ([u32; 4], Color32, Color32, u32, bool, u32);
+
+fn card_fill_mesh(ctx: &egui::Context, card: Rect, fill: Color32) -> (CardFillCacheKey, std::sync::Arc<egui::Mesh>) {
     thread_local! {
-        static CACHE: std::cell::RefCell<Option<(Key, std::sync::Arc<egui::Mesh>)>> =
+        static CACHE: std::cell::RefCell<Option<(CardFillCacheKey, std::sync::Arc<egui::Mesh>)>> =
             const { std::cell::RefCell::new(None) };
     }
-    let ctx = painter.ctx();
-    let feathering = ctx.tessellation_options(|o| o.feathering);
-    let key: Key = (
+    let (feathering, feathering_size) = ctx.tessellation_options(|o| (o.feathering, o.feathering_size_in_pixels.to_bits()));
+    let key: CardFillCacheKey = (
         [
             card.min.x.to_bits(),
             card.min.y.to_bits(),
@@ -115,6 +115,7 @@ pub(super) fn paint_card_fill(painter: &egui::Painter, card: Rect, fill: Color32
         fill,
         ctx.pixels_per_point().to_bits(),
         feathering,
+        feathering_size,
     );
     let mesh = CACHE.with(|c| {
         let mut guard = c.borrow_mut();
@@ -130,6 +131,17 @@ pub(super) fn paint_card_fill(painter: &egui::Painter, card: Rect, fill: Color32
         *guard = Some((key, std::sync::Arc::clone(&arc)));
         arc
     });
+    (key, mesh)
+}
+
+/// Paints the rounded card fill using a GPU-retained cached mesh when wgpu retention is active,
+/// falling back to `Shape::rect_filled` on CPU/OpenGL and headless tests.
+pub(super) fn paint_card_fill(painter: &egui::Painter, card: Rect, fill: Color32) {
+    if !pane::is_gpu_used() {
+        painter.rect_filled(card, CARD_RADIUS, fill);
+        return;
+    }
+    let (key, mesh) = card_fill_mesh(painter.ctx(), card, fill);
     use std::hash::{Hash, Hasher};
     let mut hasher = widgets::FxHasher::default();
     0x4649_4c4cu32.hash(&mut hasher);
@@ -137,43 +149,50 @@ pub(super) fn paint_card_fill(painter: &egui::Painter, card: Rect, fill: Color32
     pane::paint_cached_mesh(painter, hasher.finish(), painter.clip_rect(), mesh);
 }
 
-/// Rounds the corners of what was drawn in `card` by covering them with `outside`, and outlines it.
-pub(super) fn paint_card_edge(painter: &egui::Painter, card: Rect, outside: Color32, border: Color32) {
-    if !pane::is_gpu_used() {
-        const STEPS: u32 = 8;
-        let mut mesh = egui::Mesh::default();
-        for (i, corner) in [card.right_bottom(), card.left_bottom(), card.left_top(), card.right_top()]
-            .into_iter()
-            .enumerate()
-        {
-            let center = corner
-                + Vec2::new(
-                    (card.center().x - corner.x).signum(),
-                    (card.center().y - corner.y).signum(),
-                ) * CARD_RADIUS;
-            let first = mesh.vertices.len() as u32;
-            mesh.colored_vertex(corner, outside);
-            for step in 0..=STEPS {
-                let quarter = i as f32 + step as f32 / STEPS as f32;
-                let on_arc = Vec2::angled(quarter * std::f32::consts::FRAC_PI_2) * CARD_RADIUS;
-                mesh.colored_vertex(center + on_arc, outside);
-            }
-            for step in 1..=STEPS {
-                mesh.add_triangle(first, first + step, first + step + 1);
-            }
-        }
-        painter.add(egui::Shape::mesh(mesh));
-        painter.rect_stroke(card, CARD_RADIUS, Stroke::new(1.0, border), StrokeKind::Inside);
-        return;
+fn card_corners_mesh(card: Rect, outside: Color32) -> egui::Mesh {
+    const STEPS: u32 = 8;
+    let mut mesh = egui::Mesh::default();
+    let radius = CARD_RADIUS
+        .min(card.width() * 0.5)
+        .min(card.height() * 0.5);
+    if radius <= 0.0 {
+        return mesh;
     }
-    type Key = ([u32; 4], Color32, Color32, u32, bool);
+    for (i, corner) in [card.right_bottom(), card.left_bottom(), card.left_top(), card.right_top()]
+        .into_iter()
+        .enumerate()
+    {
+        let center = corner
+            + Vec2::new(
+                (card.center().x - corner.x).signum(),
+                (card.center().y - corner.y).signum(),
+            ) * radius;
+        let first = mesh.vertices.len() as u32;
+        mesh.colored_vertex(corner, outside);
+        for step in 0..=STEPS {
+            let quarter = i as f32 + step as f32 / STEPS as f32;
+            let on_arc = Vec2::angled(quarter * std::f32::consts::FRAC_PI_2) * radius;
+            mesh.colored_vertex(center + on_arc, outside);
+        }
+        for step in 1..=STEPS {
+            mesh.add_triangle(first, first + step, first + step + 1);
+        }
+    }
+    mesh
+}
+
+fn card_edge_mesh(
+    ctx: &egui::Context,
+    card: Rect,
+    outside: Color32,
+    border: Color32,
+) -> (CardEdgeCacheKey, std::sync::Arc<egui::Mesh>) {
     thread_local! {
-        static CACHE: std::cell::RefCell<Option<(Key, std::sync::Arc<egui::Mesh>)>> =
+        static CACHE: std::cell::RefCell<Option<(CardEdgeCacheKey, std::sync::Arc<egui::Mesh>)>> =
             const { std::cell::RefCell::new(None) };
     }
-    let ctx = painter.ctx();
-    let feathering = ctx.tessellation_options(|o| o.feathering);
-    let key: Key = (
+    let (feathering, feathering_size) = ctx.tessellation_options(|o| (o.feathering, o.feathering_size_in_pixels.to_bits()));
+    let key: CardEdgeCacheKey = (
         [
             card.min.x.to_bits(),
             card.min.y.to_bits(),
@@ -184,6 +203,7 @@ pub(super) fn paint_card_edge(painter: &egui::Painter, card: Rect, outside: Colo
         border,
         ctx.pixels_per_point().to_bits(),
         feathering,
+        feathering_size,
     );
     let mesh = CACHE.with(|c| {
         let mut guard = c.borrow_mut();
@@ -192,28 +212,7 @@ pub(super) fn paint_card_edge(painter: &egui::Painter, card: Rect, outside: Colo
         {
             return std::sync::Arc::clone(m);
         }
-        const STEPS: u32 = 8;
-        let mut mesh = egui::Mesh::default();
-        for (i, corner) in [card.right_bottom(), card.left_bottom(), card.left_top(), card.right_top()]
-            .into_iter()
-            .enumerate()
-        {
-            let center = corner
-                + Vec2::new(
-                    (card.center().x - corner.x).signum(),
-                    (card.center().y - corner.y).signum(),
-                ) * CARD_RADIUS;
-            let first = mesh.vertices.len() as u32;
-            mesh.colored_vertex(corner, outside);
-            for step in 0..=STEPS {
-                let quarter = i as f32 + step as f32 / STEPS as f32;
-                let on_arc = Vec2::angled(quarter * std::f32::consts::FRAC_PI_2) * CARD_RADIUS;
-                mesh.colored_vertex(center + on_arc, outside);
-            }
-            for step in 1..=STEPS {
-                mesh.add_triangle(first, first + step, first + step + 1);
-            }
-        }
+        let mut mesh = card_corners_mesh(card, outside);
         let stroke = Stroke::new(1.0, border);
         let stroke_mesh = widgets::tessellated(
             ctx,
@@ -224,6 +223,17 @@ pub(super) fn paint_card_edge(painter: &egui::Painter, card: Rect, outside: Colo
         *guard = Some((key, std::sync::Arc::clone(&arc)));
         arc
     });
+    (key, mesh)
+}
+
+/// Rounds the corners of what was drawn in `card` by covering them with `outside`, and outlines it.
+pub(super) fn paint_card_edge(painter: &egui::Painter, card: Rect, outside: Color32, border: Color32) {
+    if !pane::is_gpu_used() {
+        painter.add(egui::Shape::mesh(card_corners_mesh(card, outside)));
+        painter.rect_stroke(card, CARD_RADIUS, Stroke::new(1.0, border), StrokeKind::Inside);
+        return;
+    }
+    let (key, mesh) = card_edge_mesh(painter.ctx(), card, outside, border);
     use std::hash::{Hash, Hasher};
     let mut hasher = widgets::FxHasher::default();
     0x4544_4745u32.hash(&mut hasher);
@@ -345,6 +355,10 @@ fn page_key(state: &AppState) -> u64 {
     state.config.show_fps_hud.hash(&mut h);
     state.config.show_cpu_use.hash(&mut h);
     state.config.vsync.hash(&mut h);
+    state.config.adaptive_sync.hash(&mut h);
+    if state.active_view == ActiveView::Tasks {
+        state.config.timeline_tasks.use_kanban_board().hash(&mut h);
+    }
     state.schedules.items.len().hash(&mut h);
     state.schedules.loaded.hash(&mut h);
     state.schedules.loading.hash(&mut h);
@@ -417,15 +431,23 @@ pub(super) fn show_active_view(ui: &mut Ui, state: &mut AppState, p: &Palette, b
                     state.split_layout.as_ref().map(|s| s.active_pane).hash(&mut h);
                     (state.explorer.active_tab as u8).hash(&mut h);
                     state.show_right_explorer.hash(&mut h);
-                    state.schedules.items.len().hash(&mut h);
+                    if state.active_view == ActiveView::Tasks {
+        state.config.timeline_tasks.use_kanban_board().hash(&mut h);
+    }
+    state.schedules.items.len().hash(&mut h);
                     state.yolo_mode.hash(&mut h);
                     state.dictation.is_active().hash(&mut h);
                     state.agents_version.hash(&mut h);
                     state.workspaces_version.hash(&mut h);
                     state.config.ui_font_size.to_bits().hash(&mut h);
+                    state.config.content_font_size.to_bits().hash(&mut h);
+                    state.config.code_font_size.to_bits().hash(&mut h);
+                    state.config.spellcheck.hash(&mut h);
                     (state.config.content_width as u8).hash(&mut h);
                     (state.config.density as u8).hash(&mut h);
                     std::mem::discriminant(&state.connection).hash(&mut h);
+                    state.composer_text.len().hash(&mut h);
+                    state.composer_images.len().hash(&mut h);
                     if let Some(id) = state.selected_agent_id.as_deref()
                         && let Some(d) = state.drafts.get(id)
                     {
@@ -513,9 +535,18 @@ pub(super) fn show_active_view(ui: &mut Ui, state: &mut AppState, p: &Palette, b
                         overview::is_open(state).hash(&mut h);
                         (state.config.content_width as u8).hash(&mut h);
                         (state.config.density as u8).hash(&mut h);
+                        state.config.ui_font_size.to_bits().hash(&mut h);
                         state.config.content_font_size.to_bits().hash(&mut h);
                         state.config.code_font_size.to_bits().hash(&mut h);
+                        state.config.user_bubble_percent.hash(&mut h);
+                        state.config.auto_expand_reasoning.hash(&mut h);
                         (state.config.chat_display as u8).hash(&mut h);
+                        opts.agent_steps.hash(&mut h);
+                        opts.tool_icons.hash(&mut h);
+                        opts.open_failed_calls.hash(&mut h);
+                        opts.block_details_panel.hash(&mut h);
+                        opts.rich_turn_footer.hash(&mut h);
+                        opts.quote_actions.hash(&mut h);
                         h.finish()
                     };
                     pane::show_with_key(ui, Pane::Conversation, conv_key, view, |ui| {
@@ -614,4 +645,92 @@ pub(super) fn show_active_view(ui: &mut Ui, state: &mut AppState, p: &Palette, b
         }
     }
     toast_anchor
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ThemeKind;
+    use std::sync::Arc;
+
+    #[test]
+    fn card_fill_and_edge_meshes_hit_cache_and_invalidate_on_input_change() {
+        let ctx = egui::Context::default();
+        let card = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(400.0, 300.0));
+        let p = Palette::for_theme(ThemeKind::PaseoDark);
+
+        let (_, fill_a) = card_fill_mesh(&ctx, card, p.surface0);
+        let (_, fill_b) = card_fill_mesh(&ctx, card, p.surface0);
+        assert!(Arc::ptr_eq(&fill_a, &fill_b), "identical card fill inputs must hit cache");
+
+        let (_, fill_moved) = card_fill_mesh(&ctx, card.translate(Vec2::new(1.0, 0.0)), p.surface0);
+        assert!(!Arc::ptr_eq(&fill_a, &fill_moved), "moved rect must invalidate card fill cache");
+
+        let (_, fill_recolored) = card_fill_mesh(&ctx, card, p.surface1);
+        assert!(!Arc::ptr_eq(&fill_a, &fill_recolored), "changed fill color must invalidate cache");
+
+        let (_, edge_a) = card_edge_mesh(&ctx, card, p.surface_sidebar, p.border);
+        let (_, edge_b) = card_edge_mesh(&ctx, card, p.surface_sidebar, p.border);
+        assert!(Arc::ptr_eq(&edge_a, &edge_b), "identical card edge inputs must hit cache");
+
+        let (_, edge_border) = card_edge_mesh(&ctx, card, p.surface_sidebar, p.border_accent);
+        assert!(!Arc::ptr_eq(&edge_a, &edge_border), "changed border color must invalidate cache");
+
+        let (_, edge_outside) = card_edge_mesh(&ctx, card, p.surface0, p.border);
+        assert!(!Arc::ptr_eq(&edge_a, &edge_outside), "changed outside color must invalidate cache");
+
+        // Changing tessellation feathering must also invalidate both caches.
+        let (_, fill_before) = card_fill_mesh(&ctx, card, p.surface0);
+        let (_, edge_before) = card_edge_mesh(&ctx, card, p.surface_sidebar, p.border);
+        ctx.tessellation_options_mut(|o| o.feathering = !o.feathering);
+        let (_, fill_after) = card_fill_mesh(&ctx, card, p.surface0);
+        let (_, edge_after) = card_edge_mesh(&ctx, card, p.surface_sidebar, p.border);
+        assert!(!Arc::ptr_eq(&fill_before, &fill_after), "feathering change must invalidate fill cache");
+        assert!(!Arc::ptr_eq(&edge_before, &edge_after), "feathering change must invalidate edge cache");
+    }
+
+    #[test]
+    fn show_sheet_handles_tiny_viewport_without_inverted_rect() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        for kind in [ThemeKind::Windows2000, ThemeKind::WinXp, ThemeKind::MacOs9, ThemeKind::NextStep] {
+            let p = Palette::for_theme(kind);
+            state.palette = p;
+            let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::new(8.0, 12.0));
+            let input = egui::RawInput { screen_rect: Some(tiny), ..Default::default() };
+            let output = ctx.run_ui(input, |ui| {
+                let _ = show_sheet(ui, &mut state, &p, false, 0.0);
+            });
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn card_corners_mesh_clamps_radius_on_tiny_and_empty_rects() {
+        let empty = card_corners_mesh(Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::ZERO), Color32::BLACK);
+        assert!(empty.vertices.is_empty(), "zero-size rect should produce no corner triangles");
+
+        let tiny = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(6.0, 4.0));
+        let mesh = card_corners_mesh(tiny, Color32::BLACK);
+        assert!(!mesh.vertices.is_empty());
+        for v in &mesh.vertices {
+            assert!(
+                tiny.expand(0.01).contains(v.pos),
+                "corner vertex {:?} must stay inside tiny rect {:?}",
+                v.pos,
+                tiny
+            );
+        }
+    }
+
+    #[test]
+    fn page_key_invalidates_when_tasks_kanban_toggle_changes() {
+        let (_ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.active_view = ActiveView::Tasks;
+        state.config.timeline_tasks.enabled = true;
+        state.config.timeline_tasks.kanban_board = false;
+        let list_key = page_key(&state);
+        state.config.timeline_tasks.kanban_board = true;
+        let kanban_key = page_key(&state);
+        assert_ne!(list_key, kanban_key, "toggling tasks kanban view must invalidate Pane::Page key");
+    }
 }

@@ -8,12 +8,13 @@ use crate::tabs_layout::SplitPreset;
 use crate::theme::{Palette, ui_font, ui_row};
 use crate::ui::subagents::pill_frame;
 use crate::ui::widgets::{
-    CONTROL_HEIGHT, MenuRow, hover_fill, menu_caption, menu_row, menu_row_height, menu_separator, name_button,
-    paint_checkbox, paint_hover, paint_icon, paint_status_indicator, paint_truncated_text,
-    pointer_in, row_galley_top, tooltip,
+    CONTROL_HEIGHT, MenuRow, cached_no_wrap_galley, hover_fill, menu_caption, menu_message,
+    menu_row, menu_row_height, menu_separator, name_button, paint_checkbox, paint_focus_ring,
+    paint_hover, paint_icon, paint_status_indicator, paint_truncated_text, pointer_in,
+    row_galley_top, tooltip,
 };
 use egui::emath::GuiRounding as _;
-use egui::{Align, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use fastframe_fonts::Weight;
 use std::collections::{HashMap, HashSet};
 
@@ -56,6 +57,35 @@ fn summarize<'a>(targets: impl Iterator<Item = (&'a str, &'a AgentSnapshot)>) ->
     (summary.count >= 2).then_some(summary)
 }
 
+/// Non-interactive info badge matching `pill_frame` height and theme geometry.
+fn static_pill_frame(ui: &mut Ui, p: &Palette, width: f32, tinted: bool) -> Rect {
+    const PAD: f32 = 10.0;
+    let size = Vec2::new((2.0 * PAD + width).ceil(), ui_row(CONTROL_HEIGHT));
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same((rect.height() * 0.5).round() as u8)
+    };
+    let fill = if tinted {
+        p.surface1.blend(p.accent_tint(0.12))
+    } else {
+        p.surface1
+    };
+    let stroke = Stroke::new(
+        1.0,
+        if tinted {
+            p.accent_bright.gamma_multiply(0.45)
+        } else {
+            p.border_accent
+        },
+    );
+    ui.painter().rect(rect, radius, fill, stroke, StrokeKind::Inside);
+    rect.shrink2(Vec2::new(PAD, 0.0))
+}
+
 /// The editor and toolbar share the strip's count of valid multi-send targets.
 pub(super) fn show_broadcast_bar(
     ui: &mut Ui,
@@ -85,26 +115,36 @@ pub(super) fn show_broadcast_bar(
         format!("Multi-send · {}", plural(count, "tab"))
     };
     let font = ui_font(Weight::Medium, 12.0);
-    let galley = row
-        .painter()
-        .layout_no_wrap(header_text, font.clone(), p.accent_text());
-    let (hrect, _, _) = pill_frame(&mut row, p, 14.0 + 5.0 + galley.size().x, true);
+    let galley = cached_no_wrap_galley(row.painter(), &header_text, font.clone(), p.accent_text());
+    let max_header_text = (area.width() - 20.0 - 19.0).max(0.0);
+    let header_w = galley.size().x.min(max_header_text);
+    let hrect = static_pill_frame(&mut row, p, 14.0 + 5.0 + header_w, true);
     let hcy = hrect.center().y;
     paint_icon(&row, Icon::Users, Pos2::new(hrect.left() + 7.0, hcy), 13.0, p.accent_text());
-    row.painter().galley(
-        Pos2::new(hrect.left() + 19.0, row_galley_top(row.painter(), hcy, &galley)),
-        galley,
-        p.accent_text(),
-    );
+    if galley.size().x <= max_header_text {
+        row.painter().galley(
+            Pos2::new(hrect.left() + 19.0, row_galley_top(row.painter(), hcy, &galley)),
+            galley,
+            p.accent_text(),
+        );
+    } else if max_header_text > 0.0 {
+        paint_truncated_text(
+            row.painter(),
+            hrect.left() + 19.0,
+            hcy,
+            max_header_text,
+            &header_text,
+            font.clone(),
+            p.accent_text(),
+        );
+    }
 
     // Interactive target chips: click body to jump to tab, click X to remove from multi-send
     for (id, snapshot, status) in chips.into_iter().flatten() {
         let is_active = state.selected_agent_id.as_deref() == Some(id);
         let title = snapshot.display_title();
         let chip_font = ui_font(if is_active { Weight::Medium } else { Weight::Regular }, 12.0);
-        let title_w = row
-            .painter()
-            .layout_no_wrap(title.to_owned(), chip_font.clone(), p.foreground)
+        let title_w = cached_no_wrap_galley(row.painter(), title, chip_font.clone(), Color32::PLACEHOLDER)
             .size()
             .x
             .min(120.0);
@@ -139,8 +179,14 @@ pub(super) fn show_broadcast_bar(
         );
         let close_center = Pos2::new(crect.right() - 5.0, ccy);
         let close_hit = Rect::from_center_size(close_center, Vec2::splat(16.0));
-        let close_resp = row.interact(close_hit, row.scope_id().with(("bc_rm", id)), Sense::click());
-        let close_tint = if close_resp.hovered() {
+        let close_resp = row
+            .interact(close_hit, row.scope_id().with(("bc_rm", id)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let close_hot = close_resp.hovered() || close_resp.has_focus();
+        if close_hot {
+            row.painter().circle_filled(close_center, 7.5, hover_fill(p));
+        }
+        let close_tint = if close_hot {
             p.foreground
         } else {
             p.foreground_muted
@@ -155,10 +201,13 @@ pub(super) fn show_broadcast_bar(
     }
     if count > MAX_CHIPS {
         let more_text = format!("+{} more", count - MAX_CHIPS);
-        let mg = row
-            .painter()
-            .layout_no_wrap(more_text, ui_font(Weight::Regular, 12.0), p.foreground_muted);
-        let (mrect, _, _) = pill_frame(&mut row, p, mg.size().x, false);
+        let mg = cached_no_wrap_galley(
+            row.painter(),
+            &more_text,
+            ui_font(Weight::Regular, 12.0),
+            p.foreground_muted,
+        );
+        let mrect = static_pill_frame(&mut row, p, mg.size().x, false);
         row.painter().galley(
             Pos2::new(mrect.left(), row_galley_top(row.painter(), mrect.center().y, &mg)),
             mg,
@@ -168,17 +217,17 @@ pub(super) fn show_broadcast_bar(
 
     // One-click Stop All when 2+ targeted tabs are running
     if running_count >= 2 {
+        let danger_fg = p.status_text(p.status_danger, p.surface1);
         let stop_label = format!("Stop {running_count}");
-        let stop_g = row
-            .painter()
-            .layout_no_wrap(stop_label, font.clone(), p.status_danger);
+        let stop_g = cached_no_wrap_galley(row.painter(), &stop_label, font.clone(), danger_fg);
         let (strect, stresp, _) = pill_frame(&mut row, p, 14.0 + 4.0 + stop_g.size().x, false);
+        stresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Stop all running multi-send agents"));
         let stcy = strect.center().y;
-        paint_icon(&row, Icon::CircleStop, Pos2::new(strect.left() + 7.0, stcy), 12.0, p.status_danger);
+        paint_icon(&row, Icon::CircleStop, Pos2::new(strect.left() + 7.0, stcy), 12.0, danger_fg);
         row.painter().galley(
             Pos2::new(strect.left() + 18.0, row_galley_top(row.painter(), stcy, &stop_g)),
             stop_g,
-            p.status_danger,
+            danger_fg,
         );
         if tooltip(stresp, p, "Stop all running multi-send agents", None).clicked() {
             action = Some(BroadcastAction::StopRunning);
@@ -202,12 +251,16 @@ pub(super) fn show_broadcast_bar(
                 "Show these tabs side by side",
             )
         };
-        let split_g = row
-            .painter()
-            .layout_no_wrap(label.into(), font.clone(), p.foreground);
+        let split_g = cached_no_wrap_galley(row.painter(), label, font.clone(), p.foreground);
         let (srect, sresp, _) = pill_frame(&mut row, p, 14.0 + 4.0 + split_g.size().x, false);
+        sresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
         let scy = srect.center().y;
-        paint_icon(&row, icon, Pos2::new(srect.left() + 7.0, scy), 12.0, p.foreground_muted);
+        let icon_tint = if sresp.hovered() || sresp.has_focus() {
+            p.foreground
+        } else {
+            p.foreground_muted
+        };
+        paint_icon(&row, icon, Pos2::new(srect.left() + 7.0, scy), 12.0, icon_tint);
         row.painter().galley(
             Pos2::new(srect.left() + 18.0, row_galley_top(row.painter(), scy, &split_g)),
             split_g,
@@ -219,14 +272,18 @@ pub(super) fn show_broadcast_bar(
     }
 
     // Clear button
-    let clear_g = row
-        .painter()
-        .layout_no_wrap("Clear".into(), font, p.foreground_muted);
+    let clear_g = cached_no_wrap_galley(row.painter(), "Clear", font, Color32::PLACEHOLDER);
     let (clrect, clresp, _) = pill_frame(&mut row, p, clear_g.size().x, false);
-    row.painter().galley(
+    clresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Return to sending to active tab only"));
+    let clear_color = if clresp.hovered() || clresp.has_focus() {
+        p.foreground
+    } else {
+        p.foreground_muted
+    };
+    row.painter().galley_with_override_text_color(
         Pos2::new(clrect.left(), row_galley_top(row.painter(), clrect.center().y, &clear_g)),
         clear_g,
-        p.foreground_muted,
+        clear_color,
     );
     if tooltip(clresp, p, "Return to sending to active tab only", None).clicked() {
         action = Some(BroadcastAction::Clear);
@@ -268,7 +325,7 @@ pub(super) fn show_broadcast_picker(
     let font = ui_font(Weight::Medium, 12.0);
     let count_galley = count_text
         .as_ref()
-        .map(|t| ui.painter().layout_no_wrap(t.clone(), font.clone(), p.accent_text()));
+        .map(|t| cached_no_wrap_galley(ui.painter(), t, font.clone(), p.accent_text()));
     let height = ui_row(CONTROL_HEIGHT).min(DISC);
     let width = match &count_galley {
         Some(g) => (8.0 + 14.0 + 4.0 + g.size().x + 8.0).ceil(),
@@ -281,24 +338,62 @@ pub(super) fn show_broadcast_picker(
     let btn_id = composer_id.with("broadcast_btn");
     let popup_id = composer_id.with("broadcast_popup");
     let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-    let resp = ui.interact(rect, btn_id, Sense::click());
+    let resp = ui
+        .interact(rect, btn_id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     let hot = resp.hovered() || resp.has_focus() || open;
+    let btn_radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(6)
+    };
 
-    if active {
+    let mut macos9_ink = None;
+    if p.win2k {
+        let held = resp.is_pointer_button_down_on();
+        crate::ui::widgets::paint_tool_button(ui, rect, hot, held, active || open);
+        if resp.has_focus() {
+            crate::win2k::paint_focus(ui.painter(), rect.shrink(2.0), p.on_own_surface().foreground);
+        }
+    } else if p.macos9 {
+        if hot || active || open {
+            macos9_ink = Some(crate::macos9::button(ui.painter(), rect, &resp, false, active || open));
+        }
+    } else if p.nextstep {
+        if hot || active || open {
+            crate::nextstep::button(ui.painter(), rect, &resp, false, active || open);
+        }
+    } else if p.winxp {
+        let held = resp.is_pointer_button_down_on();
+        crate::winxp::paint_button(
+            ui.painter(),
+            rect,
+            crate::winxp::XpButtonKind::Toolbar,
+            resp.hovered(),
+            held,
+            resp.has_focus(),
+            active || open,
+        );
+    } else if active {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), p.accent_tint(0.18));
+            .rect_filled(rect, btn_radius, p.accent_tint(if hot { 0.25 } else { 0.18 }));
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0, p.accent_bright.gamma_multiply(0.6)),
+            btn_radius,
+            Stroke::new(1.0, p.accent_bright.gamma_multiply(if hot { 0.8 } else { 0.6 })),
             StrokeKind::Inside,
         );
     } else if hot {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), hover_fill(p));
+        ui.painter().rect_filled(rect, btn_radius, hover_fill(p));
     }
 
-    let tint = if active {
+    let tint = if let Some(ink) = macos9_ink {
+        ink
+    } else if p.win2k || p.nextstep {
+        if active { p.accent_text() } else { p.foreground }
+    } else if active {
         p.accent_text()
     } else if hot {
         p.foreground
@@ -333,7 +428,8 @@ pub(super) fn show_broadcast_picker(
         .align(egui::RectAlign::TOP_END)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_width(280.0);
+            let max_w = (ui.ctx().viewport_rect().width() - 24.0).max(180.0);
+            ui.set_width(ui_row(280.0).min(max_w));
             ui.spacing_mut().item_spacing.y = 0.0;
             menu_caption(ui, p, "Send to");
             let caption_only = ui.min_rect().height();
@@ -414,8 +510,8 @@ pub(super) fn show_broadcast_picker(
                 }
             }
 
-            if active {
-                if menu_row(
+            if active
+                && menu_row(
                     ui,
                     p,
                     MenuRow {
@@ -425,71 +521,86 @@ pub(super) fn show_broadcast_picker(
                     },
                 )
                 .clicked()
-                {
-                    *action = Some(BroadcastAction::Clear);
-                    ui.close();
-                }
+            {
+                *action = Some(BroadcastAction::Clear);
+                ui.close();
             }
 
-            let candidates = picker_candidates(
+            let candidates: Vec<&str> = picker_candidates(
                 &open_tabs,
                 split.iter().chain(&state.broadcast.targets).chain(&state.open_tabs),
                 |id| state.agents.contains_key(id),
-            );
+            )
+            .into_iter()
+            .filter(|id| state.agents.contains_key(*id))
+            .collect();
 
+            if candidates.is_empty() && ui.min_rect().height() <= caption_only {
+                menu_message(ui, p, "No open tabs available");
+            }
             if !candidates.is_empty() {
                 if ui.min_rect().height() > caption_only {
                     menu_separator(ui, p);
                 }
                 let targeted = state.broadcast.target_lookup(candidates.len());
-                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                    for &id in &candidates {
-                        let Some(entry) = state.agents.get(id) else {
-                            continue;
-                        };
-                        let checked = targeted(id);
-                        let size = Vec2::new(ui.available_width(), menu_row_height());
-                        let (r, r_resp) = ui.allocate_exact_size(size, Sense::click());
-                        let r_hot = r_resp.has_focus() || pointer_in(ui, r);
-                        paint_hover(ui, p, r_resp.id, r, CornerRadius::same(5), r_hot);
-                        r_resp.widget_info(|| {
-                            let title = entry.snapshot.display_title();
-                            egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, title)
-                        });
-                        if r_resp.clicked() {
-                            *action = Some(BroadcastAction::Toggle(id.to_owned()));
+                let row_h = menu_row_height();
+                let max_h = (ui.ctx().viewport_rect().height() - 160.0).clamp(row_h, 260.0);
+                let row_radius = if p.win2k || p.macos9 || p.nextstep {
+                    CornerRadius::ZERO
+                } else if p.winxp {
+                    CornerRadius::same(2)
+                } else {
+                    CornerRadius::same(5)
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt("broadcast_targets")
+                    .max_height(max_h)
+                    .show_rows(ui, row_h, candidates.len(), |ui, visible| {
+                        for &id in &candidates[visible] {
+                            let Some(entry) = state.agents.get(id) else {
+                                continue;
+                            };
+                            let checked = targeted(id);
+                            let size = Vec2::new(ui.available_width(), row_h);
+                            let (r, r_resp) = ui.allocate_exact_size(size, Sense::click());
+                            let r_resp = r_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let r_hot = r_resp.has_focus() || pointer_in(ui, r);
+                            paint_hover(ui, p, r_resp.id, r, row_radius, r_hot);
+                            paint_focus_ring(ui, p, r, &r_resp);
+                            r_resp.widget_info(|| {
+                                let title = entry.snapshot.display_title();
+                                egui::WidgetInfo::selected(egui::Role::CheckBox, true, checked, title)
+                            });
+                            if r_resp.clicked() {
+                                *action = Some(BroadcastAction::Toggle(id.to_owned()));
+                            }
+                            let rcy = r.center().y;
+                            // The box and the name line up with the icons and labels of the rows above.
+                            paint_checkbox(ui, p, Pos2::new(r.left() + 15.0, rcy), checked);
+                            let tx = r.left() + 30.0;
+                            let mut right = r.right() - 8.0;
+                            let status = entry.snapshot.agent_status();
+                            if status != AgentStatus::Idle {
+                                let center = Pos2::new(right - 7.0, rcy);
+                                paint_status_indicator(ui.painter(), center, status, p, state.anim_time());
+                                right -= 22.0;
+                            }
+                            if let Some(&color) = group_colors.get(id) {
+                                let center = Pos2::new(right - 7.0, rcy);
+                                ui.painter().circle_filled(center, 3.0, color);
+                                right -= 22.0;
+                            }
+                            paint_truncated_text(
+                                ui.painter(),
+                                tx,
+                                rcy,
+                                (right - tx).max(0.0),
+                                entry.snapshot.display_title(),
+                                ui_font(Weight::Regular, 13.0),
+                                p.foreground,
+                            );
                         }
-                        // Keep keyboard navigation and accessibility for clipped rows.
-                        if !ui.is_rect_visible(r) {
-                            continue;
-                        }
-                        let rcy = r.center().y;
-                        // The box and the name line up with the icons and labels of the rows above.
-                        paint_checkbox(ui, p, Pos2::new(r.left() + 15.0, rcy), checked);
-                        let tx = r.left() + 30.0;
-                        let mut right = r.right() - 8.0;
-                        let status = entry.snapshot.agent_status();
-                        if status != AgentStatus::Idle {
-                            let center = Pos2::new(right - 7.0, rcy);
-                            paint_status_indicator(ui.painter(), center, status, p, state.anim_time());
-                            right -= 22.0;
-                        }
-                        if let Some(&color) = group_colors.get(id) {
-                            let center = Pos2::new(right - 7.0, rcy);
-                            ui.painter().circle_filled(center, 3.0, color);
-                            right -= 22.0;
-                        }
-                        paint_truncated_text(
-                            ui.painter(),
-                            tx,
-                            rcy,
-                            right - tx,
-                            entry.snapshot.display_title(),
-                            ui_font(Weight::Regular, 13.0),
-                            p.foreground,
-                        );
-                    }
-                });
+                    });
             }
         });
 

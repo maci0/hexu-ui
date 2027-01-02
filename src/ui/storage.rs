@@ -5,7 +5,7 @@ use crate::fs_stats::format_duration_ms;
 use crate::icons::Icon;
 use crate::processes::PERF_HISTORY_LEN;
 use crate::state::{AppState, ConnectionState};
-use crate::theme::{Palette, ui_font, ui_mono, ui_row};
+use crate::theme::{Palette, ui_font, ui_mono, ui_px, ui_row};
 use crate::timeline_cache::{MAX_CACHED_TIMELINES, ReadStats};
 use crate::ui::fs_stats::{
     GraphSeries, GraphWindow, KpiCell, format_scrub_age, paint_area_graph_scrubbable, paint_kpi_strip,
@@ -13,17 +13,18 @@ use crate::ui::fs_stats::{
 use crate::ui::plugins::list_card;
 use crate::ui::processes::{ResourceMode, format_memory};
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, IconButton, TextButton, Tone, badge, cached_no_wrap_galley, confirm_dialog, copy_icon,
-    fold_icon, hairline, mark_copied, muted, neutral_fill, notice, paint_meter, paint_spinner,
-    paint_truncated_text, row_galley_top, segmented_control, text_tooltip, tooltip, tooltip_text,
-    truncated_galley,
+    ButtonKind, CONTROL_HEIGHT, IconButton, TextButton, Tone, badge, cached_no_wrap_galley, card,
+    confirm_dialog, copy_icon, hairline, hover_fill, mark_copied, muted, neutral_fill, notice,
+    paint_focus_ring, paint_icon, paint_meter, paint_spinner, paint_truncated_text, row_galley_top,
+    segmented_control, text_tooltip, tooltip, tooltip_text, truncated_galley,
 };
 use crossbeam_channel::{Receiver, bounded};
-use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::emath::GuiRounding as _;
+use egui::{Color32, CornerRadius, Pos2, Rect, Role, Sense, Stroke, Ui, Vec2, WidgetInfo};
 use fastframe_fonts::Weight;
 #[cfg(not(target_arch = "wasm32"))]
 use rusqlite::{Connection, OpenFlags};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use crate::time::{Duration, Instant};
@@ -73,6 +74,18 @@ pub(super) struct DatabaseTileData {
 }
 
 #[derive(Clone, Debug, Default)]
+struct CachedActivitySeries {
+    rev: u64,
+    len: usize,
+    hits: Vec<f32>,
+    misses: Vec<f32>,
+    y_max: f32,
+    has_activity: bool,
+    #[cfg(test)]
+    rebuilds: u64,
+}
+
+#[derive(Clone, Debug, Default)]
 pub(super) struct StoragePage {
     server: Option<String>,
     snapshot: Option<Snapshot>,
@@ -82,6 +95,7 @@ pub(super) struct StoragePage {
     last_history_at: Option<Instant>,
     last_counts: Option<(u64, u64)>,
     history: VecDeque<DbPerfSample>,
+    cached_activity: CachedActivitySeries,
     confirmation: Option<ConfirmCompact>,
     compacting: bool,
     daemon_compacting: bool,
@@ -91,6 +105,8 @@ pub(super) struct StoragePage {
     was_open: bool,
     query_sort: QuerySort,
     table_scans: HashMap<PathBuf, Result<TableScan, String>>,
+    dir_files_open: HashSet<String>,
+    largest_entries_open: HashSet<String>,
     rev: u64,
 }
 
@@ -812,6 +828,29 @@ impl StoragePage {
             .and_then(|s| s.groups.iter().find(|g| g.writable_cache))
     }
 
+    fn ensure_activity_series(&mut self) {
+        if self.cached_activity.rev == self.rev && self.cached_activity.len == self.history.len() {
+            return;
+        }
+        let cache = &mut self.cached_activity;
+        cache.rev = self.rev;
+        cache.len = self.history.len();
+        cache.hits.clear();
+        cache.misses.clear();
+        #[cfg(test)]
+        {
+            cache.rebuilds += 1;
+        }
+        let mut peak = 0u64;
+        for sample in &self.history {
+            cache.hits.push(sample.hits_delta as f32);
+            cache.misses.push(sample.misses_delta as f32);
+            peak = peak.max(sample.hits_delta).max(sample.misses_delta);
+        }
+        cache.has_activity = self.history.len() >= 2 && peak > 0;
+        cache.y_max = (peak.max(1) as f32 * 1.15).max(4.0);
+    }
+
     fn daemon_group(&self) -> Option<&StorageGroup> {
         self.snapshot
             .as_ref()
@@ -1063,7 +1102,7 @@ impl StoragePage {
         let value = match &self.snapshot {
             Some(s) if !s.groups.is_empty() => format_memory(self.total_bytes()),
             Some(_) => "0 B".to_owned(),
-            None => "—".to_owned(),
+            None => "-".to_owned(),
         };
 
         let cache_entries = self
@@ -1144,8 +1183,9 @@ impl StoragePage {
                     format_memory(c.total_db_bytes()),
                 )
             }
-            (None, Some(_)) => "cache on this computer".to_owned(),
+            (None, Some(_)) => "Cache on this computer".to_owned(),
             (Some(d), None) => format!("Daemon {}", format_memory(d.total_db_bytes())),
+            (None, None) if self.snapshot.is_some() => "No local databases".to_owned(),
             (None, None) => "Waiting for DB metadata".to_owned(),
         };
 
@@ -1166,7 +1206,11 @@ impl StoragePage {
             }
         }
         if let Some(pct) = hit_pct {
-            tip_lines.push(format!("Lookups: {hits} hits, {misses} misses ({pct:.1}%)"));
+            tip_lines.push(format!(
+                "Lookups: {}, {} ({pct:.1}%)",
+                plural(hits as usize, "hit"),
+                plural(misses as usize, "miss"),
+            ));
         }
         if let Some((_, [urgent, warm, writes, evictions])) = cache_stats {
             let q = urgent + warm + writes + evictions;
@@ -1220,14 +1264,7 @@ impl StoragePage {
                     .any(|g| g.needs_compaction() && !g.can_compact(daemon_compact_supported))
             });
 
-        egui::Frame::new()
-            .fill(p.surface1)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(14)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-
+        card(ui, p, |ui| {
                 // Header bar
                 ui.horizontal(|ui| {
                     ui.set_min_height(ui_row(24.0));
@@ -1313,20 +1350,41 @@ impl StoragePage {
                 // Per-database cards
                 let Some(snapshot) = &self.snapshot else {
                     list_card(ui, p, |ui| {
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                            paint_spinner(ui.painter(), r.center(), 5.0, p.foreground_muted, state.anim_time());
-                            ui.ctx().request_repaint();
-                            ui.label(muted(p, "Reading local SQLite databases"));
-                        });
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(16, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.set_min_height(ui_row(24.0));
+                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                    paint_spinner(ui.painter(), r.center(), 5.0, p.foreground_muted, state.anim_time());
+                                    ui.ctx().request_repaint();
+                                    ui.label(muted(p, "Reading local SQLite databases"));
+                                });
+                            });
                     });
                     return;
                 };
 
                 let idle = !self.is_busy() && self.confirmation.is_none();
+                if snapshot.groups.is_empty() {
+                    list_card(ui, p, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(16, 10))
+                            .show(ui, |ui| {
+                                ui.label(muted(p, "No local SQLite databases found."));
+                            });
+                    });
+                    ui.add_space(10.0);
+                }
+                let mut toggled_rev = false;
                 for group in &snapshot.groups {
                     let scan = self.table_scans.get(&group.database);
                     let scanning = self.scanning_db.as_ref() == Some(&group.database);
+                    let group_compacting = if group.writable_cache {
+                        self.compacting
+                    } else {
+                        self.daemon_compacting
+                    };
                     let action = show_group_card(
                         ui,
                         p,
@@ -1336,8 +1394,11 @@ impl StoragePage {
                         scan,
                         scanning,
                         daemon_compact_supported,
-                        !group.writable_cache && self.daemon_compacting,
+                        group_compacting,
                         idle,
+                        &mut self.dir_files_open,
+                        &mut self.largest_entries_open,
+                        &mut toggled_rev,
                     );
                     match action {
                         GroupAction::RequestCacheCompact => {
@@ -1367,6 +1428,9 @@ impl StoragePage {
                         GroupAction::None => {}
                     }
                     ui.add_space(10.0);
+                }
+                if toggled_rev {
+                    self.rev = self.rev.wrapping_add(1);
                 }
 
                 if !snapshot.groups.iter().any(|g| !g.writable_cache) {
@@ -1484,7 +1548,7 @@ impl StoragePage {
         let total_str = if self.snapshot.is_some() {
             format_memory(total)
         } else {
-            "—".to_owned()
+            "-".to_owned()
         };
 
         let cache_stats = state.timeline_cache_stats();
@@ -1497,7 +1561,7 @@ impl StoragePage {
         });
         let lookups = hits.saturating_add(misses);
         let (hit_str, hit_color) = if lookups == 0 {
-            ("—".to_owned(), p.foreground_muted)
+            ("-".to_owned(), p.foreground_muted)
         } else {
             let pct = hits as f64 / lookups as f64 * 100.0;
             let color = if pct >= 80.0 {
@@ -1513,13 +1577,13 @@ impl StoragePage {
         let fill_str = self
             .cache_group()
             .and_then(|g| g.sqlite.as_ref()?.as_ref().ok()?.cache.as_ref())
-            .map_or("—".to_owned(), |c| format!("{} / {MAX_CACHED_TIMELINES}", c.entries));
+            .map_or("-".to_owned(), |c| format!("{} / {MAX_CACHED_TIMELINES}", c.entries));
 
         let free_bytes = self.total_free_bytes();
         let free_str = if self.snapshot.is_some() {
             format_memory(free_bytes)
         } else {
-            "—".to_owned()
+            "-".to_owned()
         };
         let free_pct = if total > 0 {
             free_bytes as f64 / total as f64 * 100.0
@@ -1548,12 +1612,17 @@ impl StoragePage {
                 };
                 (text, color)
             }
-            None => ("—".to_owned(), p.foreground_muted),
+            None => ("-".to_owned(), p.foreground_muted),
         };
         let queue_tip = cache_stats.map(|(_, [urgent, warm, writes, evictions])| {
             format!("Urgent: {urgent}\nPrefetch: {warm}\nWrites: {writes}\nEvictions: {evictions}")
         });
-        let hit_tip = format!("{hits} hits · {misses} misses · {errors} errors");
+        let hit_tip = format!(
+            "{} · {} · {}",
+            plural(hits as usize, "hit"),
+            plural(misses as usize, "miss"),
+            plural(errors as usize, "error"),
+        );
         let free_tip = format!("Reclaimable freelist pages across tracked DBs ({free_pct:.1}%)");
 
         list_card(ui, p, |ui| {
@@ -1562,13 +1631,13 @@ impl StoragePage {
                 p,
                 &[
                     KpiCell {
-                        label: "Total footprint",
+                        label: "Total size",
                         value: &total_str,
                         color: p.foreground,
                         tip: Some("Combined main DB, WAL, and SHM file sizes"),
                     },
                     KpiCell {
-                        label: "Combined hit rate",
+                        label: "Hit rate",
                         value: &hit_str,
                         color: hit_color,
                         tip: Some(&hit_tip),
@@ -1597,12 +1666,13 @@ impl StoragePage {
     }
 
     fn show_cache_activity_card(
-        &self,
+        &mut self,
         ui: &mut Ui,
         p: &Palette,
         state: &AppState,
-        window: GraphWindow,
+        _window: GraphWindow,
     ) {
+        self.ensure_activity_series();
         list_card(ui, p, |ui| {
             let (rect, _) = ui.allocate_exact_size(
                 Vec2::new(ui.available_width(), ui_row(38.0)),
@@ -1610,68 +1680,70 @@ impl StoragePage {
             );
             let cy = rect.center().y;
             let x = rect.left() + 16.0;
+            let subtitle = "Counters since client start";
+            let subtitle_font = ui_font(Weight::Regular, 11.5);
+            let subtitle_w =
+                cached_no_wrap_galley(ui.painter(), subtitle, subtitle_font.clone(), p.foreground_muted)
+                    .size()
+                    .x;
+            let show_subtitle = rect.width() >= subtitle_w + ui_row(180.0);
+            let title_room = if show_subtitle {
+                (rect.width() - subtitle_w - 44.0).max(0.0)
+            } else {
+                (rect.width() - 32.0).max(0.0)
+            };
             paint_truncated_text(
                 ui.painter(),
                 x,
                 cy,
-                rect.width() - 260.0,
+                title_room,
                 "Timeline cache activity",
                 ui_font(Weight::SemiBold, 13.0),
                 p.foreground,
             );
-            ui.painter().text(
-                Pos2::new(rect.right() - 16.0, cy),
-                Align2::RIGHT_CENTER,
-                "Counters since client start",
-                ui_font(Weight::Regular, 11.5),
-                p.foreground_muted,
-            );
+            if show_subtitle {
+                right_text(
+                    ui.painter(),
+                    rect.right() - 16.0,
+                    cy,
+                    subtitle,
+                    subtitle_font,
+                    p.foreground_muted,
+                );
+            }
 
             hairline(ui, p);
             let Some((stats, [urgent, warm, writes, evictions])) = state.timeline_cache_stats()
             else {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(muted(p, "The timeline cache worker has not started."));
-                });
-                ui.add_space(8.0);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.label(muted(p, "The timeline cache worker has not started."));
+                    });
                 return;
             };
 
             // Live hit/miss sparkline when activity exists
-            let has_activity = self
-                .history
-                .len() >= 2
-                && self
-                    .history
-                    .iter()
-                    .any(|s| s.hits_delta > 0 || s.misses_delta > 0);
-            if has_activity {
-                let hits_v: Vec<f32> = self.history.iter().map(|s| s.hits_delta as f32).collect();
-                let miss_v: Vec<f32> = self.history.iter().map(|s| s.misses_delta as f32).collect();
-                let peak = self
-                    .history
-                    .iter()
-                    .map(|s| s.hits_delta.max(s.misses_delta))
-                    .max()
-                    .unwrap_or(1);
-                let y_max = (peak as f32 * 1.15).max(4.0);
+            if self.cached_activity.has_activity {
+                let hits_v = &self.cached_activity.hits;
+                let miss_v = &self.cached_activity.misses;
+                let y_max = self.cached_activity.y_max;
                 let (_, box_rect) =
-                    ui.allocate_space(Vec2::new(ui.available_width(), ui_row(92.0)));
+                    ui.allocate_space(Vec2::new(ui.available_width(), ui_row(82.0)));
                 let plot = Rect::from_min_max(
-                    box_rect.min + Vec2::new(16.0, ui_row(26.0)),
-                    box_rect.max - Vec2::new(16.0, ui_row(18.0)),
+                    box_rect.min + Vec2::new(16.0, ui_row(25.0)),
+                    box_rect.max - Vec2::new(16.0, 8.0),
                 );
+                crate::render_cache::record_scrub_rect(plot);
                 let painter = ui.painter_at(box_rect);
                 let series = [
                     GraphSeries {
-                        values: &hits_v,
+                        values: hits_v,
                         color: Tone::Success.fill(p),
                         fill_alpha: 0.18,
                     },
                     GraphSeries {
-                        values: &miss_v,
+                        values: miss_v,
                         color: Tone::Warning.fill(p),
                         fill_alpha: 0.15,
                     },
@@ -1680,41 +1752,52 @@ impl StoragePage {
                     &painter,
                     p,
                     plot,
-                    hits_v.len(),
+                    PERF_HISTORY_LEN,
                     y_max,
                     &series,
                     &[],
                     ui.ctx().pointer_hover_pos(),
                 );
-                let idx = hit.map_or(hits_v.len() - 1, |h| h.index);
-                let mut legend = egui::text::LayoutJob::default();
-                let font = ui_font(Weight::Medium, 11.5);
-                legend.append("● ", 0.0, egui::TextFormat::simple(font.clone(), Tone::Success.fill(p)));
-                legend.append(
-                    &format!("Hits  {}    ", hits_v[idx] as u64),
-                    0.0,
-                    egui::TextFormat::simple(font.clone(), p.foreground),
-                );
-                legend.append("● ", 0.0, egui::TextFormat::simple(font.clone(), Tone::Warning.fill(p)));
-                legend.append(
-                    &format!("Misses  {}", miss_v[idx] as u64),
-                    0.0,
-                    egui::TextFormat::simple(font, p.foreground),
-                );
-                let galley = painter.layout_job(legend);
-                painter.galley(box_rect.min + Vec2::new(16.0, ui_row(6.0)), galley, p.foreground);
+                let idx = hit.map_or(hits_v.len() - 1, |h| {
+                    hits_v.len().saturating_sub(1 + h.samples_ago)
+                });
+                let legend_y = box_rect.top() + ui_row(14.0);
                 let right_lbl = if let Some(h) = hit {
-                    format_scrub_age(h.samples_ago, window)
+                    // `self.history` always samples at `SAMPLE_INTERVAL` (2 s).
+                    format_scrub_age(h.samples_ago, GraphWindow::TwoMin)
                 } else {
-                    format!("{} samples", hits_v.len())
+                    plural(hits_v.len(), "sample")
                 };
-                painter.text(
-                    Pos2::new(plot.right(), box_rect.bottom() - ui_row(4.0)),
-                    Align2::RIGHT_BOTTOM,
-                    right_lbl,
+                let right_w = right_text(
+                    &painter,
+                    plot.right(),
+                    legend_y,
+                    &right_lbl,
                     ui_mono(10.5),
-                    p.foreground_muted,
+                    if hit.is_some() { p.foreground } else { p.foreground_muted },
                 );
+                let mut lx = box_rect.left() + 16.0;
+                let font = ui_font(Weight::Medium, 11.5);
+                let max_x = (plot.right() - right_w - 12.0).max(lx);
+                for (color, label) in [
+                    (Tone::Success.fill(p), format!("Hits {}", hits_v[idx] as u64)),
+                    (Tone::Warning.fill(p), format!("Misses {}", miss_v[idx] as u64)),
+                ] {
+                    if lx + 16.0 > max_x {
+                        break;
+                    }
+                    painter.circle_filled(Pos2::new(lx + 3.0, legend_y), 3.0, color);
+                    lx += 11.0;
+                    lx += paint_truncated_text(
+                        &painter,
+                        lx,
+                        legend_y,
+                        (max_x - lx).max(0.0),
+                        &label,
+                        font.clone(),
+                        p.foreground,
+                    ) + 14.0;
+                }
                 hairline(ui, p);
             }
 
@@ -1809,47 +1892,67 @@ impl StoragePage {
         });
 
         list_card(ui, p, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.set_min_height(ui_row(CONTROL_HEIGHT));
-                ui.add_space(16.0);
-                ui.label(
-                    egui::RichText::new("Slowest SQLite statements")
-                        .font(ui_font(Weight::SemiBold, 13.0))
-                        .color(p.foreground),
+            let (hdr_rect, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), ui_row(CONTROL_HEIGHT) + 10.0),
+                Sense::hover(),
+            );
+            let opts = [
+                (QuerySort::Max, "Max"),
+                (QuerySort::Avg, "Avg"),
+                (QuerySort::Total, "Total"),
+                (QuerySort::Calls, "Calls"),
+            ];
+            let end_rect = hdr_rect.shrink2(Vec2::new(16.0, 0.0));
+            let mut end = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(end_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
+            if let Some(picked) = segmented_control(&mut end, p, &opts, self.query_sort) {
+                self.query_sort = picked;
+                self.rev = self.rev.wrapping_add(1);
+            }
+            let cy = hdr_rect.center().y;
+            let title_x = hdr_rect.left() + 16.0;
+            let count_str = queries.len().to_string();
+            let count_font = ui_font(Weight::Regular, 13.0);
+            let count_w = cached_no_wrap_galley(ui.painter(), &count_str, count_font.clone(), p.foreground_muted)
+                .size()
+                .x;
+            let avail_left = (end.min_rect().left() - 12.0 - title_x).max(0.0);
+            let title_room = (avail_left - count_w - 8.0).max(0.0);
+            let title_w = paint_truncated_text(
+                ui.painter(),
+                title_x,
+                cy,
+                title_room,
+                "Slowest SQLite statements",
+                ui_font(Weight::SemiBold, 13.0),
+                p.foreground,
+            );
+            if avail_left >= title_w + 6.0 + count_w {
+                paint_truncated_text(
+                    ui.painter(),
+                    title_x + title_w + 6.0,
+                    cy,
+                    count_w + 2.0,
+                    &count_str,
+                    count_font,
+                    p.foreground_muted,
                 );
-                ui.label(
-                    egui::RichText::new(queries.len().to_string())
-                        .font(ui_font(Weight::Regular, 13.0))
-                        .color(p.foreground_muted),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(16.0);
-                    let opts = [
-                        (QuerySort::Max, "Max"),
-                        (QuerySort::Avg, "Avg"),
-                        (QuerySort::Total, "Total"),
-                        (QuerySort::Calls, "Calls"),
-                    ];
-                    if let Some(picked) = segmented_control(ui, p, &opts, self.query_sort) {
-                        self.query_sort = picked;
-                        self.rev = self.rev.wrapping_add(1);
-                    }
-                });
-            });
-            ui.add_space(4.0);
+            }
             hairline(ui, p);
 
             if queries.is_empty() {
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(muted(p, "No statements recorded yet."));
-                });
-                ui.add_space(8.0);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.label(muted(p, "No statements recorded yet."));
+                    });
                 return;
             }
 
+            let total_queries = queries.len();
             let max_metric = queries
                 .iter()
                 .map(|(_, t)| match sort {
@@ -1887,6 +1990,12 @@ impl StoragePage {
                     Vec2::new(ui.available_width(), ui_row(48.0)),
                     Sense::hover(),
                 );
+                if !ui.is_rect_visible(row) {
+                    continue;
+                }
+                if ui.rect_contains_pointer(row) {
+                    ui.painter().rect_filled(row, CornerRadius::ZERO, hover_fill(p));
+                }
                 let left = row.left() + 16.0;
                 let right = row.right() - 16.0;
                 let top_y = row.top() + ui_row(15.0);
@@ -1902,8 +2011,16 @@ impl StoragePage {
                     "{} · avg {avg_ms:.2} ms · max {max_ms:.2} ms · total {total_ms:.1} ms",
                     plural(timing.calls as usize, "call"),
                 );
-                let m_galley = ui.painter().layout_no_wrap(metrics_text, ui_mono(11.0), p.foreground);
-                let m_x = (right - m_galley.size().x - 24.0).max(left + pill_w + 10.0);
+                let metrics_right = right - 28.0;
+                let max_metrics_w = (metrics_right - (left + pill_w + 10.0)).max(0.0);
+                let m_galley = truncated_galley(
+                    ui.painter(),
+                    &metrics_text,
+                    ui_mono(11.0),
+                    p.foreground,
+                    max_metrics_w,
+                );
+                let m_x = (metrics_right - m_galley.size().x).max(left + pill_w + 10.0);
                 ui.painter().galley(
                     Pos2::new(m_x, row_galley_top(ui.painter(), top_y, &m_galley)),
                     m_galley,
@@ -1916,7 +2033,7 @@ impl StoragePage {
                 let bar_right = m_x.min(right - ui_row(364.0)) - 10.0;
                 if bar_right - bar_left >= 28.0 {
                     let bar_rect = Rect::from_min_size(
-                        Pos2::new(bar_left, top_y - 2.0),
+                        Pos2::new(bar_left, (top_y - 2.0).round_to_pixels(ui.pixels_per_point())),
                         Vec2::new(bar_right - bar_left, 4.0),
                     );
                     paint_meter(ui, p, bar_rect, frac, bar_color);
@@ -1924,14 +2041,9 @@ impl StoragePage {
 
                 // Copy SQL button
                 let copy_id = slot.id.with(("copy_sql", idx));
-                let copy_rect = Rect::from_center_size(
-                    Pos2::new(right - 8.0, top_y),
-                    Vec2::splat(20.0),
-                );
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(copy_rect));
-                if copy_icon(&child, copy_id, "Copy SQL")
+                if copy_icon(ui, copy_id, "Copy SQL")
                     .small()
-                    .show(&mut child, p)
+                    .show_at(ui, p, Pos2::new(right - 12.0, top_y), copy_id.with("btn"))
                     .clicked()
                 {
                     write_clipboard_text(ui.ctx(), &collapsed);
@@ -1951,11 +2063,29 @@ impl StoragePage {
                 );
 
                 let tip_resp = ui.interact(
-                    Rect::from_min_max(Pos2::new(left, row.top() + 24.0), Pos2::new(right, row.bottom())),
+                    Rect::from_min_max(
+                        Pos2::new(left, row.top() + ui_row(24.0)),
+                        Pos2::new(right, row.bottom()),
+                    ),
                     slot.id.with(("sql_tip", idx)),
                     Sense::hover(),
                 );
                 text_tooltip(tip_resp, p, &collapsed, ui_mono(11.0));
+            }
+            if total_queries > 14 {
+                hairline(ui, p);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(16, 6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "+{}",
+                                plural(total_queries - 14, "more statement")
+                            ))
+                            .font(ui_mono(11.0))
+                            .color(p.foreground_extra_muted),
+                        );
+                    });
             }
         });
     }
@@ -1978,8 +2108,11 @@ fn show_group_card(
     scan: Option<&Result<TableScan, String>>,
     scanning: bool,
     daemon_compact_supported: bool,
-    daemon_compacting: bool,
+    compacting_group: bool,
     idle: bool,
+    dir_files_open: &mut HashSet<String>,
+    largest_entries_open: &mut HashSet<String>,
+    toggled_rev: &mut bool,
 ) -> GroupAction {
     let mut action = GroupAction::None;
     let file_name = group
@@ -1990,123 +2123,176 @@ fn show_group_card(
 
     list_card(ui, p, |ui| {
         // Card header
-        ui.horizontal(|ui| {
-            ui.add_space(16.0);
-            ui.vertical(|ui| {
-                ui.add_space(8.0);
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(16, 8))
+            .show(ui, |ui| {
+                let inner_w = ui.available_width();
+                let left_max = (inner_w - ui_row(210.0)).max(140.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(group.title)
-                            .font(ui_font(Weight::SemiBold, 13.5))
-                            .color(p.foreground),
-                    );
-                    badge(ui, p, Tone::Neutral, file_name.as_ref());
-                    if group.writable_cache {
-                        badge(ui, p, Tone::Info, "Cache");
-                    } else {
-                        badge(ui, p, Tone::Neutral, "Read-only");
-                    }
-                    if group.is_fragmented() {
-                        badge(ui, p, Tone::Warning, &format!("{:.0}% free", group.free_pct()));
-                    } else if group.wal_is_large() {
-                        badge(ui, p, Tone::Warning, "Large WAL");
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.set_min_height(ui_row(24.0));
-                    let path_str = home_relative(&group.root);
-                    ui.label(
-                        egui::RichText::new(&path_str)
-                            .font(ui_mono(11.0))
-                            .color(p.foreground_muted),
-                    );
-                    let copy_id = ui.scope_id().with(("copy_db_path", group.title));
-                    if copy_icon(ui, copy_id, "Copy database path")
-                        .small()
-                        .show(ui, p)
-                        .clicked()
-                    {
-                        write_clipboard_text(ui.ctx(), &group.database.to_string_lossy());
-                        mark_copied(ui, copy_id);
-                    }
-                });
-                ui.add_space(6.0);
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(16.0);
-                if matches!(group.sqlite, Some(Ok(_))) {
-                    if group.writable_cache {
-                        if idle
-                            && TextButton::new(ButtonKind::Secondary, "Compact")
-                                .show(ui, p)
-                                .clicked()
-                        {
-                            action = GroupAction::RequestCacheCompact;
-                        }
-                    } else if daemon_compacting {
-                        let resp = ui
-                            .add_enabled_ui(false, |ui| {
-                                TextButton::new(ButtonKind::Secondary, "Compacting")
-                                    .busy()
-                                    .show(ui, p)
-                            })
-                            .inner;
-                        resp.on_disabled_hover_ui(|ui| {
-                            tooltip_text(ui, p, "The daemon is compacting its database", None);
-                        });
-                    } else if daemon_compact_supported {
-                        if idle {
-                            let mode = group.daemon_compact_mode();
-                            let tip = match mode {
-                                DatabaseCompactMode::Vacuum => {
-                                    "Rewrite the whole database in the daemon with VACUUM. Asks first."
-                                }
-                                DatabaseCompactMode::Checkpoint => {
-                                    "Give free pages back and empty the write-ahead log"
-                                }
-                            };
-                            let resp = TextButton::new(ButtonKind::Secondary, "Compact").show(ui, p);
-                            if tooltip(resp, p, tip, None).clicked() {
-                                action = GroupAction::RequestDaemonCompact;
-                            }
-                        }
-                    } else {
-                        let resp = ui
-                            .add_enabled_ui(false, |ui| {
-                                TextButton::new(ButtonKind::Secondary, "Compact").show(ui, p)
-                            })
-                            .inner;
-                        resp.on_disabled_hover_ui(|ui| {
-                            tooltip_text(
-                                ui,
-                                p,
-                                "Daemon database compaction requires hexu with compaction support.",
-                                None,
+                    ui.vertical(|ui| {
+                        ui.set_max_width(left_max);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(group.title)
+                                    .font(ui_font(Weight::SemiBold, 13.5))
+                                    .color(p.foreground),
                             );
+                            badge(ui, p, Tone::Neutral, file_name.as_ref());
+                            if group.writable_cache {
+                                badge(ui, p, Tone::Info, "Cache");
+                            } else {
+                                let ro = badge(ui, p, Tone::Neutral, "Read-only");
+                                tooltip(
+                                    ro,
+                                    p,
+                                    "Inspected read-only by hexu; compaction runs in the daemon",
+                                    None,
+                                );
+                            }
+                            if group.is_fragmented() {
+                                badge(ui, p, Tone::Warning, &format!("{:.0}% free", group.free_pct()));
+                            } else if group.wal_is_large() {
+                                badge(ui, p, Tone::Warning, "Large WAL");
+                            }
                         });
-                    }
-                }
-                if matches!(group.sqlite, Some(Ok(_))) {
-                    if scanning {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                        paint_spinner(ui.painter(), r.center(), 5.0, p.foreground_muted, anim_time);
-                        ui.ctx().request_repaint();
-                    } else if idle {
-                        let label = if scan.is_some() {
-                            "Rescan tables"
-                        } else {
-                            "Measure tables"
-                        };
-                        if TextButton::new(ButtonKind::Ghost, label)
-                            .show(ui, p)
+                        let (path_row, path_slot) = ui.allocate_exact_size(
+                            Vec2::new(left_max.min(ui.available_width()), ui_row(24.0)),
+                            Sense::hover(),
+                        );
+                        let cy = path_row.center().y;
+                        let path_str = home_relative(&group.root);
+                        let text_room = (path_row.width() - 28.0).max(24.0);
+                        let drawn_w = paint_truncated_text(
+                            ui.painter(),
+                            path_row.left(),
+                            cy,
+                            text_room,
+                            &path_str,
+                            ui_mono(11.0),
+                            p.foreground_muted,
+                        );
+                        let text_rect = Rect::from_min_max(
+                            path_row.min,
+                            Pos2::new(
+                                (path_row.left() + drawn_w)
+                                    .min(path_row.right() - 24.0)
+                                    .max(path_row.left()),
+                                path_row.bottom(),
+                            ),
+                        );
+                        let text_resp = ui.interact(
+                            text_rect,
+                            path_slot.id.with(("db_path_tip", group.title)),
+                            Sense::hover(),
+                        );
+                        let full_db_path = home_relative(&group.database);
+                        text_tooltip(text_resp, p, &full_db_path, ui_mono(11.0));
+                        let copy_id = path_slot.id.with(("copy_db_path", group.title));
+                        let copy_center = Pos2::new(
+                            (path_row.left() + drawn_w + 16.0).min(path_row.right() - 12.0),
+                            cy,
+                        );
+                        if copy_icon(ui, copy_id, "Copy database path")
+                            .small()
+                            .show_at(ui, p, copy_center, copy_id.with("btn"))
                             .clicked()
                         {
-                            action = GroupAction::ScanTables;
+                            write_clipboard_text(ui.ctx(), &group.database.to_string_lossy());
+                            mark_copied(ui, copy_id);
                         }
-                    }
-                }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if matches!(group.sqlite, Some(Ok(_))) {
+                            if compacting_group {
+                                let resp = ui
+                                    .add_enabled_ui(false, |ui| {
+                                        TextButton::new(ButtonKind::Secondary, "Compacting")
+                                            .busy()
+                                            .show(ui, p)
+                                    })
+                                    .inner;
+                                let msg = if group.writable_cache {
+                                    "Compacting the timeline cache"
+                                } else {
+                                    "The daemon is compacting its database"
+                                };
+                                resp.on_disabled_hover_ui(|ui| {
+                                    tooltip_text(ui, p, msg, None);
+                                });
+                            } else if group.writable_cache {
+                                let resp = TextButton::new(ButtonKind::Secondary, "Compact")
+                                    .enabled(idle)
+                                    .show(ui, p);
+                                if tooltip(
+                                    resp,
+                                    p,
+                                    "Reclaim unused space and truncate the write-ahead log. Asks first.",
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    action = GroupAction::RequestCacheCompact;
+                                }
+                            } else if daemon_compact_supported {
+                                let mode = group.daemon_compact_mode();
+                                let tip = match mode {
+                                    DatabaseCompactMode::Vacuum => {
+                                        "Rewrite the whole database in the daemon with VACUUM. Asks first."
+                                    }
+                                    DatabaseCompactMode::Checkpoint => {
+                                        "Give free pages back and empty the write-ahead log."
+                                    }
+                                };
+                                let resp = TextButton::new(ButtonKind::Secondary, "Compact")
+                                    .enabled(idle)
+                                    .show(ui, p);
+                                if tooltip(resp, p, tip, None).clicked() {
+                                    action = GroupAction::RequestDaemonCompact;
+                                }
+                            } else {
+                                let resp = ui
+                                    .add_enabled_ui(false, |ui| {
+                                        TextButton::new(ButtonKind::Secondary, "Compact").show(ui, p)
+                                    })
+                                    .inner;
+                                resp.on_disabled_hover_ui(|ui| {
+                                    tooltip_text(
+                                        ui,
+                                        p,
+                                        "Daemon database compaction requires hexu with compaction support.",
+                                        None,
+                                    );
+                                });
+                            }
+
+                            if scanning {
+                                let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                paint_spinner(ui.painter(), r.center(), 5.0, p.foreground_muted, anim_time);
+                                ui.ctx().request_repaint();
+                            } else {
+                                let label = if scan.is_some() {
+                                    "Rescan tables"
+                                } else {
+                                    "Measure tables"
+                                };
+                                let resp = TextButton::new(ButtonKind::Ghost, label)
+                                    .enabled(idle)
+                                    .show(ui, p);
+                                if tooltip(
+                                    resp,
+                                    p,
+                                    "Inspect per-table and per-index SQLite storage breakdown.",
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    action = GroupAction::ScanTables;
+                                }
+                            }
+                        }
+                    });
+                });
             });
-        });
 
         // File footprint segmented bar
         if group.sqlite.is_some() {
@@ -2254,74 +2440,91 @@ fn show_group_card(
 
                 // Compact engine detail line
                 hairline(ui, p);
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "SQLite {} · {} · cache {} · WAL checkpoint {} pages · secure delete {}",
-                            db.sqlite_version,
-                            db.encoding,
-                            format_cache_size(db.cache_size, db.page_size),
-                            db.wal_autocheckpoint,
-                            secure_delete_label(db.secure_delete),
-                        ))
-                        .font(ui_mono(10.5))
-                        .color(p.foreground_muted),
-                    );
-                });
-                ui.add_space(4.0);
+                let wal_ckpt = if db.wal_autocheckpoint <= 0 {
+                    "off".to_owned()
+                } else {
+                    plural(db.wal_autocheckpoint as usize, "page")
+                };
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(16, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "SQLite {} · {} · cache {} · WAL checkpoint {} · secure delete {}",
+                                    db.sqlite_version,
+                                    db.encoding,
+                                    format_cache_size(db.cache_size, db.page_size),
+                                    wal_ckpt,
+                                    secure_delete_label(db.secure_delete),
+                                ))
+                                .font(ui_mono(10.5))
+                                .color(p.foreground_muted),
+                            );
+                        });
+                    });
 
                 // Schema module versions (paseo.db)
                 if !db.schema_versions.is_empty() {
                     hairline(ui, p);
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(16.0);
-                        ui.label(
-                            egui::RichText::new("Schema modules")
-                                .font(ui_font(Weight::Medium, 11.5))
-                                .color(p.foreground_muted),
-                        );
-                        for (module, ver) in &db.schema_versions {
-                            badge(ui, p, Tone::Neutral, &format!("{module} v{ver}"));
-                        }
-                    });
-                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(16, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Schema modules")
+                                        .font(ui_font(Weight::Medium, 11.5))
+                                        .color(p.foreground_muted),
+                                );
+                                for (module, ver) in &db.schema_versions {
+                                    badge(ui, p, Tone::Neutral, &format!("{module} v{ver}"));
+                                }
+                            });
+                        });
                 }
 
                 // Cache-specific stats & namespaces breakdown
                 if let Some(cache) = &db.cache {
-                    show_cache_db_details(ui, p, now_secs, cache);
+                    let has_below = scan.is_some()
+                        || matches!(&group.files, Ok(f) if !f.is_empty())
+                        || matches!(&group.files, Err(_));
+                    show_cache_db_details(
+                        ui,
+                        p,
+                        now_secs,
+                        group.title,
+                        cache,
+                        has_below,
+                        largest_entries_open,
+                        toggled_rev,
+                    );
                 }
             }
             Some(Err(err)) => {
                 hairline(ui, p);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(
-                        egui::RichText::new(format!("SQLite statistics unavailable: {err}"))
-                            .color(Tone::Danger.color(p)),
-                    );
-                });
-                ui.add_space(6.0);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("SQLite statistics unavailable: {err}"))
+                                .color(Tone::Danger.color(p)),
+                        );
+                    });
             }
             None => {
                 hairline(ui, p);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(muted(p, "Database file has not been created yet."));
-                });
-                ui.add_space(6.0);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        ui.label(muted(p, "Database file has not been created yet."));
+                    });
             }
         }
 
         // On-demand table size/row breakdown
         if let Some(scan) = scan {
             hairline(ui, p);
-            show_table_scan(ui, p, scan);
+            show_table_scan(ui, p, group.title, scan);
         }
 
         // Collapsible directory file breakdown with proportional bars
@@ -2330,44 +2533,65 @@ fn show_group_card(
                 hairline(ui, p);
                 let total_dir: u64 = files.iter().map(|(_, size)| *size).sum();
                 let max_file = files.iter().map(|(_, size)| *size).max().unwrap_or(1).max(1);
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    let title = format!(
-                        "Directory files · {} · {}",
-                        plural(files.len(), "file"),
-                        format_memory(total_dir)
-                    );
-                    egui::CollapsingHeader::new(title).icon(fold_icon(p)).show(
-                        ui,
-                        |ui| {
-                            ui.set_width(ui.available_width().max(120.0));
-                            for (name, size) in files {
-                                paint_bar_list_row(
-                                    ui,
-                                    p,
-                                    name,
-                                    None,
-                                    *size as f32 / max_file as f32,
-                                    p.meter(),
-                                    &format_memory(*size),
-                                    None,
-                                );
-                            }
-                        },
-                    );
-                });
-                ui.add_space(4.0);
+                let title = format!(
+                    "Directory files · {} · {}",
+                    plural(files.len(), "file"),
+                    format_memory(total_dir)
+                );
+                let open = dir_files_open.contains(group.title);
+                if paint_disclosure_row(ui, p, ("storage_dir_files_hdr", group.title), &title, open, true) {
+                    if !dir_files_open.remove(group.title) {
+                        dir_files_open.insert(group.title.to_owned());
+                    }
+                    *toggled_rev = true;
+                }
+                if open {
+                    hairline(ui, p);
+                    ui.add_space(2.0);
+                    let row_h = ui_row(26.0);
+                    if files.len() > 16 {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("storage_dir_files", group.title))
+                            .max_height(row_h * 12.0)
+                            .show_rows(ui, row_h, files.len(), |ui, range| {
+                                for (name, size) in &files[range] {
+                                    paint_bar_list_row(
+                                        ui,
+                                        p,
+                                        name,
+                                        None,
+                                        *size as f32 / max_file as f32,
+                                        p.meter(),
+                                        &format_memory(*size),
+                                        None,
+                                    );
+                                }
+                            });
+                    } else {
+                        for (name, size) in files {
+                            paint_bar_list_row(
+                                ui,
+                                p,
+                                name,
+                                None,
+                                *size as f32 / max_file as f32,
+                                p.meter(),
+                                &format_memory(*size),
+                                None,
+                            );
+                        }
+                    }
+                    ui.add_space(4.0);
+                }
             }
             Ok(_) => {}
             Err(err) => {
                 hairline(ui, p);
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(muted(p, format!("Directory listing unavailable: {err}")));
-                });
-                ui.add_space(4.0);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(16, 6))
+                    .show(ui, |ui| {
+                        ui.label(muted(p, format!("Directory listing unavailable: {err}")));
+                    });
             }
         }
     });
@@ -2375,7 +2599,17 @@ fn show_group_card(
     action
 }
 
-fn show_cache_db_details(ui: &mut Ui, p: &Palette, now_secs: i64, cache: &CacheDbDetails) {
+#[expect(clippy::too_many_arguments)]
+fn show_cache_db_details(
+    ui: &mut Ui,
+    p: &Palette,
+    now_secs: i64,
+    group_title: &str,
+    cache: &CacheDbDetails,
+    has_below: bool,
+    largest_entries_open: &mut HashSet<String>,
+    toggled_rev: &mut bool,
+) {
     hairline(ui, p);
     let fill_frac = (cache.entries.max(0) as f32 / MAX_CACHED_TIMELINES as f32).clamp(0.0, 1.0);
     let fill_color = if fill_frac >= 0.9 {
@@ -2406,12 +2640,12 @@ fn show_cache_db_details(ui: &mut Ui, p: &Palette, now_secs: i64, cache: &CacheD
         let span_s = if cache.oldest_ms > 0 && cache.newest_ms >= cache.oldest_ms {
             format_duration_secs((cache.newest_ms - cache.oldest_ms) / 1000)
         } else {
-            "—".to_owned()
+            "-".to_owned()
         };
         let newest_s = if cache.newest_ms > 0 {
             relative_time(cache.newest_ms / 1000, now_secs)
         } else {
-            "—".to_owned()
+            "-".to_owned()
         };
         paint_kpi_strip(
             ui,
@@ -2448,15 +2682,15 @@ fn show_cache_db_details(ui: &mut Ui, p: &Palette, now_secs: i64, cache: &CacheD
             .max()
             .unwrap_or(1)
             .max(1) as f32;
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add_space(16.0);
-            ui.label(
-                egui::RichText::new("Namespaces")
-                    .font(ui_font(Weight::Medium, 11.5))
-                    .color(p.foreground_muted),
-            );
-        });
+        egui::Frame::new()
+            .inner_margin(egui::Margin { left: 16, right: 16, top: 6, bottom: 2 })
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Namespaces")
+                        .font(ui_font(Weight::Medium, 11.5))
+                        .color(p.foreground_muted),
+                );
+            });
         for ns in &cache.namespaces {
             let mut right = format!(
                 "{} · {}",
@@ -2490,67 +2724,70 @@ fn show_cache_db_details(ui: &mut Ui, p: &Palette, now_secs: i64, cache: &CacheD
             .max()
             .unwrap_or(1)
             .max(1) as f32;
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            let title = format!("Largest cached entries · top {}", cache.largest.len());
-            egui::CollapsingHeader::new(title).icon(fold_icon(p)).show(
-                ui,
-                |ui| {
-                    ui.set_width(ui.available_width().max(120.0));
-                    for entry in &cache.largest {
-                        let short_id: String = entry.agent_id.chars().take(12).collect();
-                        let age = (entry.updated_ms > 0)
-                            .then(|| relative_time(entry.updated_ms / 1000, now_secs));
-                        let right = match age {
-                            Some(age) => {
-                                format!("{} ({age})", format_memory(entry.bytes.max(0) as u64))
-                            }
-                            None => format_memory(entry.bytes.max(0) as u64),
-                        };
-                        let tip = format!(
-                            "Agent: {}\nNamespace: {}\nCompressed: {}",
-                            entry.agent_id,
-                            entry.server_key,
-                            format_memory(entry.bytes.max(0) as u64),
-                        );
-                        paint_bar_list_row(
-                            ui,
-                            p,
-                            &short_id,
-                            None,
-                            entry.bytes.max(0) as f32 / max_bytes,
-                            p.accent_bright,
-                            &right,
-                            Some(&tip),
-                        );
+        let title = format!("Largest cached entries · top {}", cache.largest.len());
+        let open = largest_entries_open.contains(group_title);
+        if paint_disclosure_row(ui, p, ("storage_largest_hdr", group_title), &title, open, !has_below) {
+            if !largest_entries_open.remove(group_title) {
+                largest_entries_open.insert(group_title.to_owned());
+            }
+            *toggled_rev = true;
+        }
+        if open {
+            hairline(ui, p);
+            ui.add_space(2.0);
+            for entry in &cache.largest {
+                let short_id: String = entry.agent_id.chars().take(12).collect();
+                let age = (entry.updated_ms > 0)
+                    .then(|| relative_time(entry.updated_ms / 1000, now_secs));
+                let right = match age {
+                    Some(age) => {
+                        format!("{} ({age})", format_memory(entry.bytes.max(0) as u64))
                     }
-                },
-            );
-        });
-        ui.add_space(4.0);
+                    None => format_memory(entry.bytes.max(0) as u64),
+                };
+                let tip = format!(
+                    "Agent: {}\nNamespace: {}\nCompressed: {}",
+                    entry.agent_id,
+                    entry.server_key,
+                    format_memory(entry.bytes.max(0) as u64),
+                );
+                paint_bar_list_row(
+                    ui,
+                    p,
+                    &short_id,
+                    None,
+                    entry.bytes.max(0) as f32 / max_bytes,
+                    p.accent_bright,
+                    &right,
+                    Some(&tip),
+                );
+            }
+            ui.add_space(4.0);
+        }
     }
 }
 
-fn show_table_scan(ui: &mut Ui, p: &Palette, scan: &Result<TableScan, String>) {
+fn show_table_scan(ui: &mut Ui, p: &Palette, group_title: &str, scan: &Result<TableScan, String>) {
     ui.add_space(4.0);
+    let row_h = ui_row(26.0);
     match scan {
         Ok(TableScan::DbStat(rows)) => {
             let max_bytes = rows.iter().map(|r| r.bytes).max().unwrap_or(1).max(1) as f32;
             let total_bytes: u64 = rows.iter().map(|r| r.bytes).sum();
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Object sizes (dbstat) · {} objects · {}",
-                        rows.len(),
-                        format_memory(total_bytes),
-                    ))
-                    .font(ui_font(Weight::Medium, 11.5))
-                    .color(p.foreground_muted),
-                );
-            });
-            for row in rows.iter().take(20) {
+            egui::Frame::new()
+                .inner_margin(egui::Margin { left: 16, right: 16, top: 2, bottom: 2 })
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Object sizes (dbstat) · {} · {}",
+                            plural(rows.len(), "object"),
+                            format_memory(total_bytes),
+                        ))
+                        .font(ui_font(Weight::Medium, 11.5))
+                        .color(p.foreground_muted),
+                    );
+                });
+            let paint_row = |ui: &mut Ui, row: &TableSizeRow| {
                 let color = if row.kind == "index" {
                     Tone::Info.fill(p)
                 } else {
@@ -2565,24 +2802,45 @@ fn show_table_scan(ui: &mut Ui, p: &Palette, scan: &Result<TableScan, String>) {
                     row.bytes as f32 / max_bytes,
                     color,
                     &right,
-                    Some(&format!("{} ({})\n{} across {} pages", row.name, row.kind, format_memory(row.bytes), row.pages)),
+                    Some(&format!(
+                        "{} ({})\n{} across {}",
+                        row.name,
+                        row.kind,
+                        format_memory(row.bytes),
+                        plural(row.pages as usize, "page"),
+                    )),
                 );
+            };
+            if rows.len() > 16 {
+                egui::ScrollArea::vertical()
+                    .id_salt(("storage_table_scan_dbstat", group_title))
+                    .max_height(row_h * 12.0)
+                    .show_rows(ui, row_h, rows.len(), |ui, range| {
+                        for row in &rows[range] {
+                            paint_row(ui, row);
+                        }
+                    });
+            } else {
+                for row in rows {
+                    paint_row(ui, row);
+                }
             }
         }
         Ok(TableScan::RowCounts(rows)) => {
             let max_rows = rows.iter().map(|r| r.rows).max().unwrap_or(1).max(1) as f32;
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Table row counts · {} tables",
-                        rows.len(),
-                    ))
-                    .font(ui_font(Weight::Medium, 11.5))
-                    .color(p.foreground_muted),
-                );
-            });
-            for row in rows.iter().take(20) {
+            egui::Frame::new()
+                .inner_margin(egui::Margin { left: 16, right: 16, top: 2, bottom: 2 })
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Table row counts · {}",
+                            plural(rows.len(), "table"),
+                        ))
+                        .font(ui_font(Weight::Medium, 11.5))
+                        .color(p.foreground_muted),
+                    );
+                });
+            let paint_row = |ui: &mut Ui, row: &TableCountRow| {
                 paint_bar_list_row(
                     ui,
                     p,
@@ -2590,19 +2848,34 @@ fn show_table_scan(ui: &mut Ui, p: &Palette, scan: &Result<TableScan, String>) {
                     Some("table"),
                     row.rows as f32 / max_rows,
                     Tone::Success.fill(p),
-                    &format!("{} rows", row.rows),
+                    &plural(row.rows as usize, "row"),
                     None,
                 );
+            };
+            if rows.len() > 16 {
+                egui::ScrollArea::vertical()
+                    .id_salt(("storage_table_scan_rows", group_title))
+                    .max_height(row_h * 12.0)
+                    .show_rows(ui, row_h, rows.len(), |ui, range| {
+                        for row in &rows[range] {
+                            paint_row(ui, row);
+                        }
+                    });
+            } else {
+                for row in rows {
+                    paint_row(ui, row);
+                }
             }
         }
         Err(err) => {
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.label(
-                    egui::RichText::new(format!("Table scan failed: {err}"))
-                        .color(Tone::Danger.color(p)),
-                );
-            });
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(16, 4))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Table scan failed: {err}"))
+                            .color(Tone::Danger.color(p)),
+                    );
+                });
         }
     }
     ui.add_space(4.0);
@@ -2678,21 +2951,40 @@ fn paint_segmented_bar(
         p.foreground,
     );
 
-    let bar = Rect::from_min_max(
-        Pos2::new(x, rect.top() + ui_row(29.0)),
-        Pos2::new(right, rect.top() + ui_row(35.0)),
-    );
-    painter.rect_filled(bar, CornerRadius::same(3), neutral_fill(p));
-    let mut cursor = bar.left();
-    for &(frac, color, _) in segments {
-        let w = (bar.width() * frac.clamp(0.0, 1.0)).round();
-        if w >= 1.0 && cursor < bar.right() {
-            let seg = Rect::from_min_max(
-                Pos2::new(cursor, bar.top()),
-                Pos2::new((cursor + w).min(bar.right()), bar.bottom()),
-            );
-            painter.rect_filled(seg, CornerRadius::same(2), color);
-            cursor = seg.right();
+    let bar_top = (rect.top() + ui_row(29.0)).round_to_pixels(ui.pixels_per_point());
+    let bar = Rect::from_min_size(Pos2::new(x, bar_top), Vec2::new((right - x).max(1.0), 6.0));
+    let square = p.win2k || p.macos9 || p.nextstep;
+    if let &[(frac, color, _)] = segments {
+        paint_meter(ui, p, bar, frac.clamp(0.0, 1.0), color);
+    } else {
+        painter.rect_filled(
+            bar,
+            if square { CornerRadius::ZERO } else { CornerRadius::same(3) },
+            neutral_fill(p),
+        );
+        let mut cursor = bar.left();
+        let mut cum_frac = 0.0_f32;
+        for &(frac, color, _) in segments {
+            let f = frac.clamp(0.0, 1.0);
+            if f <= 0.0 || cursor >= bar.right() {
+                continue;
+            }
+            cum_frac = (cum_frac + f).min(1.0);
+            let next_x = (bar.left() + bar.width() * cum_frac)
+                .round_to_pixels(ui.pixels_per_point())
+                .min(bar.right());
+            if next_x - cursor >= 1.0 {
+                let seg = Rect::from_min_max(
+                    Pos2::new(cursor, bar.top()),
+                    Pos2::new(next_x, bar.bottom()),
+                );
+                painter.rect_filled(
+                    seg,
+                    if square { CornerRadius::ZERO } else { CornerRadius::same(2) },
+                    color,
+                );
+                cursor = seg.right();
+            }
         }
     }
 
@@ -2703,11 +2995,16 @@ fn paint_segmented_bar(
         paint_truncated_text(painter, left, y2, room, text, ui_mono(10.5), p.foreground_muted)
     };
     for &(_, color, name) in segments.iter().filter(|(.., name)| !name.is_empty()) {
+        if left + 16.0 > right {
+            break;
+        }
         painter.circle_filled(Pos2::new(left + 3.0, y2), 3.0, color);
         left += 11.0;
         left += text(left, name) + 14.0;
     }
-    text(left, note);
+    if !note.is_empty() && right - left >= 24.0 {
+        text(left, note);
+    }
 }
 
 /// Paints `text` in a row around `cy` so that it ends at `right`. Returns its width.
@@ -2718,24 +3015,33 @@ fn right_text(painter: &egui::Painter, right: f32, cy: f32, text: &str, font: eg
     width
 }
 
+fn read_source_cols(width: f32) -> (bool, f32, f32, f32, f32) {
+    let show_unavail = width >= ui_row(420.0);
+    let col_err = if show_unavail { ui_row(84.0) } else { 0.0 };
+    let col_miss = col_err + ui_row(64.0);
+    let col_hits = col_miss + ui_row(64.0);
+    let col_rate = col_hits + ui_row(68.0);
+    (show_unavail, col_err, col_miss, col_hits, col_rate)
+}
+
 fn paint_read_source_header(ui: &mut Ui, p: &Palette) {
     let (rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(26.0)), Sense::hover());
     let cy = rect.center().y;
     let left = rect.left() + 16.0;
     let right = rect.right() - 16.0;
+    let (show_unavail, col_err, col_miss, col_hits, col_rate) = read_source_cols(right - left);
     let font = ui_font(Weight::Medium, 11.0);
     let painter = ui.painter();
-    paint_truncated_text(painter, left, cy, 180.0, "Lookup source", font.clone(), p.foreground_muted);
-    for (offset, label) in [
-        (0.0, "Unavailable"),
-        (80.0, "Errors"),
-        (142.0, "Misses"),
-        (206.0, "Hits"),
-        (274.0, "Hit rate"),
-    ] {
-        right_text(painter, right - offset, cy, label, font.clone(), p.foreground_muted);
+    if show_unavail {
+        right_text(painter, right, cy, "Unavailable", font.clone(), p.foreground_muted);
     }
+    right_text(painter, right - col_err, cy, "Errors", font.clone(), p.foreground_muted);
+    right_text(painter, right - col_miss, cy, "Misses", font.clone(), p.foreground_muted);
+    right_text(painter, right - col_hits, cy, "Hits", font.clone(), p.foreground_muted);
+    let rate_w = right_text(painter, right - col_rate, cy, "Hit rate", font.clone(), p.foreground_muted);
+    let name_room = (right - col_rate - rate_w - 12.0 - left).max(0.0);
+    paint_truncated_text(painter, left, cy, name_room, "Lookup source", font, p.foreground_muted);
 }
 
 fn paint_read_source_row(
@@ -2750,9 +3056,10 @@ fn paint_read_source_row(
     let cy = rect.center().y;
     let left = rect.left() + 16.0;
     let right = rect.right() - 16.0;
+    let (show_unavail, col_err, col_miss, col_hits, col_rate) = read_source_cols(right - left);
     let painter = ui.painter();
     if bold {
-        painter.rect_filled(rect, CornerRadius::ZERO, p.surface0.linear_multiply(0.5));
+        painter.rect_filled(rect, CornerRadius::ZERO, neutral_fill(p).gamma_multiply(0.55));
     }
     let name_font = ui_font(if bold { Weight::SemiBold } else { Weight::Regular }, 12.0);
     let num_font = ui_mono(11.5);
@@ -2762,49 +3069,44 @@ fn paint_read_source_row(
     } else {
         (row.hits as f64 / total as f64) as f32
     };
-    let (rate_str, rate_color) = if total == 0 {
-        ("—".to_owned(), p.foreground_muted)
+    let (rate_str, rate_color, rate_fill) = if total == 0 {
+        ("-".to_owned(), p.foreground_muted, p.foreground_muted)
     } else {
         let pct = hit_frac * 100.0;
-        let color = if pct >= 80.0 {
-            Tone::Success.color(p)
+        let tone = if pct >= 80.0 {
+            Tone::Success
         } else if pct >= 50.0 {
-            Tone::Warning.color(p)
+            Tone::Warning
         } else {
-            Tone::Danger.color(p)
+            Tone::Danger
         };
-        (format!("{pct:.1}%"), color)
+        (format!("{pct:.1}%"), tone.color(p), tone.fill(p))
     };
-    let name_w = (right - 408.0 - left).clamp(80.0, 220.0);
-    paint_truncated_text(painter, left, cy, name_w, label, name_font, p.foreground);
 
-    // Hit rate bar between name and numeric columns
-    let bar_right = right - 328.0;
-    let bar_left = left + 150.0;
-    if bar_right - bar_left >= 40.0 {
-        let bar = Rect::from_min_size(
-            Pos2::new(bar_left, cy - 2.5),
-            Vec2::new(bar_right - bar_left, 5.0),
-        );
-        paint_meter(
-            ui,
-            p,
-            bar,
-            hit_frac,
-            if total == 0 {
-                p.foreground_muted
-            } else {
-                rate_color
-            },
-        );
+    let rate_w = right_text(painter, right - col_rate, cy, &rate_str, num_font.clone(), rate_color);
+    right_text(painter, right - col_hits, cy, &row.hits.to_string(), num_font.clone(), p.foreground);
+    right_text(painter, right - col_miss, cy, &row.misses.to_string(), num_font.clone(), p.foreground_muted);
+    let errors = if row.errors > 0 { Tone::Danger.color(p) } else { p.foreground_muted };
+    right_text(painter, right - col_err, cy, &row.errors.to_string(), num_font.clone(), errors);
+    if show_unavail {
+        right_text(painter, right, cy, &row.unavailable.to_string(), num_font, p.foreground_muted);
     }
 
-    right_text(painter, right - 274.0, cy, &rate_str, num_font.clone(), rate_color);
-    right_text(painter, right - 206.0, cy, &row.hits.to_string(), num_font.clone(), p.foreground);
-    right_text(painter, right - 142.0, cy, &row.misses.to_string(), num_font.clone(), p.foreground_muted);
-    let errors = if row.errors > 0 { Tone::Danger.color(p) } else { p.foreground_muted };
-    right_text(painter, right - 80.0, cy, &row.errors.to_string(), num_font.clone(), errors);
-    right_text(painter, right, cy, &row.unavailable.to_string(), num_font, p.foreground_muted);
+    // Hit rate bar between name and numeric columns
+    let rate_left = right - col_rate - rate_w.max(ui_row(48.0));
+    let bar_right = rate_left - 12.0;
+    let bar_left = left + ui_row(156.0);
+    let name_room = if bar_right - bar_left >= 40.0 {
+        let bar = Rect::from_min_size(
+            Pos2::new(bar_left, (cy - 2.5).round_to_pixels(ui.pixels_per_point())),
+            Vec2::new(bar_right - bar_left, 5.0),
+        );
+        paint_meter(ui, p, bar, hit_frac, rate_fill);
+        (bar_left - left - 10.0).max(0.0)
+    } else {
+        (rate_left - left - 10.0).max(0.0)
+    };
+    paint_truncated_text(painter, left, cy, name_room, label, name_font, p.foreground);
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -2815,30 +3117,34 @@ fn paint_bar_list_row(
     kind_tag: Option<&str>,
     frac: f32,
     color: Color32,
-    right_text: &str,
+    right_label: &str,
     tip: Option<&str>,
 ) {
     let (rect, slot) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(26.0)), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    if tip.is_some() && ui.rect_contains_pointer(rect) {
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, hover_fill(p));
+    }
     let cy = rect.center().y;
     let left = rect.left() + 16.0;
     let right = rect.right() - 16.0;
     let painter = ui.painter();
 
-    let r_galley = painter.layout_no_wrap(right_text.to_owned(), ui_mono(11.0), p.foreground);
-    let r_x = right - r_galley.size().x;
-    painter.galley(
-        Pos2::new(r_x, cy - r_galley.size().y * 0.5),
-        r_galley,
-        p.foreground,
-    );
+    let r_w = right_text(painter, right, cy, right_label, ui_mono(11.0), p.foreground);
+    let r_x = right - r_w;
 
     let bar_w = ((right - left) * 0.24).clamp(40.0, 120.0);
     // Short figures leave the bars of a list in one column.
     let bar_right = r_x.min(right - ui_row(140.0)) - 10.0;
     let bar_left = bar_right - bar_w;
     let name_limit = if bar_left - left >= 90.0 {
-        let bar = Rect::from_min_size(Pos2::new(bar_left, cy - 2.0), Vec2::new(bar_w, 4.0));
+        let bar = Rect::from_min_size(
+            Pos2::new(bar_left, (cy - 2.0).round_to_pixels(ui.pixels_per_point())),
+            Vec2::new(bar_w, 4.0),
+        );
         paint_meter(ui, p, bar, frac.clamp(0.0, 1.0), color);
         bar_left - left - 10.0
     } else {
@@ -2869,6 +3175,50 @@ fn paint_bar_list_row(
     }
 }
 
+fn paint_disclosure_row(
+    ui: &mut Ui,
+    p: &Palette,
+    id_salt: impl std::hash::Hash,
+    title: &str,
+    open: bool,
+    at_card_bottom: bool,
+) -> bool {
+    let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), ui_row(30.0)));
+    let slot = ui
+        .interact(rect, ui.scope_id().with(id_salt), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    crate::pane::zone(rect);
+    if slot.hovered() {
+        let bottom = if open || !at_card_bottom || p.win2k || p.macos9 || p.nextstep {
+            0
+        } else if p.winxp {
+            3
+        } else {
+            7
+        };
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius { nw: 0, ne: 0, sw: bottom, se: bottom },
+            hover_fill(p),
+        );
+    }
+    paint_focus_ring(ui, p, rect, &slot);
+    slot.widget_info(|| WidgetInfo::selected(Role::DisclosureTriangle, true, open, title));
+    let cy = rect.center().y;
+    paint_truncated_text(
+        ui.painter(),
+        rect.left() + 16.0,
+        cy,
+        (rect.width() - 52.0).max(0.0),
+        title,
+        ui_font(Weight::Medium, 11.5),
+        p.foreground_muted,
+    );
+    let chev = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+    paint_icon(ui, chev, Pos2::new(rect.right() - 20.0, cy), 14.0, p.foreground_muted);
+    slot.clicked()
+}
+
 fn paint_mini_badge(
     painter: &egui::Painter,
     p: &Palette,
@@ -2877,15 +3227,30 @@ fn paint_mini_badge(
     tone: Tone,
     text: &str,
 ) -> f32 {
-    let fill = tone.fill(p).linear_multiply(0.16);
+    let fill = tone.badge_fill(p);
     let color = p.status_text(tone.color(p), p.surface1.blend(fill));
-    let galley = truncated_galley(painter, text, ui_font(Weight::Medium, 10.0), color, 120.0);
+    let galley = truncated_galley(painter, text, ui_font(Weight::Medium, 10.0), color, ui_px(120.0));
     let w = (galley.size().x + 10.0).ceil();
-    let h = 16.0;
-    let rect = Rect::from_min_size(Pos2::new(x, cy - h * 0.5), Vec2::new(w, h));
-    painter.rect_filled(rect, CornerRadius::same(4), fill);
+    let h = ui_row(16.0);
+    let rect = Rect::from_min_size(
+        Pos2::new(x, (cy - h * 0.5).round_to_pixels(painter.pixels_per_point())),
+        Vec2::new(w, h),
+    );
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same(4)
+    };
+    painter.rect_filled(rect, radius, fill);
     let top = row_galley_top(painter, cy, &galley);
-    painter.galley(Pos2::new(rect.center().x - galley.size().x * 0.5, top), galley, color);
+    painter.galley(
+        Pos2::new(
+            (rect.center().x - galley.size().x * 0.5).round_to_pixels(painter.pixels_per_point()),
+            top,
+        ),
+        galley,
+        color,
+    );
     w
 }
 
@@ -3115,5 +3480,29 @@ mod tests {
         let (tone, text) = maintenance_text(&done(12 * MB, false));
         assert!(matches!(tone, Tone::Warning));
         assert!(text.contains("It has 12 MB. Something still read"), "{text}");
+    }
+
+    #[test]
+    fn activity_series_cache_hits_on_unchanged_inputs_and_invalidates_on_change() {
+        let mut page = StoragePage::default();
+        page.history.push_back(DbPerfSample { total_bytes: 1024, hits_delta: 4, misses_delta: 1 });
+        page.history.push_back(DbPerfSample { total_bytes: 1024, hits_delta: 8, misses_delta: 2 });
+        page.rev = 1;
+
+        page.ensure_activity_series();
+        assert_eq!(page.cached_activity.rebuilds, 1);
+        assert!(page.cached_activity.has_activity);
+        assert_eq!(page.cached_activity.hits, vec![4.0, 8.0]);
+
+        // Unchanged revision and history length must hit the cache.
+        page.ensure_activity_series();
+        assert_eq!(page.cached_activity.rebuilds, 1);
+
+        // New sample with bumped revision invalidates and rebuilds.
+        page.history.push_back(DbPerfSample { total_bytes: 2048, hits_delta: 12, misses_delta: 0 });
+        page.rev = 2;
+        page.ensure_activity_series();
+        assert_eq!(page.cached_activity.rebuilds, 2);
+        assert_eq!(page.cached_activity.hits, vec![4.0, 8.0, 12.0]);
     }
 }

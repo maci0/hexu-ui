@@ -34,6 +34,47 @@ struct Agent {
     status: String,
     #[serde(skip)]
     updated: Option<String>,
+    #[serde(skip)]
+    snapshot: AgentSnapshot,
+}
+
+fn agent_status_str(snapshot: &AgentSnapshot) -> String {
+    match snapshot.agent_status() {
+        AgentStatus::NeedsInput => "needs_input".into(),
+        AgentStatus::Running => "running".into(),
+        AgentStatus::Failed => "failed".into(),
+        AgentStatus::RateLimited => "rate_limited".into(),
+        AgentStatus::Unread => "unread".into(),
+        AgentStatus::Idle => {
+            if snapshot.status.eq_ignore_ascii_case("closed") {
+                "closed".into()
+            } else {
+                "idle".into()
+            }
+        }
+    }
+}
+
+impl Agent {
+    fn from_snapshot(snapshot: AgentSnapshot) -> Self {
+        let mut agent = Self {
+            id: snapshot.id.clone(),
+            title: String::new(),
+            project: String::new(),
+            status: String::new(),
+            updated: None,
+            snapshot,
+        };
+        agent.sync_from_snapshot();
+        agent
+    }
+
+    fn sync_from_snapshot(&mut self) {
+        self.title = self.snapshot.display_title().to_owned();
+        self.project = self.snapshot.project_name().to_owned();
+        self.status = agent_status_str(&self.snapshot);
+        self.updated = self.snapshot.updated_at.clone();
+    }
 }
 
 #[derive(Serialize)]
@@ -42,16 +83,64 @@ struct Line {
     text: String,
 }
 
+fn non_empty_trimmed(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
 fn line_from_item(item: &TimelineItem) -> Option<Line> {
     let (role, text) = match item {
-        TimelineItem::UserMessage { text, .. } => ("You", text.clone()),
-        TimelineItem::AssistantMessage { text, .. } => ("Assistant", text.clone()),
-        TimelineItem::Error { message } => ("Error", message.clone()),
-        TimelineItem::Notification { message, .. } => ("Notice", message.clone()),
-        TimelineItem::ToolCall { name, status, .. } => ("Tool", format!("{name} · {status}")),
+        TimelineItem::UserMessage { text, images, .. } => {
+            let body = text.trim_end();
+            let text = if !body.trim().is_empty() {
+                body.to_owned()
+            } else if !images.is_empty() {
+                if images.len() == 1 {
+                    "[1 image attached]".into()
+                } else {
+                    format!("[{} images attached]", images.len())
+                }
+            } else {
+                return None;
+            };
+            ("You", text)
+        }
+        TimelineItem::AssistantMessage { text, .. } => {
+            ("Assistant", text.trim_end().to_owned())
+        }
+        TimelineItem::Error { message } => ("Error", message.trim().to_owned()),
+        TimelineItem::Notification { message, .. } => ("Notice", message.trim().to_owned()),
+        TimelineItem::ToolCall {
+            name, mcp, status, ..
+        } => {
+            let tool_name = non_empty_trimmed(name)
+                .map(str::to_owned)
+                .or_else(|| {
+                    mcp.as_ref().and_then(|m| {
+                        let server = m.server.trim();
+                        let tool = m.tool.trim();
+                        match (server.is_empty(), tool.is_empty()) {
+                            (false, false) => Some(format!("{server}/{tool}")),
+                            (false, true) => Some(server.to_owned()),
+                            (true, false) => Some(tool.to_owned()),
+                            (true, true) => None,
+                        }
+                    })
+                })
+                .unwrap_or_default();
+            let status_text = status.trim().replace('_', " ");
+            let text = if tool_name.is_empty() {
+                status_text
+            } else if status_text.is_empty() {
+                tool_name
+            } else {
+                format!("{tool_name} · {status_text}")
+            };
+            ("Tool", text)
+        }
         _ => return None,
     };
-    (!text.is_empty()).then_some(Line { role, text })
+    (!text.trim().is_empty()).then_some(Line { role, text })
 }
 
 fn line(entry: &Value) -> Option<Line> {
@@ -64,11 +153,13 @@ struct View {
     connected: bool,
     error: String,
     agents: Vec<Agent>,
+    agents_loading: bool,
     selected: String,
     lines: Vec<Line>,
     loading: bool,
     pending: String,
     accepted: String,
+    rejected: String,
 }
 
 #[derive(Default)]
@@ -76,6 +167,7 @@ struct Session {
     view: View,
     subscription: Option<String>,
     timeline: String,
+    pending_agent: String,
     refresh: bool,
     turbopaseo_version: u8,
 }
@@ -122,6 +214,7 @@ impl Session {
                     return vec![];
                 }
                 v.pending = id();
+                self.pending_agent = agent.clone();
                 vec![build_send_message(
                     &v.pending,
                     &agent,
@@ -134,16 +227,19 @@ impl Session {
         }
     }
 
+    fn sort_agents(&mut self) {
+        self.view.agents.sort_by(|a, b| {
+            b.updated
+                .cmp(&a.updated)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
     fn upsert_snapshot(&mut self, a: AgentSnapshot) {
         self.view.agents.retain(|old| old.id != a.id);
         if !a.id.is_empty() && a.archived_at.is_none() {
-            self.view.agents.push(Agent {
-                title: a.display_title().to_owned(),
-                project: a.project_name().to_owned(),
-                id: a.id,
-                status: a.status,
-                updated: a.updated_at,
-            });
+            self.view.agents.push(Agent::from_snapshot(a));
         }
     }
 
@@ -157,8 +253,9 @@ impl Session {
     fn receive_tp(&mut self, msg: TpInboundMessage, out: &mut Vec<String>) -> Result<bool, String> {
         match msg {
             TpInboundMessage::FetchAgentsResponse { error, entries, .. } => {
-                if let Some(err) = error {
-                    return Err(err);
+                self.view.agents_loading = false;
+                if let Some(err) = error.as_deref().and_then(non_empty_trimmed) {
+                    return Err(err.into());
                 }
                 self.view.agents.clear();
                 for entry in entries {
@@ -178,31 +275,20 @@ impl Session {
             }
             TpInboundMessage::AgentFastDelta(d) => {
                 if let Some(existing) = self.view.agents.iter_mut().find(|a| a.id == d.id.as_ref()) {
-                    if let Some(status) = d.status {
-                        existing.status = status.as_ref().to_owned();
-                    }
-                    if let Some(updated) = d.updated_at {
-                        existing.updated = Some(updated.to_iso_string());
-                    }
+                    d.apply_to(&mut existing.snapshot);
+                    existing.sync_from_snapshot();
                 } else {
                     self.upsert_snapshot(d.into_snapshot());
                 }
             }
             TpInboundMessage::AgentDelta(d) => {
-                if let Some(existing) = self.view.agents.iter_mut().find(|a| a.id == d.id) {
-                    if d.archived_at.is_some() {
-                        let id = d.id;
+                let id = d.id.clone();
+                if let Some(existing) = self.view.agents.iter_mut().find(|a| a.id == id) {
+                    d.apply_to(&mut existing.snapshot);
+                    if existing.snapshot.archived_at.is_some() {
                         self.view.agents.retain(|a| a.id != id);
                     } else {
-                        if let Some(title) = d.title {
-                            existing.title = title;
-                        }
-                        if let Some(status) = d.status {
-                            existing.status = status;
-                        }
-                        if let Some(updated) = d.updated_at {
-                            existing.updated = Some(updated);
-                        }
+                        existing.sync_from_snapshot();
                     }
                 } else {
                     self.upsert_snapshot(d.into_snapshot());
@@ -220,8 +306,10 @@ impl Session {
                 {
                     out.push(build_release_subscription(&id(), &old));
                 }
-                let Some(error) = error else { return Ok(false) };
-                self.view.error = error;
+                let Some(error) = error.as_deref().and_then(non_empty_trimmed) else {
+                    return Ok(false);
+                };
+                self.view.error = error.into();
             }
             TpInboundMessage::FetchTimelineResponse {
                 request_id,
@@ -234,8 +322,8 @@ impl Session {
             {
                 self.timeline.clear();
                 self.view.loading = false;
-                if let Some(err) = error {
-                    self.view.error = err;
+                if let Some(err) = error.as_deref().and_then(non_empty_trimmed) {
+                    self.view.error = err.into();
                 } else {
                     self.view.lines = entries.iter().filter_map(|e| line_from_item(&e.item)).collect();
                 }
@@ -260,11 +348,22 @@ impl Session {
                 ..
             } if request_id == self.view.pending => {
                 let request = std::mem::take(&mut self.view.pending);
+                let sent_agent = std::mem::take(&mut self.pending_agent);
                 if accepted {
+                    self.view.error.clear();
                     self.view.accepted = request;
-                    self.refresh = true;
+                    if sent_agent == self.view.selected {
+                        self.refresh = true;
+                    }
                 } else {
-                    self.view.error = error.unwrap_or_else(|| "Message rejected".into());
+                    self.view.rejected = request;
+                    if sent_agent == self.view.selected {
+                        self.view.error = error
+                            .as_deref()
+                            .and_then(non_empty_trimmed)
+                            .unwrap_or("Message rejected")
+                            .into();
+                    }
                 }
             }
             TpInboundMessage::GenericSession { msg_type, payload } => {
@@ -279,7 +378,7 @@ impl Session {
             }
             _ => return Ok(false),
         }
-        self.view.agents.sort_by(|a, b| b.updated.cmp(&a.updated));
+        self.sort_agents();
         Ok(true)
     }
 
@@ -289,10 +388,11 @@ impl Session {
         }
         let msg = &frame["message"];
         let p = &msg["payload"];
-        let error = p["error"].as_str();
+        let error = p["error"].as_str().and_then(non_empty_trimmed);
         match msg["type"].as_str().unwrap_or_default() {
             "status" if p["status"] == "server_info" && !self.view.connected => {
                 self.view.connected = true;
+                self.view.agents_loading = true;
                 self.turbopaseo_version = p["features"]["turbopaseo"]
                     .as_u64()
                     .and_then(|v| u8::try_from(v).ok())
@@ -300,6 +400,7 @@ impl Session {
                 out.push(build_fetch_agents(&id()));
             }
             "fetch_agents_response" => {
+                self.view.agents_loading = false;
                 if let Some(err) = error {
                     return Err(err.into());
                 }
@@ -342,16 +443,23 @@ impl Session {
             }
             "send_agent_message_response" if p["requestId"] == self.view.pending => {
                 let request = std::mem::take(&mut self.view.pending);
+                let sent_agent = std::mem::take(&mut self.pending_agent);
                 if p["accepted"] == true {
+                    self.view.error.clear();
                     self.view.accepted = request;
-                    self.refresh = true;
+                    if sent_agent == self.view.selected {
+                        self.refresh = true;
+                    }
                 } else {
-                    self.view.error = error.unwrap_or("Message rejected").into();
+                    self.view.rejected = request;
+                    if sent_agent == self.view.selected {
+                        self.view.error = error.unwrap_or("Message rejected").into();
+                    }
                 }
             }
             _ => return Ok(false),
         }
-        self.view.agents.sort_by(|a, b| b.updated.cmp(&a.updated));
+        self.sort_agents();
         Ok(true)
     }
 }
@@ -360,7 +468,7 @@ type Updates = Arc<Mutex<Option<String>>>;
 
 fn publish(updates: &Updates, view: &View) {
     let json = serde_json::to_string(view).ok();
-    *updates.lock().unwrap() = json;
+    *updates.lock().unwrap_or_else(|e| e.into_inner()) = json;
 }
 
 async fn run(
@@ -442,7 +550,7 @@ async fn run(
                             tp_batch.clear();
                             tp_session
                                 .decode_frame(&bytes, &mut tp_batch)
-                                .map_err(|_| "Invalid hexu response")?;
+                                .map_err(|_| "Invalid daemon response")?;
                             let mut dirty = false;
                             for msg in tp_batch.drain(..) {
                                 dirty |= session.receive_tp(msg, &mut out)?;
@@ -535,11 +643,12 @@ pub fn exchange(action: &str, arg: &str, extra: &str) -> Option<String> {
             serde_json::json!({
                 "host": target.url.host_str(),
                 "remember": target.rememberable(),
+                "relay": target.relay.is_some(),
             })
             .to_string(),
         );
     }
-    let mut slot = CLIENT.lock().unwrap();
+    let mut slot = CLIENT.lock().unwrap_or_else(|e| e.into_inner());
     if matches!(action, "connect" | "disconnect") {
         if let Some(old) = slot.take() {
             old.task.abort();
@@ -577,7 +686,7 @@ pub fn exchange(action: &str, arg: &str, extra: &str) -> Option<String> {
             .commands
             .send(Command::Send(arg.into(), extra.into()))
             .ok()?,
-        "poll" => return client.updates.lock().unwrap().take(),
+        "poll" => return client.updates.lock().unwrap_or_else(|e| e.into_inner()).take(),
         _ => {}
     }
     None
@@ -630,6 +739,207 @@ extern "system" fn Java_ai_hexu_mobile_MainActivity_exchange(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tool_call_lines_omit_empty_status_separator() {
+        let with_status =
+            line(&json!({"item":{"type":"tool_call","name":"read_file","status":"completed"}}))
+                .unwrap();
+        assert_eq!(with_status.role, "Tool");
+        assert_eq!(with_status.text, "read_file · completed");
+
+        let without_status =
+            line(&json!({"item":{"type":"tool_call","name":"read_file","status":""}})).unwrap();
+        assert_eq!(without_status.role, "Tool");
+        assert_eq!(without_status.text, "read_file");
+
+        let spaced_status =
+            line(&json!({"item":{"type":"tool_call","name":"bash","status":"in_progress"}}))
+                .unwrap();
+        assert_eq!(spaced_status.text, "bash · in progress");
+
+        let mcp_fallback = line(&json!({
+            "item": {
+                "type": "tool_call",
+                "name": "",
+                "mcp": {"server": "github", "tool": "search"},
+                "status": "completed"
+            }
+        }))
+        .unwrap();
+        assert_eq!(mcp_fallback.text, "github/search · completed");
+    }
+
+    #[test]
+    fn user_messages_with_images_render_placeholder_and_blank_entries_are_skipped() {
+        let image_only = line(&json!({
+            "item": {
+                "type": "user_message",
+                "text": "   ",
+                "images": [{"id": "img-1", "mimeType": "image/png", "sizeBytes": 128}]
+            }
+        }))
+        .unwrap();
+        assert_eq!(image_only.role, "You");
+        assert_eq!(image_only.text, "[1 image attached]");
+
+        let multi_image = line(&json!({
+            "item": {
+                "type": "user_message",
+                "text": "",
+                "images": [
+                    {"id": "img-1", "mimeType": "image/png", "sizeBytes": 128},
+                    {"id": "img-2", "mimeType": "image/png", "sizeBytes": 256}
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(multi_image.text, "[2 images attached]");
+
+        assert!(line(&json!({"item":{"type":"assistant_message","text":"  \n "}})).is_none());
+    }
+
+    #[test]
+    fn agents_loading_transitions_and_derives_effective_status_across_deltas() {
+        let mut s = Session::default();
+        assert!(!s.view.agents_loading);
+        inbound(&mut s, "status", json!({"status":"server_info"}));
+        assert!(s.view.connected);
+        assert!(s.view.agents_loading);
+
+        inbound(
+            &mut s,
+            "fetch_agents_response",
+            json!({
+                "entries": [
+                    {
+                        "agent": {
+                            "id": "a",
+                            "title": "Alpha",
+                            "cwd": "/tmp/hexu",
+                            "status": "running",
+                            "pendingPermissions": [{"id": "p1", "name": "bash"}]
+                        }
+                    },
+                    {
+                        "agent": {
+                            "id": "b",
+                            "title": "Beta",
+                            "cwd": "/tmp/hexu",
+                            "status": "idle",
+                            "lastError": "HTTP 429 rate limit exceeded"
+                        }
+                    },
+                    {
+                        "agent": {
+                            "id": "c",
+                            "title": "Gamma",
+                            "cwd": "/tmp/hexu",
+                            "status": "closed"
+                        }
+                    }
+                ]
+            }),
+        );
+        assert!(!s.view.agents_loading);
+        let status_of = |session: &Session, id: &str| {
+            session
+                .view
+                .agents
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap()
+                .status
+                .clone()
+        };
+        assert_eq!(status_of(&s, "a"), "needs_input");
+        assert_eq!(status_of(&s, "b"), "rate_limited");
+        assert_eq!(status_of(&s, "c"), "closed");
+
+        // Fast delta sets requires_attention on an idle agent -> unread
+        let mut out = vec![];
+        s.receive_tp(
+            TpInboundMessage::AgentFastDelta(turbopaseo::AgentFastDelta {
+                id: Arc::from("c"),
+                status: Some(Arc::from("idle")),
+                requires_attention: Some(true),
+                ..Default::default()
+            }),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(status_of(&s, "c"), "unread");
+
+        // Full delta clearing title falls back to display_title() from cwd, and archiving removes it
+        s.receive_tp(
+            TpInboundMessage::AgentDelta(Box::new(turbopaseo::AgentDelta {
+                id: "c".into(),
+                title: Some("   ".into()),
+                ..Default::default()
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            s.view.agents.iter().find(|a| a.id == "c").unwrap().title,
+            "hexu"
+        );
+        s.receive_tp(
+            TpInboundMessage::AgentDelta(Box::new(turbopaseo::AgentDelta {
+                id: "c".into(),
+                archived_at: Some("2027-01-01T00:00:00Z".into()),
+                ..Default::default()
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert!(s.view.agents.iter().all(|a| a.id != "c"));
+    }
+
+    #[test]
+    fn empty_rejection_error_falls_back_and_does_not_leak_across_agents() {
+        let mut s = Session::default();
+        s.command(Command::Open("a".into()));
+        s.command(Command::Send("a".into(), "hi".into()));
+        let req = s.view.pending.clone();
+        inbound(
+            &mut s,
+            "send_agent_message_response",
+            json!({"requestId": req, "accepted": false, "error": "   "}),
+        );
+        assert_eq!(s.view.error, "Message rejected");
+
+        // Switch agents while a send is in-flight: late rejection for "a" must not show in "b"
+        s.command(Command::Send("a".into(), "retry".into()));
+        let req = s.view.pending.clone();
+        s.command(Command::Open("b".into()));
+        inbound(
+            &mut s,
+            "send_agent_message_response",
+            json!({"requestId": req, "accepted": false, "error": "busy"}),
+        );
+        assert!(s.view.error.is_empty());
+        assert!(s.view.pending.is_empty());
+        assert_eq!(s.view.rejected, req);
+    }
+
+    #[test]
+    fn connection_info_reports_host_remember_and_relay_flags() {
+        let direct: Value =
+            serde_json::from_str(&exchange("connection_info", "wss://hexu.example/ws", "").unwrap())
+                .unwrap();
+        assert_eq!(direct["host"], "hexu.example");
+        assert_eq!(direct["remember"], true);
+        assert_eq!(direct["relay"], false);
+
+        let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [17u8; 32]);
+        let relay_url = format!("relay://relay.example:443/daemon?key={key}&ssl=true");
+        let relay: Value =
+            serde_json::from_str(&exchange("connection_info", &relay_url, "").unwrap()).unwrap();
+        assert_eq!(relay["host"], "relay.example");
+        assert_eq!(relay["remember"], false);
+        assert_eq!(relay["relay"], true);
+    }
 
     #[test]
     fn mobile_surfaces_legacy_hello_rejection_with_a_recovery_step() {
@@ -723,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires HEXU_UI_TEST_URL pointing to a running Paseo daemon"]
+    #[ignore = "requires HEXU_UI_TEST_URL pointing to a running Hexu daemon"]
     fn read_only_daemon() {
         exchange("connect", &std::env::var("HEXU_UI_TEST_URL").unwrap(), "");
         let start = Instant::now();

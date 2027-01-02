@@ -66,10 +66,10 @@ fn live_cli_selection_snapshot_and_focus() {
     assert!(!state.live_cli.rows[1].selected);
     assert!(!state.live_cli.rows[2].selected);
     click(&mut state, &mut wizard, "Import snapshot only (keep terminal open)");
-    click(&mut state, &mut wizard, "Import & Resume Selected");
+    click(&mut state, &mut wizard, "Import and resume selected");
     let ask = next(&mut sent).unwrap();
     assert_eq!(ask, Ask::HandoffLiveSession { token: "a".into(), stop_external: false });
-    assert!(frame(&ctx, &mut state, &mut wizard).iter().any(|s| s == "Importing snapshot..."));
+    assert!(frame(&ctx, &mut state, &mut wizard).iter().any(|s| s == "Importing snapshot…"));
     state.setup = Some(Box::new(wizard));
     state.take_answer(ask, Ok(json!({"agent":{"id":"resumed","cwd":"/work/app"}})));
     let mut wizard = state.setup.take().unwrap();
@@ -82,7 +82,7 @@ fn live_cli_selection_snapshot_and_focus() {
 #[test]
 fn live_cli_confirm_close_serializes_and_shows_failure() {
     let (ctx, mut state, mut wizard, mut sent) = page();
-    tests::click(&ctx, &mut wizard, &mut state, "Import & Resume Selected");
+    tests::click(&ctx, &mut wizard, &mut state, "Import and resume selected");
     assert!(next(&mut sent).is_none());
     tests::click(&ctx, &mut wizard, &mut state, "Import and close");
     let first = next(&mut sent).unwrap();

@@ -49,11 +49,11 @@ use crate::ui::plugins::PAGE_WIDTH;
 use crate::ui::voice_settings::{self, VoiceAction, VoiceDrafts, VoiceModelsState, VoiceView};
 use crate::win2k::{self, Edge};
 use crate::ui::widgets::{
-    ButtonKind, FieldStyle, IconButton, MenuRow, SelectStyle, TextButton, Tone, card, confirm_dialog, hairline,
-    menu_note, menu_row,
-    badge, muted, notice, page, page_header, paint_focus_ring, paint_hover, paint_icon, paint_truncated_text,
-    row_galley_top, row_text_top, segmented_control, segmented_control_focus, select, selected_fill, text_field, toggle_switch,
-    tooltip, truncated_galley, wrapped_galley,
+    ButtonKind, FieldStyle, IconButton, MenuRow, SelectStyle, TextButton, Tone, badge, busy_button,
+    cached_no_wrap_galley, card, confirm_dialog, hairline, menu_note, menu_row, muted, notice, page,
+    page_header, paint_cached_text, paint_focus_ring, paint_hover, paint_icon, paint_truncated_text,
+    row_galley_top, row_text_top, segmented_control, segmented_control_focus, select, selected_fill,
+    text_field, toggle_switch, tooltip, truncated_galley, wrapped_galley,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
@@ -273,6 +273,7 @@ const CONTROLS: &[(&str, SettingsSection, SettingsLevel)] = {
         ("manager_pinned", Sidebar, Standard),
         ("manager_name", Manager, Standard),
         ("vsync", Performance, Expert),
+        ("adaptive_sync", Performance, Expert),
         ("max_fps", Performance, Expert),
         ("fps_hud", Performance, Expert),
     ]
@@ -383,12 +384,6 @@ const EXPERIMENTAL_DAEMON_PLUGINS: &[(&str, &str, &str, &str)] = &[
         "Agent Freeze",
         "Pause an agent in memory or suspend it to disk.",
         "Live connections can time out, a checkpoint ends running commands, and saved images can hold secrets.",
-    ),
-    (
-        "shared-board",
-        "Shared Board",
-        "Share a message board with other people over Tailcat. Sharing stays off until you host or join one.",
-        "Anyone with the Tailcat ID can read it and send untrusted text to you and your agents.",
     ),
 ];
 
@@ -779,7 +774,7 @@ pub(super) fn show_settings_screen(
         };
         let header_part = crate::pane::Part {
             key: header_key,
-            live: search::wants_escape(ui.ctx()),
+            live: search::is_active(ui.ctx()),
             ..crate::pane::Part::new(crate::pane::Pane::Page, ui.scope_id().with("settings_top_header"))
         };
         crate::pane::row(ui, header_part, |ui| {
@@ -871,6 +866,9 @@ pub(super) fn show_settings_screen(
             use std::hash::{Hash, Hasher};
             let mut h = crate::ui::widgets::FxHasher::default();
             (section as u8, level as u8, signs.update, signs.warning, config.ui_font_size.to_bits()).hash(&mut h);
+            for items in SettingsSection::ALL.chunk_by(|a, b| a.category() == b.category()) {
+                super::widgets::category_open(items[0].category().0).hash(&mut h);
+            }
             h.finish()
         };
         let mut picked = None;
@@ -1014,6 +1012,9 @@ fn show_left_nav(ui: &mut Ui, active: &mut SettingsSection, p: &Palette, level: 
         let hot = bare && (resp.hovered() || resp.has_focus());
         paint_hover(ui, p, resp.id, rect, CornerRadius::same(6), hot);
         paint_focus_ring(ui, p, rect, &resp);
+        if resp.gained_focus() {
+            resp.scroll_to_me(None);
+        }
         let indicator = signs.indicator(item);
         resp.widget_info(|| {
             let name = indicator.map_or_else(|| item.label().to_owned(), |(_, hint)| format!("{}, {hint}", item.label()));
@@ -1029,16 +1030,31 @@ fn show_left_nav(ui: &mut Ui, active: &mut SettingsSection, p: &Palette, level: 
         let cy = rect.center().y;
         paint_icon(ui, item.icon(), Pos2::new(rect.left() + 18.0, cy), 16.0, tint);
         let end = if let Some((icon, _)) = indicator {
-            paint_icon(ui, icon, Pos2::new(rect.right() - 14.0, cy), 14.0, tint);
+            let indicator_tint = if selected {
+                tint
+            } else if matches!(item, SettingsSection::Doctor) {
+                p.status_text(p.status_warning, p.surface0)
+            } else if matches!(item, SettingsSection::Updates) {
+                p.accent_text()
+            } else {
+                tint
+            };
+            paint_icon(ui, icon, Pos2::new(rect.right() - 14.0, cy), 14.0, indicator_tint);
             rect.right() - 28.0
         } else {
             rect.right() - 6.0
         };
-        paint_truncated_text(
-            ui.painter(), rect.left() + 34.0, cy, end - rect.left() - 34.0,
-            item.label(), ui_font(Weight::Medium, 13.0), tint,
-        );
-        let resp = if let Some((_, hint)) = indicator { tooltip(resp, p, hint, None) } else { resp };
+        let label_w = (end - rect.left() - 34.0).max(1.0);
+        let label = truncated_galley(ui.painter(), item.label(), ui_font(Weight::Medium, 13.0), tint, label_w);
+        let is_cut = label.elided;
+        let label_top = row_galley_top(ui.painter(), cy, &label);
+        ui.painter().galley(Pos2::new(rect.left() + 34.0, label_top), label, tint);
+        let resp = match (is_cut, indicator) {
+            (true, Some((_, hint))) => tooltip(resp, p, &format!("{} · {hint}", item.label()), None),
+            (true, None) => tooltip(resp, p, item.label(), None),
+            (false, Some((_, hint))) => tooltip(resp, p, hint, None),
+            (false, None) => resp,
+        };
         if resp.clicked() {
             *active = item;
             picked = Some(rect);
@@ -1275,10 +1291,10 @@ fn show_experimental_section(
             ui.data_mut(|d| d.insert_temp(asking, true));
         }
     }
-    if ui.data(|d| d.get_temp::<bool>(asking)).unwrap_or(false) {
+    if enabled > 0 && ui.data(|d| d.get_temp::<bool>(asking)).unwrap_or(false) {
         let content = |ui: &mut Ui| {
             let kept = "Their options stay saved. Plugins of the daemon keep their state.";
-            ui.label(muted(p, kept));
+            ui.add(egui::Label::new(muted(p, kept)).wrap());
         };
         let title = format!("Turn off {}?", plural(enabled, "experimental feature"));
         let confirm = TextButton::new(ButtonKind::Danger, "Turn off");
@@ -1368,7 +1384,14 @@ fn show_appearance_section(
     let themes_key = {
         use std::hash::{Hash, Hasher};
         let mut h = crate::ui::widgets::FxHasher::default();
-        (config.theme as u8, config.active_plugin_theme.as_deref(), config.ui_font_size.to_bits()).hash(&mut h);
+        (
+            config.theme as u8,
+            config.active_plugin_theme.as_deref(),
+            config.auto_light_theme.as_str(),
+            config.auto_dark_theme.as_str(),
+            config.ui_font_size.to_bits(),
+        )
+            .hash(&mut h);
         for (id, theme) in plugin_themes {
             (id.as_str(), theme.id.as_str(), theme.name.as_str()).hash(&mut h);
         }
@@ -1559,7 +1582,12 @@ fn auto_theme_rows(ui: &mut Ui, p: &Palette, config: &mut AppConfig, plugins: &[
         let shown = auto_theme(config, plugins, dark);
         setting_row(ui, p, title, detail, |ui| {
             let mut picked = None;
-            let style = SelectStyle { width: Some(190.0), menu_width: 250.0, inner_scroll: true, ..Default::default() };
+            let style = SelectStyle {
+                width: Some(ui_row(190.0).min(ui.available_width())),
+                menu_width: ui_row(250.0),
+                inner_scroll: true,
+                ..Default::default()
+            };
             let resp = select(ui, p, ("auto theme", dark), &shown.full_name(), style, |ui| {
                 let find = |query: &str| {
                     matching_themes(plugins.iter().map(|(_, theme)| theme), query, |theme| theme.suits(dark))
@@ -1727,7 +1755,7 @@ fn theme_choice(
     if !ui.is_rect_visible(rect.expand(6.0)) && !resp.has_focus() {
         return resp;
     }
-    let radius = CornerRadius::same(8);
+    let radius = CornerRadius::same(if p.winxp { 4 } else { 8 });
     ui.painter().rect_filled(rect, radius, if selected { p.surface2 } else { p.surface1 });
     paint_hover(ui, p, resp.id, rect, radius, resp.hovered());
 
@@ -1782,7 +1810,16 @@ fn terminal_theme_card(
     let label_h = ui_row(34.0);
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(width, PREVIEW_H + label_h), Sense::click());
-    let radius = CornerRadius::same(8);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, preset.label())
+    });
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
+    if !ui.is_rect_visible(rect.expand(6.0)) && !resp.has_focus() {
+        return resp;
+    }
+    let radius = CornerRadius::same(if p.winxp { 4 } else { 8 });
     let hot = resp.hovered() || resp.has_focus();
     ui.painter().rect_filled(
         rect,
@@ -1790,6 +1827,7 @@ fn terminal_theme_card(
         if selected { p.surface2 } else { p.surface1 },
     );
     paint_hover(ui, p, resp.id, rect, radius, resp.hovered());
+    paint_focus_ring(ui, p, rect.expand(2.0), &resp);
 
     let preview = Rect::from_min_size(rect.min, Vec2::new(width, PREVIEW_H));
     if ui.is_rect_visible(preview) {
@@ -1804,36 +1842,20 @@ fn terminal_theme_card(
     let stroke = if selected {
         Stroke::new(2.0, p.accent_bright)
     } else if hot {
-        Stroke::new(1.5, p.hover_border())
+        Stroke::new(1.0, p.hover_border())
     } else {
         Stroke::new(1.0, p.border)
     };
     ui.painter()
         .rect_stroke(rect, radius, stroke, StrokeKind::Inside);
-    if resp.has_focus() {
-        if p.win2k {
-            win2k::paint_focus(ui.painter(), rect.shrink(2.0), Color32::BLACK);
-        } else if selected {
-            ui.painter().rect_stroke(
-                rect.expand(1.5),
-                CornerRadius::same(9),
-                Stroke::new(1.0, p.border_focus),
-                StrokeKind::Outside,
-            );
-        }
-    }
 
     let cy = preview.bottom() + label_h * 0.5;
     let label_max_w = (rect.width() - if selected { 38.0 } else { 22.0 }).max(1.0);
-    paint_truncated_text(
-        ui.painter(),
-        rect.left() + 11.0,
-        cy,
-        label_max_w,
-        preset.label(),
-        ui_font(Weight::Medium, 13.0),
-        if selected { p.foreground } else { p.foreground_muted },
-    );
+    let label_color = if selected { p.foreground } else { p.foreground_muted };
+    let label = truncated_galley(ui.painter(), preset.label(), ui_font(Weight::Medium, 13.0), label_color, label_max_w);
+    let is_cut = label.elided;
+    let label_top = row_galley_top(ui.painter(), cy, &label);
+    ui.painter().galley(Pos2::new(rect.left() + 11.0, label_top), label, label_color);
     if selected {
         paint_icon(
             ui,
@@ -1843,10 +1865,11 @@ fn terminal_theme_card(
             p.accent_text(),
         );
     }
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, preset.label())
-    });
-    tooltip(resp, p, preset.description(), None)
+    if is_cut {
+        tooltip(resp, p, &format!("{}: {}", preset.label(), preset.description()), None)
+    } else {
+        tooltip(resp, p, preset.description(), None)
+    }
 }
 
 fn paint_terminal_theme_preview(painter: &egui::Painter, rect: Rect, term: &TerminalPalette) {
@@ -1951,7 +1974,7 @@ fn paint_win2k_preview(painter: &egui::Painter, rect: Rect) {
     win2k::paint_bevel(painter, page, win2k::WINDOW, Edge::Sunken);
     painter.rect_filled(part(13.0, 32.0, list_w - 4.0, 8.0), 0.0, win2k::SELECTION);
     for (i, share) in [0.7_f32, 0.9, 0.6, 0.8].into_iter().enumerate() {
-        let color = if i == 1 { Color32::WHITE } else { win2k::SHADOW };
+        let color = if i == 1 { win2k::HILIGHT } else { win2k::SHADOW };
         let width = ((list_w - 12.0) * share).round();
         painter.rect_filled(part(17.0, 27.0 + 8.0 * i as f32, width, 2.0), 0.0, color);
     }
@@ -2251,26 +2274,33 @@ pub(super) fn slider_row(
                 *value = default;
             }
         });
-        if IconButton::new(Icon::Plus, "Larger")
-            .small()
-            .show(ui, p)
-            .clicked()
-        {
-            *value += step;
-        }
+        let at_max = *value >= *range.end() - f32::EPSILON;
+        ui.add_enabled_ui(!at_max, |ui| {
+            if IconButton::new(Icon::Plus, "Larger")
+                .small()
+                .show(ui, p)
+                .clicked()
+            {
+                *value += step;
+            }
+        });
         let font = ui_font(Weight::Medium, 12.0);
-        let longest = ui.painter().layout_no_wrap(format!("{}{unit}", range.end()), font.clone(), p.foreground);
+        let max_label = format!("{}{unit}", range.end());
+        let longest = cached_no_wrap_galley(ui.painter(), &max_label, font.clone(), p.foreground);
         let width = ui_row(48.0).max(longest.size().x.ceil() + 4.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ui_row(24.0)), Sense::hover());
         let text = format!("{}{unit}", *value);
-        ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, p.foreground);
-        if IconButton::new(Icon::Minus, "Smaller")
-            .small()
-            .show(ui, p)
-            .clicked()
-        {
-            *value -= step;
-        }
+        paint_cached_text(ui.painter(), rect.center(), Align2::CENTER_CENTER, &text, font, p.foreground);
+        let at_min = *value <= *range.start() + f32::EPSILON;
+        ui.add_enabled_ui(!at_min, |ui| {
+            if IconButton::new(Icon::Minus, "Smaller")
+                .small()
+                .show(ui, p)
+                .clicked()
+            {
+                *value -= step;
+            }
+        });
         ui.add_space(8.0);
         slider(ui, p, value, range.clone(), step, title);
         *value = value.clamp(*range.start(), *range.end());
@@ -2290,6 +2320,9 @@ pub(super) fn slider(
     const KNOB: f32 = 7.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().clamp(36.0, 128.0), 20.0), Sense::click_and_drag());
     preview::focus_specimen(ui, label, &resp);
+    if resp.gained_focus() {
+        resp.scroll_to_me(None);
+    }
     let track = rect.left() + KNOB..=rect.right() - KNOB;
     if let Some(pos) = resp.interact_pointer_pos() {
         let raw = egui::remap_clamp(pos.x, track.clone(), range.clone());
@@ -2319,7 +2352,7 @@ pub(super) fn slider(
         let thumb = Rect::from_min_size(thumb.min.round(), thumb.size());
         win2k::paint_bevel(ui.painter(), thumb, win2k::FACE, Edge::Raised);
         if resp.has_focus() {
-            win2k::paint_focus(ui.painter(), rect, Color32::BLACK);
+            win2k::paint_focus(ui.painter(), rect, p.foreground);
         }
         return resp;
     }
@@ -2349,16 +2382,17 @@ pub(super) fn slider(
             Stroke::new(1.5, p.accent_bright),
         );
     }
+    let knob_fill = if p.high_contrast || p.dark { p.foreground } else { p.surface0 };
     ui.painter().circle(
         center,
         KNOB,
-        Color32::WHITE,
+        knob_fill,
         Stroke::new(
             1.0,
             if resp.hovered() || resp.dragged() || resp.has_focus() {
                 p.accent_bright
             } else {
-                Color32::from_black_alpha(60)
+                p.border_accent
             },
         ),
     );
@@ -2377,7 +2411,12 @@ fn microphone_check(ui: &mut Ui, p: &Palette, device: Option<&str>) {
         Some(Some(Err(reason))) => (reason.as_str(), Tone::Danger),
     };
     let busy = test.as_ref().is_some_and(|t| t.result().is_none());
-    setting_row_with(ui, p, ("Microphone", hint, tone.color(p)), |ui| {
+    let hint_color = if tone == Tone::Neutral {
+        p.foreground_muted
+    } else {
+        p.status_text(tone.color(p), p.surface1)
+    };
+    setting_row_with(ui, p, ("Microphone", hint, hint_color), |ui| {
         let button = TextButton::new(ButtonKind::Secondary, "Test input").icon(Icon::MicVocal);
         if ui.add_enabled_ui(!busy, |ui| button.show(ui, p)).inner.clicked() {
             let test = crate::dictation::test_microphone(ui.ctx().clone(), device.map(str::to_owned));
@@ -2386,9 +2425,22 @@ fn microphone_check(ui: &mut Ui, p: &Palette, device: Option<&str>) {
         }
     });
     if busy && let Some(test) = test {
+        ui.add_space(8.0);
         let level = test.level();
-        ui.add(egui::ProgressBar::new(level).fill(p.accent_bright)
-            .text(format!("Input level {:.0}%", level * 100.0)));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let font = ui_font(Weight::Medium, 12.0);
+            let readout = format!("Input level {:.0}%", level * 100.0);
+            let max_text_w =
+                cached_no_wrap_galley(ui.painter(), "Input level 100%", font.clone(), p.foreground_muted)
+                    .size()
+                    .x
+                    .ceil();
+            let bar_w = (ui.available_width() - max_text_w - 10.0).max(48.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, ui_row(8.0)), Sense::hover());
+            crate::ui::widgets::paint_meter(ui, p, rect, level, p.accent_bright);
+            ui.label(RichText::new(readout).font(font).color(p.foreground_muted));
+        });
     }
 }
 
@@ -2469,13 +2521,18 @@ fn show_voice_shortcuts_section(
                         delay_ms = delay_ms.saturating_add(step_ms).min(max_ms);
                     }
                 });
+                let font = ui_font(Weight::Medium, 12.0);
+                let longest = cached_no_wrap_galley(ui.painter(), "950 ms", font.clone(), p.foreground);
+                let width = ui_row(52.0).max(longest.size().x.ceil() + 4.0);
                 let (rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui_row(52.0), 24.0), Sense::hover());
-                ui.painter().text(
+                    ui.allocate_exact_size(Vec2::new(width, ui_row(24.0)), Sense::hover());
+                let delay_label = fmt_delay(delay_ms);
+                paint_cached_text(
+                    ui.painter(),
                     rect.center(),
                     Align2::CENTER_CENTER,
-                    fmt_delay(delay_ms),
-                    ui_font(Weight::Medium, 12.0),
+                    &delay_label,
+                    font,
                     p.foreground,
                 );
                 ui.add_enabled_ui(delay_ms > min_ms, |ui| {
@@ -2698,7 +2755,7 @@ fn show_skills_section(
     {
         let mut hexu_ui_card = |ui: &mut Ui| {
             card(ui, p, |ui| {
-                skill_card_heading(ui, p, "hexu skills", Icon::Monitor, p.accent_bright);
+                skill_card_heading(ui, p, "hexu skills", Icon::Monitor, p.accent_text());
                 ui.label(muted(
                     p,
                     "Let agents group open tabs, write plugins for hexu, and tidy names and project icons.",
@@ -2736,7 +2793,7 @@ fn skill_card_heading(ui: &mut Ui, p: &Palette, title: &str, icon: Icon, color: 
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
         ui.painter()
             .rect_filled(rect, CornerRadius::same(8), color.gamma_multiply(0.12));
-        paint_icon(ui, icon, rect.center(), ui_row(17.0), color);
+        paint_icon(ui, icon, rect.center(), 17.0, color);
         ui.label(
             RichText::new(title)
                 .font(ui_font(Weight::SemiBold, 16.0))
@@ -2779,13 +2836,20 @@ fn skill_card_footer(ui: &mut Ui, p: &Palette, destination: &str, color: Color32
     ui.add_space(12.0);
     hairline(ui, p);
     ui.add_space(9.0);
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(ui_row(8.0)), Sense::hover());
-        ui.painter()
-            .circle_filled(rect.center(), ui_row(2.5), color);
-        let label = ui.add(egui::Label::new(muted(p, destination)).truncate());
-        tooltip(label, p, destination, None);
-    });
+    let height = ui_row(18.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    let cy = rect.center().y;
+    ui.painter()
+        .circle_filled(Pos2::new(rect.left() + ui_row(4.0), cy), ui_row(2.5), color);
+    let text_x = rect.left() + ui_row(14.0);
+    let max_w = (rect.right() - text_x).max(1.0);
+    let galley = truncated_galley(ui.painter(), destination, ui_font(Weight::Regular, 12.0), p.foreground_muted, max_w);
+    let is_cut = galley.elided;
+    let top = row_galley_top(ui.painter(), cy, &galley);
+    ui.painter().galley(Pos2::new(text_x, top), galley, p.foreground_muted);
+    if is_cut {
+        tooltip(resp, p, destination, None);
+    }
     ui.add_space(9.0);
 }
 
@@ -2802,13 +2866,19 @@ fn show_budgets_section(
         .unwrap_or_else(|| BudgetDraft::new(config.budgets));
 
     card(ui, p, |ui| {
-        const WIDTH: f32 = 140.0;
+        let field_w = ui_row(140.0).min(ui.available_width());
+        let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut submitted = false;
         setting_row(ui, p, "Session tokens", "Input and output together.", |ui| {
-            text_field(ui, p, "budget_tokens", &mut draft.tokens, "Unlimited", WIDTH, FieldStyle::default());
+            let field = text_field(ui, p, "budget_tokens", &mut draft.tokens, "Unlimited", field_w, FieldStyle::default());
+            field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), "Session tokens"));
+            submitted |= field.lost_focus() && enter_pressed;
         });
         row_rule(ui, p);
         setting_row(ui, p, "Session cost", "In US dollars.", |ui| {
-            text_field(ui, p, "budget_usd", &mut draft.usd, "Unlimited", WIDTH, FieldStyle::default());
+            let field = text_field(ui, p, "budget_usd", &mut draft.usd, "Unlimited", field_w, FieldStyle::default());
+            field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), "Session cost"));
+            submitted |= field.lost_focus() && enter_pressed;
         });
         row_rule(ui, p);
         setting_row(ui, p, "Stop the active turn", "When off, reaching a limit only triggers a warning.", |ui| {
@@ -2823,29 +2893,43 @@ fn show_budgets_section(
         ui.add_space(14.0);
         let pending = draft.settings();
         if pending.is_none() {
-            ui.label(muted(p, "Enter a whole number of tokens and a cost of zero or more.").color(p.status_danger));
+            notice(
+                ui,
+                p,
+                Icon::CircleAlert,
+                Tone::Danger,
+                "Enter a whole number of tokens and a cost of zero or more.",
+            );
             ui.add_space(10.0);
         }
+        let is_default_draft = draft.tokens.trim().is_empty()
+            && draft.usd.trim().is_empty()
+            && !draft.stop_running;
+        let can_apply = pending.is_some_and(|settings| settings != config.budgets);
+        let mut apply_clicked = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            ui.add_enabled_ui(pending.is_some_and(|settings| settings != config.budgets), |ui| {
-                if TextButton::new(ButtonKind::Primary, "Apply budgets").show(ui, p).clicked()
-                    && let Some(settings) = pending
-                {
-                    config.budgets = settings;
-                    draft = BudgetDraft::new(settings);
-                    action.config_changed = true;
+            ui.add_enabled_ui(can_apply, |ui| {
+                apply_clicked = TextButton::new(ButtonKind::Primary, "Apply budgets").show(ui, p).clicked();
+            });
+            ui.add_enabled_ui(!is_default_draft, |ui| {
+                if TextButton::new(ButtonKind::Secondary, "Reset to default").icon(Icon::RotateCcw).show(ui, p).clicked() {
+                    let saved = config.budgets;
+                    draft = BudgetDraft::new(Default::default());
+                    draft.saved = saved;
                 }
             });
-            if TextButton::new(ButtonKind::Secondary, "Reset to default").icon(Icon::RotateCcw).show(ui, p).clicked() {
-                let saved = config.budgets;
-                draft = BudgetDraft::new(Default::default());
-                draft.saved = saved;
-            }
             if pending != Some(config.budgets) {
                 badge(ui, p, Tone::Warning, "Not applied");
             }
         });
+        if can_apply && (apply_clicked || submitted)
+            && let Some(settings) = pending
+        {
+            config.budgets = settings;
+            draft = BudgetDraft::new(settings);
+            action.config_changed = true;
+        }
     });
     ui.data_mut(|data| data.insert_temp(id, draft));
 }
@@ -3118,7 +3202,7 @@ fn show_sidebar_section(
     if ui.data(|d| d.get_temp::<bool>(asking)).unwrap_or(false) {
         let content = |ui: &mut Ui| {
             let lost = "Pins, hidden tools, section order and list options go back to their defaults.";
-            ui.label(muted(p, lost));
+            ui.add(egui::Label::new(muted(p, lost)).wrap());
         };
         let confirm = TextButton::new(ButtonKind::Danger, "Reset sidebar");
         let title = "Reset the sidebar?";
@@ -3232,6 +3316,7 @@ fn show_connection_section(
             }
         }
         status_row(ui, p, (title, &detail, color), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             if is_keyless {
                 if TextButton::new(ButtonKind::Primary, "Paste pairing link").icon(Icon::ClipboardPaste).show(ui, p).clicked() {
                     match config.hosts.iter().find(|host| host.is_at(lan_view.current_daemon_url)) {
@@ -3257,7 +3342,7 @@ fn show_connection_section(
         });
 
         if lan_view.standard_paseo {
-            ui.add_space(14.0);
+            ui.add_space(12.0);
             notice(ui, p, Icon::Info, Tone::Info, crate::hexu_cli::standard_paseo_notice());
         }
         if is_keyless {
@@ -3277,6 +3362,9 @@ fn show_connection_section(
     );
     card(ui, p, |ui| {
         let hosts = config.hosts.clone();
+        if hosts.is_empty() {
+            ui.label(muted(p, "No saved remotes."));
+        }
         for (idx, host) in hosts.iter().enumerate() {
             if idx > 0 {
                 row_rule(ui, p);
@@ -3322,8 +3410,7 @@ fn show_connection_section(
                 }
                 if !is_local && !host.is_relay && host.relay_url.is_none() && !needs_link {
                     ui.add_enabled_ui(!adding_relay, |ui| {
-                        let button = TextButton::new(ButtonKind::Secondary, "Add relay");
-                        let button = if adding_relay { button.busy() } else { button };
+                        let button = busy_button(TextButton::new(ButtonKind::Secondary, "Add relay"), adding_relay);
                         if button.show(ui, p).clicked() {
                             lan_view.state.adding_relay_hosts.insert(host.id.clone());
                             lan_view.state.relay_errors.remove(&host.id);
@@ -3358,9 +3445,8 @@ fn show_connection_section(
                 }
             });
             if let Some(err) = lan_view.state.relay_errors.get(&host.id) {
-                ui.add_space(4.0);
+                ui.add_space(8.0);
                 crate::ui::widgets::notice(ui, p, Icon::CircleAlert, Tone::Danger, err);
-                ui.add_space(4.0);
             }
         }
 
@@ -3413,7 +3499,9 @@ fn show_connection_section(
                     toggle_switch(ui, p, &mut config.clipboard_sync.enabled, "Sync clipboard across hosts");
                 })
                 .response
-                .on_disabled_hover_text("This daemon does not support clipboard sync.");
+                .on_disabled_hover_ui(|ui| {
+                    crate::ui::widgets::tooltip_text(ui, p, "This daemon does not support clipboard sync.", None);
+                });
             },
         );
         if config.clipboard_sync.enabled != was_enabled {
@@ -3489,12 +3577,8 @@ pub(crate) const UGIT_WARNING: &str =
 
 fn show_ugit_warning(ui: &mut Ui, p: &Palette, enabled: bool) {
     if enabled {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(ui_row(16.0)), Sense::hover());
-            paint_icon(ui, Icon::TriangleAlert, rect.center(), ui_row(16.0), Tone::Warning.color(p));
-            ui.add(egui::Label::new(RichText::new(UGIT_WARNING).color(p.foreground)).wrap());
-        });
+        ui.add_space(8.0);
+        notice(ui, p, Icon::TriangleAlert, Tone::Warning, UGIT_WARNING);
     }
 }
 
@@ -3564,10 +3648,12 @@ fn show_worktree_settings(
             .map(|(_, draft)| draft)
             .unwrap_or_else(|| saved.to_owned());
         field_label(ui, p, "Worktree directory");
-        text_field(
+        let field = text_field(
             ui, p, "worktrees_root", &mut draft, "Daemon home / worktrees",
             ui.available_width(), FieldStyle { mono: true, ..Default::default() },
         );
+        field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), "Worktree directory"));
+        let submitted = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.add_space(6.0);
         ui.label(muted(p, "Relative paths start at the daemon home. Leave blank for its worktrees folder. Restart the daemon to apply changes."));
         if worktrees.restart_required {
@@ -3575,19 +3661,24 @@ fn show_worktree_settings(
             badge(ui, p, Tone::Warning, "Restart required");
         }
         ui.add_space(8.0);
+        let value = draft.trim().to_owned();
+        let root = (!value.is_empty()).then_some(value.as_str());
+        let can_save = !saving && root != worktrees.root.as_deref();
+        let mut save_clicked = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            let value = draft.trim();
-            let root = if value.is_empty() { None } else { Some(value) };
-            ui.add_enabled_ui(!saving && root != worktrees.root.as_deref(), |ui| {
-                if TextButton::new(ButtonKind::Primary, "Save").show(ui, p).clicked() {
-                    action.daemon_patch = Some(json!({ "worktrees": { "root": root } }));
+            ui.add_enabled_ui(can_save, |ui| {
+                save_clicked = TextButton::new(ButtonKind::Primary, "Save").show(ui, p).clicked();
+            });
+            ui.add_enabled_ui(!saving, |ui| {
+                if !draft.is_empty() && TextButton::new(ButtonKind::Secondary, "Use default").icon(Icon::RotateCcw).show(ui, p).clicked() {
+                    draft.clear();
                 }
             });
-            if !draft.is_empty() && TextButton::new(ButtonKind::Secondary, "Use default").icon(Icon::RotateCcw).show(ui, p).clicked() {
-                draft.clear();
-            }
         });
+        if can_save && (save_clicked || submitted) {
+            action.daemon_patch = Some(json!({ "worktrees": { "root": root } }));
+        }
         ui.data_mut(|data| data.insert_temp(id, (saved.to_owned(), draft)));
     });
 }
@@ -3612,7 +3703,8 @@ pub(super) fn heading_font() -> egui::FontId {
 pub(super) fn group_heading(ui: &mut Ui, p: &Palette, icon: Icon, title: &str, subtitle: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+        let heading_h = ui.fonts_mut(|f| f.row_height(&heading_font()));
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui_row(18.0), heading_h), Sense::hover());
         paint_icon(ui, icon, rect.center(), 17.0, p.accent_text());
         heading_label(ui, p, title);
     });
@@ -3668,6 +3760,9 @@ pub(super) fn setting_row_with(
     let font = ui_font(Weight::Regular, 12.0);
     // Takes the height that the description needs beyond its first line.
     let wrap = |ui: &mut Ui, room: f32| {
+        if subtitle.is_empty() {
+            return None;
+        }
         let galley = wrapped_galley(ui, subtitle, font.clone(), color, room);
         let lines = (2..=MOST_LINES).contains(&galley.rows.len());
         lines.then(|| ui.add_space(galley.size().y - galley.rows[0].height()))?;
@@ -3683,7 +3778,7 @@ pub(super) fn setting_row_with(
         );
         control(&mut child);
         text_right = child.min_rect().left() - 16.0;
-        wrapped = wrap(ui, text_right - rect.left());
+        wrapped = wrap(ui, (text_right - rect.left()).max(0.0));
     } else {
         wrapped = wrap(ui, width);
         ui.add_space(8.0);
@@ -3699,11 +3794,12 @@ pub(super) fn setting_row_with(
                     .layout(egui::Layout::right_to_left(Align::Center)),
             );
             control(&mut child);
-            ui.allocate_rect(row, Sense::hover());
+            let height = row.height().max(child.min_rect().height());
+            ui.allocate_rect(Rect::from_min_size(row.min, Vec2::new(row.width(), height)), Sense::hover());
         });
     }
     let cy = rect.center().y;
-    let max_width = text_right - rect.left();
+    let max_width = (text_right - rect.left()).max(0.0);
     paint_truncated_text(
         ui.painter(),
         rect.left(),
@@ -3746,7 +3842,12 @@ pub(super) fn status_row_with(
     let area = area.with_min_x(area.left() + 16.0);
     let text = (title, detail, detail_color);
     let row = ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| setting_row_with(ui, p, text, control));
-    let at = Pos2::new(area.left() - 12.0, row.inner.center().y - ui_row(9.0));
+    let title_y = if detail.is_empty() {
+        row.inner.center().y
+    } else {
+        row.inner.center().y - ui_row(9.0)
+    };
+    let at = Pos2::new(area.left() - 12.0, title_y);
     ui.painter().circle_filled(at, 4.0, dot_color);
 }
 
@@ -3787,7 +3888,7 @@ mod tests {
             "features": {"dictation": {"enabled": true, "stt": {"provider": "local"}}, "voiceMode": {"enabled": true}},
         })).unwrap());
         state.plugins = serde_json::from_value(json!([
-            {"id": "agent-freeze", "status": "disabled"}, {"id": "shared-board", "status": "disabled"},
+            {"id": "agent-freeze", "status": "disabled"},
         ])).unwrap();
         state.voice_models.loaded = true;
         state.voice_models.models = vec![crate::protocol::LocalSpeechModel {
@@ -4291,11 +4392,11 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let aot = AotPluginHost::default();
                     let (gallery, logs) = (crate::plugins::Gallery::default(), HashMap::new());
-                    let board: PluginListItem =
-                        serde_json::from_value(json!({"id": "shared-board", "enabled": false, "status": "disabled"})).unwrap();
+                    let freeze: PluginListItem =
+                        serde_json::from_value(json!({"id": "agent-freeze", "enabled": false, "status": "disabled"})).unwrap();
                     let plugins = PluginsView {
                         connected: true, manager_install: None, repo_host: None, workspace_folder: None, gallery: &gallery,
-                        features: Default::default(), plugins: &[board], catalog: &[], logs: &logs, aot: &aot,
+                        features: Default::default(), plugins: &[freeze], catalog: &[], logs: &logs, aot: &aot,
                     };
                     show_experimental_section(ui, config, &p, &Default::default(), plugins, &mut action);
                 });
@@ -4395,15 +4496,15 @@ mod tests {
         for risk in EXPERIMENTAL_FEATURES.iter().map(|f| f.risk).chain(EXPERIMENTAL_DAEMON_PLUGINS.iter().map(|plugin| plugin.3)) {
             assert!(!risk.is_empty() && texts.iter().any(|text| text == risk), "{risk}");
         }
-        assert!(texts.iter().any(|text| text == "Not installed"), "Agent Freeze");
+        assert!(!texts.iter().any(|text| text == "Shared Board"));
 
         // A plugin of the daemon is turned on there.
-        let (action, controls, _) = click(&ctx, &mut config, &mut time, &controls, "Shared Board");
+        let (action, controls, _) = click(&ctx, &mut config, &mut time, &controls, "Agent Freeze");
         assert!(!action.config_changed);
-        assert!(matches!(action.plugin_action, Some(PluginAction::SetEnabled(id, true)) if id == "shared-board"));
+        assert!(matches!(action.plugin_action, Some(PluginAction::SetEnabled(id, true)) if id == "agent-freeze"));
 
         // Turn compiled plugins on.
-        let (action, controls, texts) =
+        let (action, controls, _) =
             click(&ctx, &mut config, &mut time, &controls, "Compiled plugins");
         assert!(action.config_changed);
         assert!(config.experimental_aot_plugins);
@@ -4413,7 +4514,7 @@ mod tests {
             .any(|(name, _)| name == "Turn all off"));
 
         // The plugin catalog is fetched once it is on.
-        let (action, controls, texts) = click(
+        let (action, controls, _) = click(
             &ctx,
             &mut config,
             &mut time,
@@ -4434,7 +4535,7 @@ mod tests {
             assert!(texts.iter().any(|t| t.contains(check)), "missing {check}");
         }
         assert!(!config.experimental_resource_qos && !config.auto_optimize);
-        let (action, controls, texts) = click(&ctx, &mut config, &mut time, &controls, "Auto-optimize");
+        let (action, _, _) = click(&ctx, &mut config, &mut time, &controls, "Auto-optimize");
         assert!(action.config_changed && config.experimental_resource_qos);
         assert!(!config.auto_optimize);
         config.auto_optimize = true;
@@ -4477,6 +4578,49 @@ mod tests {
         let mut level = SettingsLevel::Standard;
         assert!(open_section_by_name("experimental", &mut level));
         assert_eq!(level, SettingsLevel::Experimental);
+    }
+
+    #[test]
+    fn status_row_dot_aligns_with_title_with_and_without_subtitle() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::Light);
+        let run = |detail: &str| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    status_row(ui, &p, ("Status title", detail, p.dot_success), |_| {});
+                });
+            });
+            out.textures_delta.clear();
+            let mut title_y = None;
+            let mut dot_y = None;
+            fn walk(shape: &egui::Shape, title_y: &mut Option<f32>, dot_y: &mut Option<f32>, dot_color: Color32) {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Status title" => {
+                        *title_y = Some(text.visual_bounding_rect().center().y);
+                    }
+                    egui::Shape::Circle(circle) if circle.fill == dot_color && (circle.radius - 4.0).abs() < 0.1 => {
+                        *dot_y = Some(circle.center.y);
+                    }
+                    egui::Shape::Vec(items) => items.iter().for_each(|s| walk(s, title_y, dot_y, dot_color)),
+                    _ => {}
+                }
+            }
+            for clipped in &out.shapes {
+                walk(&clipped.shape, &mut title_y, &mut dot_y, p.dot_success);
+            }
+            (title_y.expect("title painted"), dot_y.expect("dot painted"))
+        };
+        for detail in ["", "Running on port 6767"] {
+            let (title_y, dot_y) = run(detail);
+            assert!(
+                (title_y - dot_y).abs() <= 2.5,
+                "dot ({dot_y}) misaligned with title ({title_y}) for detail={detail:?}"
+            );
+        }
     }
 
     #[test]

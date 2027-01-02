@@ -558,6 +558,10 @@ pub fn tick_effects(now: f64, on: bool, effects: AnimationEffects) -> bool {
             m.page = None;
             m.sent.clear();
         }
+        if changed && (!on || !effects.status_motion) {
+            m.moments.clear();
+            m.stopped.clear();
+        }
         m.on = on;
         m.effects = effects;
         changed
@@ -1367,5 +1371,9 @@ mod tests {
         assert_eq!(count(), 0, "a stop is no success");
         status_changed("a", None, Running, Idle);
         assert_eq!(count(), 1);
+        let mut prefs = AnimationEffects::default();
+        prefs.status_motion = false;
+        tick_effects(2.0, true, prefs);
+        assert_eq!(count(), 0, "disabling status motion clears pending moments");
     }
 }

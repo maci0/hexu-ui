@@ -4,14 +4,27 @@ use crate::protocol::WorkspaceDescriptor;
 use crate::state::{AgentEntry, AgentTimeline, TimelineRowKind};
 use crate::theme::{Palette, ui_font, ui_row};
 use crate::toast::Toast;
-use crate::ui::widgets::{ButtonKind, MenuRow, TextButton, menu_caption, menu_row, menu_separator, middle_elided_galley, muted, tooltip, truncated_galley};
-use egui::{Color32, FontId, Id, Ui};
+use crate::ui::widgets::{
+    ButtonKind, MenuRow, TextButton, menu_caption, menu_row, menu_separator, middle_elided_galley,
+    muted, paint_icon, paint_spinner, tooltip, truncated_galley,
+};
+use egui::{Color32, CornerRadius, FontId, Id, Stroke, StrokeKind, Ui};
 use fastframe_fonts::Weight;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 type Cut = fn(&egui::Painter, &str, FontId, Color32, f32) -> Arc<egui::Galley>;
+
+fn box_radius(p: &Palette) -> CornerRadius {
+    if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(6)
+    }
+}
 
 pub(super) fn render_extras(ui: &mut Ui, p: &Palette, extras: &[Extra], root: Option<&str>) {
     ui.spacing_mut().item_spacing.y = 4.0;
@@ -52,7 +65,11 @@ fn chip(ui: &mut Ui, p: &Palette, icon: Icon, label: &str, enabled: bool, cut: C
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, enabled && ui.is_enabled(), label)
     });
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
     if shown == label { response } else { tooltip(response, p, label, None) }
 }
 
@@ -98,13 +115,14 @@ pub(super) fn attachment_chip(ui: &mut Ui, p: &Palette, file: &Attachment, root:
                 }
             })
         {
-            crate::browser::request_toast(&ctx, Toast::failed("Could not open the attachment").detail(err));
+            crate::browser::request_toast(&ctx, Toast::failed("Could not open attachment").detail(err));
         }
     }
 }
 
 fn thumbnail(ui: &mut Ui, p: &Palette, root: &str, file: &Attachment) {
-    let bounds = egui::vec2(ui.available_width().min(240.0), 120.0);
+    let max = crate::media::BOARD_THUMBNAIL_BOUNDS;
+    let bounds = egui::vec2(ui.available_width().min(max.x), max.y);
     let rect = egui::Rect::from_min_size(ui.cursor().min, bounds);
     if !ui.is_rect_visible(rect) {
         ui.allocate_space(bounds);
@@ -115,10 +133,48 @@ fn thumbnail(ui: &mut Ui, p: &Palette, root: &str, file: &Attachment) {
         match thumbnail_path(ui.ctx(), root, file, None).get() {
             Some(Ok(path)) => crate::media::show_board_thumbnail(ui, p, path, &file.name, bounds),
             Some(Err(error)) => {
-                tooltip(ui.label(muted(p, "Image unavailable")), p, error, None);
+                let (box_rect, resp) = ui.allocate_exact_size(bounds, egui::Sense::hover());
+                ui.painter().rect(
+                    box_rect,
+                    box_radius(p),
+                    p.surface1,
+                    Stroke::new(1.0, p.border),
+                    StrokeKind::Inside,
+                );
+                let mut inner = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(box_rect.shrink(8.0))
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                );
+                inner.add_space(((box_rect.height() - ui_row(48.0)) * 0.5).max(4.0));
+                let (icon_rect, _) = inner.allocate_exact_size(egui::Vec2::splat(20.0), egui::Sense::hover());
+                paint_icon(&inner, Icon::Image, icon_rect.center(), 18.0, p.foreground_extra_muted);
+                inner.add_space(4.0);
+                inner.add(egui::Label::new(muted(p, "Image unavailable")).truncate());
+                tooltip(resp, p, error, None);
             }
             None => {
-                ui.label(muted(p, "Loading image"));
+                let (box_rect, _) = ui.allocate_exact_size(bounds, egui::Sense::hover());
+                ui.painter().rect(
+                    box_rect,
+                    box_radius(p),
+                    p.surface1,
+                    Stroke::new(1.0, p.border),
+                    StrokeKind::Inside,
+                );
+                let mut inner = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(box_rect.shrink(8.0))
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                );
+                inner.add_space(((box_rect.height() - ui_row(44.0)) * 0.5).max(4.0));
+                let (spin_rect, _) = inner.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
+                paint_spinner(inner.painter(), spin_rect.center(), 7.0, p.foreground_muted, inner.input(|i| i.time));
+                if crate::motion::is_on() {
+                    inner.ctx().request_repaint();
+                }
+                inner.add_space(4.0);
+                inner.add(egui::Label::new(muted(p, "Loading image")).truncate());
             }
         }
     });
@@ -238,7 +294,8 @@ impl ReferencePicker<'_> {
             .icon(Icon::Link)
             .show(ui, p);
         egui::Popup::menu(&trigger).gap(4.0).show(|ui| {
-            ui.set_width(ui_row(300.0));
+            let max_w = (ui.ctx().content_rect().width() - 24.0).clamp(180.0, ui_row(300.0));
+            ui.set_width(max_w);
             ui.spacing_mut().item_spacing.y = 0.0;
             egui::ScrollArea::vertical().max_height(ui_row(330.0)).show(ui, |ui| self.choices(ui, p, draft));
         });
@@ -267,37 +324,45 @@ impl ReferencePicker<'_> {
             }
         };
 
-        menu_caption(ui, p, "Boards");
         let mut boards: Vec<_> = self
             .workspaces
             .iter()
             .filter(|(id, _)| in_project(id))
             .collect();
         boards.sort_by_key(|(id, ws)| (ws.title_across_projects(), id.as_str()));
-        for (id, ws) in boards {
-            let title = ws.title_across_projects();
-            pick(
-                ui,
-                draft,
-                Icon::SquareKanban,
-                title,
-                &format!("{title} board"),
-                Reference::Board {
-                    workspace: id.clone(),
-                    post: None,
-                },
-            );
+        let mut has_any = false;
+        if !boards.is_empty() {
+            has_any = true;
+            menu_caption(ui, p, "Boards");
+            for (id, ws) in boards {
+                let title = ws.title_across_projects();
+                pick(
+                    ui,
+                    draft,
+                    Icon::SquareKanban,
+                    title,
+                    &format!("{title} board"),
+                    Reference::Board {
+                        workspace: id.clone(),
+                        post: None,
+                    },
+                );
+            }
         }
 
         if !self.posts.is_empty() {
-            menu_separator(ui, p);
+            if has_any {
+                menu_separator(ui, p);
+            }
+            has_any = true;
             menu_caption(ui, p, "Recent posts");
             for post in self.posts.iter().rev().take(10) {
-                let label = format!(
-                    "#{} · {}",
-                    post.display_number(),
-                    crate::display::single_line_summary(&post.text, 45)
-                );
+                let summary = crate::display::single_line_summary(&post.text, 45);
+                let label = if summary.is_empty() {
+                    format!("Post #{}", post.display_number())
+                } else {
+                    format!("#{} · {summary}", post.display_number())
+                };
                 pick(
                     ui,
                     draft,
@@ -316,16 +381,20 @@ impl ReferencePicker<'_> {
             .agents
             .iter()
             .filter(|(_, agent)| {
-                agent
-                    .snapshot
-                    .workspace_id
-                    .as_deref()
-                    .is_some_and(in_project)
+                agent.snapshot.archived_at.is_none()
+                    && agent
+                        .snapshot
+                        .workspace_id
+                        .as_deref()
+                        .is_some_and(in_project)
             })
             .collect();
         agents.sort_by_key(|(id, agent)| (agent.snapshot.display_title(), id.as_str()));
         if !agents.is_empty() {
-            menu_separator(ui, p);
+            if has_any {
+                menu_separator(ui, p);
+            }
+            has_any = true;
             menu_caption(ui, p, "Conversations");
         }
         for (id, agent) in agents {
@@ -352,6 +421,9 @@ impl ReferencePicker<'_> {
                 });
                 for (row, text) in messages.take(2) {
                     let summary = crate::display::single_line_summary(text, 40);
+                    if summary.is_empty() {
+                        continue;
+                    }
                     pick(
                         ui,
                         draft,
@@ -365,6 +437,13 @@ impl ReferencePicker<'_> {
                     );
                 }
             }
+        }
+        if !has_any {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.label(muted(p, "Nothing to link yet"));
+                });
         }
     }
 }

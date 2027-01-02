@@ -13,9 +13,9 @@ use crate::ui::tab_drag;
 use crate::ui::timeline::{self, TimelineOpts};
 use crate::ui::widgets::{
     ButtonKind, IconButton, MENU_ROW_HEIGHT, MenuRow, TextButton, cached_no_wrap_galley,
-    context_menu, hover_fill, menu_caption, menu_row, menu_separator, menu_scroll, muted, paint_hairline,
-    paint_icon, paint_meter, paint_meter_mark, paint_spinner, paint_status_indicator,
-    paint_truncated_text, pointer_in, tooltip,
+    context_menu, hover_fill, menu_caption, menu_row, menu_separator, menu_scroll, muted,
+    paint_focus_ring, paint_hairline, paint_icon, paint_meter, paint_meter_mark, paint_spinner,
+    paint_status_indicator, paint_truncated_text, paint_waiting_ring, pointer_in, tooltip,
 };
 use egui::{
     Color32, CornerRadius, CursorIcon, Id, LayerId, Order, Pos2, Rect, Sense, Stroke,
@@ -108,12 +108,17 @@ pub fn show_preset_strip(ui: &mut Ui, p: &Palette, id_salt: impl egui::AsIdSalt)
     let mut chosen = None;
     ui.push_id(id_salt, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
             // An even width splits into equal halves on whole pixels.
             let available = ui.available_width();
             let tile_w = (((available - 18.0) * 0.125).floor() * 2.0)
                 .clamp(44.0, 62.0)
                 .min(available);
+            let tile_radius = if p.win2k || p.macos9 || p.nextstep {
+                CornerRadius::ZERO
+            } else {
+                CornerRadius::same(6)
+            };
             for preset in SplitPreset::ALL {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, 34.0), Sense::click());
                 let hot = resp.hovered() || resp.has_focus();
@@ -125,11 +130,12 @@ pub fn show_preset_strip(ui: &mut Ui, p: &Palette, id_salt: impl egui::AsIdSalt)
                 let border = if hot { p.accent_bright } else { p.border };
                 ui.painter().rect(
                     rect,
-                    CornerRadius::same(6),
+                    tile_radius,
                     bg,
                     Stroke::new(1.0, border),
                     StrokeKind::Inside,
                 );
+                paint_focus_ring(ui, p, rect, &resp);
                 let inner = rect.shrink2(Vec2::new(7.0, 6.0));
                 let cell_fill = if hot {
                     p.accent_tint(0.28)
@@ -258,7 +264,11 @@ pub fn show_split_view(ui: &mut Ui, state: &mut AppState, opts: TimelineOpts) {
                     }
                 }
                 if contents.len() < wanted {
+                    let tailremote_id = state.cua.tailremote_tab_id.as_deref();
                     for tab in &state.browser.tabs {
+                        if Some(tab.browser_id.as_str()) == tailremote_id {
+                            continue;
+                        }
                         let candidate = PaneContent::browser(Some(tab.browser_id.clone()));
                         if !contents.contains(&candidate) {
                             contents.push(candidate);
@@ -445,12 +455,19 @@ fn render_node(
                     SplitAxis::Horizontal => (egui::Key::ArrowLeft, egui::Key::ArrowRight),
                     SplitAxis::Vertical => (egui::Key::ArrowUp, egui::Key::ArrowDown),
                 };
-                let step = ui.input(|i| match (i.key_pressed(decrease), i.key_pressed(increase)) {
-                    (true, false) => -0.02,
-                    (false, true) => 0.02,
-                    _ => 0.0,
+                let (reset_center, step) = ui.input(|i| {
+                    let reset = i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space);
+                    let delta = if i.modifiers.shift { 0.08 } else { 0.02 };
+                    let step = match (i.key_pressed(decrease), i.key_pressed(increase)) {
+                        (true, false) => -delta,
+                        (false, true) => delta,
+                        _ => 0.0,
+                    };
+                    (reset, step)
                 });
-                if step != 0.0 {
+                if reset_center {
+                    actions.push(SplitAction::SetRatio(path.clone(), 0.5));
+                } else if step != 0.0 {
                     let next_ratio = (*ratio + step).clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
                     actions.push(SplitAction::SetRatio(path.clone(), next_ratio));
                 }
@@ -486,6 +503,8 @@ fn render_node(
                 let handle = Rect::from_center_size(mid, pill_size);
                 let handle_color = if resp.dragged() {
                     p.accent_bright
+                } else if focused {
+                    p.border_focus
                 } else {
                     p.foreground_muted
                 };
@@ -509,17 +528,27 @@ fn render_node(
                     SplitAxis::Horizontal => Vec2::new(0.0, -24.0),
                     SplitAxis::Vertical => Vec2::new(0.0, -22.0),
                 };
-                let badge_rect = Rect::from_center_size(pos + offset, badge_size);
+                let screen = ui.ctx().viewport_rect().shrink(6.0);
+                let half = badge_size * 0.5;
+                let min_c = screen.min + half;
+                let max_c = (screen.max - half).max(min_c);
+                let badge_rect = Rect::from_center_size((pos + offset).clamp(min_c, max_c), badge_size);
+                let badge_radius = if p.win2k || p.macos9 || p.nextstep {
+                    CornerRadius::ZERO
+                } else {
+                    CornerRadius::same(6)
+                };
                 let border = if snapped { p.accent_bright } else { p.border_accent };
+                painter.add(ui.visuals().popup_shadow.as_shape(badge_rect, badge_radius));
                 painter.rect(
                     badge_rect,
-                    CornerRadius::same(6),
+                    badge_radius,
                     p.surface2,
                     Stroke::new(1.0, border),
                     StrokeKind::Inside,
                 );
                 painter.galley(
-                    badge_rect.center() - galley.size() * 0.5,
+                    (badge_rect.center() - galley.size() * 0.5).round(),
                     galley,
                     text_color,
                 );
@@ -542,11 +571,11 @@ fn render_leaf(
     actions: &mut Vec<SplitAction>,
 ) {
     let rect = Rect::from_min_max(rect.min.round(), rect.max.round());
-    if rect.width() < 20.0 || rect.height() < PANE_HEADER_H + 10.0 {
+    let header_h = ui_row(PANE_HEADER_H).round();
+    if rect.width() < 20.0 || rect.height() < header_h + 10.0 {
         return;
     }
     let p = state.palette;
-    let header_h = ui_row(PANE_HEADER_H).round();
     let header_rect = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + header_h));
     let body_rect = Rect::from_min_max(Pos2::new(rect.min.x, header_rect.max.y), rect.max);
 
@@ -554,7 +583,7 @@ fn render_leaf(
     tab_drag::register_drop_zone(ui.ctx(), Some(pane_id), rect);
 
     // Clicking anywhere inside an inactive pane activates it without blocking inner widgets.
-    if !is_active && !tab_drag::is_active(ui.ctx()) {
+    if !is_active && !tab_drag::is_active(ui.ctx()) && !egui::Popup::is_any_open(ui.ctx()) {
         let clicked_inside = ui.input(|i| {
             i.pointer.primary_pressed()
                 && i.pointer
@@ -735,7 +764,8 @@ fn render_pane_header(
     let id = ui.scope_id().with(("pane_hdr", pane_id));
     let header_hot = pointer_in(ui, rect);
     // The free part of the header focuses and drags the pane. The controls lie on top of it.
-    let grip = ui.interact(rect, id.with("grip"), Sense::click_and_drag());
+    // Not `Sense::click_and_drag`: the labeled picker and action buttons handle keyboard focus.
+    let grip = ui.interact(rect, id.with("grip"), Sense::CLICK | Sense::DRAG);
     let grip = if !tab_drag::is_active(ui.ctx()) {
         grip.on_hover_cursor(CursorIcon::Grab)
     } else {
@@ -757,6 +787,7 @@ fn render_pane_header(
     if close.show_at(ui, p, Pos2::new(right, cy), id.with("close")).clicked() {
         actions.push(SplitAction::ClosePane(pane_id));
     }
+    let mut controls_left = right - 10.0;
     right -= 24.0;
 
     let max_key = key(ShortcutAction::ToggleMaximizePane);
@@ -765,109 +796,124 @@ fn render_pane_header(
     } else {
         (Icon::Maximize2, "Maximize pane")
     };
-    let max_btn = IconButton::new(max_icon, max_tip)
-        .tiny()
-        .active(is_maximized)
-        .shortcut(&max_key);
-    if max_btn.show_at(ui, p, Pos2::new(right, cy), id.with("maximize")).clicked() {
-        actions.push(SplitAction::ToggleMaximize(pane_id));
+    if right - 12.0 > rect.left() + 36.0 {
+        let max_btn = IconButton::new(max_icon, max_tip)
+            .tiny()
+            .active(is_maximized)
+            .shortcut(&max_key);
+        if max_btn.show_at(ui, p, Pos2::new(right, cy), id.with("maximize")).clicked() {
+            actions.push(SplitAction::ToggleMaximize(pane_id));
+        }
+        controls_left = right - 10.0;
+        right -= 24.0;
     }
-    right -= 24.0;
 
     // The button for the menu of split layouts.
     let layout_popup_id = id.with("layout_popup");
     let layout_open = egui::Popup::is_id_open(ui.ctx(), layout_popup_id);
-    let layout_btn = IconButton::new(Icon::LayoutGrid, "Arrange panes")
-        .tiny()
-        .active(layout_open);
-    let layout_resp = layout_btn.show_at(ui, p, Pos2::new(right, cy), id.with("layout_btn"));
-    egui::Popup::menu(&layout_resp)
-        .id(layout_popup_id)
-        .gap(4.0)
-        .align(egui::RectAlign::BOTTOM_END)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            ui.set_width(242.0);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            menu_caption(ui, p, "Layout");
-            if let Some(preset) = show_preset_strip(ui, p, ("pane_presets", pane_id)) {
-                actions.push(SplitAction::ApplyPreset(preset));
-                ui.close();
-            }
-            ui.add_space(6.0);
-            menu_separator(ui, p);
-            let row = |ui: &mut Ui, icon: Icon, label: &str, shortcut: &str| {
-                menu_row(
-                    ui,
-                    p,
-                    MenuRow {
-                        icon: Some(icon),
-                        label,
-                        shortcut,
-                        ..Default::default()
-                    },
-                )
-                .clicked()
-            };
-            let split_r_key = key(ShortcutAction::SplitRight);
-            if row(ui, Icon::Columns2, "Split right", &split_r_key) {
-                actions.push(SplitAction::SplitPane(pane_id, SplitAxis::Horizontal));
-                ui.close();
-            }
-            let split_d_key = key(ShortcutAction::SplitDown);
-            if row(ui, Icon::Rows2, "Split down", &split_d_key) {
-                actions.push(SplitAction::SplitPane(pane_id, SplitAxis::Vertical));
-                ui.close();
-            }
-            if row(ui, max_icon, max_tip, &max_key) {
-                actions.push(SplitAction::ToggleMaximize(pane_id));
-                ui.close();
-            }
-            if let Some(other) = swap_rows(ui, state, p, pane_id) {
-                actions.push(SplitAction::SwapPanes(pane_id, other));
-                ui.close();
-            }
-            if row(ui, Icon::SlidersHorizontal, "Make panes equal", "") {
-                actions.push(SplitAction::Equalize);
-                ui.close();
-            }
-            menu_separator(ui, p);
-            if state.split_has_agent_pane()
-                && row(ui, Icon::Users, "Multi-send to all panes", "")
-            {
-                actions.push(SplitAction::BroadcastAllPanes);
-                ui.close();
-            }
-            let unsplit_key = key(ShortcutAction::UnsplitAll);
-            if row(ui, Icon::SquareMinus, "Show only this pane", &unsplit_key) {
-                actions.push(SplitAction::UnsplitTo(content.cloned()));
-                ui.close();
-            }
-        });
-    right -= 24.0;
+    let layout_escape = layout_open && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if right - 12.0 > rect.left() + 44.0 || layout_open {
+        let layout_btn = IconButton::new(Icon::LayoutGrid, "Arrange panes")
+            .tiny()
+            .active(layout_open);
+        let layout_resp = layout_btn.show_at(ui, p, Pos2::new(right, cy), id.with("layout_btn"));
+        egui::Popup::menu(&layout_resp)
+            .id(layout_popup_id)
+            .gap(4.0)
+            .align(egui::RectAlign::BOTTOM_END)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let menu_w = ui_row(242.0).min((ui.ctx().viewport_rect().width() - 24.0).max(180.0));
+                ui.set_width(menu_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                menu_caption(ui, p, "Layout");
+                if let Some(preset) = show_preset_strip(ui, p, ("pane_presets", pane_id)) {
+                    actions.push(SplitAction::ApplyPreset(preset));
+                    ui.close();
+                }
+                ui.add_space(6.0);
+                menu_separator(ui, p);
+                let row = |ui: &mut Ui, icon: Icon, label: &str, shortcut: &str| {
+                    menu_row(
+                        ui,
+                        p,
+                        MenuRow {
+                            icon: Some(icon),
+                            label,
+                            shortcut,
+                            ..Default::default()
+                        },
+                    )
+                    .clicked()
+                };
+                let split_r_key = key(ShortcutAction::SplitRight);
+                if row(ui, Icon::Columns2, "Split right", &split_r_key) {
+                    actions.push(SplitAction::SplitPane(pane_id, SplitAxis::Horizontal));
+                    ui.close();
+                }
+                let split_d_key = key(ShortcutAction::SplitDown);
+                if row(ui, Icon::Rows2, "Split down", &split_d_key) {
+                    actions.push(SplitAction::SplitPane(pane_id, SplitAxis::Vertical));
+                    ui.close();
+                }
+                if row(ui, max_icon, max_tip, &max_key) {
+                    actions.push(SplitAction::ToggleMaximize(pane_id));
+                    ui.close();
+                }
+                if let Some(other) = swap_rows(ui, state, p, pane_id) {
+                    actions.push(SplitAction::SwapPanes(pane_id, other));
+                    ui.close();
+                }
+                if row(ui, Icon::SlidersHorizontal, "Make panes equal", "") {
+                    actions.push(SplitAction::Equalize);
+                    ui.close();
+                }
+                menu_separator(ui, p);
+                let bc_key = state.config.keybindings.display_for(ShortcutAction::ToggleBroadcast);
+                if state.split_has_agent_pane()
+                    && row(ui, Icon::Users, "Multi-send to all panes", &bc_key)
+                {
+                    actions.push(SplitAction::BroadcastAllPanes);
+                    ui.close();
+                }
+                let unsplit_key = key(ShortcutAction::UnsplitAll);
+                if row(ui, Icon::SquareMinus, "Show only this pane", &unsplit_key) {
+                    actions.push(SplitAction::UnsplitTo(content.cloned()));
+                    ui.close();
+                }
+            });
+        if layout_open && !egui::Popup::is_id_open(ui.ctx(), layout_popup_id) && layout_escape {
+            layout_resp.request_focus();
+        }
+        controls_left = right - 10.0;
+        right -= 24.0;
+    }
 
     if let Some(aid) = agent_id
         && let Some(entry) = state.agents.get(aid)
     {
-        if entry.snapshot.is_running() {
+        if entry.snapshot.is_running() && right - 12.0 > rect.left() + 44.0 {
             let stop = IconButton::new(Icon::CircleStop, "Stop agent").tiny();
             if stop.show_at(ui, p, Pos2::new(right, cy), id.with("stop")).clicked() {
                 actions.push(SplitAction::StopAgent(aid.to_owned()));
             }
+            controls_left = right - 10.0;
             right -= 24.0;
         }
         let targeted = state.broadcast.is_targeted(aid);
-        if targeted || header_hot {
+        let bc_id = id.with("bc");
+        let bc_focused = ui.memory(|m| m.has_focus(bc_id));
+        if (targeted || header_hot || bc_focused) && right - 12.0 > rect.left() + 44.0 {
             let bc_tip = if targeted {
                 "Remove from multi-send"
             } else {
                 "Add to multi-send"
             };
             let bc = IconButton::new(Icon::Users, bc_tip).tiny().active(targeted);
-            if bc.show_at(ui, p, Pos2::new(right, cy), id.with("bc")).clicked() {
+            if bc.show_at(ui, p, Pos2::new(right, cy), bc_id).clicked() {
                 actions.push(SplitAction::ToggleBroadcast(aid.to_owned()));
             }
-            right -= 24.0;
+            controls_left = right - 10.0;
         }
 
         // Compact live context usage micro-meter on wider panes
@@ -878,13 +924,14 @@ fn render_pane_header(
                 usage.context_window_max_tokens.filter(|m| *m > 0),
             )
         {
-            let share = (used.min(most) as f32 / most as f32).clamp(0.0, 1.0);
+            let used = used.min(most);
+            let share = (used as f32 / most as f32).clamp(0.0, 1.0);
             let pct_text = format!("{:.0}%", share * 100.0);
             let pct_font = ui_font(Weight::Medium, 10.5);
             let pct_g = cached_no_wrap_galley(ui.painter(), &pct_text, pct_font, p.foreground_extra_muted);
             let meter_w = 24.0;
             let total_w = meter_w + 4.0 + pct_g.size().x;
-            let meter_left = right - total_w - 2.0;
+            let meter_left = controls_left - total_w - 8.0;
             if meter_left > rect.left() + 140.0 {
                 let full = compaction::fullness(&entry.snapshot).unwrap_or(share);
                 let tone = crate::ui::composer::usage_tone(f64::from(full) * 100.0);
@@ -899,7 +946,19 @@ fn render_pane_header(
                     pct_g,
                     p.foreground_extra_muted,
                 );
-                right = meter_left - 8.0;
+                let meter_hit = Rect::from_min_max(
+                    Pos2::new(meter_left - 2.0, rect.top() + 3.0),
+                    Pos2::new(meter_left + total_w + 2.0, rect.bottom() - 4.0),
+                );
+                let meter_resp = ui.interact(meter_hit, id.with("ctx_meter"), Sense::hover());
+                if meter_resp.hovered() && !tab_drag::is_active(ui.ctx()) {
+                    let tokens = |n: u64| {
+                        crate::display::format_compact_count(usize::try_from(n).unwrap_or(usize::MAX))
+                    };
+                    let tip = format!("Context: {pct_text} · {} / {}", tokens(used), tokens(most));
+                    tooltip(meter_resp, p, &tip, None);
+                }
+                controls_left = meter_left;
             }
         }
     }
@@ -913,23 +972,23 @@ fn render_pane_header(
             .unwrap_or_default(),
         _ => crate::terminal_osc::TerminalCommandStatus::Idle,
     };
-    if term_status.failed_badge_text().is_some() && right - rect.left() >= 180.0 {
+    if term_status.failed_badge_text().is_some() && controls_left - rect.left() >= 180.0 {
         let used = super::workspace_tab::paint_failed_exit_badge(
             ui,
             p,
             term_status,
-            right + 4.0,
+            controls_left - 6.0,
             cy,
             fill,
         );
-        right -= used;
+        controls_left -= used + 6.0;
     }
     let left_pad = if group_color.is_some() { 8.0 } else { 6.0 };
     let (title_text, has_content) = pane_header_title(state, content);
     let weight = if is_active && has_content { Weight::Medium } else { Weight::Regular };
     let title_galley = cached_no_wrap_galley(ui.painter(), &title_text, ui_font(weight, 13.0), p.foreground);
     let picker_left = rect.left() + left_pad;
-    let room = (right - 4.0 - picker_left).max(26.0);
+    let room = (controls_left - 6.0 - picker_left).max(0.0);
     let title_w = (title_galley.size().x.ceil() + 1.0).min(room - 24.0 - 20.0).max(0.0);
     let picker_rect = Rect::from_min_max(
         Pos2::new(picker_left, rect.top() + 3.0),
@@ -944,7 +1003,7 @@ fn render_pane_header(
         WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), spoken)
     });
     let popup_id = id.with("picker_popup");
-    let grip_hit = |pos: Pos2| grip.is_pointer_button_down_on() && pos.x <= right;
+    let grip_hit = |pos: Pos2| grip.is_pointer_button_down_on() && pos.x <= controls_left;
     if ui.input(|i| i.pointer.primary_pressed())
         && let Some(pos) = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()))
         && (picker_resp.is_pointer_button_down_on() || grip_hit(pos))
@@ -965,7 +1024,7 @@ fn render_pane_header(
                 .press_origin()
                 .or_else(|| i.pointer.interact_pos())
         })
-        && (picker_rect.contains(origin) || origin.x <= right)
+        && (picker_rect.contains(origin) || origin.x <= controls_left)
     {
         tab_drag::begin_pane_press(
             ui.ctx(),
@@ -980,18 +1039,17 @@ fn render_pane_header(
         egui::Popup::close_id(ui.ctx(), popup_id);
     }
     let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let picker_escape = open && ui.input(|i| i.key_pressed(egui::Key::Escape));
     if picker_resp.hovered() || open {
+        let picker_radius = if p.win2k || p.macos9 || p.nextstep {
+            CornerRadius::ZERO
+        } else {
+            CornerRadius::same(5)
+        };
         ui.painter()
-            .rect_filled(picker_rect, CornerRadius::same(5), hover_fill(p));
+            .rect_filled(picker_rect, picker_radius, hover_fill(p));
     }
-    if picker_resp.has_focus() {
-        ui.painter().rect_stroke(
-            picker_rect,
-            CornerRadius::same(5),
-            Stroke::new(1.0, p.border_focus),
-            StrokeKind::Inside,
-        );
-    }
+    paint_focus_ring(ui, p, picker_rect, &picker_resp);
 
     let mut x = picker_rect.left() + 10.0;
     let text_color = if is_active && has_content {
@@ -1004,64 +1062,73 @@ fn render_pane_header(
     } else {
         p.foreground_muted
     };
-    match content {
-        Some(PaneContent::Agent { id }) if state.agents.contains_key(id) => {
-            let entry = &state.agents[id];
-            let status = entry.snapshot.agent_status();
-            if status != AgentStatus::Idle {
-                paint_status_indicator(ui.painter(), Pos2::new(x, cy), status, p, state.anim_time());
-            } else {
-                paint_icon(
+    if picker_rect.width() >= 20.0 {
+        match content {
+            Some(PaneContent::Agent { id }) if state.agents.contains_key(id) => {
+                let entry = &state.agents[id];
+                let status = entry.snapshot.agent_status();
+                if status != AgentStatus::Idle {
+                    paint_status_indicator(ui.painter(), Pos2::new(x, cy), status, p, state.anim_time());
+                } else {
+                    let icon = if state.subagents.owner(id).is_some() {
+                        Icon::Bot
+                    } else {
+                        Icon::for_provider(&entry.snapshot.provider)
+                    };
+                    paint_icon(ui, icon, Pos2::new(x, cy), 14.0, icon_color);
+                }
+            }
+            Some(PaneContent::Terminal { .. }) => {
+                super::workspace_tab::paint_terminal_status_mark(
                     ui,
-                    Icon::for_provider(&entry.snapshot.provider),
+                    p,
                     Pos2::new(x, cy),
-                    14.0,
+                    term_status,
+                    Icon::SquareTerminal,
                     icon_color,
                 );
             }
-        }
-        Some(PaneContent::Terminal { .. }) => {
-            super::workspace_tab::paint_terminal_status_mark(
-                ui,
-                p,
-                Pos2::new(x, cy),
-                term_status,
-                Icon::SquareTerminal,
-                icon_color,
-            );
-        }
-        Some(PaneContent::Browser { id }) => {
-            let (_, loading) = crate::ui::browser::browser_title(state, id.as_deref());
-            if loading {
-                paint_spinner(ui.painter(), Pos2::new(x, cy), 6.0, icon_color, ui.input(|i| i.time));
-            } else {
-                paint_icon(ui, Icon::Globe, Pos2::new(x, cy), 14.0, icon_color);
+            Some(PaneContent::Browser { id }) => {
+                let (_, loading) = crate::ui::browser::browser_title(state, id.as_deref());
+                if loading {
+                    if crate::motion::is_on() {
+                        paint_spinner(ui.painter(), Pos2::new(x, cy), 6.0, icon_color, ui.input(|i| i.time));
+                    } else {
+                        paint_waiting_ring(ui.painter(), Pos2::new(x, cy), 6.0, icon_color);
+                    }
+                } else {
+                    paint_icon(ui, Icon::Globe, Pos2::new(x, cy), 14.0, icon_color);
+                }
             }
-        }
-        Some(PaneContent::Cua { .. }) => {
-            paint_icon(ui, Icon::Monitor, Pos2::new(x, cy), 14.0, icon_color);
-        }
-        _ => {
-            paint_icon(ui, Icon::Plus, Pos2::new(x, cy), 13.0, p.foreground_muted);
+            Some(PaneContent::Cua { .. }) => {
+                paint_icon(ui, Icon::Monitor, Pos2::new(x, cy), 14.0, icon_color);
+            }
+            _ => {
+                paint_icon(ui, Icon::Plus, Pos2::new(x, cy), 13.0, p.foreground_muted);
+            }
         }
     }
     x += 14.0;
-    paint_truncated_text(
-        ui.painter(),
-        x,
-        cy,
-        title_w,
-        &title_text,
-        ui_font(weight, 13.0),
-        text_color,
-    );
-    paint_icon(
-        ui,
-        Icon::ChevronDown,
-        Pos2::new(picker_rect.right() - 10.0, cy),
-        12.0,
-        p.foreground_muted,
-    );
+    if title_w > 0.0 {
+        paint_truncated_text(
+            ui.painter(),
+            x,
+            cy,
+            title_w,
+            &title_text,
+            ui_font(weight, 13.0),
+            text_color,
+        );
+    }
+    if picker_rect.width() >= 36.0 {
+        paint_icon(
+            ui,
+            Icon::ChevronDown,
+            Pos2::new(picker_rect.right() - 10.0, cy),
+            12.0,
+            p.foreground_muted,
+        );
+    }
 
     if (picker_resp.clicked() || grip.clicked()) && !is_active && !tab_drag::is_active(ui.ctx()) {
         actions.push(SplitAction::Focus(pane_id));
@@ -1116,10 +1183,26 @@ fn render_pane_header(
         .align(egui::RectAlign::BOTTOM_START)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_width(PICKER_WIDTH);
+            let picker_w = ui_row(PICKER_WIDTH).min((ui.ctx().viewport_rect().width() - 24.0).max(180.0));
+            ui.set_width(picker_w);
             ui.spacing_mut().item_spacing.y = 0.0;
             show_pane_content_picker(ui, state, p, pane_id, content, actions);
         });
+    if open && !egui::Popup::is_id_open(ui.ctx(), popup_id) && picker_escape {
+        picker_resp.request_focus();
+    }
+    let term_spoken = term_status.spoken_label();
+    if has_content
+        && (title_galley.size().x > title_w || term_spoken.is_some())
+        && !open
+        && !tab_drag::is_active(ui.ctx())
+    {
+        let tip = match term_spoken {
+            Some(st) => format!("{title_text} · {st}"),
+            None => title_text,
+        };
+        tooltip(picker_resp, p, &tip, None);
+    }
 }
 
 fn show_pane_content_picker(
@@ -1154,10 +1237,12 @@ fn show_pane_content_picker(
         && matches!(state.connection, ConnectionState::Connected(_))
         && state.selected_directory().is_some()
         && !state.terminal_tabs.creating;
+    let tailremote_id = state.cua.tailremote_tab_id.as_deref();
     let browsers: Vec<(String, String)> = state
         .browser
         .tabs
         .iter()
+        .filter(|t| Some(t.browser_id.as_str()) != tailremote_id)
         .map(|t| {
             let (title, _) = crate::ui::browser::browser_title(state, Some(&t.browser_id));
             (t.browser_id.clone(), title)
@@ -1170,7 +1255,8 @@ fn show_pane_content_picker(
     let current_browser = current.and_then(PaneContent::browser_id);
     let current_is_cua = current.is_some_and(PaneContent::is_cua);
 
-    menu_scroll(ui, p, 400.0, |ui| {
+    let max_h = 400.0_f32.min((ui.ctx().viewport_rect().height() - 80.0).max(120.0));
+    menu_scroll(ui, p, max_h, |ui| {
         let mut has_any = false;
         if !workspace_tabs.is_empty() || !other_agents.is_empty() {
             menu_caption(ui, p, "Agents");
@@ -1221,9 +1307,11 @@ fn show_pane_content_picker(
             menu_caption(ui, p, "Terminals");
             let ws = state.terminal_tabs.workspace.clone();
             for (tid, title) in &terminals {
+                let failed = state.terminal_command_status(tid).failed_badge_text();
                 let row = MenuRow {
                     icon: Some(Icon::SquareTerminal),
                     label: title,
+                    detail: failed.as_deref().unwrap_or(""),
                     selected: current_terminal == Some(tid.as_str()),
                     ..Default::default()
                 };
@@ -1325,8 +1413,13 @@ fn picker_agent_row(
 ) -> bool {
     let Some(entry) = state.agents.get(id) else { return false };
     let status = entry.snapshot.agent_status();
+    let icon = if state.subagents.owner(id).is_some() {
+        Icon::Bot
+    } else {
+        Icon::for_provider(&entry.snapshot.provider)
+    };
     let row = MenuRow {
-        icon: Some(Icon::for_provider(&entry.snapshot.provider)),
+        icon: Some(icon),
         status: (status != AgentStatus::Idle).then(|| (status, state.anim_time())),
         dot: state.tab_groups.group_of(id).map(|group| group.color.color(p.dark)),
         label: title,
@@ -1361,7 +1454,9 @@ fn render_empty_pane(
     actions: &mut Vec<SplitAction>,
 ) {
     let avail = ui.available_rect_before_wrap();
-    let box_w = (avail.width() - 32.0).clamp(180.0, 460.0);
+    let box_w = (avail.width() - 32.0)
+        .clamp(80.0, 460.0)
+        .min((avail.width() - 12.0).max(80.0));
     let shown = state.split_visible_agents();
     let tabs = state.visual_workspace_tabs();
     let candidates = pane_candidates(tabs.iter().chain(&state.listed_agent_ids), |id| {
@@ -1375,10 +1470,12 @@ fn render_empty_pane(
     } else {
         Vec::new()
     };
+    let tailremote_id = state.cua.tailremote_tab_id.as_deref();
     let browsers: Vec<(String, String)> = state
         .browser
         .tabs
         .iter()
+        .filter(|t| Some(t.browser_id.as_str()) != tailremote_id)
         .map(|t| {
             let (title, _) = crate::ui::browser::browser_title(state, Some(&t.browser_id));
             (t.browser_id.clone(), title)
@@ -1390,13 +1487,18 @@ fn render_empty_pane(
     // The list ends in the middle of a row where there are more.
     let row = ui_row(MENU_ROW_HEIGHT);
     let room = avail.height() - 32.0 - ui_row(72.0) - 28.0;
-    let fit = ((room / row - 0.5).floor() + 0.5).clamp(1.5, 6.5);
+    let fit = if room < row * 1.5 {
+        (room / row).max(0.0)
+    } else {
+        ((room / row - 0.5).floor() + 0.5).clamp(1.5, 6.5)
+    };
     let list = row * (total_items as f32).min(fit);
-    let block = ui_row(44.0) + if total_items == 0 { 0.0 } else { list + 20.0 } + ui_row(28.0);
-    let top = avail.top() + ((avail.height() - block) * 0.42).max(16.0);
+    let show_list = total_items > 0 && list >= row * 0.75;
+    let block = ui_row(44.0) + if !show_list { 0.0 } else { list + 20.0 } + ui_row(28.0);
+    let top = avail.top() + ((avail.height() - block) * 0.42).max(8.0);
     let area = Rect::from_min_size(
         Pos2::new((avail.center().x - box_w * 0.5).round(), top.round()),
-        Vec2::new(box_w, (avail.bottom() - top - 16.0).max(100.0)),
+        Vec2::new(box_w, (avail.bottom() - top - 8.0).max(0.0)),
     );
     let can_new_terminal = cfg!(hexu_ui_ghostty)
         && matches!(state.connection, ConnectionState::Connected(_))
@@ -1412,17 +1514,24 @@ fn render_empty_pane(
                     .color(p.foreground),
             );
             ui.add_space(4.0);
-            ui.label(muted(
-                p,
-                "Choose one that is open, or start a new one.",
-            ));
+            let subtitle = if show_list {
+                "Choose one that is open, or start a new one."
+            } else {
+                "Start a new tab in this pane."
+            };
+            ui.label(muted(p, subtitle));
             ui.add_space(10.0);
 
-            if total_items > 0 {
+            if show_list {
+                let frame_radius = if p.win2k || p.macos9 || p.nextstep {
+                    CornerRadius::ZERO
+                } else {
+                    CornerRadius::same(8)
+                };
                 egui::Frame::new()
                     .fill(p.surface1)
                     .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(CornerRadius::same(8))
+                    .corner_radius(frame_radius)
                     .inner_margin(egui::Margin::same(4))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical().max_height(list).show(ui, |ui| {
@@ -1445,9 +1554,11 @@ fn render_empty_pane(
                                 }
                             }
                             for (tid, title) in &terminals {
+                                let failed = state.terminal_command_status(tid).failed_badge_text();
                                 let r = MenuRow {
                                     icon: Some(Icon::SquareTerminal),
                                     label: title,
+                                    detail: failed.as_deref().unwrap_or(""),
                                     ..Default::default()
                                 };
                                 if menu_row(ui, p, r).clicked() {
@@ -1491,8 +1602,13 @@ fn render_empty_pane(
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(8.0);
-                if TextButton::new(ButtonKind::Primary, "New agent")
-                    .icon(Icon::Plus)
+                let (new_icon, new_label) = if state.selected_workspace_id.is_some() {
+                    (Icon::Plus, "New agent")
+                } else {
+                    (Icon::FolderPlus, "New workspace")
+                };
+                if TextButton::new(ButtonKind::Primary, new_label)
+                    .icon(new_icon)
                     .show(ui, p)
                     .clicked()
                 {

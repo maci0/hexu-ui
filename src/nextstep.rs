@@ -106,7 +106,10 @@ pub fn button(p: &Painter, rect: Rect, resp: &Response, primary: bool, selected:
     };
     frame(p, r, fill, if held || selected { Edge::Pressed } else { Edge::Raised });
     if resp.has_focus() {
-        focus(p, r.shrink(3.0 * w));
+        let inner = r.shrink(3.0 * w);
+        if inner.is_positive() {
+            focus(p, inner);
+        }
     }
 }
 
@@ -142,20 +145,29 @@ pub fn choice(p: &Painter, center: Pos2, checked: bool, radio: bool, hot: bool, 
 /// Paints the tab of a sheet that starts at the bottom of `rect`. The active one covers its edge.
 pub fn tab(p: &Painter, rect: Rect, active: bool, hot: bool) {
     let w = line(p.ctx().pixels_per_point());
-    let mut r = aligned(p, rect.with_min_y(rect.top() + if active { 1.0 } else { 4.0 }));
-    let fill = if hot { LIGHT } else if active { FACE } else { RECESSED };
+    let top_inset = if active { 1.0 } else { 4.0 };
+    let mut r = aligned(p, rect.with_min_y((rect.top() + top_inset).min(rect.bottom())));
+    let fill = if active { FACE } else if hot { LIGHT } else { RECESSED };
     if active {
         r.max.y += w;
     }
+    if r.width() < 3.0 * w || r.height() < 3.0 * w {
+        return;
+    }
     let mut mesh = Mesh::default();
     mesh.add_colored_rect(r, fill);
-    mesh.add_colored_rect(r.with_max_y(r.top() + w), PAPER);
-    mesh.add_colored_rect(r.with_max_x(r.left() + w), PAPER);
-    mesh.add_colored_rect(r.with_min_x(r.right() - 2.0 * w).with_min_y(r.top() + w), DARK);
+    mesh.add_colored_rect(Rect::from_min_max(r.min, Pos2::new(r.right() - w, r.top() + w)), PAPER);
+    mesh.add_colored_rect(Rect::from_min_max(Pos2::new(r.left(), r.top() + w), Pos2::new(r.left() + w, r.bottom())), PAPER);
+    mesh.add_colored_rect(
+        Rect::from_min_max(Pos2::new(r.right() - 2.0 * w, r.top() + w), Pos2::new(r.right() - w, r.bottom())),
+        DARK,
+    );
     mesh.add_colored_rect(r.with_min_x(r.right() - w), INK);
     if hot {
         let mark = Rect::from_min_max(r.min + Vec2::splat(w), Pos2::new(r.right() - 2.0 * w, r.top() + 3.0 * w));
-        mesh.add_colored_rect(mark, INK);
+        if mark.is_positive() {
+            mesh.add_colored_rect(mark, INK);
+        }
     }
     p.add(Shape::mesh(mesh));
 }
@@ -251,7 +263,9 @@ pub fn add_scroller(mesh: &mut Mesh, bar: &win2k::Bar, down: Option<bool>, pen: 
         DOWN_PEN => PAPER_HOT,
         _ => FACE,
     };
-    add_knob(mesh, bar.thumb(), fill, ppp);
+    if bar.thumb().is_positive() {
+        add_knob(mesh, bar.thumb(), fill, ppp);
+    }
 }
 
 const MINIATURIZE: [&str; 8] =
@@ -279,7 +293,7 @@ pub fn caption(p: &Painter, rect: Rect, kind: WindowButton, maximized: bool, hot
         WindowButton::MaximizeRestore => &ZOOM,
         WindowButton::Close => &CLOSE,
     };
-    let min = (r.center() - Vec2::new(rows[0].len() as f32, rows.len() as f32) * 0.5 * w - Vec2::splat(0.5 * w))
+    let min = (r.center() - Vec2::new(rows[0].len() as f32, rows.len() as f32) * 0.5 * w)
         .round_to_pixels(ppp);
     win2k::add_rows(&mut mesh, rows, '#', min, INK, w);
     p.add(Shape::mesh(mesh));
@@ -294,13 +308,18 @@ pub fn caption(p: &Painter, rect: Rect, kind: WindowButton, maximized: bool, hot
 pub fn title_bar(p: &Painter, bar: Rect, active: bool) {
     let w = line(p.ctx().pixels_per_point());
     let r = aligned(p, bar);
+    if !r.is_positive() {
+        return;
+    }
     let (fill, light) = if active { (INK, FACE) } else { (FACE, PAPER) };
-    let inner = r.shrink(w);
     let mut mesh = Mesh::default();
     mesh.add_colored_rect(r, INK);
-    mesh.add_colored_rect(inner, DARK);
-    mesh.add_colored_rect(Rect::from_min_max(inner.min, inner.max - Vec2::splat(w)), light);
-    mesh.add_colored_rect(inner.shrink(w), fill);
+    if r.width() >= 4.0 * w && r.height() >= 4.0 * w {
+        let inner = r.shrink(w);
+        mesh.add_colored_rect(inner, DARK);
+        mesh.add_colored_rect(Rect::from_min_max(inner.min, inner.max - Vec2::splat(w)), light);
+        mesh.add_colored_rect(inner.shrink(w), fill);
+    }
     p.add(Shape::mesh(mesh));
 }
 
@@ -313,11 +332,16 @@ pub fn window(p: &Painter, window: Rect, strip: Option<f32>) {
     let mut mesh = win2k::bevel_in(&TONES, r, FACE, Edge::Flat, ppp);
     if let Some(height) = strip {
         let bar = r.shrink(w).with_min_y(r.bottom() - height).round_to_pixels(ppp);
-        mesh.add_colored_rect(bar.with_max_y(bar.top() + w), PAPER);
-        for x in [r.left() + NOTCH, r.right() - NOTCH] {
-            let notch = Rect::from_min_max(Pos2::new(x, bar.top()), Pos2::new(x + w, bar.bottom())).round_to_pixels(ppp);
-            mesh.add_colored_rect(notch, DARK);
-            mesh.add_colored_rect(notch.translate(Vec2::new(w, 0.0)), PAPER);
+        if bar.width() > 2.0 * w && bar.height() >= w {
+            mesh.add_colored_rect(bar.with_max_y(bar.top() + w), PAPER);
+            let inset = NOTCH.min((r.width() * 0.25).floor());
+            if inset >= 3.0 * w {
+                for x in [r.left() + inset, r.right() - inset] {
+                    let notch = Rect::from_min_max(Pos2::new(x, bar.top()), Pos2::new(x + w, bar.bottom())).round_to_pixels(ppp);
+                    mesh.add_colored_rect(notch, DARK);
+                    mesh.add_colored_rect(notch.translate(Vec2::new(w, 0.0)), PAPER);
+                }
+            }
         }
     }
     p.add(Shape::mesh(mesh));
@@ -499,5 +523,51 @@ mod tests {
         assert_eq!(diagonal(Edge::Raised), [PAPER, FACE, FACE, DARK, INK]);
         assert_eq!(diagonal(Edge::Sunken), [DARK, INK, FACE, FACE, PAPER]);
         assert_eq!(diagonal(Edge::Window), [INK, PAPER, FACE, DARK, INK]);
+    }
+
+    #[test]
+    fn no_nextstep_surface_collides_with_scrollbar_pens() {
+        let p = Palette::for_theme(ThemeKind::NextStep);
+        let surfaces = [
+            p.surface0,
+            p.surface1,
+            p.surface2,
+            p.surface3,
+            p.surface4,
+            p.surface_sidebar,
+            p.surface_hover,
+            p.surface_selected,
+        ];
+        for pen in [TRACK_PEN, KNOB_PEN, HOT_PEN, DOWN_PEN] {
+            assert!(!surfaces.contains(&pen), "surface collides with pen {pen:?}");
+        }
+    }
+
+    #[test]
+    fn narrow_window_and_tabs_keep_valid_geometry_across_dpi() {
+        let ctx = egui::Context::default();
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let input = egui::RawInput {
+                viewports: [(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo { native_pixels_per_point: Some(ppp), ..Default::default() },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                window(ui.painter(), Rect::from_min_size(Pos2::ZERO, Vec2::new(40.0, 30.0)), Some(4.0));
+                title_bar(ui.painter(), Rect::from_min_size(Pos2::ZERO, Vec2::new(40.0, 20.0)), true);
+                tab(ui.painter(), Rect::from_min_size(Pos2::new(0.0, 25.0), Vec2::new(60.0, 22.0)), true, true);
+                tab(ui.painter(), Rect::from_min_size(Pos2::new(62.0, 25.0), Vec2::new(60.0, 22.0)), false, true);
+            });
+            out.textures_delta.clear();
+            for clipped in &out.shapes {
+                if let Shape::Mesh(mesh) = &clipped.shape {
+                    assert!(mesh.is_valid(), "invalid mesh at ppp={ppp}");
+                }
+            }
+        }
     }
 }

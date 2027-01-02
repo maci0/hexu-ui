@@ -1,9 +1,10 @@
+mod duplicates;
 mod usage;
 
 use crate::browser::{open_external_file, open_link};
 use crate::display::{home_relative, plural};
 use crate::icons::Icon;
-use crate::skills::{Action, CLI_VERSION, Filter, Inventory, Skill, Status};
+use crate::skills::{Action, CLI_VERSION, Filter, Skill, Status};
 use crate::state::AppState;
 use crate::theme::{Palette, ui_font, ui_row};
 use crate::toast::Toast;
@@ -12,10 +13,12 @@ use crate::ui::plugins::{PAGE_WIDTH, list_card};
 use crate::ui::settings::setting_row;
 use crate::ui::widgets::{
     ButtonKind, CONTROL_HEIGHT, IconButton, TextButton, Tone, badge, cached_no_wrap_galley, confirm_dialog, empty_state,
-    first_baseline, fold_icon, hairline, muted, notice, page, page_header, paint_hover, paint_icon,
+    first_baseline, fold_icon, hairline, muted, notice, page, page_header, paint_hairline, paint_hover, paint_icon,
     paint_selection, paint_truncated_text, search_field, segmented_control, selected_fill, tooltip,
 };
-use egui::{Align, Color32, Layout, RichText, Stroke, TextWrapMode, Ui, Vec2};
+#[cfg(test)]
+use egui::Color32;
+use egui::{Align, Layout, Rect, RichText, Stroke, TextWrapMode, Ui, Vec2};
 use fastframe_fonts::Weight;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -41,7 +44,12 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
         } else if busy {
             "Scanning skill folders"
         } else {
-            "Review installed skills and check for updates on this device."
+            match library.filter {
+                Filter::Hygiene => "Compare installations and link identical copies.",
+                Filter::Updates => "Check tracked installations against their sources.",
+                Filter::Usage => "See which skills your agents use.",
+                Filter::All => "Browse installed skills, their sources and where they’re used.",
+            }
         };
         page_header(ui, &p, "Skills", subtitle, |ui| {
             ui.add_enabled_ui(!busy, |ui| {
@@ -53,6 +61,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                     check
                 };
                 if check.show(ui, &p).clicked() {
+                    library.filter = Filter::Updates;
+                    library.query.clear();
                     library.refresh(ui.ctx(), true);
                 }
                 if IconButton::new(Icon::FolderOpen, "Rescan skill folders")
@@ -84,28 +94,27 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
         }
         if library.filter == Filter::Hygiene {
             library.ensure_consolidations(ui.ctx());
-            let busy = library.busy();
-            show_hygiene(
-                ui,
-                &p,
-                &library.inventory,
-                busy,
-                &mut library.pending,
-                &mut error,
-            );
+            show_hygiene(ui, &p, library, &mut error);
             return;
         }
-        if library.filter == Filter::Updates && unavailable > 0 && !busy {
-            notice(
-                ui,
-                &p,
-                Icon::TriangleAlert,
-                Tone::Warning,
-                &format!(
-                    "Couldn’t verify {}.",
-                    plural(unavailable, "skill")
-                ),
-            );
+        if library.filter == Filter::Updates {
+            let current = library.inventory.current_count;
+            let tracked = library.inventory.tracked_count;
+            let manual = library.inventory.skills.len() - tracked;
+            let other = tracked.saturating_sub(updates + current + unavailable);
+            ui.horizontal_wrapped(|ui| {
+                badge(ui, &p, Tone::Info, &format!("{updates} available"));
+                badge(ui, &p, Tone::Success, &format!("{current} up to date"));
+                if unavailable > 0 {
+                    badge(ui, &p, Tone::Warning, &format!("{unavailable} unverified"));
+                }
+                if other > 0 {
+                    ui.label(muted(&p, format!("{other} unchecked")));
+                }
+                if manual > 0 {
+                    ui.label(muted(&p, format!("{manual} managed elsewhere or local")));
+                }
+            });
             ui.add_space(10.0);
         }
         let width = ui.available_width();
@@ -132,28 +141,45 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
         ui.add_space(12.0);
         let query = library.query_lower().to_owned();
         let inventory = &library.inventory;
-        let mut shown: Vec<_> = inventory
-            .skills
-            .iter()
-            .enumerate()
-            .filter(|(index, skill)| {
-                (library.filter != Filter::Updates || skill.status == Status::Update)
-                    && (query.is_empty() || library.search_haystack(*index).contains(&query))
-            })
-            .map(|(_, skill)| skill)
-            .collect();
-        if library.recent_first {
-            shown.sort_by_cached_key(|skill| {
-                std::cmp::Reverse(library.usage_timestamp(&skill.file))
-            });
+        let mut shown: Vec<&Skill> = Vec::with_capacity(inventory.skills.len());
+        for (index, skill) in inventory.skills.iter().enumerate() {
+            if (library.filter != Filter::Updates || skill.update.is_some())
+                && (query.is_empty() || library.search_haystack(index).contains(&query))
+            {
+                shown.push(skill);
+            }
         }
-        let mut groups: Vec<Vec<&Skill>> = Vec::new();
-        let mut by_name = HashMap::new();
+        if shown.len() > 1 {
+            if library.recent_first {
+                shown.sort_by_cached_key(|skill| {
+                    std::cmp::Reverse(library.usage_timestamp(&skill.file))
+                });
+            }
+            if library.filter == Filter::Updates {
+                shown.sort_by_key(|skill| match skill.status {
+                    Status::Update => 0,
+                    Status::Unavailable => 1,
+                    Status::Current => 3,
+                    _ => 2,
+                });
+            }
+        }
+        let mut groups: Vec<Vec<&Skill>> = Vec::with_capacity(shown.len());
+        let mut by_name = if library.filter == Filter::All {
+            HashMap::with_capacity(shown.len())
+        } else {
+            HashMap::new()
+        };
         for skill in shown {
             if library.filter == Filter::All {
                 let index = *by_name.entry(&skill.name).or_insert(groups.len());
                 if let Some(group) = groups.get_mut(index) {
                     group.push(skill);
+                    // Lead with a managed installation even when a local copy sorts first.
+                    if skill.update.is_some() && group[0].update.is_none() {
+                        let last = group.len() - 1;
+                        group.swap(0, last);
+                    }
                     continue;
                 }
             }
@@ -165,13 +191,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                     "Loading skills",
                     "The list will refresh when the scan finishes.",
                 )
-            } else if library.filter == Filter::Updates && updates == 0 {
-                let detail = if library.checking {
-                    "Verified updates appear here."
-                } else {
-                    "Check for updates to compare tracked skills with their sources."
-                };
-                ("No updates to show", detail)
+            } else if library.filter == Filter::Updates && query.is_empty() {
+                ("No tracked installations", "Only skills with a matching skills CLI lock record can update here. See Provenance in the library.")
             } else if total == 0 {
                 (
                     "No installed skills found",
@@ -185,8 +206,13 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             };
             let updates = library.filter == Filter::Updates && updates == 0 && !busy;
             let icon = if updates { Icon::CircleArrowUp } else { Icon::Blocks };
-            empty_state(ui, &p, icon, title, detail, None);
-        } else if ui.available_width() >= ui_row(680.0) {
+            let clear = (!query.is_empty())
+                .then(|| TextButton::new(ButtonKind::Secondary, "Clear search"));
+            if empty_state(ui, &p, icon, title, detail, clear) {
+                library.query.clear();
+                ui.ctx().request_repaint();
+            }
+        } else {
             let view = if library.filter == Filter::Updates {
                 "updates"
             } else {
@@ -196,56 +222,44 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             if let Some(update) = selected.and_then(|skill| skill.update.clone()) {
                 library.pending = Some(Action::Update(update));
             }
-        } else {
-            list_card(ui, &p, |ui| {
-                for (index, group) in groups.iter().enumerate() {
-                    let skill = group[0];
-                    if index > 0 {
-                        hairline(ui, &p);
-                    }
-                    if let Some(update) = show_skill(
-                        ui,
-                        &p,
-                        group,
-                        library.usage.get(&skill.file).map(String::as_str),
-                        busy,
-                        &mut error,
-                    )
-                    .and_then(|skill| skill.update.as_ref())
-                    {
-                        library.pending = Some(Action::Update(update.clone()));
-                    }
-                }
-            });
         }
     });
-    if let Some(action) = library.pending.clone() {
-        let (title, detail, button) = match &action {
+    if let Some(action) = library.pending.as_ref() {
+        let (title, detail, button) = match action {
             Action::Update(update) => (
-                "Update skill", format!(
+                "Update skill?", format!(
                     "Update {} from {} in {} scope? The skills manager may replace local edits. If the CLI is missing, this runs skills {CLI_VERSION} via npm.",
                     update.name, update.source(), update.scope(),
                 ), "Update",
             ),
             Action::Consolidate(copy) => (
-                "Replace copy with symlink", format!(
+                "Replace copy with symlink?", format!(
                     "Replace {} with a directory symlink to {}? Edits through either path will affect the same files.",
                     home_relative(&copy.path), home_relative(&copy.target),
                 ), "Create symlink",
             ),
+            Action::ConsolidateAll(copies) => (
+                "Symlink identical copies?",
+                format!("Replace {} with links to the folders shown below. Edits will be shared. Each copy is checked again before linking. Changed folders are skipped.", plural(copies.len(), "folder")),
+                "Symlink all",
+            ),
             Action::Unlink(link) => (
-                "Remove broken link", format!("Remove the link at {}?", home_relative(&link.path)), "Remove link",
+                "Remove broken link?", format!("Remove the link at {}?", home_relative(&link.path)), "Remove link",
             ),
         };
         let kind = if matches!(action, Action::Unlink(_)) { ButtonKind::Danger } else { ButtonKind::Primary };
         let text = |ui: &mut Ui| {
             ui.add(egui::Label::new(muted(&p, detail)).wrap());
+            if let Action::ConsolidateAll(copies) = action {
+                duplicates::preview(ui, &p, copies);
+            }
         };
-        let answer = confirm_dialog(ui.ctx(), &p, "skills_confirm", 420.0, title, text, TextButton::new(kind, button));
-        if answer.is_some() {
-            library.pending = None;
-        }
-        if answer == Some(true) {
+        let width = if matches!(action, Action::ConsolidateAll(_)) { 600.0 } else { 420.0 };
+        let answer = confirm_dialog(ui.ctx(), &p, "skills_confirm", width, title, text, TextButton::new(kind, button));
+        if let Some(confirmed) = answer
+            && let Some(action) = library.pending.take()
+            && confirmed
+        {
             library.apply(ui.ctx(), action);
         }
     }
@@ -311,10 +325,20 @@ fn overview(
             let card_width = if filter == Filter::Usage { last_width } else { card_width };
             let size = Vec2::new(card_width, ui_row(56.0));
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            crate::render_cache::record_widget(&response);
             let name = count.map_or_else(|| label.to_owned(), |count| format!("{label}, {count}"));
             response.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, &name)
             });
+            let radius_px = if p.win2k || p.macos9 || p.nextstep {
+                0
+            } else if p.winxp {
+                4
+            } else {
+                8
+            };
+            let radius = egui::CornerRadius::same(radius_px);
             let edge = if response.has_focus() {
                 p.border_focus
             } else if active || response.hovered() {
@@ -322,36 +346,64 @@ fn overview(
             } else {
                 p.border
             };
-            ui.painter().rect(
-                rect,
-                8,
-                if active { p.surface_selected } else { p.surface1 },
-                Stroke::new(1.0, edge),
-                egui::StrokeKind::Inside,
-            );
-            let p = &p.when_selected(active);
+            let bg = if active { p.surface1.blend(selected_fill(p)) } else { p.surface1 };
+            ui.painter().rect_filled(rect, radius, p.surface1);
+            if active {
+                paint_selection(ui.painter(), p, rect, radius_px, selected_fill(p));
+            } else {
+                paint_hover(
+                    ui,
+                    p,
+                    response.id,
+                    rect,
+                    radius,
+                    response.hovered() || response.has_focus(),
+                );
+            }
+            ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+            crate::ui::widgets::paint_focus_ring(ui, p, rect, &response);
+            let p = &p.in_row_on(active, bg);
             let color = if active || (filter != Filter::All && count.is_some_and(|count| count > 0)) {
-                tone.color(p)
+                p.status_text(tone.color(p), bg)
             } else {
                 p.foreground_muted
             };
             let cy = rect.center().y;
             paint_icon(ui, icon, egui::pos2(rect.left() + 24.0, cy), 18.0, color);
             let left = rect.left() + 44.0;
+            let right_pad = rect.right() - 10.0;
             let font = ui_font(Weight::Medium, 13.0);
-            let label = cached_no_wrap_galley(ui.painter(), label, font, p.foreground_muted);
-            let (label_x, label_y) = if let Some(count) = count {
-                let font = ui_font(Weight::SemiBold, 20.0);
-                let figure = cached_no_wrap_galley(ui.painter(), &count.to_string(), font, p.foreground);
+            let label_galley = cached_no_wrap_galley(ui.painter(), label, font.clone(), p.foreground_muted);
+            let (label_x, label_cy) = if let Some(count) = count {
+                let fig_font = ui_font(Weight::SemiBold, 20.0);
+                let figure = cached_no_wrap_galley(ui.painter(), &count.to_string(), fig_font, p.foreground);
                 let top = cy - figure.size().y * 0.5;
                 let baseline = top + first_baseline(&figure);
                 let after = left + figure.size().x + 7.0;
                 ui.painter().galley(egui::pos2(left, top), figure, p.foreground);
-                (after, baseline - first_baseline(&label))
+                let label_top = baseline - first_baseline(&label_galley);
+                (after, label_top + label_galley.size().y * 0.5)
             } else {
-                (left, cy - label.size().y * 0.5)
+                (left, cy)
             };
-            ui.painter().galley(egui::pos2(label_x, label_y), label, p.foreground_muted);
+            let room = (right_pad - label_x).max(0.0);
+            if room >= label_galley.size().x {
+                ui.painter().galley(
+                    egui::pos2(label_x, label_cy - label_galley.size().y * 0.5),
+                    label_galley,
+                    p.foreground_muted,
+                );
+            } else {
+                paint_truncated_text(
+                    ui.painter(),
+                    label_x,
+                    label_cy,
+                    room,
+                    label,
+                    font,
+                    p.foreground_muted,
+                );
+            }
             if response.clicked() {
                 next = filter;
             }
@@ -363,21 +415,26 @@ fn overview(
 fn show_hygiene(
     ui: &mut Ui,
     p: &Palette,
-    inventory: &Inventory,
-    busy: bool,
-    pending: &mut Option<Action>,
+    library: &mut crate::skills::Library,
     error: &mut Option<String>,
 ) {
+    let busy = library.busy();
+    let inventory = &library.inventory;
+    let pending = &mut library.pending;
     if inventory.broken_links.is_empty()
         && inventory.unmatched.is_empty()
         && inventory.duplicates.is_empty()
     {
-        let title = if busy {
-            "Scanning skill folders"
+        let (icon, title, detail) = if busy {
+            (Icon::Blocks, "Scanning skill folders", "")
         } else {
-            "No hygiene issues found"
+            (
+                Icon::ShieldCheck,
+                "No hygiene issues found",
+                "All skill links, lock records, and folders look clean.",
+            )
         };
-        empty_state(ui, p, Icon::Blocks, title, "", None);
+        empty_state(ui, p, icon, title, detail, None);
         return;
     }
     if !inventory.broken_links.is_empty() {
@@ -389,20 +446,39 @@ fn show_hygiene(
             Tone::Warning,
         );
         list_card(ui, p, |ui| {
-            for (index, link) in inventory.broken_links.iter().enumerate() {
-                if index > 0 {
-                    hairline(ui, p);
-                }
-                hygiene_row(ui, |ui| {
-                    let target = format!("Leads to {}, which is gone", link.target.display());
-                    setting_row(ui, p, &home_relative(&link.path), &target, |ui| {
-                        let button = TextButton::new(ButtonKind::Danger, "Remove link");
-                        if ui.add_enabled_ui(!busy, |ui| button.show(ui, p).clicked()).inner {
-                            *pending = Some(Action::Unlink(link.clone()));
-                        }
-                    });
+            let row_h = ui_row(58.0);
+            egui::ScrollArea::vertical()
+                .id_salt("hygiene_broken_links")
+                .max_height(ui_row(296.0))
+                .auto_shrink([false, true])
+                .show_rows(ui, row_h, inventory.broken_links.len(), |ui, rows| {
+                    for index in rows {
+                        let link = &inventory.broken_links[index];
+                        let w = ui.available_width();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(w, row_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                if index > 0 {
+                                    paint_hairline(
+                                        ui,
+                                        p,
+                                        Rect::from_min_size(ui.cursor().min, Vec2::new(w, 1.0)),
+                                    );
+                                }
+                                hygiene_row(ui, |ui| {
+                                    let target = format!("Leads to {}, which is gone", link.target.display());
+                                    setting_row(ui, p, &home_relative(&link.path), &target, |ui| {
+                                        let button = TextButton::new(ButtonKind::Danger, "Remove link");
+                                        if ui.add_enabled_ui(!busy, |ui| button.show(ui, p).clicked()).inner {
+                                            *pending = Some(Action::Unlink(link.clone()));
+                                        }
+                                    });
+                                });
+                            },
+                        );
+                    }
                 });
-            }
         });
         ui.add_space(14.0);
     }
@@ -415,78 +491,45 @@ fn show_hygiene(
             Tone::Neutral,
         );
         list_card(ui, p, |ui| {
-            for (index, (name, lock)) in inventory.unmatched.iter().enumerate() {
-                if index > 0 {
-                    hairline(ui, p);
-                }
-                hygiene_row(ui, |ui| {
-                    setting_row(ui, p, name, &home_relative(lock), |ui| {
-                        if TextButton::new(ButtonKind::Secondary, "Open lockfile").show(ui, p).clicked()
-                            && let Err(reason) = open_external_file(lock)
-                        {
-                            *error = Some(reason);
-                        }
-                    });
+            let row_h = ui_row(58.0);
+            egui::ScrollArea::vertical()
+                .id_salt("hygiene_unmatched")
+                .max_height(ui_row(296.0))
+                .auto_shrink([false, true])
+                .show_rows(ui, row_h, inventory.unmatched.len(), |ui, rows| {
+                    for index in rows {
+                        let (name, lock) = &inventory.unmatched[index];
+                        let w = ui.available_width();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(w, row_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                if index > 0 {
+                                    paint_hairline(
+                                        ui,
+                                        p,
+                                        Rect::from_min_size(ui.cursor().min, Vec2::new(w, 1.0)),
+                                    );
+                                }
+                                hygiene_row(ui, |ui| {
+                                    setting_row(ui, p, name, &home_relative(lock), |ui| {
+                                        if TextButton::new(ButtonKind::Secondary, "Open lockfile").show(ui, p).clicked()
+                                            && let Err(reason) = open_external_file(lock)
+                                        {
+                                            *error = Some(reason);
+                                        }
+                                    });
+                                });
+                            },
+                        );
+                    }
                 });
-            }
         });
         ui.add_space(14.0);
     }
     if !inventory.duplicates.is_empty() {
-        hygiene_heading(
-            ui,
-            p,
-            "Duplicate names",
-            inventory.duplicates.len(),
-            Tone::Neutral,
-        );
-        list_card(ui, p, |ui| {
-            for (index, name) in inventory.duplicates.iter().enumerate() {
-                if index > 0 {
-                    hairline(ui, p);
-                }
-                let copies: Vec<_> = inventory.skills.iter().filter(|skill| skill.name == *name).collect();
-                hygiene_row(ui, |ui| {
-                    ui.label(muted(p, format!("{name} · {}", plural(copies.len(), "folder"))));
-                    for skill in copies {
-                        show_copy(ui, p, inventory, skill, busy, pending);
-                    }
-                });
-            }
-        });
+        duplicates::show(ui, p, library);
     }
-}
-
-/// One of the folders that hold a skill of the same name.
-fn show_copy(
-    ui: &mut Ui,
-    p: &Palette,
-    inventory: &Inventory,
-    skill: &Skill,
-    busy: bool,
-    pending: &mut Option<Action>,
-) {
-    let same = inventory.consolidations.binary_search_by(|copy| copy.path.cmp(&skill.directory));
-    let same = same.ok().and_then(|index| inventory.consolidations.get(index));
-    let version = if skill.version.is_empty() {
-        "No version".to_owned()
-    } else {
-        format!("Version {}", skill.version)
-    };
-    let detail = match same {
-        Some(copy) => format!("{version} · identical to {}", home_relative(&copy.target)),
-        None if !inventory.consolidations_ready => format!("{version} · checking for identical copies"),
-        None => version,
-    };
-    setting_row(ui, p, &home_relative(&skill.directory), &detail, |ui| {
-        let Some(copy) = same else {
-            return;
-        };
-        let button = TextButton::new(ButtonKind::Secondary, "Replace with symlink");
-        if ui.add_enabled_ui(!busy, |ui| button.show(ui, p).clicked()).inner {
-            *pending = Some(Action::Consolidate(copy.clone()));
-        }
-    });
 }
 
 fn hygiene_heading(ui: &mut Ui, p: &Palette, title: &str, count: usize, tone: Tone) {
@@ -522,12 +565,78 @@ fn show_browser<'a>(
 ) -> Option<&'a Skill> {
     let selection_id = ui.scope_id().with(("selected_skill", view));
     let previous = ui.ctx().data(|data| data.get_temp::<PathBuf>(selection_id));
-    let mut selected = skills
+    let mut selected_idx = skills
         .iter()
-        .find(|group| Some(&group[0].directory) == previous.as_ref())
-        .unwrap_or(&skills[0]);
+        .position(|group| Some(&group[0].directory) == previous.as_ref())
+        .unwrap_or(0);
+    let row_height = ui_row(48.0);
+    let show_list = |ui: &mut Ui, selected_idx: &mut usize, height: f32, fills: bool| {
+        list_card(ui, p, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("skills_browser", view))
+                .max_height(height)
+                .content_margin(egui::Margin::same(4))
+                .auto_shrink([false, !fills])
+                .show_rows(ui, row_height, skills.len(), |ui, rows| {
+                    for row in rows {
+                        let group = &skills[row];
+                        let skill = group[0];
+                        if skill_list_row(
+                            ui,
+                            p,
+                            skill,
+                            *selected_idx == row,
+                            row_height,
+                        ) {
+                            *selected_idx = row;
+                            ui.ctx().data_mut(|data| {
+                                data.insert_temp(selection_id, skill.directory.clone())
+                            });
+                        }
+                    }
+                });
+        });
+    };
+    let show_inspector = |ui: &mut Ui, group: &[&'a Skill], error: &mut Option<String>| -> Option<&'a Skill> {
+        let skill = group[0];
+        let mut update = None;
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 7.0;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&skill.name)
+                            .font(ui_font(Weight::SemiBold, 16.0))
+                            .color(p.foreground),
+                    )
+                    .wrap(),
+                );
+                show_metadata(
+                    ui,
+                    p,
+                    skill,
+                    usage.get(&skill.file).map(String::as_str),
+                );
+                ui.add_space(4.0);
+                hairline(ui, p);
+                ui.add_space(4.0);
+                update = show_group_details(ui, p, group, busy, error);
+            });
+        update
+    };
     // Less the borders of the cards and the space that ends a page, so that only the list scrolls.
     let viewport = (ui.clip_rect().bottom() - ui.cursor().top() - 44.0).max(ui_row(250.0));
+    if ui.available_width() < ui_row(680.0) {
+        show_list(ui, &mut selected_idx, row_height * 5.5, false);
+        ui.add_space(12.0);
+        let mut update = None;
+        list_card(ui, p, |ui| {
+            update = show_inspector(ui, &skills[selected_idx], error);
+        });
+        return update;
+    }
     let spacing = 12.0;
     let width = ui.available_width() - spacing;
     let left_width = (width * 0.54).floor();
@@ -540,34 +649,10 @@ fn show_browser<'a>(
             Layout::top_down(Align::Min),
             |ui| {
                 ui.set_width(left_width);
-                list_card(ui, p, |ui| {
-                    let row_height = ui_row(48.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("skills_browser", view))
-                        .max_height(viewport)
-                        .content_margin(egui::Margin::same(4))
-                        .auto_shrink([false, false])
-                        .show_rows(ui, row_height, skills.len(), |ui, rows| {
-                            for row in rows {
-                                let group = &skills[row];
-                                let skill = group[0];
-                                if skill_list_row(
-                                    ui,
-                                    p,
-                                    skill,
-                                    selected[0].directory == skill.directory,
-                                    row_height,
-                                ) {
-                                    selected = group;
-                                    ui.ctx().data_mut(|data| {
-                                        data.insert_temp(selection_id, skill.directory.clone())
-                                    });
-                                }
-                            }
-                        });
-                });
+                show_list(ui, &mut selected_idx, viewport, true);
             },
         );
+        let selected = &skills[selected_idx];
         let skill = selected[0];
         ui.allocate_ui_with_layout(
             Vec2::new(right_width, viewport),
@@ -579,27 +664,7 @@ fn show_browser<'a>(
                         .id_salt(("skills_inspector", &skill.directory))
                         .max_height(viewport)
                         .show(ui, |ui| {
-                            egui::Frame::new()
-                                .inner_margin(egui::Margin::same(16))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.spacing_mut().item_spacing.y = 7.0;
-                                    ui.label(
-                                        RichText::new(&skill.name)
-                                            .font(ui_font(Weight::SemiBold, 16.0))
-                                            .color(p.foreground),
-                                    );
-                                    show_metadata(
-                                        ui,
-                                        p,
-                                        skill,
-                                        usage.get(&skill.file).map(String::as_str),
-                                    );
-                                    ui.add_space(4.0);
-                                    hairline(ui, p);
-                                    ui.add_space(4.0);
-                                    update = show_group_details(ui, p, selected, busy, error);
-                                });
+                            update = show_inspector(ui, selected, error);
                         });
                 });
             },
@@ -609,27 +674,6 @@ fn show_browser<'a>(
 }
 
 fn skill_list_row(ui: &mut Ui, p: &Palette, skill: &Skill, selected: bool, height: f32) -> bool {
-    let width = ui.available_width();
-    let (rect, response) = ui
-        .push_id(&skill.directory, |ui| {
-            ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click())
-        })
-        .inner;
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::RadioButton,
-            ui.is_enabled(),
-            selected,
-            &skill.name,
-        )
-    });
-    if selected {
-        paint_selection(ui.painter(), p, rect, 6, selected_fill(p));
-    } else {
-        let hot = response.hovered() || response.has_focus();
-        paint_hover(ui, p, response.id, rect, egui::CornerRadius::same(6), hot);
-    }
-    let p = &p.when_selected(selected);
     // The same skill can be there once per agent, and then only the folder tells them apart.
     let folder = skill
         .locations
@@ -643,6 +687,42 @@ fn skill_list_row(ui: &mut Ui, p: &Palette, skill: &Skill, selected: bool, heigh
     } else {
         format!("{} · {} · {folder}", origin(skill), skill.status.label())
     };
+    browser_row(ui, p, skill, selected, height, &meta, status_tone(skill.status))
+}
+
+fn browser_row(ui: &mut Ui, p: &Palette, skill: &Skill, selected: bool, height: f32, meta: &str, tone: Tone) -> bool {
+    let width = ui.available_width();
+    let (rect, response) = ui
+        .push_id(&skill.directory, |ui| {
+            ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click())
+        })
+        .inner;
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    crate::render_cache::record_widget(&response);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::RadioButton,
+            ui.is_enabled(),
+            selected,
+            &skill.name,
+        )
+    });
+    let radius_px = if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        6
+    };
+    if selected {
+        paint_selection(ui.painter(), p, rect, radius_px, selected_fill(p));
+    } else {
+        let hot = response.hovered() || response.has_focus();
+        paint_hover(ui, p, response.id, rect, egui::CornerRadius::same(radius_px), hot);
+    }
+    crate::ui::widgets::paint_focus_ring(ui, p, rect, &response);
+    let row_bg = if selected { p.surface1.blend(selected_fill(p)) } else { p.surface1 };
+    let p = &p.in_row_on(selected, row_bg);
     let x = rect.left() + 10.0;
     let offset = ui_row(9.0);
     paint_truncated_text(
@@ -659,9 +739,9 @@ fn skill_list_row(ui: &mut Ui, p: &Palette, skill: &Skill, selected: bool, heigh
         x,
         rect.center().y + offset,
         width - 20.0,
-        &meta,
+        meta,
         ui_font(Weight::Regular, 12.0),
-        p.status_text(status_tone(skill.status).color(p), p.surface1),
+        p.status_text(tone.color(p), row_bg),
     );
     tooltip(response, p, &skill.name, None).clicked()
 }
@@ -694,7 +774,7 @@ fn show_metadata(ui: &mut Ui, p: &Palette, skill: &Skill, last_used: Option<&str
     ui.horizontal_wrapped(|ui| {
         badge(ui, p, status_tone(skill.status), skill.status.label());
         if skill.source.is_some() {
-            ui.label(muted(p, origin(skill)));
+            ui.add(egui::Label::new(muted(p, origin(skill))).wrap());
         }
         if !skill.version.is_empty() {
             ui.label(muted(p, &skill.version));
@@ -710,6 +790,58 @@ fn show_metadata(ui: &mut Ui, p: &Palette, skill: &Skill, last_used: Option<&str
     });
 }
 
+fn provenance(ui: &mut Ui, p: &Palette, skill: &Skill) {
+    ui.label(
+        RichText::new("Provenance")
+            .font(ui_font(Weight::SemiBold, 12.0))
+            .color(p.foreground),
+    );
+    let Some(source) = skill.source.as_ref() else {
+        ui.add(egui::Label::new(muted(p, "Local files · No upstream source recorded")).wrap());
+        return;
+    };
+    let kind = match source.source_type.as_str() {
+        "github" => "GitHub",
+        "well-known" => "Well-known index",
+        "" => "Source",
+        kind => kind,
+    };
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!("{kind} · {}", origin(skill)))
+                .font(ui_font(Weight::Regular, 13.0))
+                .color(p.foreground),
+        )
+        .wrap(),
+    );
+    if !source.skill_path.is_empty() {
+        ui.add(egui::Label::new(muted(p, &source.skill_path)).wrap());
+    }
+    if !source.source_ref.is_empty() {
+        ui.add(egui::Label::new(muted(p, format!("Ref · {}", source.source_ref))).wrap());
+    }
+    if let Some((label, revision)) = source.revision() {
+        let short = revision.strip_prefix("sha256:").unwrap_or(revision);
+        ui.horizontal(|ui| {
+            let resp = ui.label(muted(p, format!("{label} · {}", &short[..short.floor_char_boundary(12)])));
+            tooltip(resp, p, revision, None);
+            crate::ui::widgets::copy_button(ui, p, "Copy revision", revision);
+        });
+    }
+    if let Some(update) = &skill.update {
+        let lock = if update.scope() == "user" { ".skill-lock.json" } else { "skills-lock.json" };
+        ui.add(egui::Label::new(muted(p, format!("{} · {}", update.scope(), lock))).wrap());
+    }
+    if source.installed_at.is_empty() && source.updated_at.is_empty() { return; }
+    ui.horizontal_wrapped(|ui| {
+        for (label, date) in [("Installed", &source.installed_at), ("Recorded", &source.updated_at)] {
+            if !date.is_empty() {
+                ui.label(muted(p, format!("{label} {}", date.get(..10).unwrap_or(date))));
+            }
+        }
+    });
+}
+
 fn show_skill_details(
     ui: &mut Ui,
     p: &Palette,
@@ -718,16 +850,44 @@ fn show_skill_details(
     error: &mut Option<String>,
 ) -> bool {
     if !skill.description.is_empty() {
-        ui.label(&skill.description);
-    }
-    if let Some(source) = &skill.source
-        && !source.updated_at.is_empty()
-    {
-        let recorded = source.updated_at.get(..10).unwrap_or(&source.updated_at);
-        ui.label(muted(p, format!("Revision recorded {recorded}")));
+        ui.add(
+            egui::Label::new(
+                RichText::new(&skill.description)
+                    .font(ui_font(Weight::Regular, 13.0))
+                    .color(p.foreground),
+            )
+            .wrap(),
+        );
     }
     ui.add_space(8.0);
-    ui.label(RichText::new("Installed locations").font(ui_font(Weight::SemiBold, 12.0)));
+    provenance(ui, p, skill);
+    match skill.status {
+        Status::Unavailable => {
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    "Couldn’t verify this revision. Check source access or retry with the skills CLI below.",
+                ))
+                .wrap(),
+            );
+        }
+        Status::Unsupported => {
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    "This lock record needs the skills CLI to check for updates.",
+                ))
+                .wrap(),
+            );
+        }
+        _ => {}
+    }
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new("Installed locations")
+            .font(ui_font(Weight::SemiBold, 12.0))
+            .color(p.foreground),
+    );
     for location in &skill.locations {
         let scope = if location.project {
             "Workspace"
@@ -739,26 +899,32 @@ fn show_skill_details(
         } else {
             ""
         };
-        ui.label(muted(
-            p,
-            format!("{scope} · {}{linked}", home_relative(&location.path)),
-        ));
+        ui.add(
+            egui::Label::new(muted(
+                p,
+                format!("{scope} · {}{linked}", home_relative(&location.path)),
+            ))
+            .wrap(),
+        );
     }
     // A folder of its own already says where the file is.
     if skill.locations.iter().all(|location| location.linked) {
-        ui.label(muted(
-            p,
-            format!("Resolved SKILL.md · {}", home_relative(&skill.file)),
-        ));
+        ui.add(
+            egui::Label::new(muted(
+                p,
+                format!("Resolved SKILL.md · {}", home_relative(&skill.file)),
+            ))
+            .wrap(),
+        );
     }
     ui.add_space(4.0);
     let source = skill.source.as_ref().and_then(|source| source.url());
     file_buttons(ui, p, &skill.file, source.as_ref().map(|url| url.as_str()), error);
-    if skill.update.is_some() {
+    if skill.update.is_some() && skill.status != Status::Current {
         let label = if skill.status == Status::Update {
             "Install update"
         } else {
-            "Update skill"
+            "Update via CLI"
         };
         return update_button(ui, p, busy, label);
     }
@@ -787,12 +953,7 @@ fn file_buttons(ui: &mut Ui, p: &Palette, file: &Path, source: Option<&str>, err
             }
             crate::ui::link_menu::show_link_context_menu(&resp, p, url, None);
         }
-        if IconButton::new(Icon::Copy, "Copy SKILL.md path")
-            .show(ui, p)
-            .clicked()
-        {
-            ui.ctx().copy_text(file.to_string_lossy().into_owned());
-        }
+        crate::ui::widgets::copy_button(ui, p, "Copy SKILL.md path", &file.to_string_lossy());
     });
 }
 
@@ -828,6 +989,7 @@ fn show_group_details<'a>(
     update
 }
 
+#[cfg(test)]
 fn show_skill<'a>(
     ui: &mut Ui,
     p: &Palette,
@@ -912,6 +1074,54 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(taken.width() <= 300.0, "{taken:?}");
+    }
+
+    #[test]
+    fn only_visible_rows_are_laid_out_in_wide_and_narrow_views() {
+        let (ctx, state) = crate::ui::tests::test_ctx_and_state();
+        let skills: Vec<Skill> = (0..1_200)
+            .map(|i| {
+                let dir = PathBuf::from(format!("/skills/skill-{i:04}"));
+                Skill {
+                    name: format!("skill-{i:04}"),
+                    description: String::new(),
+                    version: String::new(),
+                    file: dir.join("SKILL.md"),
+                    directory: dir,
+                    locations: Vec::new(),
+                    instruction_tokens: None,
+                    source: None,
+                    status: Status::Local,
+                    update: None,
+                }
+            })
+            .collect();
+        let groups: Vec<Vec<&Skill>> = skills.iter().map(|skill| vec![skill]).collect();
+        let usage = HashMap::new();
+        for width in [420.0, 900.0] {
+            let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 600.0)));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+                show_browser(
+                    ui,
+                    &state.palette,
+                    "library",
+                    &groups,
+                    &usage,
+                    false,
+                    &mut None,
+                );
+            });
+            out.textures_delta.clear();
+            let rendered = out
+                .shapes
+                .iter()
+                .filter(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => text.galley.text().starts_with("skill-"),
+                    _ => false,
+                })
+                .count();
+            assert!((3..30).contains(&rendered), "width={width} rendered {rendered} skill rows");
+        }
     }
 }
 

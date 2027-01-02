@@ -1,10 +1,10 @@
 use crate::icons::Icon;
 use crate::state::{ActiveView, AppState};
-use crate::theme::ui_font;
+use crate::theme::{icon_px, ui_font};
 use crate::ui::widgets::paint_icon;
-use crate::ui::{bug_reports, composer, explorer, manager_dictation, new_workspace, stroll};
+use crate::ui::{browser, bug_reports, composer, explorer, manager_dictation, new_workspace, stroll};
 use crate::{media, mermaid};
-use egui::{Align2, Color32, CornerRadius, Key, Modifiers, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{Align2, CornerRadius, Key, Modifiers, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use fastframe_fonts::Weight;
 use std::time::Duration;
 
@@ -166,10 +166,12 @@ pub(super) fn handle_space_hold(ctx: &egui::Context, state: &mut AppState, now: 
     if !matches!(state.space_hold, Some(SpaceHold::Held { .. })) {
         let pending = state.space_hold.take();
         let Some(field) = chat_input_field(ctx, state) else { return };
+        if field != composer::composer_id() && field != new_workspace::prompt_id() {
+            return;
+        }
         let focused = ctx.memory(|m| m.has_focus(field));
         if (!focused
-            && (state.active_view == ActiveView::BugReports
-                || ctx.text_edit_focused()
+            && (ctx.text_edit_focused()
                 || state.terminal_has_focus(ctx)
                 || (state.active_view == ActiveView::Conversation && state.find.open)
                 || state.manager.dictation.open
@@ -187,10 +189,8 @@ pub(super) fn handle_space_hold(ctx: &egui::Context, state: &mut AppState, now: 
         }
         let empty = if field == composer::composer_id() {
             state.composer_text.is_empty() && state.pasted_images.is_empty()
-        } else if field == new_workspace::prompt_id() {
-            state.new_workspace.prompt.is_empty() && state.new_workspace_images.is_empty()
         } else {
-            !focused || state.new_workspace.prompt.is_empty()
+            state.new_workspace.prompt.is_empty() && state.new_workspace_images.is_empty()
         };
         let Some(SpaceHold::Waiting { deadline, field: original, ref agent, started_focused }) = pending else {
             if empty && ctx.input(|i| i.events.iter().any(|event| matches!(event,
@@ -289,9 +289,19 @@ pub(super) fn chat_input_field(ctx: &egui::Context, state: &AppState) -> Option<
         || state.add_project.open
         || state.yolo_confirm_open
         || state.detach_confirm_agent.is_some()
+        || state.goal_clear_confirm.is_some()
         || !state.drop_workspace_confirm.is_empty()
         || state.is_asking()
         || state.account_dialog.is_some()
+        || state.switcher.is_some()
+        || state.daemon_control.has_modal()
+        || state.manager.resources.confirming()
+        || state.manager.dictation.open
+        || state.manager.rename_open
+        || state.lan.confirm_remove_host.is_some()
+        || state.plugin_link.is_some()
+        || state.visual_ask.has_modal()
+        || browser::is_dialog_open(state)
         || bug_reports::is_question_open(state)
         || explorer::is_diff_open(state)
         || super::turn_changes::preview(ctx).is_some()
@@ -425,7 +435,7 @@ fn handle_clipboard_events_full(
         let images = std::mem::take(&mut pasted_color_images);
         state.stage_board_attachments(ctx, target, move || images.into_iter().map(|image| {
             let image = crate::clipboard::pasted_image_from_color_image(0, &image)
-                .ok_or_else(|| "Could not encode clipboard image.".to_owned())?;
+                .ok_or_else(|| "Could not encode clipboard image".to_owned())?;
             Ok(crate::board::AttachmentSource::Bytes("Clipboard.png".into(), image.png_bytes))
         }).collect());
     }
@@ -499,27 +509,88 @@ fn handle_clipboard_events_full(
     }
 }
 
+fn overlay_corner_radius(p: &crate::theme::Palette, modern: u8) -> CornerRadius {
+    if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(modern)
+    }
+}
+
+fn paint_drop_card(
+    ui: &mut egui::Ui,
+    p: &crate::theme::Palette,
+    icon: Icon,
+    accent: egui::Color32,
+    border: egui::Color32,
+    title: &str,
+    subtitle: &str,
+    card_w: f32,
+    pad: i8,
+) {
+    let p = &p.on_own_surface();
+    let radius = overlay_corner_radius(p, 12);
+    let frame = egui::Frame::new()
+        .fill(p.surface1)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(radius)
+        .shadow(p.shadow(ui.visuals().popup_shadow))
+        .inner_margin(egui::Margin::symmetric(pad, pad))
+        .show(ui, |ui| {
+            ui.set_width((card_w - f32::from(pad) * 2.0).max(40.0));
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let icon_box = icon_px(24.0) + 2.0;
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(icon_box), egui::Sense::hover());
+                paint_icon(ui, icon, icon_rect.center(), 24.0, accent);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(title)
+                            .font(ui_font(Weight::Medium, 14.0))
+                            .color(p.foreground),
+                    )
+                    .wrap(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(subtitle)
+                            .font(ui_font(Weight::Regular, 12.0))
+                            .color(p.foreground_muted),
+                    )
+                    .wrap(),
+                );
+            });
+        });
+    if let Some(g) = p.glass {
+        super::glass::paint_glass_overlay_chrome(ui.painter(), frame.response.rect, 12.0, g, 0.92);
+    }
+}
+
 fn paint_sidebar_drop_overlay(ctx: &egui::Context, state: &AppState, sidebar_rect: Rect) {
-    let p = state.palette;
+    let p = state.palette.on_own_surface();
     let is_remote = state.is_remote_host();
     let (icon, accent, border, title, subtitle) = if is_remote {
+        let warn = p.status_text(p.status_warning, p.surface1);
         (
             Icon::FolderOpen,
-            p.status_warning,
-            p.status_warning,
+            warn,
+            warn,
             "Local host required",
             "Local folders only create workspaces on the local host",
         )
     } else {
         (
             Icon::FolderPlus,
-            p.accent_bright,
+            p.status_text(p.accent_text(), p.surface1),
             p.border_accent,
             "Drop folder to create workspace",
             "You will be asked to confirm before creating",
         )
     };
-    egui::Area::new(egui::Id::unique("paseo_sidebar_drop_overlay"))
+    egui::Area::new(egui::Id::unique("hexu_sidebar_drop_overlay"))
         .order(egui::Order::Tooltip)
         .fixed_pos(sidebar_rect.min)
         .default_size(sidebar_rect.size())
@@ -536,53 +607,25 @@ fn paint_sidebar_drop_overlay(ctx: &egui::Context, state: &AppState, sidebar_rec
                     .gamma_multiply(0.92);
                 ui.painter().rect(
                     highlight,
-                    CornerRadius::same(10),
+                    overlay_corner_radius(&p, 10),
                     tint,
                     Stroke::new(2.0, border),
                     StrokeKind::Inside,
                 );
             }
-            let card_w = (sidebar_rect.width() - 24.0)
-                .min(300.0)
-                .max((sidebar_rect.width() - 12.0).min(180.0))
-                .max(80.0);
-            let card_h = 136.0_f32.min((sidebar_rect.height() - 16.0).max(80.0));
-            let card_rect = Rect::from_center_size(
-                sidebar_rect.center().round(),
-                Vec2::new(card_w, card_h),
-            );
-            ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
-                egui::Frame::new()
-                    .fill(p.surface1)
-                    .stroke(Stroke::new(1.0, border))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(14, 14))
-                    .show(ui, |ui| {
-                        ui.set_width((card_w - 28.0).max(40.0));
-                        ui.vertical_centered(|ui| {
-                            ui.spacing_mut().item_spacing.y = 6.0;
-                            let (icon_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
-                            paint_icon(ui, icon, icon_rect.center(), 24.0, accent);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(title)
-                                        .font(ui_font(Weight::Medium, 14.0))
-                                        .color(p.foreground),
-                                )
-                                .wrap(),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(subtitle)
-                                        .font(ui_font(Weight::Regular, 12.0))
-                                        .color(p.foreground_muted),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    });
-            });
+        });
+    let card_w = (sidebar_rect.width() - 24.0)
+        .min(300.0)
+        .max((sidebar_rect.width() - 12.0).min(180.0))
+        .max(80.0);
+    egui::Area::new(egui::Id::unique("hexu_sidebar_drop_card"))
+        .order(egui::Order::Tooltip)
+        .pivot(Align2::CENTER_CENTER)
+        .fixed_pos(sidebar_rect.center().round())
+        .fade_in(false)
+        .interactable(false)
+        .show(ctx, |ui| {
+            paint_drop_card(ui, &p, icon, accent, border, title, subtitle, card_w, 14);
         });
 }
 
@@ -603,7 +646,7 @@ pub(super) fn handle_file_drag_drop(ctx: &egui::Context, state: &mut AppState) {
     if let Some(sidebar_rect) = sidebar_hover_rect {
         paint_sidebar_drop_overlay(ctx, state, sidebar_rect);
     } else if hovering {
-        let p = state.palette;
+        let p = state.palette.on_own_surface();
         let is_remote = state.is_remote_host();
         let (icon, title, subtitle) = if board_target.is_some() {
             (Icon::File, "Drop to attach to board", "Files go to the board composer")
@@ -632,37 +675,44 @@ pub(super) fn handle_file_drag_drop(ctx: &egui::Context, state: &mut AppState) {
             }
         };
         let screen = ctx.viewport_rect();
-        egui::Area::new(egui::Id::unique("paseo_drop_overlay"))
+        egui::Area::new(egui::Id::unique("hexu_drop_overlay"))
             .order(egui::Order::Tooltip)
             .fixed_pos(screen.min)
+            .default_size(screen.size())
+            .fade_in(false)
             .interactable(false)
             .show(ctx, |ui| {
-                ui.painter()
-                    .rect_filled(screen, 0.0, Color32::from_black_alpha(140));
-                let center = screen.center().round();
-                let rect = Rect::from_center_size(center, Vec2::new(360.0, 132.0));
-                ui.painter().rect(
-                    rect,
-                    CornerRadius::same(12),
-                    p.surface1,
-                    Stroke::new(1.0, p.border_accent),
-                    StrokeKind::Inside,
-                );
-                let icon_at = Pos2::new(center.x, rect.top() + 40.0);
-                paint_icon(ui, icon, icon_at, 24.0, p.accent_bright);
-                ui.painter().text(
-                    Pos2::new(center.x, rect.top() + 76.0),
-                    Align2::CENTER_CENTER,
+                if p.win2k {
+                    crate::win2k::paint_dialog_shade(ui.painter(), screen);
+                } else {
+                    let scrim = if p.dark {
+                        p.surface_sidebar.gamma_multiply(0.55)
+                    } else {
+                        p.foreground.gamma_multiply(0.28)
+                    };
+                    ui.painter().rect_filled(screen, 0.0, scrim);
+                }
+            });
+        let card_w = (screen.width() - 32.0)
+            .min(360.0)
+            .max((screen.width() - 16.0).min(180.0))
+            .max(80.0);
+        egui::Area::new(egui::Id::unique("hexu_drop_card"))
+            .order(egui::Order::Tooltip)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .fade_in(false)
+            .interactable(false)
+            .show(ctx, |ui| {
+                paint_drop_card(
+                    ui,
+                    &p,
+                    icon,
+                    p.status_text(p.accent_text(), p.surface1),
+                    p.border_accent,
                     title,
-                    ui_font(Weight::Medium, 14.0),
-                    p.foreground,
-                );
-                ui.painter().text(
-                    Pos2::new(center.x, rect.top() + 98.0),
-                    Align2::CENTER_CENTER,
                     subtitle,
-                    ui_font(Weight::Regular, 12.0),
-                    p.foreground_muted,
+                    card_w,
+                    16,
                 );
             });
     }

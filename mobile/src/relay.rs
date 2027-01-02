@@ -17,9 +17,11 @@ const CHUNK_OVERHEAD: usize = 2 + CHUNK_HEADER_LEN + TAG_LEN;
 const MAX_CHUNK: usize = u16::MAX as usize - TAG_LEN - CHUNK_HEADER_LEN;
 pub const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 const INVALID_RECORD: &str = "Invalid protected relay record";
-const HANDSHAKE_FAILED: &str = "Could not verify the daemon through the relay. Check the host and try a fresh pairing link.";
+const HANDSHAKE_FAILED: &str =
+    "Could not verify the daemon through the relay. Check the host and try a fresh pairing link.";
 const DAEMON_UNREACHABLE: &str = "The daemon did not answer through the relay. Check that the host is online and relay access is enabled.";
-const RELAY_INTERRUPTED: &str = "The relay connection closed during pairing. Check that the host is online and retry.";
+const RELAY_INTERRUPTED: &str =
+    "The relay connection closed during pairing. Check that the host is online and retry.";
 
 pub fn close_reason(frame: Option<&CloseFrame>) -> Option<&str> {
     let frame = frame?;
@@ -32,7 +34,9 @@ pub fn close_reason(frame: Option<&CloseFrame>) -> Option<&str> {
 fn handshake_close_reason(frame: &CloseFrame) -> Option<&'static str> {
     match (u16::from(frame.code), frame.reason.trim()) {
         (1012, "Server disconnected") => Some(DAEMON_UNREACHABLE),
-        (_, "E2EE re-handshake key mismatch" | "E2EE re-handshake transcript mismatch") => Some(HANDSHAKE_FAILED),
+        (_, "E2EE re-handshake key mismatch" | "E2EE re-handshake transcript mismatch") => {
+            Some(HANDSHAKE_FAILED)
+        }
         _ => None,
     }
 }
@@ -216,7 +220,9 @@ impl Channel {
             remaining = tail;
             index += 1;
         }
-        let Some((kind, total)) = expected else { return Err(INVALID_RECORD) };
+        let Some((kind, total)) = expected else {
+            return Err(INVALID_RECORD);
+        };
         if !remaining.is_empty() || total != text.len() {
             return Err(INVALID_RECORD);
         }
@@ -238,14 +244,22 @@ fn flags(index: usize, count: usize) -> u8 {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
-    use tokio_tungstenite::{accept_async, connect_async};
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::{accept_async, connect_async};
 
     #[tokio::test]
     async fn relay_closes_with_distinct_offline_and_key_mismatch_errors() {
         for (code, reason, action) in [
-            (CloseCode::Restart, "Server disconnected", "Check that the host is online"),
-            (CloseCode::Policy, "E2EE re-handshake key mismatch", "try a fresh pairing link"),
+            (
+                CloseCode::Restart,
+                "Server disconnected",
+                "Check that the host is online",
+            ),
+            (
+                CloseCode::Policy,
+                "E2EE re-handshake key mismatch",
+                "try a fresh pairing link",
+            ),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -253,17 +267,27 @@ mod tests {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut socket = accept_async(stream).await.unwrap();
                 assert!(matches!(socket.next().await, Some(Ok(Message::Text(_)))));
-                socket.close(Some(CloseFrame { code, reason: reason.into() })).await.unwrap();
+                socket
+                    .close(Some(CloseFrame {
+                        code,
+                        reason: reason.into(),
+                    }))
+                    .await
+                    .unwrap();
             };
             let client = async {
                 let key = Builder::new("Noise_NK_25519_ChaChaPoly_SHA256".parse().unwrap())
-                    .generate_keypair().unwrap();
+                    .generate_keypair()
+                    .unwrap();
                 let (mut socket, _) = connect_async(format!("ws://{address}")).await.unwrap();
                 let result = Channel::open(&mut socket, &key.public.try_into().unwrap()).await;
                 assert!(matches!(result, Err(error) if error.contains(action)));
             };
-            time::timeout(Duration::from_secs(2), async { tokio::join!(client, peer); })
-                .await.unwrap();
+            time::timeout(Duration::from_secs(2), async {
+                tokio::join!(client, peer);
+            })
+            .await
+            .unwrap();
         }
     }
 

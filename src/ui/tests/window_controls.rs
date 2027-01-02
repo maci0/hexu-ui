@@ -45,7 +45,7 @@ fn panel_buttons_slide_aside_for_the_zen_controls_and_back() {
         state.show_right_explorer = explorer;
         frames_until_rest(&ctx, &mut state);
         ctx.enable_accesskit();
-        let mut buttons = |state: &mut AppState| {
+        let buttons = |state: &mut AppState| {
             state.changes.everything();
             let mut out = ctx.run_ui(raw_input(Vec::new()), |ui| render_app(ui, state));
             out.textures_delta.clear();
@@ -927,6 +927,28 @@ fn titlebar_double_click_toggles_maximize_without_breaking_subsequent_drags() {
             post_drag.contains(&egui::ViewportCommand::StartDrag),
             "{kind:?}: drag after double-click must emit StartDrag on first click"
         );
+
+        // Secondary double-click on the titlebar drag strip must not maximize/restore.
+        let mut right_double_cmds = Vec::new();
+        for (time, pressed) in [(4.0, true), (4.04, false), (4.12, true), (4.16, false)] {
+            right_double_cmds.extend(run_titlebar_frame(
+                &ctx,
+                &mut state,
+                time,
+                true,
+                vec![egui::Event::PointerButton {
+                    pos: drag_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+                true,
+            ));
+        }
+        assert!(
+            !right_double_cmds.iter().any(|c| matches!(c, egui::ViewportCommand::Maximized(_))),
+            "{kind:?}: secondary double-click must not toggle maximize"
+        );
     }
 }
 
@@ -1092,4 +1114,93 @@ fn tab_goes_past_the_window_edges_and_rings_every_control() {
         assert!(shapes.iter().any(|clipped| is_ring(&clipped.shape)), "no ring around {place:?}");
     }
     assert!(seen.len() >= 10, "only {} controls", seen.len());
+}
+
+#[test]
+fn classic_win2k_and_winxp_tab_navigation_skips_resize_edges_and_caption_drag() {
+    for kind in [theme::ThemeKind::Windows2000, theme::ThemeKind::WinXp] {
+        let (ctx, mut state, _) = setup_custom_titlebar(kind);
+        let caption_bottom = match kind {
+            theme::ThemeKind::Windows2000 => 4.0 + theme::ui_row(20.0),
+            theme::ThemeKind::WinXp => theme::ui_row(28.0),
+            _ => unreachable!(),
+        };
+        for _ in 0..40 {
+            run_pass(&ctx, &mut state, super::key_press(Key::Tab));
+            let Some(control) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)) else {
+                continue;
+            };
+            let place = control.rect;
+            assert!(
+                place.size().min_elem() > titlebar::RESIZE_BORDER,
+                "{kind:?}: Tab focused a window resize edge: {place:?}"
+            );
+            assert!(
+                place.bottom() > caption_bottom || !control.sense.senses_drag(),
+                "{kind:?}: Tab focused the caption drag strip: {place:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn narrow_viewport_renders_chrome_tabs_and_split_panes_cleanly_across_themes() {
+    for kind in [
+        theme::ThemeKind::PaseoDark,
+        theme::ThemeKind::LiquidGlass,
+        theme::ThemeKind::MacOs9,
+        theme::ThemeKind::NextStep,
+        theme::ThemeKind::Windows2000,
+        theme::ThemeKind::WinXp,
+    ] {
+        let (ctx, mut state, _) = setup_custom_titlebar(kind);
+        state.show_left_sidebar = false;
+        state.show_right_explorer = false;
+        state.split_active(crate::tabs_layout::SplitAxis::Horizontal, None);
+        for width in [320.0, 220.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 420.0))),
+                time: Some(ctx.input(|i| i.time) + 0.05),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| render_app(ui, &mut state));
+            out.textures_delta.clear();
+        }
+    }
+}
+
+#[test]
+fn win2k_and_winxp_focus_mode_does_not_register_status_bar_corner_resize_grip() {
+    for kind in [theme::ThemeKind::Windows2000, theme::ThemeKind::WinXp] {
+        let (ctx, mut state, _) = setup_custom_titlebar(kind);
+        state.focus_mode = true;
+        run_titlebar_frame(&ctx, &mut state, 2.0, true, Vec::new(), true);
+        // Point inside the inner 16x16 bottom-right corner (outside the 4px outer resize border).
+        let inner_corner = Pos2::new(1280.0 - 10.0, 820.0 - 10.0);
+        run_titlebar_frame(
+            &ctx,
+            &mut state,
+            2.1,
+            true,
+            vec![egui::Event::PointerMoved(inner_corner)],
+            true,
+        );
+        let cmds = run_titlebar_frame(
+            &ctx,
+            &mut state,
+            2.12,
+            true,
+            vec![egui::Event::PointerButton {
+                pos: inner_corner,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            true,
+        );
+        assert!(
+            !cmds.iter().any(|c| matches!(c, egui::ViewportCommand::BeginResize(_))),
+            "{kind:?}: focus mode has no status bar and must not steal drags in the inner bottom-right corner"
+        );
+    }
 }

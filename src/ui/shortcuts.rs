@@ -16,6 +16,41 @@ fn on_board(state: &AppState) -> bool {
     state.active_view == ActiveView::Tasks && state.config.timeline_tasks.use_kanban_board()
 }
 
+/// Whether a modal, confirmation dialog, or fullscreen overlay is covering the workspace.
+fn has_covering_modal(ctx: &egui::Context, state: &AppState, on_stroll: bool) -> bool {
+    let has_dialog = !state.command_center.open
+        && !on_stroll
+        && ctx.memory(|m| m.top_modal_layer().is_some());
+    has_dialog
+        || state.add_project.open
+        || state.manager.dictation.open
+        || state.manager.rename_open
+        || state.manager.resources.confirming()
+        || state.yolo_confirm_open
+        || state.detach_confirm_agent.is_some()
+        || state.goal_clear_confirm.is_some()
+        || !state.drop_workspace_confirm.is_empty()
+        || state.is_asking()
+        || state.account_dialog.is_some()
+        || state.daemon_control.has_modal()
+        || state.lan.confirm_remove_host.is_some()
+        || bug_reports::is_question_open(state)
+        || browser::is_dialog_open(state)
+        || (state.active_view == ActiveView::Settings && bug_reports::is_confirming(ctx))
+        || (state.active_view == ActiveView::Skills && state.skills.pending.is_some())
+        || explorer::is_diff_open(state)
+        || super::turn_changes::preview(ctx).is_some()
+        || media::is_lightbox_open(ctx)
+        || mermaid::is_fullscreen_open(ctx)
+        || crate::markdown::is_file_preview_open(ctx)
+        || crate::plugin_aot::is_dialog_open(ctx)
+        || (state.active_view == ActiveView::Processes && state.process_page.has_prompt())
+}
+
+fn allows_key_repeat(action: ShortcutAction) -> bool {
+    matches!(action, ShortcutAction::NextSplitPane | ShortcutAction::PrevSplitPane)
+}
+
 /// The keys that open the palette. On the board `/` goes to its filter.
 pub(super) fn palette_keys(state: &AppState) -> String {
     let key = state
@@ -64,7 +99,14 @@ pub(super) fn navigate_frame(ctx: &egui::Context, state: &mut AppState) {
     } else if let Some(wait) = state.chord_state.tick(now) {
         ctx.request_repaint_after(Duration::from_secs_f64(wait));
     }
-    if !state.command_center.open && ctx.memory(|m| m.top_modal_layer().is_none()) {
+    let on_stroll = stroll::is_open(ctx);
+    let covered = has_covering_modal(ctx, state, on_stroll);
+    if !state.command_center.open
+        && state.keybinding_recorder.is_none()
+        && !on_stroll
+        && !covered
+        && !egui::Popup::is_any_open(ctx)
+    {
         for (button, by) in [(egui::PointerButton::Extra1, -1), (egui::PointerButton::Extra2, 1)] {
             if !matches!(state.active_view, ActiveView::Browser | ActiveView::Cua)
                 && !state.active_split_is_browser()
@@ -74,7 +116,13 @@ pub(super) fn navigate_frame(ctx: &egui::Context, state: &mut AppState) {
             }
         }
     }
-    let show_hints_held = if blurred || state.keybinding_recorder.is_some() {
+    let show_hints_held = if blurred
+        || state.keybinding_recorder.is_some()
+        || state.command_center.open
+        || on_stroll
+        || covered
+        || state.terminal_has_focus(ctx)
+    {
         false
     } else if state.jump_hints.shown {
         cmd_held
@@ -129,8 +177,8 @@ fn consume_keybinding_events(
             key,
             physical_key,
             pressed: true,
+            repeat,
             modifiers,
-            ..
         } = &old[idx]
         {
             let relevant = state.chord_state.is_pending()
@@ -140,35 +188,74 @@ fn consume_keybinding_events(
             if relevant
                 && let Some(stroke) = KeyStroke::from_egui_event(*key, *physical_key, *modifiers)
             {
-                let can_try = !terminal_focused
-                    || state.config.keybindings.claims_terminal_stroke(
-                        &state.chord_state,
-                        stroke,
-                        now,
-                        &allowed,
-                    );
-                if can_try {
-                    match state.config.keybindings.match_stroke(
-                        &mut state.chord_state,
-                        stroke,
-                        now,
-                        &allowed,
-                    ) {
-                        ChordMatch::Triggered(action) => {
-                            triggered.push(action);
-                            matched_event = true;
-                            consumed_any = true;
+                if *repeat {
+                    // Holding down a chord prefix must not cancel the armed chord, and holding
+                    // a non-repeatable bound shortcut must not re-fire or leak stray text.
+                    if state
+                        .chord_state
+                        .active_pending(now)
+                        .is_some_and(|pending| pending.stroke == stroke)
+                    {
+                        matched_event = true;
+                    } else if !state.chord_state.is_pending() {
+                        let can_try = !terminal_focused
+                            || state.config.keybindings.claims_terminal_stroke(
+                                &state.chord_state,
+                                stroke,
+                                now,
+                                &allowed,
+                            );
+                        if can_try {
+                            let starts_chord = ShortcutAction::ALL.into_iter().any(|action| {
+                                allowed(action)
+                                    && state.config.keybindings.binding(action).strokes.len() == 2
+                                    && state.config.keybindings.binding(action).first() == Some(stroke)
+                            });
+                            if starts_chord {
+                                matched_event = true;
+                            } else if let Some(action) = ShortcutAction::ALL.into_iter().find(|&action| {
+                                allowed(action)
+                                    && state.config.keybindings.binding(action).strokes == [stroke]
+                            }) {
+                                if allows_key_repeat(action) {
+                                    triggered.push(action);
+                                    consumed_any = true;
+                                }
+                                matched_event = true;
+                            }
                         }
-                        ChordMatch::Prefix(_) => {
-                            armed_prefix = true;
-                            matched_event = true;
-                            consumed_any = true;
+                    }
+                } else {
+                    let can_try = !terminal_focused
+                        || state.config.keybindings.claims_terminal_stroke(
+                            &state.chord_state,
+                            stroke,
+                            now,
+                            &allowed,
+                        );
+                    if can_try {
+                        match state.config.keybindings.match_stroke(
+                            &mut state.chord_state,
+                            stroke,
+                            now,
+                            &allowed,
+                        ) {
+                            ChordMatch::Triggered(action) => {
+                                triggered.push(action);
+                                matched_event = true;
+                                consumed_any = true;
+                            }
+                            ChordMatch::Prefix(_) => {
+                                armed_prefix = true;
+                                matched_event = true;
+                                consumed_any = true;
+                            }
+                            ChordMatch::Cancelled => {
+                                matched_event = true;
+                                consumed_any = true;
+                            }
+                            ChordMatch::None => {}
                         }
-                        ChordMatch::Cancelled => {
-                            matched_event = true;
-                            consumed_any = true;
-                        }
-                        ChordMatch::None => {}
                     }
                 }
             }
@@ -322,25 +409,14 @@ pub(super) fn handle_shortcuts(ctx: &egui::Context, state: &mut AppState) {
     if state.keybinding_recorder.is_some() {
         return;
     }
+    let on_stroll = stroll::is_open(ctx);
+    let covered = has_covering_modal(ctx, state, on_stroll);
     if state.terminal_has_focus(ctx) {
         // Intercept terminal-safe split/zoom shortcuts and any user-remapped app shortcuts,
         // leaving unmapped shell chords (Ctrl+C, Ctrl+D, Ctrl+W, Ctrl+K, Ctrl+[, etc.) untouched.
         let modal_open = state.command_center.open
-            || state.add_project.open
-            || state.yolo_confirm_open
-            || state.detach_confirm_agent.is_some()
-            || !state.drop_workspace_confirm.is_empty()
-            || state.is_asking()
-            || state.account_dialog.is_some()
-            || bug_reports::is_question_open(state)
-            || browser::is_dialog_open(state)
-            || explorer::is_diff_open(state)
-            || super::turn_changes::preview(ctx).is_some()
-            || media::is_lightbox_open(ctx)
-            || mermaid::is_fullscreen_open(ctx)
-            || crate::markdown::is_file_preview_open(ctx)
-            || crate::plugin_aot::is_dialog_open(ctx)
-            || stroll::is_open(ctx)
+            || on_stroll
+            || covered
             || egui::Popup::is_any_open(ctx);
         if !modal_open {
             enum TerminalFindKey {
@@ -376,29 +452,37 @@ pub(super) fn handle_shortcuts(ctx: &egui::Context, state: &mut AppState) {
                 None => {}
             }
         }
-        if !modal_open && state.quick_terminal.open_id().is_none() {
+        let qt_open = state.quick_terminal.open_id().is_some();
+        let qt_usable = quick_terminal::is_usable(state);
+        let qt_overridden = state
+            .config
+            .keybindings
+            .is_overridden(ShortcutAction::QuickTerminal);
+        let qt_custom_toggle =
+            qt_open && qt_usable && qt_overridden && state.quick_terminal.dock.ime_preedit.is_none();
+        if !modal_open && (!qt_open || qt_custom_toggle) {
             let split_visible = state.is_split_visible();
             let kanban_on = state.config.timeline_tasks.use_kanban_board();
-            let qt_usable = quick_terminal::is_usable(state);
-            let qt_overridden = state
-                .config
-                .keybindings
-                .is_overridden(ShortcutAction::QuickTerminal);
             let close_split_default = !state
                 .config
                 .keybindings
                 .is_overridden(ShortcutAction::CloseSplitPane);
             let has_selected_agent = state.selected_agent_id.is_some();
-            let allowed = |action: ShortcutAction| match action {
-                ShortcutAction::CloseSplitPane
-                | ShortcutAction::ToggleMaximizePane
-                | ShortcutAction::UnsplitAll
-                | ShortcutAction::NextSplitPane
-                | ShortcutAction::PrevSplitPane => split_visible,
-                ShortcutAction::OpenTasks => kanban_on,
-                ShortcutAction::QuickTerminal => qt_usable && qt_overridden,
-                ShortcutAction::NewTabGroup => has_selected_agent,
-                _ => true,
+            let allowed = |action: ShortcutAction| {
+                if qt_open {
+                    return action == ShortcutAction::QuickTerminal;
+                }
+                match action {
+                    ShortcutAction::CloseSplitPane
+                    | ShortcutAction::ToggleMaximizePane
+                    | ShortcutAction::UnsplitAll
+                    | ShortcutAction::NextSplitPane
+                    | ShortcutAction::PrevSplitPane => split_visible,
+                    ShortcutAction::OpenTasks => kanban_on,
+                    ShortcutAction::QuickTerminal => qt_usable && qt_overridden,
+                    ShortcutAction::NewTabGroup => has_selected_agent,
+                    _ => true,
+                }
             };
             let (triggered, armed_prefix, _) =
                 ctx.input_mut(|i| consume_keybinding_events(i, state, true, allowed));
@@ -413,10 +497,11 @@ pub(super) fn handle_shortcuts(ctx: &egui::Context, state: &mut AppState) {
             }
             if let Some(scope) = palette_toggle {
                 state.restore_theme_preview(ctx);
+                egui::Popup::close_all(ctx);
                 state.command_center.open_with_scope(scope);
             }
             // Keep legacy Ctrl+Alt+W alias for CloseSplitPane when default binding is active.
-            if split_visible && close_split_default {
+            if !qt_open && split_visible && close_split_default {
                 ctx.input_mut(|i| {
                     if i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::W)
                         && let Some(pane) = state.split_layout.as_ref().map(|l| l.active_pane)
@@ -429,6 +514,13 @@ pub(super) fn handle_shortcuts(ctx: &egui::Context, state: &mut AppState) {
         return;
     }
     if state.terminal_find_focused_slot(ctx).is_some() {
+        let modal_open = state.command_center.open
+            || on_stroll
+            || covered
+            || egui::Popup::is_any_open(ctx);
+        if modal_open {
+            return;
+        }
         enum TerminalFindFocusedKey {
             Close,
             Open,
@@ -510,36 +602,18 @@ pub(super) fn handle_shortcuts(ctx: &egui::Context, state: &mut AppState) {
     let mut cancel_dictation = false;
     let mut palette_toggle: Option<CommandScope> = None;
     let mut close_palette = false;
-    let on_stroll = stroll::is_open(ctx);
-    // A page can ask a question of its own.
-    let has_dialog = !state.command_center.open && !on_stroll && ctx.memory(|m| m.top_modal_layer().is_some());
+    let mut close_popups = false;
     // An open menu closes itself on Escape.
-    let covered = has_dialog
-        || state.add_project.open
-        || state.manager.dictation.open
-        || state.manager.rename_open
-        || state.yolo_confirm_open
-        || state.detach_confirm_agent.is_some()
-        || !state.drop_workspace_confirm.is_empty()
-        || state.is_asking()
-        || state.account_dialog.is_some()
-        || bug_reports::is_question_open(state)
-        || browser::is_dialog_open(state)
-        || (state.active_view == ActiveView::Settings && bug_reports::is_confirming(ctx))
-        || (state.active_view == ActiveView::Skills && state.skills.pending.is_some())
-        || explorer::is_diff_open(state)
-        || super::turn_changes::preview(ctx).is_some()
-        || media::is_lightbox_open(ctx)
-        || mermaid::is_fullscreen_open(ctx)
-        || crate::markdown::is_file_preview_open(ctx)
-        || crate::plugin_aot::is_dialog_open(ctx)
-        || (state.active_view == ActiveView::Processes && state.process_page.has_prompt());
     let overlay_open = covered
         || on_stroll
         || completions::is_open(ctx)
         || egui::Popup::is_any_open(ctx);
     let on_board = on_board(state);
-    let slash_searches = !on_board && !editing;
+    let slash_searches = !on_board
+        && !editing
+        && !state.command_center.open
+        && !completions::is_open(ctx)
+        && !egui::Popup::is_any_open(ctx);
     let search_escape = state.active_view == ActiveView::Settings
         && !state.dictation.is_recording()
         && !state.dictation.is_transcribing()
@@ -639,8 +713,10 @@ pub(super) fn handle_shortcuts(ctx: &egui::Context, state: &mut AppState) {
         }
         let events = i.events.len();
         if take_switcher_key(i, Modifiers::ALT | Modifiers::SHIFT) {
+            close_popups = true;
             state.step_switcher(-1);
         } else if take_switcher_key(i, Modifiers::ALT) {
+            close_popups = true;
             state.step_switcher(1);
         }
         if let Some(switcher) = &mut state.switcher {
@@ -788,6 +864,9 @@ pub(super) fn handle_shortcuts(ctx: &egui::Context, state: &mut AppState) {
         }
     });
 
+    if close_popups {
+        egui::Popup::close_all(ctx);
+    }
     if armed_prefix {
         ctx.request_repaint_after(Duration::from_secs_f64(
             crate::keybindings::CHORD_TIMEOUT_SECS,
@@ -841,4 +920,142 @@ fn take_slash(input: &mut egui::InputState) -> bool {
         input.events.remove(at);
     }
     pressed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keybindings::KeyChord;
+    use crate::ui::tests::test_ctx_and_state;
+    use egui::{Pos2, Rect, Vec2};
+
+    fn run_shortcuts(ctx: &egui::Context, state: &mut AppState, time: f64, events: Vec<egui::Event>) {
+        let input = egui::RawInput {
+            time: Some(time),
+            focused: true,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            handle_shortcuts(ui.ctx(), state);
+            navigate_frame(ui.ctx(), state);
+        });
+        out.drop_without_applying_deltas();
+    }
+
+    fn key_event(key: Key, modifiers: Modifiers, repeat: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat,
+                modifiers,
+            },
+        ]
+    }
+
+    #[test]
+    fn palette_keys_handles_bound_and_unbound_on_and_off_board() {
+        let (_, mut state) = test_ctx_and_state();
+        assert_eq!(palette_keys(&state), "Ctrl+K or /");
+        state.active_view = ActiveView::Tasks;
+        assert_eq!(palette_keys(&state), "Ctrl+K");
+        state
+            .config
+            .keybindings
+            .set_binding(ShortcutAction::CommandCenter, KeyChord::unbound());
+        assert_eq!(palette_keys(&state), "");
+        state.active_view = ActiveView::Conversation;
+        assert_eq!(palette_keys(&state), "/");
+    }
+
+    #[test]
+    fn repeated_chord_prefix_does_not_cancel_armed_chord() {
+        let (ctx, mut state) = test_ctx_and_state();
+        state.config.keybindings.set_binding(
+            ShortcutAction::CommandCenter,
+            KeyChord::parse("Ctrl+Shift+O").unwrap(),
+        );
+        state.config.keybindings.set_binding(
+            ShortcutAction::OpenSettings,
+            KeyChord::parse("Ctrl+K, Ctrl+S").unwrap(),
+        );
+
+        run_shortcuts(&ctx, &mut state, 1.0, key_event(Key::K, Modifiers::COMMAND, false));
+        assert!(state.chord_state.is_pending());
+
+        // Key-repeat of held Ctrl+K must keep the chord armed.
+        run_shortcuts(&ctx, &mut state, 1.25, key_event(Key::K, Modifiers::COMMAND, true));
+        assert!(state.chord_state.is_pending());
+        assert_ne!(state.active_view, ActiveView::Settings);
+
+        // Second chord stroke triggers OpenSettings.
+        run_shortcuts(&ctx, &mut state, 1.4, key_event(Key::S, Modifiers::COMMAND, false));
+        assert!(!state.chord_state.is_pending());
+        assert_eq!(state.active_view, ActiveView::Settings);
+    }
+
+    #[test]
+    fn repeated_toggle_shortcut_does_not_double_toggle() {
+        let (ctx, mut state) = test_ctx_and_state();
+        let initial = state.show_left_sidebar;
+        run_shortcuts(&ctx, &mut state, 1.0, key_event(Key::B, Modifiers::COMMAND, false));
+        assert_eq!(state.show_left_sidebar, !initial);
+
+        // Held key repeat must not flip the sidebar back.
+        run_shortcuts(&ctx, &mut state, 1.2, key_event(Key::B, Modifiers::COMMAND, true));
+        assert_eq!(state.show_left_sidebar, !initial);
+    }
+
+    #[test]
+    fn covering_modals_block_shortcuts_and_mouse_side_navigation() {
+        let (ctx, mut state) = test_ctx_and_state();
+        state.goal_clear_confirm = Some("agent-0".into());
+
+        run_shortcuts(&ctx, &mut state, 1.0, key_event(Key::N, Modifiers::COMMAND, false));
+        assert_eq!(state.active_view, ActiveView::Conversation);
+
+        // Mouse back/forward buttons must not fire while a covering modal is open.
+        assert!(has_covering_modal(&ctx, &state, false));
+        state.goal_clear_confirm = None;
+        state.lan.confirm_remove_host = Some(("h1".into(), "box".into()));
+        assert!(has_covering_modal(&ctx, &state, false));
+        state.lan.confirm_remove_host = None;
+        assert!(!has_covering_modal(&ctx, &state, false));
+    }
+
+    #[test]
+    fn slash_does_not_open_palette_while_popup_is_open() {
+        let (ctx, mut state) = test_ctx_and_state();
+        egui::Popup::open_id(&ctx, egui::Id::unique("test_popup_slash"));
+        let mut events = key_event(Key::Slash, Modifiers::NONE, false);
+        events.push(egui::Event::Text("/".into()));
+        run_shortcuts(&ctx, &mut state, 1.0, events);
+        assert!(!state.command_center.open);
+    }
+
+    #[test]
+    fn custom_quick_terminal_binding_closes_open_focused_quick_terminal() {
+        let (ctx, mut state) = test_ctx_and_state();
+        state.connection = crate::state::ConnectionState::Connected(Default::default());
+        state.config.keybindings.set_binding(
+            ShortcutAction::QuickTerminal,
+            KeyChord::parse("F12").unwrap(),
+        );
+        // Open Quick Terminal and simulate its terminal widget holding keyboard focus.
+        quick_terminal::toggle(&ctx, &mut state);
+        assert!(state.quick_terminal.open_id().is_some());
+        let term_id = egui::Id::unique("test_qt_term");
+        state.quick_terminal.dock.focus = Some(term_id);
+        ctx.memory_mut(|m| m.request_focus(term_id));
+        run_shortcuts(&ctx, &mut state, 1.0, Vec::new());
+        assert!(state.terminal_has_focus(&ctx));
+
+        // Pressing the custom binding again closes the focused Quick Terminal.
+        run_shortcuts(&ctx, &mut state, 1.1, key_event(Key::F12, Modifiers::NONE, false));
+        assert!(state.quick_terminal.open_id().is_none());
+    }
 }

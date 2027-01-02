@@ -3,6 +3,7 @@
 #![expect(unsafe_code)]
 
 use crate::{RenderState, SurfaceConfig, SurfaceErrorAction, WgpuConfiguration, renderer};
+
 use crate::damage::{self, Item, Notes};
 use crate::{RendererOptions, capture::CaptureState};
 use core::sync::atomic::Ordering::Relaxed;
@@ -438,9 +439,18 @@ impl Painter {
         surface_state.shown.clear();
 
         let SurfaceConfig {
-            present_mode,
+            mut present_mode,
+            adaptive_sync,
             desired_maximum_frame_latency,
         } = *config;
+
+        if adaptive_sync && render_state.adapter.get_info().backend == wgpu::Backend::Dx12 {
+            let caps = surface_state.surface.get_capabilities(&render_state.adapter);
+            // DX12 Immediate uses sync interval 0 and DXGI_PRESENT_ALLOW_TEARING.
+            if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+                present_mode = wgpu::PresentMode::Immediate;
+            }
+        }
 
         // Transaction presentation can hold a drawable until the transaction commits. Keep the
         // configured low-latency path normally, but use three Metal drawables while presenting

@@ -13,8 +13,12 @@ use crate::ui;
 use crate::web::GraphicsBackend;
 use crate::web::demo::DemoBackend;
 use crate::web::transport::LiveWsBackend;
+use crate::web::url_util::{
+    ViewportBucket, initial_panel_visibility_for_width, reconcile_panels_for_viewport,
+};
 use crate::win2k;
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use wasm_bindgen::JsCast;
 
 enum WebBackend {
     Demo(DemoBackend),
@@ -28,6 +32,48 @@ pub struct HexuUiWebApp {
     event_tx: Sender<DaemonEvent>,
     backend: WebBackend,
     booted: bool,
+    last_host_chrome: Option<(bool, egui::Color32)>,
+    last_document_title: String,
+    last_viewport_bucket: ViewportBucket,
+    last_panel_visibility: (bool, bool),
+}
+
+fn initial_viewport_width() -> f32 {
+    web_sys::window()
+        .and_then(|w| w.inner_width().ok())
+        .and_then(|v| v.as_f64())
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| w as f32)
+        .unwrap_or(1280.0)
+}
+
+fn sync_host_chrome(dark: bool, bg: egui::Color32) {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let mode = if dark { "dark" } else { "light" };
+    let hex = format!("#{:02x}{:02x}{:02x}", bg.r(), bg.g(), bg.b());
+    if let Some(root) = document.document_element() {
+        let _ = root.set_attribute("data-theme", mode);
+        if let Some(root_el) = root.dyn_ref::<web_sys::HtmlElement>() {
+            let style = root_el.style();
+            let _ = style.set_property("--bg", &hex);
+            let _ = style.set_property("background-color", &hex);
+            let _ = style.set_property("color-scheme", mode);
+        }
+    }
+    if let Some(body) = document.body() {
+        let _ = body.style().set_property("background-color", &hex);
+    }
+    if let Some(meta) = document.get_element_by_id("hexu-theme-color") {
+        let _ = meta.set_attribute("content", &hex);
+    }
+}
+
+fn sync_document_title(title: &str) {
+    if let Some(document) = web_sys::window().and_then(|w| w.document()) {
+        document.set_title(title);
+    }
 }
 
 impl HexuUiWebApp {
@@ -74,8 +120,11 @@ impl HexuUiWebApp {
             Some(client),
             config,
         );
-        state.show_left_sidebar = true;
-        state.show_right_explorer = true;
+        let initial_width = initial_viewport_width();
+        let initial_bucket = ViewportBucket::from_width(initial_width);
+        let (show_left, show_right) = initial_panel_visibility_for_width(initial_width);
+        state.show_left_sidebar = show_left;
+        state.show_right_explorer = show_right;
 
         let initial_bare =
             !ui::titlebar::uses_native_decorations(theme_kind, state.config.titlebar_style);
@@ -101,6 +150,13 @@ impl HexuUiWebApp {
             WebBackend::Live(live)
         };
 
+        let initial_chrome = (state.palette.dark, state.palette.surface0);
+        sync_host_chrome(initial_chrome.0, initial_chrome.1);
+        let initial_title = state.last_window_title.clone();
+        if !initial_title.is_empty() {
+            sync_document_title(&initial_title);
+        }
+
         Self {
             state,
             ctx: cc.egui_ctx.clone(),
@@ -108,6 +164,10 @@ impl HexuUiWebApp {
             event_tx,
             backend,
             booted: false,
+            last_host_chrome: Some(initial_chrome),
+            last_document_title: initial_title,
+            last_viewport_bucket: initial_bucket,
+            last_panel_visibility: (show_left, show_right),
         }
     }
 
@@ -143,8 +203,28 @@ impl eframe::App for HexuUiWebApp {
             if let WebBackend::Demo(demo) = &self.backend
                 && let Some(first_id) = demo.initial_agent_id()
             {
+                // Drain bootstrap snapshots first so `select_agent` resolves the active workspace
+                // and Explorer context cleanly on frame 1 without an empty-state flicker.
+                self.state.drain_daemon_events(&self.ctx);
                 self.state.select_agent(first_id);
+                self.pump_backend();
+                self.state.drain_daemon_events(&self.ctx);
             }
+        }
+        let viewport_width = ui.ctx().content_rect().width();
+        if viewport_width > 0.0 {
+            self.last_viewport_bucket = reconcile_panels_for_viewport(
+                self.last_viewport_bucket,
+                viewport_width,
+                self.last_panel_visibility.0,
+                self.last_panel_visibility.1,
+                &mut self.state.show_left_sidebar,
+                &mut self.state.show_right_explorer,
+            );
+            self.last_panel_visibility = (
+                self.state.show_left_sidebar,
+                self.state.show_right_explorer,
+            );
         }
         if self.ctx.current_pass_index() == 0 {
             let now = Instant::now()
@@ -156,6 +236,41 @@ impl eframe::App for HexuUiWebApp {
                 .begin_frame(now, || None, previous, None);
         }
         ui::render_app(ui, &mut self.state);
+        if viewport_width > 0.0 {
+            let before = (
+                self.state.show_left_sidebar,
+                self.state.show_right_explorer,
+            );
+            self.last_viewport_bucket = reconcile_panels_for_viewport(
+                self.last_viewport_bucket,
+                viewport_width,
+                self.last_panel_visibility.0,
+                self.last_panel_visibility.1,
+                &mut self.state.show_left_sidebar,
+                &mut self.state.show_right_explorer,
+            );
+            let after = (
+                self.state.show_left_sidebar,
+                self.state.show_right_explorer,
+            );
+            self.last_panel_visibility = after;
+            if after != before {
+                ui.ctx().request_repaint();
+            }
+        }
+        let chrome = (self.state.palette.dark, self.state.palette.surface0);
+        if self.last_host_chrome != Some(chrome) {
+            self.last_host_chrome = Some(chrome);
+            sync_host_chrome(chrome.0, chrome.1);
+        }
+        if !self.state.last_window_title.is_empty()
+            && self.last_document_title != self.state.last_window_title
+        {
+            self.last_document_title.clear();
+            self.last_document_title
+                .push_str(&self.state.last_window_title);
+            sync_document_title(&self.last_document_title);
+        }
         self.pump_backend();
     }
 }

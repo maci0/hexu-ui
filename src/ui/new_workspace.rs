@@ -23,7 +23,7 @@ use crate::ui::home::show_home;
 use crate::win2k;
 use crate::ui::widgets::{
     ButtonKind, CONTROL_HEIGHT, FieldStyle, menu_row_height, MENU_SEPARATOR_HEIGHT, MenuRow, ProjectMark,
-    SelectStyle, TextButton, menu_filter,
+    SelectStyle, TextButton, Tone, cached_no_wrap_galley, menu_filter,
     menu_message, menu_opened, menu_row, menu_separator, menu_width, message_box_height,
     message_editor_for_chat, model_menu, model_menu_width, neutral_fill, paint_icon, paint_spinner,
     paint_path, paint_truncated_text, search_field,
@@ -77,9 +77,9 @@ pub fn show_new_workspace(ui: &mut Ui, state: &mut AppState) -> f32 {
             let detail = if !state.creating {
                 detail
             } else if draft.workspace_id.is_some() {
-                "Starting the agent".to_owned()
+                "Starting the agent…".to_owned()
             } else {
-                "Creating the workspace".to_owned()
+                "Creating the workspace…".to_owned()
             };
             let starters = draft.prompt.is_empty() && state.new_workspace_images.is_empty() && !state.creating;
             let animate = state.config.animate_home
@@ -132,7 +132,7 @@ pub struct KnownProject<'a> {
 pub fn known_projects<'a>(state: &'a AppState) -> Vec<KnownProject<'a>> {
     let mut by_root = BTreeMap::new();
     let mut add = |id: Option<&'a str>, root: &'a str, name: &'a str| {
-        let root = root.trim_end_matches('/');
+        let root = root.trim_end_matches(['/', '\\']);
         if !root.is_empty() {
             let name = if name.is_empty() { folder_name(root) } else { name };
             by_root.entry(root).or_insert_with(|| {
@@ -160,16 +160,16 @@ pub fn known_projects<'a>(state: &'a AppState) -> Vec<KnownProject<'a>> {
 /// The last folder of a path as the user typed it.
 fn folder_name(path: &str) -> &str {
     let path = path.trim();
-    let name = path.trim_end_matches('/').rsplit('/').next();
+    let name = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next();
     name.filter(|name| !name.is_empty()).unwrap_or(path)
 }
 
 /// Drops the first folders of a path longer than `most` characters.
 fn short_path(path: &str, most: usize) -> String {
-    let Some(last) = path.rfind('/').filter(|_| path.chars().count() > most) else {
+    let Some(last) = path.rfind(['/', '\\']).filter(|_| path.chars().count() > most) else {
         return path.to_owned();
     };
-    let mut ends = path.match_indices('/').map(|(at, _)| &path[at..]);
+    let mut ends = path.match_indices(['/', '\\']).map(|(at, _)| &path[at..]);
     let end = ends.find(|end| end.chars().count() < most);
     format!("…{}", end.unwrap_or(&path[last..]))
 }
@@ -255,6 +255,8 @@ fn show_message_box(ui: &mut Ui, state: &mut AppState, p: &Palette) -> bool {
             let lack = lack.or_else(|| vm_blocked.as_ref().map(|blocked| blocked.reason()));
             let label = lack.unwrap_or(if send_blocked_empty {
                 "Waiting for transcription"
+            } else if vm && empty {
+                "Write a message to run in a microVM"
             } else {
                 match (new_agent, empty) {
                     _ if vm => "Run in microVM",
@@ -279,9 +281,14 @@ fn show_message_box(ui: &mut Ui, state: &mut AppState, p: &Palette) -> bool {
                 state.toggle_dictation(&ctx);
             }
 
-            let pills = bar.with_min_x(bar.left() + DISC + 2.0).with_max_x(bar.right() - 2.0 * DISC - 12.0);
+            let pills_left = bar.left() + DISC + 2.0;
+            let pills_right = (bar.right() - 2.0 * DISC - 12.0).max(pills_left);
+            let pills = bar.with_min_x(pills_left).with_max_x(pills_right);
             let layout = Layout::left_to_right(Align::Center);
             let mut toolbar = ui.new_child(egui::UiBuilder::new().max_rect(pills).layout(layout));
+            toolbar.set_clip_rect(
+                toolbar.clip_rect().intersect(pills.expand2(Vec2::new(0.0, 2.0))),
+            );
             toolbar.spacing_mut().item_spacing.x = 2.0;
             toolbar.add_enabled_ui(!creating, |ui| show_pills(ui, p, state));
         });
@@ -321,7 +328,7 @@ fn show_message_box(ui: &mut Ui, state: &mut AppState, p: &Palette) -> bool {
 
 fn show_workspace_destination(ui: &mut Ui, p: &Palette, state: &mut AppState) {
     let folder = state.new_agent_folder();
-    let (icon, title, detail, is_path) = if state.new_workspace.placement
+    let (icon, title, detail, is_path, is_warning) = if state.new_workspace.placement
         == WorkspacePlacement::NoProject
         && state.new_workspace.workspace_id.is_none()
     {
@@ -330,11 +337,12 @@ fn show_workspace_destination(ui: &mut Ui, p: &Palette, state: &mut AppState) {
             "New standalone folder",
             "Under daemon home / workspaces",
             false,
+            false,
         )
     } else if folder.is_empty() {
         return;
     } else if state.new_workspace.workspace_id.is_some() {
-        (Icon::FolderOpen, "Workspace folder", folder, true)
+        (Icon::FolderOpen, "Workspace folder", folder, true, false)
     } else if state.makes_worktree() {
         match state
             .daemon_config
@@ -346,13 +354,15 @@ fn show_workspace_destination(ui: &mut Ui, p: &Palette, state: &mut AppState) {
                 "Separate Git checkout",
                 "The saved worktree directory takes effect after restart",
                 false,
+                true,
             ),
             Some(settings) => match settings.root.as_deref() {
-                Some(root) => (Icon::FolderGit2, "New checkout under", root, true),
+                Some(root) => (Icon::FolderGit2, "New checkout under", root, true, false),
                 None => (
                     Icon::FolderGit2,
                     "Separate Git checkout",
                     "Under daemon home / worktrees",
+                    false,
                     false,
                 ),
             },
@@ -361,10 +371,11 @@ fn show_workspace_destination(ui: &mut Ui, p: &Palette, state: &mut AppState) {
                 "Separate Git checkout",
                 "The daemon creates its own worktree",
                 false,
+                false,
             ),
         }
     } else {
-        (Icon::FolderOpen, "Edit in the project folder", folder, true)
+        (Icon::FolderOpen, "Edit in the project folder", folder, true, false)
     };
 
     let shown = if is_path { home_relative(Path::new(detail)) } else { detail.to_owned() };
@@ -373,17 +384,24 @@ fn show_workspace_destination(ui: &mut Ui, p: &Palette, state: &mut AppState) {
     let (row, response) = ui.allocate_exact_size(size, Sense::hover());
     let right = row.right() - 9.0;
     // In line with the pills above.
-    let (left, cy) = (row.left() + 18.0, row.center().y);
-    paint_icon(ui, icon, Pos2::new(left + 7.0, cy), 14.0, p.foreground_muted);
-    let left = left + 22.0;
-    let room = right - left;
+    let (left, cy) = (row.left() + 17.0, row.center().y);
+    let icon_tint = if is_warning {
+        p.status_text(p.status_warning, p.surface0)
+    } else {
+        p.foreground_muted
+    };
+    paint_icon(ui, icon, Pos2::new(left + 7.0, cy), 14.0, icon_tint);
+    let left = left + 20.0;
+    let room = (right - left).max(0.0);
     let font = ui_font(Weight::Regular, 12.0);
     let after = 8.0 + paint_truncated_text(ui.painter(), left, cy, room, title, font.clone(), p.foreground_muted);
-    let (left, room) = (left + after, room - after);
-    if is_path {
-        paint_path(ui.painter(), left, cy, room, &shown, ui_mono(12.0), p.foreground_extra_muted);
-    } else {
-        paint_truncated_text(ui.painter(), left, cy, room, &shown, font, p.foreground_extra_muted);
+    let (left, room) = (left + after, (room - after).max(0.0));
+    if room > 16.0 {
+        if is_path {
+            paint_path(ui.painter(), left, cy, room, &shown, ui_mono(12.0), p.foreground_extra_muted);
+        } else {
+            paint_truncated_text(ui.painter(), left, cy, room, &shown, font, p.foreground_extra_muted);
+        }
     }
     tooltip(response, p, &tip, None);
     ui.add_space(6.0);
@@ -395,12 +413,16 @@ fn busy_disc(ui: &Ui, p: &Palette, center: Pos2, id: egui::Id, new_agent: bool) 
     let resp = ui.interact(rect, id.with("busy"), Sense::hover());
     if p.win2k {
         win2k::paint_bevel(ui.painter(), rect, win2k::FACE, win2k::Edge::Pressed);
+    } else if p.nextstep {
+        crate::nextstep::button(ui.painter(), rect, &resp, false, false);
+    } else if let Some(g) = p.glass {
+        crate::ui::glass::paint_glass_orb(ui.painter(), center, DISC * 0.5, neutral_fill(p), g, 0.0);
     } else {
-        ui.painter().circle_filled(center, DISC * 0.5, neutral_fill(p));
+        ui.painter().circle(center, DISC * 0.5, neutral_fill(p), crate::high_contrast::disc_edge(p));
     }
     paint_spinner(ui.painter(), center, 7.0, p.foreground_muted, ui.input(|i| i.time));
-    ui.ctx().request_repaint();
-    let label = if new_agent { "Starting the agent" } else { "Creating the workspace" };
+    let label = if new_agent { "Starting the agent…" } else { "Creating the workspace…" };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, false, label));
     tooltip(resp, p, label, None);
 }
 
@@ -421,6 +443,7 @@ fn show_setup(ui: &mut Ui, p: &Palette, state: &mut AppState) {
     let row = row.shrink2(Vec2::new(9.0, 0.0));
     let layout = Layout::left_to_right(Align::Center);
     let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(layout));
+    ui.set_clip_rect(ui.clip_rect().intersect(row.expand2(Vec2::new(0.0, 2.0))));
     ui.spacing_mut().item_spacing.x = 2.0;
 
     let draft = &state.new_workspace;
@@ -436,7 +459,7 @@ fn show_setup(ui: &mut Ui, p: &Palette, state: &mut AppState) {
         let folder = home_relative(Path::new(draft.cwd.trim()));
         add(Setup::Project, Icon::Folder, &name, format!("Project: {folder}"));
         let (icon, isolation, tip) = if state.makes_worktree() {
-            (Icon::FolderGit2, WorkspaceIsolation::NewWorktree, "Works in a git worktree of its own")
+            (Icon::FolderGit2, WorkspaceIsolation::NewWorktree, "Works in a Git worktree of its own")
         } else {
             (Icon::FolderOpen, WorkspaceIsolation::ProjectFolder, "Works in the project folder")
         };
@@ -522,14 +545,27 @@ fn close_on_enter(ui: &Ui, field: &egui::Response, opened: bool) -> bool {
 /// Branch pill label and tooltip.
 fn branch_text(draft: &crate::state::NewWorkspaceDraft) -> (String, String) {
     let base = draft.ref_name.as_deref();
-    let from = base.unwrap_or("the default branch");
+    let base_commit = base.and_then(super::worktree_commit_picker::commit_sha);
+    let from = match (base_commit, base) {
+        (Some(sha), _) if sha.len() > 12 => format!("commit {sha}"),
+        (_, Some(branch)) => branch.to_owned(),
+        (_, None) => "the default branch".to_owned(),
+    };
     match (draft.worktree_action, draft.branch_name.trim()) {
         (WorktreeAction::Checkout, _) => match base {
             Some(branch) => (branch.to_owned(), format!("Checks out {branch}")),
             None => ("Choose a branch".to_owned(), "Choose the branch to check out".to_owned()),
         },
         (WorktreeAction::BranchOff, "") => {
-            let text = base.map_or("From default branch".to_owned(), |base| format!("From {base}"));
+            let text = match base {
+                Some(base) => {
+                    let display = base_commit
+                        .map(super::worktree_commit_picker::short_sha)
+                        .unwrap_or(base);
+                    format!("From {display}")
+                }
+                None => "From default branch".to_owned(),
+            };
             (text, format!("Starts a new branch from {from}"))
         }
         (WorktreeAction::BranchOff, name) => {
@@ -559,7 +595,8 @@ fn ask_for_branches(ui: &Ui, state: &mut AppState) {
 /// Menu height for `rows`, capped to leave `below` free.
 fn list_height(ui: &Ui, rows: f32, below: f32) -> f32 {
     let row = menu_row_height();
-    (row * rows).min(ui.available_height() - below).max(row * 2.0)
+    let avail = (ui.available_height() - below).max(0.0);
+    (row * rows).min(avail).max((row * 2.0).min(avail))
 }
 
 fn project_menu(ui: &mut Ui, p: &Palette, state: &mut AppState) {
@@ -573,7 +610,7 @@ fn project_menu(ui: &mut Ui, p: &Palette, state: &mut AppState) {
     let mut projects = known_projects(state);
     let draft = &state.new_workspace;
     let no_project = draft.placement == WorkspacePlacement::NoProject;
-    let current = draft.cwd.trim().trim_end_matches('/');
+    let current = draft.cwd.trim().trim_end_matches(['/', '\\']);
     // The folder the app was started in may not be a project yet.
     if !current.is_empty() && projects.iter().all(|project| project.root != current) {
         let name = folder_name(current);
@@ -588,23 +625,35 @@ fn project_menu(ui: &mut Ui, p: &Palette, state: &mut AppState) {
     let picked = |project: &KnownProject<'_>| {
         Pick::Project(project.id.map(ToOwned::to_owned), project.root.to_owned())
     };
-    if filter.as_ref().is_some_and(|filter| filter.entered) {
-        pick = shown.first().map(|project| picked(project));
-        ui.close();
+    if let Some(ref filter) = filter
+        && filter.entered
+    {
+        if let Some(first) = shown.first() {
+            pick = Some(picked(first));
+            ui.close();
+        } else {
+            ui.memory_mut(|m| m.request_focus(filter.field));
+        }
     }
     if shown.is_empty() && filter.is_some() {
-        menu_message(ui, p, "No project matches");
+        menu_message(ui, p, "No matching projects");
     }
     let row_h = menu_row_height();
     let height = list_height(ui, 8.5, MENU_SEPARATOR_HEIGHT + row_h * 2.0);
-    let list = egui::ScrollArea::vertical().id_salt("projects").max_height(height);
+    let mut list = egui::ScrollArea::vertical().id_salt("projects").max_height(height);
+    if filter.as_ref().map_or_else(|| menu_opened(ui), |filter| filter.opened || filter.changed) {
+        list = list.vertical_scroll_offset(0.0);
+    }
     list.show_rows(ui, row_h, shown.len(), |ui, visible| {
         for project in &shown[visible] {
             let parent = Path::new(project.root).parent().map(home_relative).unwrap_or_default();
+            let short_parent = short_path(&parent, 24);
+            let full_root = (short_parent != parent).then(|| home_relative(Path::new(project.root)));
             let row = MenuRow {
                 project: Some(ProjectMark { image: project.image, name: project.name }),
                 label: project.name,
-                detail: &short_path(&parent, 24),
+                detail: &short_parent,
+                usage_note: full_root.as_deref().unwrap_or(""),
                 selected: !no_project && current == project.root,
                 ..Default::default()
             };
@@ -683,7 +732,9 @@ fn branch_menu(ui: &mut Ui, p: &Palette, state: &mut AppState) {
     if let Some(action) = switched {
         draft.worktree_action = action;
         if action == WorktreeAction::Checkout
-            && draft.ref_name.as_deref().and_then(super::worktree_commit_picker::commit_sha).is_some()
+            && let Some(ref_name) = draft.ref_name.as_deref()
+            && super::worktree_commit_picker::commit_sha(ref_name).is_some()
+            && draft.branches.found.iter().all(|b| b.name != ref_name)
         {
             draft.ref_name = None;
         }
@@ -708,11 +759,26 @@ fn branch_menu(ui: &mut Ui, p: &Palette, state: &mut AppState) {
 
     let commit = branches_off.then(|| super::worktree_commit_picker::commit_sha(&search.query)).flatten();
     let mut picked = None;
+    let mut closed_unchanged = false;
     // Filter cached branches while awaiting daemon reply.
     let query = search.query.trim().to_lowercase();
-    let mut shown = search.found.iter().filter(|b| b.name.to_lowercase().contains(&query)).peekable();
+    let shown: Vec<_> = search
+        .found
+        .iter()
+        .filter(|b| b.name.to_lowercase().contains(&query))
+        .collect();
     if entered {
-        if let Some(first) = shown.peek() {
+        if query.is_empty() {
+            if !branches_off && draft.ref_name.is_none()
+                && let Some(first) = shown.first()
+            {
+                picked = Some(Some(first.name.clone()));
+                ui.close();
+            } else {
+                closed_unchanged = true;
+                ui.close();
+            }
+        } else if let Some(first) = shown.first() {
             picked = Some(Some(first.name.clone()));
             ui.close();
         } else if let Some(sha) = commit {
@@ -722,44 +788,141 @@ fn branch_menu(ui: &mut Ui, p: &Palette, state: &mut AppState) {
             field.request_focus();
         }
     }
-    let is_empty = shown.peek().is_none();
-    let list = egui::ScrollArea::vertical()
+    let show_default = branches_off && search.query.is_empty();
+    let selected_commit = show_default
+        .then(|| {
+            draft
+                .ref_name
+                .as_deref()
+                .and_then(super::worktree_commit_picker::commit_sha)
+                .filter(|sha| shown.iter().all(|branch| branch.name != *sha))
+        })
+        .flatten();
+    let candidate_sha = commit.or(selected_commit);
+    enum BranchStatus<'a> {
+        Error(&'a str),
+        Searching,
+        Empty(&'a str),
+    }
+    let status = if let Some(error) = search.error.as_deref() {
+        Some(BranchStatus::Error(error))
+    } else if shown.is_empty() && candidate_sha.is_none() {
+        Some(if search.is_pending() {
+            BranchStatus::Searching
+        } else if query.is_empty() {
+            BranchStatus::Empty("No branches found")
+        } else {
+            BranchStatus::Empty("No matching branches")
+        })
+    } else {
+        None
+    };
+    let row_h = menu_row_height();
+    let default_offset = usize::from(show_default);
+    let commit_offset = default_offset + usize::from(candidate_sha.is_some());
+    let branches_end = commit_offset + shown.len();
+    let total_rows = branches_end + usize::from(status.is_some());
+    let below = MENU_SEPARATOR_HEIGHT + row_h.max(ui_row(CONTROL_HEIGHT));
+    let mut list = egui::ScrollArea::vertical()
         .id_salt("branch_list")
         .auto_shrink(false)
-        .max_height(list_height(ui, ROWS, MENU_SEPARATOR_HEIGHT + menu_row_height()));
-    list.show(ui, |ui| {
-        if branches_off && search.query.is_empty() {
-            let row = MenuRow {
-                label: "Default branch",
-                selected: draft.ref_name.is_none(),
-                ..Default::default()
-            };
-            if menu_row(ui, p, row).clicked() {
-                picked = Some(None);
+        .max_height(list_height(ui, ROWS, below));
+    if opened || field.changed() || switched.is_some() {
+        list = list.vertical_scroll_offset(0.0);
+    }
+    list.show_rows(ui, row_h, total_rows, |ui, visible| {
+        for index in visible {
+            if show_default && index == 0 {
+                let row = MenuRow {
+                    label: "Default branch",
+                    selected: draft.ref_name.is_none(),
+                    ..Default::default()
+                };
+                if menu_row(ui, p, row).clicked() {
+                    picked = Some(None);
+                }
+            } else if let Some(sha) = candidate_sha
+                && index == default_offset
+            {
+                if super::worktree_commit_picker::show_candidate(
+                    ui,
+                    p,
+                    sha,
+                    draft.ref_name.as_deref(),
+                ) {
+                    picked = Some(Some(sha.to_owned()));
+                }
+            } else if index < branches_end {
+                let branch = shown[index - commit_offset];
+                let detail = if branch.committer_date > 0 {
+                    relative_time(branch.committer_date, now)
+                } else {
+                    String::new()
+                };
+                let row = MenuRow {
+                    icon: None,
+                    label: &branch.name,
+                    detail: &detail,
+                    selected: draft.ref_name.as_ref() == Some(&branch.name),
+                    ..Default::default()
+                };
+                if menu_row(ui, p, row).clicked() {
+                    picked = Some(Some(branch.name.clone()));
+                }
+            } else if let Some(ref status) = status {
+                match status {
+                    BranchStatus::Empty(text) => menu_message(ui, p, text),
+                    BranchStatus::Searching => {
+                        let own = p.on_own_surface();
+                        let (rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), row_h),
+                            Sense::hover(),
+                        );
+                        let (left, cy) = (rect.left() + 8.0, rect.center().y);
+                        paint_spinner(
+                            ui.painter(),
+                            Pos2::new(left + 7.0, cy),
+                            5.5,
+                            own.foreground_muted,
+                            time,
+                        );
+                        paint_truncated_text(
+                            ui.painter(),
+                            left + 22.0,
+                            cy,
+                            (rect.right() - 8.0 - (left + 22.0)).max(0.0),
+                            "Searching…",
+                            ui_font(Weight::Regular, 13.0),
+                            own.foreground_muted,
+                        );
+                    }
+                    BranchStatus::Error(err) => {
+                        let own = p.on_own_surface();
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), row_h),
+                            Sense::hover(),
+                        );
+                        let (left, cy) = (rect.left() + 8.0, rect.center().y);
+                        let color = own.status_text(own.status_danger, own.surface1);
+                        paint_icon(ui, Icon::CircleAlert, Pos2::new(left + 7.0, cy), 14.0, color);
+                        let text_left = left + 22.0;
+                        let room = (rect.right() - 8.0 - text_left).max(0.0);
+                        let font = ui_font(Weight::Regular, 13.0);
+                        paint_truncated_text(ui.painter(), text_left, cy, room, err, font.clone(), color);
+                        let full_w = cached_no_wrap_galley(
+                            ui.painter(),
+                            err,
+                            font,
+                            egui::Color32::PLACEHOLDER,
+                        )
+                        .size()
+                        .x;
+                        if full_w > room + 0.5 && resp.contains_pointer() {
+                            tooltip(resp, p, err, None);
+                        }
+                    }
+                }
             }
-        }
-        if let Some(sha) = commit
-            && super::worktree_commit_picker::show_candidate(ui, p, sha, draft.ref_name.as_deref())
-        {
-            picked = Some(Some(sha.to_owned()));
-        }
-        for branch in shown {
-            let row = MenuRow {
-                icon: None,
-                label: &branch.name,
-                detail: &relative_time(branch.committer_date, now),
-                selected: draft.ref_name.as_ref() == Some(&branch.name),
-                ..Default::default()
-            };
-            if menu_row(ui, p, row).clicked() {
-                picked = Some(Some(branch.name.clone()));
-            }
-        }
-        if let Some(error) = &search.error {
-            menu_message(ui, p, error);
-        } else if is_empty && commit.is_none() {
-            let text = if search.is_pending() { "Searching" } else { "No branch matches" };
-            menu_message(ui, p, text);
         }
     });
     menu_separator(ui, p);
@@ -773,6 +936,8 @@ fn branch_menu(ui: &mut Ui, p: &Palette, state: &mut AppState) {
     }
     if let Some(branch) = picked {
         draft.ref_name = branch;
+        state.focus_composer = true;
+    } else if closed_unchanged {
         state.focus_composer = true;
     }
 }
@@ -1045,7 +1210,11 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
             None => format!("Account: {base}"),
         };
         pills.push(Pill {
-            icon: Icon::CircleUserRound,
+            icon: if chosen_account.is_some_and(|a| a.is_api()) {
+                Icon::KeyRound
+            } else {
+                Icon::CircleUserRound
+            },
             brand: None,
             text: text.into(),
             tooltip,
@@ -1062,7 +1231,7 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
             "The new Codex chat does not use Daybreak (click to turn on)"
         };
         let mut switch = pill(Icon::Sunrise, None, text.to_owned(), tip.to_owned());
-        switch.tint = Some(if is_on { p.dot_running } else { p.status_danger });
+        switch.tint = Some(if is_on { Tone::Info.color(p) } else { Tone::Danger.color(p) });
         pills.push(switch);
         pills.len() - 1
     });
@@ -1080,7 +1249,6 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
     let text = |i: usize| if widths[i] > 0.0 { pills[i].text.as_ref() } else { "" };
 
     let mut picked_model = None;
-    let model_style = style(1, model_menu_width(ui, &draft.provider, models, true));
     let mut picked_provider = None;
     let mut picked_thinking: Option<Option<String>> = None;
     let mut picked_mode: Option<String> = None;
@@ -1092,9 +1260,14 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
             || i.key_pressed(egui::Key::Enter)
             || i.key_pressed(egui::Key::Space)
     });
-    select(ui, p, "new_ws_provider", text(0), style(0, 260.0), |ui| {
+    select(ui, p, "new_ws_provider", text(0), style(0, ui_row(260.0)), |ui| {
         picked_provider = provider_menu(ui, p, providers, &draft.provider);
     });
+    let mut model_style = SelectStyle { inner_scroll: true, ..style(1, ui_row(260.0)) };
+    let model_popup_id = ui.make_persistent_id("new_ws_model");
+    if egui::Popup::is_id_open(ui.ctx(), model_popup_id) || may_open_menu {
+        model_style.menu_width = model_menu_width(ui, &draft.provider, models, true);
+    }
     select(ui, p, "new_ws_model", text(1), model_style, |ui| {
         model_slot_event = crate::plugin_slots::show(ui, p, &model_slot);
         let below = if active_sub.is_some() { model_usage_row_height() } else { 0.0 };
@@ -1128,7 +1301,8 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
         });
     }
     if let Some(i) = mode_at {
-        let mut mode_style = style(i, 220.0);
+        let min_w = ui_row(220.0);
+        let mut mode_style = style(i, min_w);
         let mode_popup_id = ui.make_persistent_id("new_ws_mode");
         if egui::Popup::is_id_open(ui.ctx(), mode_popup_id) || may_open_menu {
             mode_style.menu_width = super::composer::permission_mode_menu_width(
@@ -1136,7 +1310,7 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
                 &draft.provider,
                 resolved_model_id,
                 modes,
-                220.0,
+                min_w,
             );
         }
         select(ui, p, "new_ws_mode", text(i), mode_style, |ui| {
@@ -1169,13 +1343,30 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
         picked_option = Some(change);
     }
     if let Some(i) = account_at {
-        let details: Vec<_> = accounts.iter().map(|a| account_detail(a)).collect();
-        let rows = accounts.iter().zip(&details);
-        let mut width = menu_width(ui, rows.clone().map(|(a, d)| (&*a.label, &**d))) + 22.0;
-        if active_sub.is_some() {
-            width = width.max(USAGE_PANEL_WIDTH + 16.0);
+        let mut account_style = style(i, ui_row(240.0));
+        let account_popup_id = ui.make_persistent_id("new_ws_account");
+        let need_details = egui::Popup::is_id_open(ui.ctx(), account_popup_id) || may_open_menu;
+        let details: Vec<_> = if need_details {
+            accounts
+                .iter()
+                .map(|a| (account_detail(a), super::composer::picker_summary(a)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if need_details {
+            let mut width = menu_width(
+                ui,
+                accounts.iter().zip(&details).map(|(a, (detail, summary))| {
+                    (a.label.as_str(), summary.as_deref().unwrap_or(detail.as_str()))
+                }),
+            ) + 22.0;
+            if active_sub.is_some() {
+                width = width.max(USAGE_PANEL_WIDTH + 16.0);
+            }
+            account_style.menu_width = width;
         }
-        select(ui, p, "new_ws_account", text(i), style(i, width), |ui| {
+        select(ui, p, "new_ws_account", text(i), account_style, |ui| {
             if let Some(active) = active_sub {
                 refresh_usage |=
                     show_subscription_usage_card(ui, p, active, refreshing_usage);
@@ -1192,11 +1383,16 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
                 picked_account = Some(None);
             }
             menu_separator(ui, p);
-            for (account, detail) in rows {
-                let gauge = super::composer::current_usage(account).map(|pct| quota_gauge(p, pct));
-                let summary = super::composer::picker_summary(account);
+            for (account, (detail, summary)) in accounts.iter().zip(&details) {
+                let gauge = (!account.is_api())
+                    .then(|| super::composer::current_usage(account).map(|pct| quota_gauge(p, pct)))
+                    .flatten();
                 let row = MenuRow {
-                    icon: gauge.is_none().then_some(Icon::CircleUserRound),
+                    icon: gauge.is_none().then_some(if account.is_api() {
+                        Icon::KeyRound
+                    } else {
+                        Icon::CircleUserRound
+                    }),
                     gauge,
                     label: &account.label,
                     detail: summary.as_deref().unwrap_or(detail),
@@ -1252,7 +1448,7 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
     }
     if let Some(i) = profile_at {
         let mut picked = None;
-        let style = SelectStyle { inner_scroll: true, ..style(i, 380.0) };
+        let style = SelectStyle { inner_scroll: true, ..style(i, ui_row(380.0)) };
         select(ui, p, "new_agent_profile", text(i), style, |ui| {
             picked = profiles::profile_menu(ui, state, p, None);
         });
@@ -1283,8 +1479,8 @@ fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{folder_name, provider_menu, short_path};
-    use crate::protocol::ProviderSnapshotEntry;
+    use super::{branch_menu, branch_text, folder_name, provider_menu, short_path};
+    use crate::protocol::{BranchItem, ProviderSnapshotEntry, WorktreeAction};
 
     #[test]
     fn provider_menu_puts_cloud_providers_last_below_a_line() {
@@ -1322,6 +1518,7 @@ mod tests {
     fn folder_name_is_the_last_part_of_the_path() {
         assert_eq!(folder_name("/home/u/acme-web"), "acme-web");
         assert_eq!(folder_name(" ~/acme-web/ "), "acme-web");
+        assert_eq!(folder_name("C:\\Users\\u\\acme-web\\"), "acme-web");
         assert_eq!(folder_name("/"), "/");
         assert_eq!(folder_name(" "), "");
     }
@@ -1331,7 +1528,122 @@ mod tests {
         assert_eq!(short_path("~/work/acme-web", 15), "~/work/acme-web");
         assert_eq!(short_path("~/work/acme-web/services", 20), "…/acme-web/services");
         assert_eq!(short_path("~/work/acme-web", 5), "…/acme-web");
+        assert_eq!(short_path("C:\\Users\\dev\\acme-web\\services", 20), "…\\acme-web\\services");
         assert_eq!(short_path("acme-web", 5), "acme-web");
+    }
+
+    #[test]
+    fn branch_text_abbreviates_long_commit_sha_in_pill_and_keeps_full_in_tooltip() {
+        let full = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b";
+        let mut draft = crate::state::NewWorkspaceDraft {
+            worktree_action: WorktreeAction::BranchOff,
+            ref_name: Some(full.to_owned()),
+            ..Default::default()
+        };
+        let (label, tip) = branch_text(&draft);
+        assert_eq!(label, "From 9f86d081");
+        assert!(tip.contains(full), "{tip}");
+
+        draft.branch_name = "feat/demo".into();
+        let (label, tip) = branch_text(&draft);
+        assert_eq!(label, "feat/demo");
+        assert!(tip.contains(full), "{tip}");
+    }
+
+    #[test]
+    fn branch_menu_scales_with_visible_rows_and_shows_selected_commit() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        let full = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b";
+        state.new_workspace.worktree_action = WorktreeAction::BranchOff;
+        state.new_workspace.ref_name = Some(full.to_owned());
+        state.new_workspace.branches.found = (0..300)
+            .map(|i| BranchItem {
+                name: format!("branch-{i:03}"),
+                committer_date: 0,
+            })
+            .collect();
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(400.0, 500.0));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(300.0);
+                branch_menu(ui, &state.palette.clone(), &mut state);
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        let painted_branches = texts.iter().filter(|t| t.starts_with("branch-")).count();
+        assert!(
+            painted_branches > 0 && painted_branches < 25,
+            "expected virtualized branch list, painted {painted_branches}"
+        );
+        assert!(texts.iter().any(|t| t == "Use commit SHA"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "9f86d081"), "{texts:?}");
+        // Branches with committer_date == 0 must not show a bogus multi-decade relative age.
+        assert!(texts.iter().all(|t| !t.ends_with('d')), "unexpected relative age: {texts:?}");
+    }
+
+    #[test]
+    fn branch_menu_shows_error_and_does_not_clobber_selection_on_empty_enter() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.new_workspace.worktree_action = WorktreeAction::BranchOff;
+        state.new_workspace.ref_name = Some("release".into());
+        state.new_workspace.branches.found = vec![
+            BranchItem { name: "alpha".into(), committer_date: 0 },
+            BranchItem { name: "release".into(), committer_date: 0 },
+        ];
+        state.new_workspace.branches.error = Some("Git failed to list branches".into());
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(400.0, 500.0));
+        let run = |events: Vec<egui::Event>, state: &mut crate::state::AppState| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(300.0);
+                    branch_menu(ui, &state.palette.clone(), state);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let out = run(Vec::new(), &mut state);
+        let texts: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "Git failed to list branches"), "{texts:?}");
+
+        // Pressing Enter with an empty query must keep the existing selected branch.
+        let _ = run(
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut state,
+        );
+        assert_eq!(state.new_workspace.ref_name.as_deref(), Some("release"));
     }
 
     #[test]

@@ -21,17 +21,17 @@ use crate::toast::Toast;
 use crate::ui::plugins::{PAGE_WIDTH, list_card};
 use crate::ui::timeline::show_unconnected;
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, FieldStyle, IconButton, MenuRow, SelectStyle, growing_field, menu_row, select,
-    text_field, TextButton, Tone, badge, cached_no_wrap_galley,
-    confirm_removal, copy_icon, empty_state, hairline, mark_copied, muted, notice, page,
-    name_button, page_header, paint_cached_text, paint_focus_ring, paint_hover, paint_icon, paint_project_icon,
-    paint_provider, paint_spinner, paint_truncated_text,
-    pointer_in, row_galley_top, search_field, segmented_control, show_with_end_fades,
-    tooltip, truncated_galley, wrapped_galley,
+    ButtonKind, CONTROL_HEIGHT, FieldStyle, FxBuildHasher, IconButton, MenuRow, SelectStyle,
+    TextButton, Tone, badge, badge_width, busy_button, cached_no_wrap_galley, confirm_removal,
+    copy_icon, empty_state, growing_field, hairline, loading_row, mark_copied, menu_message,
+    menu_row, menu_scroll, muted, name_button, notice, page, page_header, paint_cached_text,
+    paint_focus_ring, paint_hover, paint_icon, paint_project_icon, paint_provider, paint_spinner,
+    paint_truncated_text, pointer_in, row_galley_top, search_field, segmented_control, select,
+    show_with_end_fades, text_field, tooltip, truncated_galley, wrapped_galley,
 };
 use egui::{
-    Align, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui,
-    UiBuilder, Vec2, WidgetInfo,
+    Align, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Role, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
 };
 use fastframe_fonts::Weight;
 use serde::{Deserialize, Serialize};
@@ -376,7 +376,7 @@ fn format_every_ms(ms: u64) -> String {
 
 /// Forward-relative description of an upcoming timestamp, such as `"in 5m"` or `"soon"`.
 pub fn format_next_run(iso: &str, now_secs: i64) -> Option<String> {
-    let target = iso.parse::<jiff::Timestamp>().ok()?.as_second();
+    let target = parse_iso_secs(iso)?;
     let diff = target - now_secs;
     if diff <= 60 {
         return Some("soon".to_owned());
@@ -392,7 +392,7 @@ pub fn format_next_run(iso: &str, now_secs: i64) -> Option<String> {
 
 /// Live countdown string for the upcoming timeline banner (`"now"`, `"42s"`, `"4m 12s"`, `"2h 15m"`).
 pub fn format_live_countdown(iso: &str, now_secs: i64) -> Option<String> {
-    let target = iso.parse::<jiff::Timestamp>().ok()?.as_second();
+    let target = parse_iso_secs(iso)?;
     let diff = target - now_secs;
     if diff <= 0 {
         return Some("now".to_owned());
@@ -429,7 +429,7 @@ pub fn format_live_countdown(iso: &str, now_secs: i64) -> Option<String> {
 
 /// Fraction (`0.0..=1.0`) of the current timer cycle elapsed toward `next_run_at`.
 pub fn cycle_progress(schedule: &ScheduleSummary, now_secs: i64) -> Option<f32> {
-    let next = schedule.next_run_at.as_deref()?.parse::<jiff::Timestamp>().ok()?.as_second();
+    let next = parse_iso_secs(schedule.next_run_at.as_deref()?)?;
     let (start, span) = match &schedule.cadence {
         ScheduleCadence::Every { every_ms } if *every_ms >= 1_000 => {
             let span = (*every_ms / 1_000) as i64;
@@ -439,9 +439,8 @@ pub fn cycle_progress(schedule: &ScheduleSummary, now_secs: i64) -> Option<f32> 
             let start = schedule
                 .last_run_at
                 .as_deref()
-                .and_then(|iso| iso.parse::<jiff::Timestamp>().ok())
-                .or_else(|| schedule.created_at.parse::<jiff::Timestamp>().ok())?
-                .as_second();
+                .and_then(parse_iso_secs)
+                .or_else(|| parse_iso_secs(&schedule.created_at))?;
             (start, next - start)
         }
     };
@@ -459,19 +458,21 @@ fn timeline_window(max_offset_secs: i64) -> (i64, [&'static str; 5]) {
         (28_800, ["Now", "+2h", "+4h", "+6h", "+8h"])
     } else if max_offset_secs <= 86_400 {
         (86_400, ["Now", "+6h", "+12h", "+18h", "+24h"])
-    } else {
+    } else if max_offset_secs <= 691_200 {
         (691_200, ["Now", "+2d", "+4d", "+6d", "+8d"])
+    } else {
+        (2_592_000, ["Now", "+1w", "+2w", "+3w", "+30d"])
     }
 }
 
 fn run_duration_secs(started_at: &str, ended_at: Option<&str>) -> Option<i64> {
-    let start = started_at.parse::<jiff::Timestamp>().ok()?.as_second();
-    let end = ended_at?.parse::<jiff::Timestamp>().ok()?.as_second();
+    let start = parse_iso_secs(started_at)?;
+    let end = parse_iso_secs(ended_at?)?;
     Some((end - start).max(0))
 }
 
 fn format_ago(iso: &str, now_secs: i64) -> Option<String> {
-    let ts = iso.parse::<jiff::Timestamp>().ok()?.as_second();
+    let ts = parse_iso_secs(iso)?;
     let rel = relative_time(ts, now_secs);
     if rel == "now" {
         Some("just now".to_owned())
@@ -481,9 +482,7 @@ fn format_ago(iso: &str, now_secs: i64) -> Option<String> {
 }
 
 fn format_run_duration(started_at: &str, ended_at: Option<&str>) -> Option<String> {
-    let start = started_at.parse::<jiff::Timestamp>().ok()?.as_second();
-    let end = ended_at?.parse::<jiff::Timestamp>().ok()?.as_second();
-    let secs = (end - start).max(0);
+    let secs = run_duration_secs(started_at, ended_at)?;
     Some(match secs {
         0..60 => format!("{secs}s"),
         60..3600 => format!("{}m {}s", secs / 60, secs % 60),
@@ -492,17 +491,84 @@ fn format_run_duration(started_at: &str, ended_at: Option<&str>) -> Option<Strin
     .map(|took| took.trim_end_matches(" 0s").trim_end_matches(" 0m").to_owned())
 }
 
+const ISO_CACHE_CAP: usize = 4_096;
+
+#[derive(Default)]
+struct IsoTimestampCache {
+    entries: std::collections::HashMap<String, Option<i64>, FxBuildHasher>,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+thread_local! {
+    static ISO_SECS_CACHE: std::cell::RefCell<IsoTimestampCache> =
+        std::cell::RefCell::new(IsoTimestampCache::default());
+}
+
+/// Pure, bounded cross-frame cache for parsing ISO-8601 schedule timestamps into Unix seconds.
+/// Keyed by the exact input string so every input read is part of the cache key.
+fn parse_iso_secs(iso: &str) -> Option<i64> {
+    if iso.is_empty() {
+        return None;
+    }
+    ISO_SECS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(&cached) = cache.entries.get(iso) {
+            #[cfg(test)]
+            {
+                cache.hits += 1;
+            }
+            return cached;
+        }
+        #[cfg(test)]
+        {
+            cache.misses += 1;
+        }
+        let parsed = iso
+            .parse::<jiff::Timestamp>()
+            .ok()
+            .map(jiff::Timestamp::as_second);
+        if cache.entries.len() >= ISO_CACHE_CAP {
+            cache.entries.clear();
+        }
+        cache.entries.insert(iso.to_owned(), parsed);
+        parsed
+    })
+}
+
 fn iso_secs(iso: &str) -> i64 {
-    iso.parse::<jiff::Timestamp>()
-        .map(jiff::Timestamp::as_second)
-        .unwrap_or(0)
+    parse_iso_secs(iso).unwrap_or(0)
+}
+
+fn card_radius(p: &Palette, radius: u8) -> CornerRadius {
+    if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(radius.min(4))
+    } else {
+        CornerRadius::same(radius)
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must already be lowercase).
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    let needle = needle_lower.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len())
+        .any(|window| window.iter().zip(needle).all(|(&a, &b)| a.to_ascii_lowercase() == b))
 }
 
 fn matches_query(
+    state: &AppState,
     schedule: &ScheduleSummary,
-    target: &TargetInfo,
-    workspace: Option<&WorkspaceInfo>,
-    cadence_label: &str,
     query: &str,
 ) -> bool {
     if query.is_empty() {
@@ -514,25 +580,37 @@ fn matches_query(
         "schedule"
     };
     let title = schedule.display_title();
-    let ws_label = workspace.map_or("", |ws| ws.label.as_str());
-    let ws_project = workspace.map_or("", |ws| ws.project_name.as_str());
-    let ws_name = workspace.map_or("", |ws| ws.workspace_name.as_str());
-    let ws_dir = workspace.and_then(|ws| ws.directory.as_deref()).unwrap_or("");
-    let fields = [
+    if [
         title.as_str(),
         schedule.prompt.as_str(),
+        kind,
+        schedule.id.as_str(),
+    ]
+    .into_iter()
+    .any(|text| contains_ascii_ci(text, query))
+    {
+        return true;
+    }
+    let workspace = resolve_workspace(state, schedule);
+    let target = resolve_target(state, schedule, workspace.is_some());
+    let cadence = format_cadence(&schedule.cadence);
+    let ws_label = workspace.as_ref().map_or("", |ws| ws.label.as_str());
+    let ws_project = workspace.as_ref().map_or("", |ws| ws.project_name.as_str());
+    let ws_name = workspace.as_ref().map_or("", |ws| ws.workspace_name.as_str());
+    let ws_dir = workspace
+        .as_ref()
+        .and_then(|ws| ws.directory.as_deref())
+        .unwrap_or("");
+    [
         target.label.as_str(),
         ws_label,
         ws_project,
         ws_name,
         ws_dir,
-        cadence_label,
-        kind,
-        schedule.id.as_str(),
-    ];
-    fields
-        .into_iter()
-        .any(|text| text.to_ascii_lowercase().contains(query))
+        cadence.as_str(),
+    ]
+    .into_iter()
+    .any(|text| contains_ascii_ci(text, query))
 }
 
 /// Switches the Schedules view to current schedules filtered to `agent_id` and expands its first
@@ -565,18 +643,6 @@ pub fn show_schedules_screen(ui: &mut Ui, state: &mut AppState) {
     if connected {
         state.refresh_schedules_if_due();
     }
-    if !state.schedules.items.is_empty() {
-        let now = state.frame_now_secs;
-        let imminent = state.schedules.items.iter().any(|s| {
-            state.schedule_derived_state(s) == ScheduleDerivedState::Active
-                && s.next_run_at
-                    .as_deref()
-                    .and_then(|iso| iso.parse::<jiff::Timestamp>().ok())
-                    .is_some_and(|ts| ts.as_second() - now <= 120)
-        });
-        ui.ctx()
-            .request_repaint_after(Duration::from_secs(if imminent { 1 } else { 5 }));
-    }
 
     let p = state.palette;
     let mut bucket = recall::<ScheduleBucket>("schedules/bucket").unwrap_or_default();
@@ -588,7 +654,7 @@ pub fn show_schedules_screen(ui: &mut Ui, state: &mut AppState) {
     let mut refresh = false;
     let mut action: Option<RowAction> = None;
 
-    page(ui, "paseo_schedules_screen", PAGE_WIDTH, |ui| {
+    page(ui, "hexu_schedules_screen", PAGE_WIDTH, |ui| {
         let subtitle = "Start or resume agents on a schedule.";
         page_header(ui, &p, "Schedules", subtitle, |ui| {
             let narrow = ui.available_width() < ui_row(250.0);
@@ -601,7 +667,7 @@ pub fn show_schedules_screen(ui: &mut Ui, state: &mut AppState) {
                 };
                 let new = TextButton::new(ButtonKind::Primary, "New schedule").icon(Icon::Plus);
                 if new.show(ui, &p).clicked() {
-                    state.schedules.editor = Some(ScheduleDraft { wants_focus: true, ..new_draft(state) });
+                    open_new_editor(state);
                 }
             });
         });
@@ -612,17 +678,19 @@ pub fn show_schedules_screen(ui: &mut Ui, state: &mut AppState) {
             return;
         }
         if !state.schedules.loaded && state.schedules.loading {
-            ui.add_space(80.0);
-            let size = Vec2::new(ui.available_width(), 20.0);
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            paint_spinner(
-                ui.painter(),
-                rect.center(),
-                8.0,
-                p.foreground_muted,
-                state.anim_time(),
-            );
-            ui.ctx().request_repaint();
+            ui.add_space(72.0);
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                paint_spinner(
+                    ui.painter(),
+                    rect.center(),
+                    8.0,
+                    p.accent_bright,
+                    state.anim_time(),
+                );
+                ui.label(muted(&p, "Loading schedules…"));
+            });
             return;
         }
 
@@ -647,46 +715,51 @@ pub fn show_schedules_screen(ui: &mut Ui, state: &mut AppState) {
             let create = (connected && state.schedules.editor.is_none())
                 .then(|| TextButton::new(ButtonKind::Secondary, "New schedule").icon(Icon::Plus));
             if empty_state(ui, &p, Icon::Clock, "No schedules yet", detail, create) {
-                state.schedules.editor = Some(ScheduleDraft { wants_focus: true, ..new_draft(state) });
+                open_new_editor(state);
                 ui.ctx().request_repaint();
             }
             return;
         }
 
+        let now = state.frame_now_secs;
         let mut active_count = 0usize;
         let mut paused_count = 0usize;
         let mut heartbeat_count = 0usize;
         let mut ended_count = 0usize;
-        let mut resolved: Vec<(
-            &ScheduleSummary,
-            ScheduleDerivedState,
-            TargetInfo,
-            Option<WorkspaceInfo>,
-            String,
-        )> = Vec::with_capacity(state.schedules.items.len());
+        let mut imminent = false;
+        let mut classified: Vec<(&ScheduleSummary, ScheduleDerivedState, Option<i64>)> =
+            Vec::with_capacity(state.schedules.items.len());
         for schedule in &state.schedules.items {
             let derived = state.schedule_derived_state(schedule);
+            let next_run_secs = if derived == ScheduleDerivedState::Active {
+                schedule.next_run_at.as_deref().and_then(parse_iso_secs)
+            } else {
+                None
+            };
             if derived == ScheduleDerivedState::Active {
                 active_count += 1;
                 if schedule.is_heartbeat() {
                     heartbeat_count += 1;
+                }
+                if next_run_secs.is_some_and(|ts| ts - now <= 120) {
+                    imminent = true;
                 }
             } else if derived == ScheduleDerivedState::Paused {
                 paused_count += 1;
             } else {
                 ended_count += 1;
             }
-            let workspace = resolve_workspace(state, schedule);
-            let target = resolve_target(state, schedule, workspace.is_some());
-            let cadence = format_cadence(&schedule.cadence);
-            resolved.push((schedule, derived, target, workspace, cadence));
+            classified.push((schedule, derived, next_run_secs));
         }
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs(if imminent { 1 } else { 5 }));
 
         if let Some(picked_id) = show_upcoming_timeline(
             ui,
+            state,
             &p,
-            &resolved,
-            state.frame_now_secs,
+            &classified,
+            now,
             expanded_id.as_deref(),
             active_count,
             paused_count,
@@ -710,27 +783,32 @@ pub fn show_schedules_screen(ui: &mut Ui, state: &mut AppState) {
                 bucket = picked;
                 confirming_delete = None;
             }
-            let gap = (ui.available_rect_before_wrap().width() - search_width).floor();
+            let gap = (ui.available_rect_before_wrap().width()
+                - search_width
+                - ui.spacing().item_spacing.x)
+                .floor();
             if gap > 0.0 {
                 ui.add_space(gap);
             }
-            search_field(ui, &p, "schedules_filter", &mut filter, "Filter schedules", search_width);
+            if search_field(ui, &p, "schedules_filter", &mut filter, "Filter schedules", search_width).changed() {
+                confirming_delete = None;
+            }
         });
         ui.add_space(12.0);
 
         let query = filter.trim().to_ascii_lowercase();
-        let mut visible: Vec<_> = resolved
+        let mut visible: Vec<_> = classified
             .into_iter()
-            .filter(|(schedule, derived, target, workspace, cadence)| {
+            .filter(|(schedule, derived, _)| {
                 let in_bucket = match bucket {
                     ScheduleBucket::Active => derived.is_runnable(),
                     ScheduleBucket::Ended => !derived.is_runnable(),
                 };
-                in_bucket && matches_query(schedule, target, workspace.as_ref(), cadence, &query)
+                in_bucket && matches_query(state, schedule, &query)
             })
             .collect();
 
-        visible.sort_by_cached_key(|(schedule, derived, _, _, _)| {
+        visible.sort_by_cached_key(|(schedule, derived, next_run_secs)| {
             let schedule = *schedule;
             let rank = match derived {
                 ScheduleDerivedState::Active => 0u8,
@@ -739,13 +817,7 @@ pub fn show_schedules_screen(ui: &mut Ui, state: &mut AppState) {
                 ScheduleDerivedState::Expired => 3,
                 ScheduleDerivedState::Finished => 4,
             };
-            let next_run = if *derived == ScheduleDerivedState::Active {
-                schedule.next_run_at.as_deref()
-                    .and_then(|at| at.parse::<jiff::Timestamp>().ok())
-                    .map_or(i64::MAX, |at| at.as_second())
-            } else {
-                i64::MAX
-            };
+            let next_run = next_run_secs.unwrap_or(i64::MAX);
             (rank, next_run, std::cmp::Reverse(iso_secs(&schedule.created_at)), schedule.id.as_str())
         });
 
@@ -753,17 +825,17 @@ pub fn show_schedules_screen(ui: &mut Ui, state: &mut AppState) {
             let (title, detail) = if !query.is_empty() {
                 (
                     "No matching schedules",
-                    "Try a name, a prompt, a workspace or a time.",
+                    "Try a name, prompt, workspace, or time.",
                 )
             } else if bucket == ScheduleBucket::Active {
                 (
                     "No active schedules",
-                    "The ones that ran out are under Ended.",
+                    "Schedules that ran out are under Ended.",
                 )
             } else {
                 (
                     "No ended schedules",
-                    "The ones that expired, finished or lost their agent appear here.",
+                    "Schedules that expired, finished, or lost their agent appear here.",
                 )
             };
             let clear = (!query.is_empty())
@@ -776,19 +848,86 @@ pub fn show_schedules_screen(ui: &mut Ui, state: &mut AppState) {
         }
 
         list_card(ui, &p, |ui| {
-            let last = visible.len() - 1;
-            for (i, (schedule, derived, target, workspace, cadence)) in visible.into_iter().enumerate() {
-                if i > 0 {
-                    hairline(ui, &p);
-                }
-                let expanded = expanded_id.as_ref() == Some(&schedule.id);
+            let total = visible.len();
+            let last = total - 1;
+            let expanded_idx = expanded_id
+                .as_deref()
+                .and_then(|id| visible.iter().position(|(s, _, _)| s.id == id));
+            let row_h = ui_row(52.0);
+            let stride = row_h + 1.0;
+            let clip = ui.clip_rect();
+            let corner = if p.macos9 || p.win2k || p.nextstep {
+                0
+            } else if p.winxp {
+                4
+            } else {
+                7
+            };
+
+            let mut render_row = |ui: &mut Ui, i: usize, expanded: bool| {
+                let (schedule, derived, _) = visible[i];
                 let confirming = confirming_delete.as_ref() == Some(&schedule.id);
-                // Keep row fill inside rounded card corners.
-                let (top, bottom) = (u8::from(i == 0) * 7, u8::from(i == last && !expanded) * 7);
+                let workspace = resolve_workspace(state, schedule);
+                let target = resolve_target(state, schedule, workspace.is_some());
+                let cadence = format_cadence(&schedule.cadence);
+                let (top, bottom) = (u8::from(i == 0) * corner, u8::from(i == last && !expanded) * corner);
                 let corners = CornerRadius { nw: top, ne: top, sw: bottom, se: bottom };
                 let row = Row { schedule, derived, target, workspace, cadence, expanded, confirming };
-                let picked = show_schedule_row(ui, state, &p, &row, corners, &mut confirming_delete);
+                let picked = show_schedule_row(ui, state, &p, &row, corners, connected, &mut confirming_delete);
                 action = picked.or(action.take());
+            };
+
+            let render_collapsed_slice = |ui: &mut Ui,
+                                          start_idx: usize,
+                                          end_idx: usize,
+                                          render: &mut dyn FnMut(&mut Ui, usize, bool)| {
+                let count = end_idx - start_idx;
+                if count == 0 {
+                    return;
+                }
+                let leading_hairline = start_idx > 0;
+                let block_top = ui.cursor().top();
+                let total_h = if leading_hairline {
+                    count as f32 * stride
+                } else {
+                    count as f32 * stride - 1.0
+                };
+                // Find the sub-range intersecting `clip` with 1-row overscan.
+                let first_rel = ((clip.top() - block_top - stride) / stride).floor().max(0.0) as usize;
+                let end_rel = (((clip.bottom() - block_top + stride) / stride).ceil().max(0.0) as usize).min(count);
+                if first_rel >= end_rel {
+                    ui.add_space(total_h);
+                    return;
+                }
+                if first_rel > 0 {
+                    let skip_h = if leading_hairline {
+                        first_rel as f32 * stride
+                    } else {
+                        first_rel as f32 * stride - 1.0
+                    };
+                    ui.add_space(skip_h);
+                }
+                for rel in first_rel..end_rel {
+                    let i = start_idx + rel;
+                    if i > 0 {
+                        hairline(ui, &p);
+                    }
+                    render(ui, i, false);
+                }
+                if end_rel < count {
+                    ui.add_space((count - end_rel) as f32 * stride);
+                }
+            };
+
+            if let Some(exp) = expanded_idx {
+                render_collapsed_slice(ui, 0, exp, &mut render_row);
+                if exp > 0 {
+                    hairline(ui, &p);
+                }
+                render_row(ui, exp, true);
+                render_collapsed_slice(ui, exp + 1, total, &mut render_row);
+            } else {
+                render_collapsed_slice(ui, 0, total, &mut render_row);
             }
         });
     });
@@ -850,7 +989,10 @@ pub fn show_schedules_screen(ui: &mut Ui, state: &mut AppState) {
         Some(RowAction::Edit(id)) => {
             confirming_delete = None;
             let schedule = state.schedules.items.iter().find(|s| s.id == id);
-            state.schedules.editor = schedule.map(edit_draft);
+            state.schedules.editor = schedule.map(|s| ScheduleDraft {
+                wants_focus: true,
+                ..edit_draft(s)
+            });
         }
         None => {}
     }
@@ -941,7 +1083,7 @@ fn save_fields(draft: &ScheduleDraft, old: Option<&ScheduleSummary>) -> Result<V
         fields["name"] = if name.is_empty() { Value::Null } else { json!(name) };
     } else {
         if draft.cwd.is_empty() || draft.provider.is_empty() {
-            return Err("Pick a workspace and an assistant".to_owned());
+            return Err("Pick a workspace and a provider".to_owned());
         }
         if !name.is_empty() {
             fields["name"] = json!(name);
@@ -989,16 +1131,40 @@ fn form_row(ui: &mut Ui, p: &Palette, label: &str, answer: impl FnOnce(&mut Ui))
 /// A button that stays tinted while it is on.
 fn chip(ui: &mut Ui, p: &Palette, label: &str, on: bool) -> bool {
     let font = ui_font(Weight::Medium, 13.0);
-    let color = if on { p.foreground } else { p.foreground_muted };
-    let galley = cached_no_wrap_galley(ui.painter(), label, font, color);
-    let size = Vec2::new((galley.size().x + 20.0).ceil(), ui_row(CONTROL_HEIGHT));
+    let measure = cached_no_wrap_galley(ui.painter(), label, font.clone(), p.foreground);
+    let size = Vec2::new((measure.size().x + 20.0).ceil(), ui_row(CONTROL_HEIGHT));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let radius = CornerRadius::same(6);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    crate::render_cache::record_widget(&resp);
+    let hot = resp.hovered() || resp.has_focus();
+    let enabled = ui.is_enabled();
+    let on_fill = p.accent_tint(0.16);
+    let color = if !enabled {
+        p.foreground_extra_muted
+    } else if on {
+        p.status_text(p.foreground, p.block_fill().blend(on_fill))
+    } else if hot {
+        p.foreground
+    } else {
+        p.foreground_muted
+    };
+    let galley = if color == p.foreground {
+        measure
+    } else {
+        cached_no_wrap_galley(ui.painter(), label, font, color)
+    };
+    let radius = card_radius(p, 6);
     if on {
-        ui.painter().rect_filled(rect, radius, p.accent_bright.gamma_multiply(0.16));
+        ui.painter().rect_filled(rect, radius, on_fill);
     }
-    paint_hover(ui, p, resp.id, rect, radius, resp.hovered() || resp.has_focus());
-    let edge = if on { p.accent_bright.gamma_multiply(0.6) } else { p.border };
+    paint_hover(ui, p, resp.id, rect, radius, hot && enabled);
+    let edge = if resp.has_focus() {
+        p.border_focus
+    } else if on {
+        if p.high_contrast { p.accent } else { p.accent_tint(0.6) }
+    } else {
+        p.border
+    };
     ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, edge), StrokeKind::Inside);
     let at = Pos2::new(rect.center().x - galley.size().x * 0.5, row_galley_top(ui.painter(), rect.center().y, &galley));
     ui.painter().galley(at, galley, color);
@@ -1009,7 +1175,7 @@ fn chip(ui: &mut Ui, p: &Palette, label: &str, on: bool) -> bool {
 /// Chip row selecting `value`.
 fn chips(ui: &mut Ui, p: &Palette, choices: &[(u32, &str)], value: &mut u32) {
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
         for &(choice, label) in choices {
             if chip(ui, p, label, *value == choice) {
                 *value = choice;
@@ -1054,7 +1220,7 @@ fn show_when(ui: &mut Ui, p: &Palette, draft: &mut ScheduleDraft, kept: Option<&
         }),
         Repeat::Weekly => form_row(ui, p, "On", |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 // Monday first; bit 0 is Sunday.
                 for (day, label) in [(1, "Mon"), (2, "Tue"), (3, "Wed"), (4, "Thu"), (5, "Fri"), (6, "Sat"), (0, "Sun")] {
                     if chip(ui, p, label, picked.days & (1 << day) != 0) {
@@ -1064,7 +1230,7 @@ fn show_when(ui: &mut Ui, p: &Palette, draft: &mut ScheduleDraft, kept: Option<&
             });
         }),
         Repeat::Monthly => form_row(ui, p, "On day", |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.set_min_height(ui_row(CONTROL_HEIGHT));
                 let style = SelectStyle {
                     width: Some(80.0),
@@ -1073,7 +1239,7 @@ fn show_when(ui: &mut Ui, p: &Palette, draft: &mut ScheduleDraft, kept: Option<&
                     ..Default::default()
                 };
                 select(ui, p, "schedule_date", &picked.date.to_string(), style, |ui| {
-                    egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    menu_scroll(ui, p, 240.0, |ui| {
                         for date in 1..=31 {
                             let label = date.to_string();
                             let row = MenuRow { label: &label, selected: picked.date == date, ..Default::default() };
@@ -1102,17 +1268,28 @@ fn show_when(ui: &mut Ui, p: &Palette, draft: &mut ScheduleDraft, kept: Option<&
     }
 
     let zone = draft.timezone.trim();
+    let zone_valid = !zone.is_empty() && jiff::tz::TimeZone::get(zone).is_ok();
     let untold = draft.picked.repeat == Repeat::Custom && draft.when.trim().is_empty();
+    let danger_text = p.status_text(p.status_danger, p.block_fill());
     let (said, color) = match (kept, chosen(draft)) {
         (Some(kept), _) if untold => {
             (format!("{kept}. Pick how often to change that."), p.foreground_muted)
         }
+        (_, Ok(_)) if !zone_valid => {
+            let msg = if zone.is_empty() {
+                "Pick a time zone".to_owned()
+            } else {
+                format!("\"{zone}\" is not a time zone")
+            };
+            (msg, danger_text)
+        }
         (_, Ok(expression)) => {
-            let said = cron::describe(&expression, &format!("({zone} time)")).unwrap_or_default();
+            let said = cron::describe(&expression, &format!("({zone} time)"))
+                .unwrap_or_else(|| format!("{expression} ({zone})"));
             (format!("Runs: {said}"), p.foreground)
         }
         (_, Err(reason)) if untold => (reason, p.foreground_muted),
-        (_, Err(reason)) => (reason, p.status_danger),
+        (_, Err(reason)) => (reason, danger_text),
     };
     // On a line of its own the text of a borderless button looks indented.
     let toggle_kind = if ui.available_width() < NARROW_FORM { ButtonKind::Secondary } else { ButtonKind::Ghost };
@@ -1120,7 +1297,7 @@ fn show_when(ui: &mut Ui, p: &Palette, draft: &mut ScheduleDraft, kept: Option<&
         ui.horizontal_wrapped(|ui| {
             ui.set_min_height(ui_row(CONTROL_HEIGHT));
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(muted(p, &said).color(color));
+            ui.add(egui::Label::new(muted(p, &said).color(color)).wrap());
             let toggle = if draft.details { "Hide details" } else { "Time zone and cron" };
             if TextButton::new(toggle_kind, toggle).show(ui, p).clicked() {
                 draft.details = !draft.details;
@@ -1170,7 +1347,11 @@ fn show_editor(ui: &mut Ui, state: &mut AppState, p: &Palette, connected: bool) 
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 8.0;
             let title = if draft.id.is_some() { "Edit schedule" } else { "New schedule" };
-            ui.label(muted(p, title).font(ui_font(Weight::SemiBold, 14.0)).color(p.foreground));
+            ui.label(
+                RichText::new(title)
+                    .font(ui_font(Weight::SemiBold, 14.0))
+                    .color(p.foreground),
+            );
             ui.add_enabled_ui(!draft.saving, |ui| {
                 form_row(ui, p, "Task", |ui| {
                     let example = "Such as: check for new bug reports and summarize them";
@@ -1202,25 +1383,30 @@ fn show_editor(ui: &mut Ui, state: &mut AppState, p: &Palette, connected: bool) 
             });
             if let Some(problem) = &draft.error {
                 form_row(ui, p, "", |ui| {
-                    ui.label(muted(p, problem).color(p.status_danger));
+                    let danger = p.status_text(p.status_danger, p.block_fill());
+                    ui.add(egui::Label::new(muted(p, problem).color(danger)).wrap());
                 });
             }
             ui.add_space(4.0);
             form_row(ui, p, "", |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.set_min_height(ui_row(CONTROL_HEIGHT));
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                     let ready = connected && state.schedules.saving_seq.is_none() && fields.is_ok();
                     ui.add_enabled_ui(ready, |ui| {
                         let label = if draft.saving { "Saving" } else { "Save" };
-                        save = TextButton::new(ButtonKind::Primary, label).show(ui, p).clicked();
+                        let button = busy_button(TextButton::new(ButtonKind::Primary, label), draft.saving);
+                        save = button.show(ui, p).clicked();
                     });
                     cancel = TextButton::new(ButtonKind::Secondary, "Cancel").show(ui, p).clicked();
-                    // Schedule timing error already shown above.
-                    if let Err(missing) = &fields
+                    // Schedule timing and time zone errors are already shown above.
+                    if !connected {
+                        ui.add(egui::Label::new(muted(p, "Connect to a host to save.")).wrap());
+                    } else if let Err(missing) = &fields
                         && chosen(&draft).is_ok()
+                        && jiff::tz::TimeZone::get(draft.timezone.trim()).is_ok()
                     {
-                        ui.label(muted(p, missing));
+                        ui.add(egui::Label::new(muted(p, missing)).wrap());
                     }
                 });
             });
@@ -1241,7 +1427,7 @@ fn show_editor(ui: &mut Ui, state: &mut AppState, p: &Palette, connected: bool) 
 
 fn show_compress_button(ui: &mut Ui, p: &Palette, draft: &ScheduleDraft, available: bool) -> egui::Response {
     let button = if draft.compression.is_some() {
-        TextButton::new(ButtonKind::Secondary, "Compressing").busy()
+        busy_button(TextButton::new(ButtonKind::Secondary, "Compressing"), true)
     } else {
         TextButton::new(ButtonKind::Secondary, "Compress").icon(Icon::Sparkles)
     };
@@ -1250,26 +1436,30 @@ fn show_compress_button(ui: &mut Ui, p: &Palette, draft: &ScheduleDraft, availab
 
 /// Workspace and provider pickers for a new schedule.
 fn show_target(ui: &mut Ui, state: &AppState, p: &Palette, draft: &mut ScheduleDraft) {
-    let width = ((ui.available_width() - 8.0) * 0.5).floor().min(220.0);
+    let width = ((ui.available_width() - 8.0) * 0.5).floor().clamp(80.0, 220.0);
     let style = |icon, brand| SelectStyle {
         icon: Some(icon),
         brand,
         width: Some(width),
-        max_text_width: width - 20.0,
+        max_text_width: (width - 20.0).max(20.0),
         menu_width: 260.0,
         ..Default::default()
     };
     let provider_label = if draft.provider.is_empty() {
-        "Assistant".to_owned()
+        "Provider".to_owned()
     } else {
         provider_name(&state.providers, &draft.provider)
     };
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
         super::workspace_picker::directory(ui, state, p, "schedule_project", width, &mut draft.cwd);
         let icon = Icon::for_provider(&draft.provider);
         let brand = BrandIcon::for_provider(&draft.provider);
         select(ui, p, "schedule_provider", &provider_label, style(icon, brand), |ui| {
+            if usable_providers(state).next().is_none() {
+                menu_message(ui, p, "No enabled providers");
+                return;
+            }
             crate::ui::new_workspace::show_cloud_separated(
                 ui,
                 p,
@@ -1301,12 +1491,15 @@ fn show_schedule_row(
     p: &Palette,
     row: &Row<'_>,
     corners: CornerRadius,
+    connected: bool,
     confirm_slot: &mut Option<String>,
 ) -> Option<RowAction> {
     let schedule = row.schedule;
     let mut action = None;
     let size = Vec2::new(ui.available_width(), ui_row(52.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    crate::render_cache::record_widget(&resp);
     flow::opens(&resp);
     if resp.clicked() {
         action = Some(RowAction::ToggleExpand(schedule.id.clone()));
@@ -1329,7 +1522,7 @@ fn show_schedule_row(
         .max_rect(rect.with_max_x(right))
         .layout(Layout::right_to_left(Align::Center));
     let mut buttons = ui.new_child(buttons);
-    action = show_row_buttons(&mut buttons, state, p, row, confirm_slot).or(action);
+    action = show_row_buttons(&mut buttons, state, p, row, connected, confirm_slot).or(action);
     right = buttons.min_rect().left() - 12.0;
 
     // Recent run health sparkline (up to 6 dots) when run history is already loaded.
@@ -1350,11 +1543,7 @@ fn show_schedule_row(
     if row.derived != ScheduleDerivedState::Active {
         badges.insert(0, (state_tone(row.derived), row.derived.label()));
     }
-    let badge_font = ui_font(Weight::Medium, 11.0);
-    let badge_w = |(_, text): &(Tone, &str)| {
-        let galley = cached_no_wrap_galley(ui.painter(), text, badge_font.clone(), Color32::PLACEHOLDER);
-        (galley.size().x + 12.0).ceil() + 6.0
-    };
+    let badge_w = |(_, text): &(Tone, &str)| badge_width(ui, text) + 6.0;
     let left = rect.left() + 44.0;
     let mut badges_w: f32 = badges.iter().map(badge_w).sum();
     // Narrow rows prioritize title over kind badge.
@@ -1365,16 +1554,25 @@ fn show_schedule_row(
     let title_w = (right - left - badges_w - 2.0).max(24.0);
     let painter = ui.painter_at(rect.with_max_x(right.max(left)));
     let shown_w = paint_truncated_text(&painter, left, cy - line, title_w, &title, font, p.foreground);
+    if shown_w >= title_w - 2.0 && title_w > 0.0 {
+        let title_rect = Rect::from_x_y_ranges(left..=(left + shown_w).min(right), cy - line - 9.0..=cy - line + 9.0);
+        let title_resp = ui.interact(title_rect, resp.id.with("title_tip"), Sense::hover());
+        tooltip(title_resp, p, &title, None);
+    }
     // A schedule without a name is titled by its prompt, which the details then need not repeat.
     let prompt = schedule.prompt.trim();
     let prompt_shown = title == prompt.strip_suffix('.').unwrap_or(prompt) && shown_w < title_w - 1.0;
-    let badge_row = Rect::from_x_y_ranges(left + shown_w + 8.0..=right, cy - line - 14.0..=cy - line + 14.0);
-    let badge_row = UiBuilder::new().max_rect(badge_row).layout(Layout::left_to_right(Align::Center));
-    let mut badge_row = ui.new_child(badge_row);
-    badge_row.set_clip_rect(painter.clip_rect());
-    badge_row.spacing_mut().item_spacing.x = 6.0;
-    for (tone, text) in badges {
-        badge(&mut badge_row, p, tone, text);
+    let badge_left = left + shown_w + 8.0;
+    if badge_left < right {
+        let badge_half = ui_row(14.0);
+        let badge_row = Rect::from_x_y_ranges(badge_left..=right, cy - line - badge_half..=cy - line + badge_half);
+        let badge_row = UiBuilder::new().max_rect(badge_row).layout(Layout::left_to_right(Align::Center));
+        let mut badge_row = ui.new_child(badge_row);
+        badge_row.set_clip_rect(painter.clip_rect());
+        badge_row.spacing_mut().item_spacing.x = 6.0;
+        for (tone, text) in badges {
+            badge(&mut badge_row, p, tone, text);
+        }
     }
 
     let now = state.frame_now_secs;
@@ -1403,13 +1601,28 @@ fn show_schedule_row(
     let about = about.join(" \u{b7} ");
     let about_max_w = (right - left).max(0.0);
     let about_w = paint_truncated_text(ui.painter(), left, cy + line, about_max_w, &about, font, p.foreground_muted);
-    if let Some(ws) = &row.workspace
-        && about_w > 0.0
-        && let Some(tip) = workspace_tooltip(ws)
-    {
+    let about_truncated = about_w >= about_max_w - 2.0 && about_max_w > 0.0;
+    if about_w > 0.0 && (about_truncated || row.workspace.is_some()) {
         let sub_rect = Rect::from_x_y_ranges(left..=left + about_w, cy + line - 8.0..=cy + line + 8.0);
         let sub_resp = ui.interact(sub_rect, resp.id.with("ws_sub"), Sense::hover());
-        tooltip(sub_resp, p, &tip, None);
+        crate::render_cache::record_tooltip_rect(sub_resp.interact_rect);
+        if sub_resp.contains_pointer() {
+            let sub_tip = match (about_truncated, row.workspace.as_ref().and_then(workspace_tooltip)) {
+                (true, Some(ws_tip)) => {
+                    if let Some(dir) = row.workspace.as_ref().and_then(|ws| ws.directory.as_deref()).filter(|d| !d.is_empty()) {
+                        Some(format!("{about}\n{dir}"))
+                    } else {
+                        Some(format!("{about}\n{ws_tip}"))
+                    }
+                }
+                (false, Some(ws_tip)) => Some(ws_tip),
+                (true, None) => Some(about.clone()),
+                (false, None) => None,
+            };
+            if let Some(tip) = sub_tip {
+                tooltip(sub_resp, p, &tip, None);
+            }
+        }
     }
 
     if row.expanded {
@@ -1424,6 +1637,7 @@ fn show_row_buttons(
     state: &AppState,
     p: &Palette,
     row: &Row<'_>,
+    connected: bool,
     confirm_slot: &mut Option<String>,
 ) -> Option<RowAction> {
     let id = &row.schedule.id;
@@ -1431,33 +1645,38 @@ fn show_row_buttons(
     if state.schedules.pending_actions.contains(id) {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
         paint_spinner(ui.painter(), rect.center(), 5.5, p.foreground_muted, state.anim_time());
-        ui.ctx().request_repaint();
         return None;
     }
     if row.confirming {
-        let delete = confirm_removal(ui, p, "Delete")?;
-        *confirm_slot = None;
-        return delete.then(|| RowAction::Delete(id.clone()));
+        if !connected {
+            *confirm_slot = None;
+        } else {
+            let delete = confirm_removal(ui, p, "Delete")?;
+            *confirm_slot = None;
+            return delete.then(|| RowAction::Delete(id.clone()));
+        }
     }
     let mut action = None;
-    if IconButton::new(Icon::Trash, "Delete").small().danger().show(ui, p).clicked() {
-        *confirm_slot = Some(id.clone());
-    }
-    if IconButton::new(Icon::Pencil, "Edit").small().show(ui, p).clicked() {
-        action = Some(RowAction::Edit(id.clone()));
-    }
-    if row.derived.is_runnable() {
-        let paused = row.derived == ScheduleDerivedState::Paused;
-        let (icon, label) = if paused { (Icon::Play, "Resume") } else { (Icon::Pause, "Pause") };
-        if IconButton::new(icon, label).small().show(ui, p).clicked() {
-            action = Some(if paused { RowAction::Resume(id.clone()) } else { RowAction::Pause(id.clone()) });
+    ui.add_enabled_ui(connected, |ui| {
+        if IconButton::new(Icon::Trash, "Delete").small().danger().show(ui, p).clicked() {
+            *confirm_slot = Some(id.clone());
         }
-        if !row.schedule.is_heartbeat()
-            && IconButton::new(Icon::Zap, "Run now").small().show(ui, p).clicked()
-        {
-            action = Some(RowAction::RunNow(id.clone()));
+        if IconButton::new(Icon::Pencil, "Edit").small().show(ui, p).clicked() {
+            action = Some(RowAction::Edit(id.clone()));
         }
-    }
+        if row.derived.is_runnable() {
+            let paused = row.derived == ScheduleDerivedState::Paused;
+            let (icon, label) = if paused { (Icon::Play, "Resume") } else { (Icon::Pause, "Pause") };
+            if IconButton::new(icon, label).small().show(ui, p).clicked() {
+                action = Some(if paused { RowAction::Resume(id.clone()) } else { RowAction::Pause(id.clone()) });
+            }
+            if !row.schedule.is_heartbeat()
+                && IconButton::new(Icon::Zap, "Run now").small().show(ui, p).clicked()
+            {
+                action = Some(RowAction::RunNow(id.clone()));
+            }
+        }
+    });
     if let Some(agent_id) = &row.target.agent_id
         && IconButton::new(Icon::ExternalLink, "Open agent").small().show(ui, p).clicked()
     {
@@ -1573,17 +1792,17 @@ fn show_workspace_fact(
         // Its fill reaches past the other values, not its content.
         let val_left = val_left - pad_x;
         let btn_rect = Rect::from_min_size(Pos2::new(val_left, line.top()), Vec2::new(btn_w, row_h));
-        let resp = ui.interact(
-            btn_rect,
-            line_resp.id.with(("open_workspace", schedule_id)),
-            Sense::click(),
-        );
+        let resp = ui
+            .interact(
+                btn_rect,
+                line_resp.id.with(("open_workspace", schedule_id)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        crate::render_cache::record_widget(&resp);
         let hot = resp.hovered() || resp.has_focus();
-        paint_hover(ui, p, resp.id, btn_rect, CornerRadius::same(5), hot);
+        paint_hover(ui, p, resp.id, btn_rect, card_radius(p, 5), hot);
         paint_focus_ring(ui, p, btn_rect, &resp);
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
         let icon_center = Pos2::new(val_left + pad_x + icon_size * 0.5, cy);
         let fallback = (identity_color(mark_name), identity_initial(mark_name));
         paint_project_icon(ui, icon_center, icon_size, image, fallback);
@@ -1631,7 +1850,7 @@ fn inset(ui: &mut Ui, p: &Palette, content: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
         .fill(p.surface0)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(card_radius(p, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1697,9 +1916,9 @@ fn show_schedule_details(
         }
         for (label, value) in facts(state, row) {
             let left = ui.cursor().left();
-            let value_w = ui.available_width() - label_w;
+            let value_w = (ui.available_width() - label_w).max(24.0);
             let value = wrapped_galley(ui, &value, font.clone(), p.foreground, value_w);
-            let row_h = ui_row(20.0);
+            let row_h = ui_row(22.0);
             let height = row_h.max(value.size().y + 4.0);
             let size = Vec2::new(ui.available_width(), height);
             let (line, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -1717,7 +1936,11 @@ fn show_schedule_details(
         let title = if runs.is_empty() { "Runs" } else { "Latest runs" };
         ui.horizontal(|ui| {
             ui.set_min_height(ui_row(24.0));
-            ui.label(muted(p, title).font(ui_font(Weight::Medium, 13.0)).color(p.foreground));
+            ui.label(
+                RichText::new(title)
+                    .font(ui_font(Weight::Medium, 13.0))
+                    .color(p.foreground),
+            );
             let loading = logs.is_some_and(|l| l.loading);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(!loading, |ui| {
@@ -1738,11 +1961,11 @@ fn show_schedule_details(
             let mut runs: Vec<_> = runs.iter().collect();
             runs.sort_by_key(|run| std::cmp::Reverse(iso_secs(&run.started_at)));
             runs.truncate(10);
-            // Size columns to widest entry.
+            // Size columns to widest entry using the painted color so the galley cache hits.
             let small = ui_font(Weight::Regular, 12.0);
             let width = |run: &&ScheduleRun| {
                 let started = clock_time(&run.started_at);
-                cached_no_wrap_galley(ui.painter(), &started, small.clone(), Color32::PLACEHOLDER).size().x
+                cached_no_wrap_galley(ui.painter(), &started, small.clone(), p.foreground).size().x
             };
             let started_w = runs.iter().map(width).fold(0.0, f32::max);
             let max_dur_secs = runs
@@ -1764,7 +1987,7 @@ fn show_schedule_details(
             let none = if schedule.last_run_at.is_some() { "Nothing recorded." } else { "It has not run yet." };
             ui.label(muted(p, none));
         } else {
-            ui.label(muted(p, "Loading"));
+            loading_row(ui, p, "Loading runs…");
         }
     });
     action
@@ -1794,7 +2017,6 @@ fn show_run_row(
     match run.status.as_str() {
         "running" => {
             paint_spinner(ui.painter(), mark, 5.5, p.dot_running, state.anim_time());
-            ui.ctx().request_repaint();
         }
         "failed" => paint_icon(ui, Icon::CircleX, mark, 16.0, p.status_danger),
         "succeeded" => paint_icon(ui, Icon::CircleCheck, mark, 16.0, p.status_success),
@@ -1810,23 +2032,26 @@ fn show_run_row(
         }
     }
     let small = ui_font(Weight::Regular, 12.0);
+    let started_x = rect.left() + 36.0;
+    let left = started_x + started_w + 12.0;
     if let Some(took) = format_run_duration(&run.started_at, run.ended_at.as_deref()) {
         let at = Pos2::new(right, cy);
         let color = p.foreground_extra_muted;
         let took_rect = paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, took, small.clone(), color);
+        let bar_w = 42.0;
+        let bar_right = took_rect.left() - 8.0;
         if max_dur_secs > 0
             && rect.width() >= 420.0
+            && bar_right - bar_w > left + 12.0
             && let Some(secs) = run_duration_secs(&run.started_at, run.ended_at.as_deref())
         {
             let frac = (secs as f32 / max_dur_secs as f32).clamp(0.08, 1.0);
-            let bar_w = 42.0;
-            let bar_right = took_rect.left() - 8.0;
             let bar_rect = Rect::from_min_size(
                 Pos2::new(bar_right - bar_w, (cy - 2.0).round()),
                 Vec2::new(bar_w, 4.0),
             );
             ui.painter()
-                .rect_filled(bar_rect, CornerRadius::same(2), p.border.gamma_multiply(0.6));
+                .rect_filled(bar_rect, card_radius(p, 2), p.border.gamma_multiply(0.6));
             let fill_color = if run.status == "failed" {
                 p.dot_danger.gamma_multiply(0.75)
             } else {
@@ -1837,28 +2062,42 @@ fn show_run_row(
                 Vec2::new((bar_w * frac).max(3.0), 4.0),
             );
             ui.painter()
-                .rect_filled(filled, CornerRadius::same(2), fill_color);
+                .rect_filled(filled, card_radius(p, 2), fill_color);
             right = bar_rect.left() - 10.0;
         } else {
             right = took_rect.left() - 12.0;
         }
     }
-    let at = Pos2::new(rect.left() + 36.0, cy);
+    let at = Pos2::new(started_x, cy);
     let started = clock_time(&run.started_at);
     paint_cached_text(ui.painter(), at, Align2::LEFT_CENTER, started, small.clone(), p.foreground);
-    let left = at.x + started_w + 12.0;
 
     let said = |text: &Option<String>| text.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(ToOwned::to_owned);
     let error = said(&run.error);
-    let color = if error.is_some() { p.status_danger } else { p.foreground_muted };
+    let color = if error.is_some() {
+        p.status_text(p.status_danger, p.surface0)
+    } else {
+        p.foreground_muted
+    };
     if let Some(text) = error.or_else(|| said(&run.output)) {
         let line = single_line_summary(&text, SUMMARY_LENGTH);
         let width = paint_truncated_text(ui.painter(), left, cy, (right - left).max(0.0), &line, small, color);
-        if width >= right - left - 2.0 || line != text {
+        if width > 0.0 && (width >= right - left - 2.0 || line != text) {
             let over = Rect::from_x_y_ranges(left..=left + width, rect.y_range());
             let over = ui.interact(over, resp.id.with("text"), Sense::hover());
             tooltip(over, p, &head(&text, 600), None);
         }
+    } else if !run.status.is_empty() {
+        let status_text = capitalize(&run.status);
+        paint_truncated_text(
+            ui.painter(),
+            left,
+            cy,
+            (right - left).max(0.0),
+            &status_text,
+            small,
+            p.foreground_extra_muted,
+        );
     }
     action
 }
@@ -1867,8 +2106,9 @@ fn show_run_row(
 #[allow(clippy::too_many_arguments)]
 fn show_upcoming_timeline(
     ui: &mut Ui,
+    state: &AppState,
     p: &Palette,
-    resolved: &[(&ScheduleSummary, ScheduleDerivedState, TargetInfo, Option<WorkspaceInfo>, String)],
+    classified: &[(&ScheduleSummary, ScheduleDerivedState, Option<i64>)],
     now_secs: i64,
     expanded_id: Option<&str>,
     active_count: usize,
@@ -1877,40 +2117,55 @@ fn show_upcoming_timeline(
 ) -> Option<String> {
     struct Upcoming<'a> {
         schedule: &'a ScheduleSummary,
-        workspace: Option<&'a str>,
-        cadence: &'a str,
         offset_secs: i64,
         next_iso: &'a str,
     }
 
-    let mut upcoming: Vec<Upcoming<'_>> = resolved
-        .iter()
-        .filter(|(_, derived, _, _, _)| *derived == ScheduleDerivedState::Active)
-        .filter_map(|(schedule, _, _, workspace, cadence)| {
-            let next_iso = schedule.next_run_at.as_deref()?;
-            let ts = next_iso.parse::<jiff::Timestamp>().ok()?.as_second();
-            Some(Upcoming {
-                schedule,
-                workspace: workspace.as_ref().map(|ws| ws.label.as_str()).filter(|s| !s.is_empty()),
-                cadence: cadence.as_str(),
-                offset_secs: (ts - now_secs).max(0),
-                next_iso,
-            })
-        })
-        .collect();
-    if upcoming.is_empty() {
-        return None;
+    let mut soonest: Option<Upcoming<'_>> = None;
+    let mut max_in_week: Option<i64> = None;
+    for &(schedule, derived, next_run_secs) in classified {
+        if derived != ScheduleDerivedState::Active {
+            continue;
+        }
+        let Some(next_iso) = schedule.next_run_at.as_deref() else {
+            continue;
+        };
+        let Some(ts) = next_run_secs else {
+            continue;
+        };
+        let offset_secs = (ts - now_secs).max(0);
+        if offset_secs <= 604_800 {
+            max_in_week = Some(max_in_week.map_or(offset_secs, |cur| cur.max(offset_secs)));
+        }
+        let candidate = Upcoming { schedule, offset_secs, next_iso };
+        let is_earlier = soonest.as_ref().is_none_or(|best| {
+            (candidate.offset_secs, candidate.schedule.id.as_str())
+                < (best.offset_secs, best.schedule.id.as_str())
+        });
+        if is_earlier {
+            soonest = Some(candidate);
+        }
     }
+    let soonest = soonest?;
+    let (window_secs, ticks) = timeline_window(max_in_week.unwrap_or(soonest.offset_secs));
+    let mut upcoming: Vec<Upcoming<'_>> = if soonest.offset_secs <= window_secs {
+        classified
+            .iter()
+            .filter(|(_, derived, _)| *derived == ScheduleDerivedState::Active)
+            .filter_map(|(schedule, _, next_run_secs)| {
+                let next_iso = schedule.next_run_at.as_deref()?;
+                let offset_secs = ((*next_run_secs)? - now_secs).max(0);
+                (offset_secs <= window_secs).then_some(Upcoming {
+                    schedule,
+                    offset_secs,
+                    next_iso,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     upcoming.sort_by_key(|u| (u.offset_secs, u.schedule.id.as_str()));
-
-    let soonest = &upcoming[0];
-    let max_in_week = upcoming
-        .iter()
-        .map(|u| u.offset_secs)
-        .filter(|&o| o <= 604_800)
-        .max()
-        .unwrap_or(soonest.offset_secs);
-    let (window_secs, ticks) = timeline_window(max_in_week);
     let mut picked = None;
 
     list_card(ui, p, |ui| {
@@ -1953,7 +2208,7 @@ fn show_upcoming_timeline(
                     .unwrap_or_default();
                 let pill_font = ui_mono(11.5);
                 let pill_fill = p.accent_tint(0.14);
-                let pill_color = p.status_text(p.accent_bright, p.surface1.blend(pill_fill));
+                let pill_color = p.status_text(p.accent_bright, p.block_fill().blend(pill_fill));
                 let pill_galley = cached_no_wrap_galley(
                     ui.painter(),
                     &countdown,
@@ -1980,42 +2235,68 @@ fn show_upcoming_timeline(
                 x = next_rect.right() + 8.0;
 
                 let title = soonest.schedule.display_title();
-                let max_title_w = (right - x - pill_w - 10.0).max(40.0);
-                let title_w = paint_truncated_text(
-                    ui.painter(),
-                    x,
-                    cy,
-                    max_title_w,
-                    &title,
-                    ui_font(Weight::Medium, 13.0),
-                    p.foreground,
-                );
-                let title_hit = Rect::from_x_y_ranges(x..=x + title_w, header_rect.y_range());
-                let title_resp = ui.interact(title_hit, header_slot.id.with("next_up"), Sense::click());
-                name_button(ui, p, &title_resp, &format!("Next up: {}", soonest.schedule.display_title()));
-                if title_resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                let max_title_w = (right - x - pill_w - 10.0).max(0.0);
+                let title_font = ui_font(Weight::Medium, 13.0);
+                let title_galley =
+                    truncated_galley(ui.painter(), &title, title_font, p.foreground, max_title_w);
+                let title_w = title_galley.size().x;
+                let title_hit = Rect::from_x_y_ranges(x..=(x + title_w).max(x), header_rect.y_range())
+                    .expand2(Vec2::new(4.0, 0.0));
+                let title_resp = ui
+                    .interact(title_hit, header_slot.id.with("next_up"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                crate::render_cache::record_widget(&title_resp);
+                let title_hot = title_resp.hovered() || title_resp.has_focus();
+                if title_w > 0.0 {
+                    paint_hover(
+                        ui,
+                        p,
+                        title_resp.id,
+                        title_hit,
+                        card_radius(p, 4),
+                        title_hot,
+                    );
+                    let title_top = row_galley_top(ui.painter(), cy, &title_galley);
+                    ui.painter().galley(Pos2::new(x, title_top), title_galley, p.foreground);
                 }
+                name_button(ui, p, &title_resp, &format!("Next up: {title}"));
+                let title_resp = if title_w >= max_title_w - 2.0 && max_title_w > 0.0 {
+                    tooltip(title_resp, p, &title, None)
+                } else {
+                    title_resp
+                };
                 if title_resp.clicked() {
                     picked = Some(soonest.schedule.id.clone());
                 }
 
                 let pill_left = (x + title_w + 8.0).min(right - pill_w);
-                if pill_left >= x + title_w + 4.0 {
+                if pill_left >= x + title_w + 4.0 && pill_left + pill_w <= right + 0.5 {
+                    let pill_h = ui_row(18.0);
                     let pill_rect = Rect::from_min_size(
-                        Pos2::new(pill_left, cy - ui_row(9.0)),
-                        Vec2::new(pill_w, ui_row(18.0)),
+                        Pos2::new(pill_left, cy - pill_h * 0.5),
+                        Vec2::new(pill_w, pill_h),
                     );
-                    ui.painter().rect_filled(
-                        pill_rect,
-                        CornerRadius::same(5),
-                        pill_fill,
+                    let pill_radius = card_radius(p, 5);
+                    ui.painter().rect_filled(pill_rect, pill_radius, pill_fill);
+                    if p.high_contrast || p.eink || p.win2k {
+                        ui.painter().rect_stroke(
+                            pill_rect,
+                            pill_radius,
+                            Stroke::new(1.0, p.border_accent),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    let pos = Pos2::new(
+                        pill_rect.center().x - pill_galley.size().x * 0.5,
+                        row_galley_top(ui.painter(), pill_rect.center().y, &pill_galley),
                     );
-                    let pos = pill_rect.center() - pill_galley.size() * 0.5;
                     ui.painter().galley(pos, pill_galley, pill_color);
                 }
 
-                // Horizon track + pips + axis labels
+                // Horizon track + pips + axis labels (omitted when all runs are beyond the 30-day window)
+                if upcoming.is_empty() {
+                    return;
+                }
                 let track_h = ui_row(30.0);
                 let (track_area, track_slot) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), track_h), Sense::hover());
@@ -2023,31 +2304,34 @@ fn show_upcoming_timeline(
                 let track_left = track_area.left() + pad_x;
                 let track_right = (track_area.right() - pad_x).max(track_left + 1.0);
                 let track_w = track_right - track_left;
-                let bar_y = track_area.top() + 8.0;
+                let bar_y = track_area.top() + ui_row(8.0);
                 let bar_rect = Rect::from_min_max(
                     Pos2::new(track_left, bar_y - 1.5),
                     Pos2::new(track_right, bar_y + 1.5),
                 );
+                let track_radius = card_radius(p, 2);
                 ui.painter()
-                    .rect_filled(bar_rect, CornerRadius::same(2), p.border);
+                    .rect_filled(bar_rect, track_radius, p.border);
 
-                // Subtle fill from Now to the soonest firing marker.
-                let soonest_frac = (soonest.offset_secs as f32 / window_secs as f32).clamp(0.0, 1.0);
-                if soonest_frac > 0.005 {
-                    let lead = Rect::from_min_max(
-                        bar_rect.min,
-                        Pos2::new(track_left + track_w * soonest_frac, bar_rect.max.y),
-                    );
-                    ui.painter().rect_filled(
-                        lead,
-                        CornerRadius::same(2),
-                        p.accent_tint(0.35),
-                    );
+                // Subtle fill from Now to the soonest firing marker when it falls in the window.
+                if soonest.offset_secs <= window_secs {
+                    let soonest_frac = (soonest.offset_secs as f32 / window_secs as f32).clamp(0.0, 1.0);
+                    if soonest_frac > 0.005 {
+                        let lead = Rect::from_min_max(
+                            bar_rect.min,
+                            Pos2::new(track_left + track_w * soonest_frac, bar_rect.max.y),
+                        );
+                        ui.painter().rect_filled(
+                            lead,
+                            track_radius,
+                            p.accent_tint(0.35),
+                        );
+                    }
                 }
 
                 // Axis ticks & labels
                 let tick_font = ui_font(Weight::Regular, 10.5);
-                let label_y = bar_y + 12.0;
+                let label_y = bar_y + ui_row(13.0);
                 let last = ticks.len() - 1;
                 for (i, label) in ticks.into_iter().enumerate() {
                     let tx = (track_left + track_w * i as f32 / last as f32).round();
@@ -2070,20 +2354,36 @@ fn show_upcoming_timeline(
                     );
                 }
 
-                // Firing pips (paint reverse order so soonest sits on top)
-                for (idx, item) in upcoming.iter().enumerate().rev() {
+                // Deduplicate colliding pips on large lists so paint cost stays bounded by track width.
+                let mut shown_pips: Vec<(usize, &Upcoming<'_>, f32)> = Vec::new();
+                let mut last_bucket: Option<i32> = None;
+                for (idx, item) in upcoming.iter().enumerate() {
                     if item.offset_secs > window_secs {
-                        continue;
+                        break;
                     }
                     let frac = (item.offset_secs as f32 / window_secs as f32).clamp(0.0, 1.0);
                     let cx = track_left + track_w * frac;
+                    let bucket = (cx / 3.0).round() as i32;
+                    let priority = idx == 0 || expanded_id == Some(item.schedule.id.as_str());
+                    if priority || last_bucket != Some(bucket) {
+                        shown_pips.push((idx, item, cx));
+                        last_bucket = Some(bucket);
+                    }
+                }
+
+                // Firing pips (paint reverse order so soonest sits on top)
+                let pip_ring = p.block_fill();
+                for (idx, item, cx) in shown_pips.into_iter().rev() {
                     let center = Pos2::new(cx, bar_y);
                     let hit = Rect::from_center_size(center, Vec2::splat(16.0));
-                    let resp = ui.interact(
-                        hit,
-                        track_slot.id.with(("pip", &item.schedule.id)),
-                        Sense::click(),
-                    );
+                    let resp = ui
+                        .interact(
+                            hit,
+                            track_slot.id.with(("pip", &item.schedule.id)),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    crate::render_cache::record_widget(&resp);
                     let selected = expanded_id == Some(item.schedule.id.as_str());
                     let is_soonest = idx == 0;
                     let color = p.dot_success;
@@ -2098,25 +2398,36 @@ fn show_upcoming_timeline(
                     let radius = if hot || selected { 5.0 } else if is_soonest { 4.5 } else { 3.5 };
                     ui.painter().circle_filled(center, radius, color);
                     ui.painter()
-                        .circle_stroke(center, radius, Stroke::new(1.0, p.surface1));
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        .circle_stroke(center, radius, Stroke::new(1.0, pip_ring));
+                    if resp.has_focus() {
+                        ui.painter().circle_stroke(center, 8.0, Stroke::new(1.5, p.border_focus));
                     }
                     if resp.clicked() {
                         picked = Some(item.schedule.id.clone());
                     }
-                    let kind = if item.schedule.is_heartbeat() { "Heartbeat" } else { "Schedule" };
-                    let left_str = format_live_countdown(item.next_iso, now_secs).unwrap_or_default();
-                    let at_clock = clock_time(item.next_iso);
-                    let meta = match item.workspace {
-                        Some(ws) => format!("{kind} \u{b7} {} \u{b7} {ws}", item.cadence),
-                        None => format!("{kind} \u{b7} {}", item.cadence),
-                    };
-                    let tip = format!(
-                        "{}\n{meta}\nFires in {left_str} ({at_clock})",
-                        item.schedule.display_title(),
-                    );
-                    tooltip(resp, p, &tip, None);
+                    crate::render_cache::record_tooltip_rect(resp.interact_rect);
+                    if resp.contains_pointer() {
+                        let kind = if item.schedule.is_heartbeat() { "Heartbeat" } else { "Schedule" };
+                        let left_str = format_live_countdown(item.next_iso, now_secs).unwrap_or_default();
+                        let at_clock = clock_time(item.next_iso);
+                        let cadence = format_cadence(&item.schedule.cadence);
+                        let ws = resolve_workspace(state, item.schedule);
+                        let ws_label = ws.as_ref().map(|w| w.label.as_str()).filter(|s| !s.is_empty());
+                        let meta = match ws_label {
+                            Some(ws) => format!("{kind} \u{b7} {cadence} \u{b7} {ws}"),
+                            None => format!("{kind} \u{b7} {cadence}"),
+                        };
+                        let when = if left_str == "now" {
+                            "Firing now".to_owned()
+                        } else {
+                            format!("Fires in {left_str}")
+                        };
+                        let tip = format!(
+                            "{}\n{meta}\n{when} ({at_clock})",
+                            item.schedule.display_title(),
+                        );
+                        tooltip(resp, p, &tip, None);
+                    }
                 }
             });
     });
@@ -2146,17 +2457,17 @@ fn paint_schedule_dial(
                 paint_progress_arc(ui.painter(), center, radius, progress, p.dot_success);
             }
             match provider {
-                Some(provider) => paint_provider(ui, p, provider, center, 13.0),
-                None => paint_icon(ui, icon, center, 13.0, p.foreground_muted),
+                Some(provider) => paint_provider(ui, p, provider, center, 14.0),
+                None => paint_icon(ui, icon, center, 14.0, p.foreground_muted),
             }
         }
         ScheduleDerivedState::Paused => {
             ui.painter()
                 .circle_stroke(center, radius, Stroke::new(1.0, p.border));
-            paint_icon(ui, icon, center, 13.0, p.foreground_muted);
+            paint_icon(ui, icon, center, 14.0, p.foreground_muted);
         }
         _ => {
-            paint_icon(ui, icon, center, 15.0, p.foreground_extra_muted);
+            paint_icon(ui, icon, center, 16.0, p.foreground_extra_muted);
         }
     }
 }
@@ -2191,17 +2502,30 @@ fn paint_run_sparkline(
     runs: &[ScheduleRun],
     id: egui::Id,
 ) -> f32 {
-    let mut recent: Vec<&ScheduleRun> = runs.iter().collect();
-    recent.sort_by_key(|r| iso_secs(&r.started_at));
-    if recent.len() > 6 {
-        recent = recent.split_off(recent.len() - 6);
+    // Select the 6 most recent runs without heap allocation.
+    let mut top: [(i64, &ScheduleRun); 6] = [(i64::MIN, &runs[0]); 6];
+    let mut len = 0usize;
+    for run in runs {
+        let ts = iso_secs(&run.started_at);
+        if len < 6 {
+            top[len] = (ts, run);
+            len += 1;
+        } else if let Some((min_idx, &(min_ts, _))) = top.iter().enumerate().min_by_key(|(_, (t, _))| *t)
+            && ts > min_ts
+        {
+            top[min_idx] = (ts, run);
+        }
     }
+    let recent = &mut top[..len];
+    recent.sort_by_key(|(ts, _)| *ts);
+
     let step = 8.0;
     let total_w = (recent.len().saturating_sub(1) as f32) * step + 6.0;
     let left = right - total_w;
     let mut ok = 0usize;
     let mut failed = 0usize;
-    for (i, run) in recent.iter().enumerate() {
+    let mut running = 0usize;
+    for (i, (_, run)) in recent.iter().enumerate() {
         let color = match run.status.as_str() {
             "succeeded" => {
                 ok += 1;
@@ -2211,21 +2535,41 @@ fn paint_run_sparkline(
                 failed += 1;
                 p.dot_danger
             }
-            "running" => p.dot_running,
+            "running" => {
+                running += 1;
+                p.dot_running
+            }
             _ => p.dot_idle,
         };
         let dot_at = Pos2::new(left + 3.0 + i as f32 * step, cy);
-        let status = if run.status == "failed" { crate::protocol::AgentStatus::Failed } else { crate::protocol::AgentStatus::Idle };
+        let status = if run.status == "failed" {
+            crate::protocol::AgentStatus::Failed
+        } else {
+            crate::protocol::AgentStatus::Idle
+        };
         crate::ui::widgets::paint_status_pip(ui.painter(), dot_at, status, p, color);
     }
     let hit = Rect::from_center_size(Pos2::new(left + total_w * 0.5, cy), Vec2::new(total_w + 6.0, 18.0));
     let resp = ui.interact(hit, id, Sense::hover());
-    let tip = match (ok, failed) {
-        (o, 0) => format!("Last {}: {o} succeeded", plural(recent.len(), "run")),
-        (0, f) => format!("Last {}: {f} failed", plural(recent.len(), "run")),
-        (o, f) => format!("Last {}: {o} succeeded, {f} failed", plural(recent.len(), "run")),
-    };
-    tooltip(resp, p, &tip, None);
+    crate::render_cache::record_tooltip_rect(resp.interact_rect);
+    if resp.contains_pointer() {
+        let mut parts = Vec::new();
+        if ok > 0 {
+            parts.push(format!("{ok} succeeded"));
+        }
+        if failed > 0 {
+            parts.push(format!("{failed} failed"));
+        }
+        if running > 0 {
+            parts.push(format!("{running} running"));
+        }
+        let tip = if parts.is_empty() {
+            format!("Last {}", plural(recent.len(), "run"))
+        } else {
+            format!("Last {}: {}", plural(recent.len(), "run"), parts.join(", "))
+        };
+        tooltip(resp, p, &tip, None);
+    }
     left
 }
 
@@ -3213,4 +3557,115 @@ mod tests {
         reset_schedule_view_memory();
     }
 
+    #[test]
+    fn large_schedule_list_scales_with_visible_rows() {
+        reset_schedule_view_memory();
+        let (ctx, mut state) = test_ctx_and_state();
+        let created = "2026-12-28T10:00:00Z";
+        state.schedules.items = (0..2_000)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "id": format!("sched-{i:04}"),
+                    "name": format!("Job {i:04}"),
+                    "prompt": "Check system health.",
+                    "status": "active",
+                    "cadence": { "type": "every", "everyMs": 900_000 },
+                    "target": { "type": "new-agent", "config": { "provider": "claude", "cwd": "/tmp/repo" } },
+                    "createdAt": created,
+                    "updatedAt": created,
+                }))
+                .unwrap()
+            })
+            .collect();
+        state.schedules.loaded = true;
+        state.schedules.last_fetched = Some(crate::time::Instant::now());
+
+        let mut out = egui::FullOutput::default();
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0)));
+        for _ in 0..2 {
+            out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+                show_schedules_screen(ui, &mut state);
+            });
+            out.textures_delta.clear();
+        }
+        let painted_jobs = out
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text().starts_with("Job ")))
+            .count();
+        assert!(
+            (1..=20).contains(&painted_jobs),
+            "expected only visible rows to be painted, got {painted_jobs}"
+        );
+        reset_schedule_view_memory();
+    }
+
+    #[test]
+    fn monthly_upcoming_schedule_expands_horizon_to_30_days() {
+        let (window, ticks) = timeline_window(15 * 86_400);
+        assert_eq!(window, 2_592_000);
+        assert_eq!(ticks, ["Now", "+1w", "+2w", "+3w", "+30d"]);
+    }
+
+    #[test]
+    fn iso_timestamp_cache_hits_and_stays_bounded() {
+        ISO_SECS_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            cache.entries.clear();
+            cache.hits = 0;
+            cache.misses = 0;
+        });
+
+        let a = "2026-12-28T10:00:00Z";
+        let b = "2026-12-28T11:30:00Z";
+        let first_a = parse_iso_secs(a).expect("valid iso");
+        let first_b = parse_iso_secs(b).expect("valid iso");
+        assert_eq!(first_b - first_a, 5_400);
+        assert_eq!(parse_iso_secs(a), Some(first_a));
+        assert_eq!(parse_iso_secs(b), Some(first_b));
+        assert_eq!(parse_iso_secs("not-a-timestamp"), None);
+        assert_eq!(parse_iso_secs("not-a-timestamp"), None);
+
+        ISO_SECS_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            assert_eq!(cache.misses, 3, "expected 3 initial misses");
+            assert_eq!(cache.hits, 3, "expected 3 cache hits on repeated reads");
+        });
+
+        for i in 0..=ISO_CACHE_CAP + 32 {
+            let key = format!("invalid-iso-{i}");
+            let _ = parse_iso_secs(&key);
+        }
+        ISO_SECS_CACHE.with(|cell| {
+            assert!(cell.borrow().entries.len() <= ISO_CACHE_CAP);
+        });
+    }
+
+    #[test]
+    fn custom_cron_without_prose_still_describes_expression_and_invalid_zone_shows_error() {
+        let (ctx, mut state) = state_with_schedules();
+        state.connection = ConnectionState::Connected(Default::default());
+        state.schedules.editor = Some(ScheduleDraft {
+            prompt: "Run job".into(),
+            picked: Picked { repeat: Repeat::Custom, ..Default::default() },
+            when: "5 4 3 2 1".into(),
+            timezone: "UTC".into(),
+            cwd: "/tmp/repo".into(),
+            provider: "claude".into(),
+            ..Default::default()
+        });
+        let shown = texts(&mut state, &ctx, 640.0);
+        assert!(
+            shown.iter().any(|(t, _)| t.contains("5 4 3 2 1 (UTC)")),
+            "expected fallback cron summary, got: {shown:?}"
+        );
+
+        state.schedules.editor.as_mut().unwrap().timezone = "Nowhere/City".into();
+        let invalid = texts(&mut state, &ctx, 640.0);
+        let tz_errors = invalid
+            .iter()
+            .filter(|(t, _)| t.contains("is not a time zone"))
+            .count();
+        assert_eq!(tz_errors, 1, "expected single timezone validation message: {invalid:?}");
+    }
 }

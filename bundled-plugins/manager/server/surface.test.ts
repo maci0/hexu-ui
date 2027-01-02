@@ -1,3 +1,7 @@
+import { uiStateSnapshotSchema } from "../shared/contracts";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import type { PaseoApi } from "./context";
 import { z } from "zod";
@@ -816,7 +820,7 @@ describe("views, diagnostics and subscriptions", () => {
         });
       },
     });
-    const result = await subscriptions(api, bridge, { action: "usage" });
+    const result = await subscriptions(api, bridge, { action: "usage" }, "/missing-manager-test-home");
     expect(JSON.stringify(result)).not.toContain("hidden");
     expect(result.data?.accounts).toMatchObject([{ windows: [{ usedPercent: 42 }] }]);
     expect(
@@ -1025,10 +1029,11 @@ describe("Vibe Mode vibe_options regression and full control coverage", () => {
     "Marimba",
     "Erhu",
     "Classic",
+    "Epic",
     "Random",
   ] as const;
 
-  test("manager_views_action accepts Reggae, all 10 styles, mood/layout/sound/volume/handsFree/syncResources/potato, and returns resolved readback", async () => {
+  test("manager_views_action accepts all Vibe styles, mood/layout/sound/volume/handsFree/syncResources/potato, and returns resolved readback", async () => {
     const { api, bridge, unsubscribe } = setup();
     unsubscribe();
     const dispatched: Array<Record<string, unknown>> = [];
@@ -1085,7 +1090,7 @@ describe("Vibe Mode vibe_options regression and full control coverage", () => {
         data: { musicStyle: "Reggae", currentStyle: "Reggae" },
       });
 
-      // All 10 styles including Random pass schema validation and handler execution.
+      // All styles including Random pass schema validation and handler execution.
       for (const style of ALL_VIBE_STYLES) {
         const parsed = viewsAction.input.parse({ action: "vibe_options", musicStyle: style });
         const result = await views(api, bridge, parsed);
@@ -1124,7 +1129,7 @@ describe("Vibe Mode vibe_options regression and full control coverage", () => {
       // Pure readback without mutation keys succeeds and returns current resolved state.
       const readback = await views(api, bridge, viewsAction.input.parse({ action: "vibe_options" }));
       expect(readback.data).toMatchObject({ musicStyle: "Reggae", mood: "Ember", volume: 8 });
-      expect(dispatched.length).toBe(13);
+      expect(dispatched.length).toBe(ALL_VIBE_STYLES.length + 3);
 
       // Invalid styles, moods, layouts, and out-of-range volumes are rejected by schema.
       for (const bad of [
@@ -1271,4 +1276,71 @@ describe("repository plugins", () => {
       expect(calls.at(-1)).toEqual(["system", { action, pluginId: "gust", path: "/staged/gust", confirm: true }]);
     }
   });
+});
+
+test("usage reads registered accounts without a window and omits private cache fields", async () => {
+  const { api, bridge, unsubscribe } = setup();
+  unsubscribe();
+  const home = mkdtempSync(join(tmpdir(), "manager-usage-"));
+  try {
+    const dir = join(home, "paseo-subscriptions", "data");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "state.json"), JSON.stringify({
+      accounts: [{ id: "one", family: "antigravity", token: "hidden" }, { id: "two" }],
+    }));
+    const fetchedAt = "2027-01-02T00:00:00.000Z";
+    const reading = {
+      fetchedAt, error: "hidden",
+      windows: [{ label: "Weekly", usedPercent: 14, resetsAt: fetchedAt, history: ["hidden"] }],
+    };
+    writeFileSync(join(dir, "usage.json"), JSON.stringify({ one: reading, two: reading, removed: reading }));
+    const result = await subscriptions(api, bridge, { action: "usage", accountId: "one" }, home);
+    expect(result.ok).toBe(true);
+    expect(result.data?.accounts).toEqual([{
+      id: "one", family: "antigravity", disabled: false, fetchedAt, refreshFailed: true,
+      windows: [{ label: "Weekly", usedPercent: 14, resetsAt: fetchedAt }],
+    }]);
+    expect(JSON.stringify(result)).not.toContain("hidden");
+    writeFileSync(join(dir, "usage.json"), "{");
+    expect((await subscriptions(api, bridge, { action: "usage" }, home)).ok).toBe(false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("layout targets only the session displaying the requested workspace", async () => {
+  const bridge = new UiBridge();
+  const sent: string[] = [];
+  const watch = (sessionId: string) => bridge.subscribe({
+    sessionId, transport: sessionId === "desktop" ? "local_ipc" : "relay", replies: true, signal: new AbortController().signal,
+    async push(event) {
+      if (event.type !== "action") throw new Error("expected action");
+      sent.push(sessionId);
+      bridge.requests.reply(event.action.id, { ok: true, message: "done" });
+    },
+  });
+  const show = (session: string, selectedWorkspaceId: string | null) =>
+    bridge.updateUiState(uiStateSnapshotSchema.parse({ selectedWorkspaceId }), undefined, session);
+  const group = () => bridge.request("layout", { action: "group", workspaceId: "main" });
+  show("desktop", "main");
+  watch("relay");
+  const close = watch("desktop");
+  show("relay", "other");
+  expect((await group()).ok).toBe(true);
+  show("relay", "main");
+  expect((await group()).ok).toBe(false);
+  show("desktop", null);
+  expect((await group()).ok).toBe(true);
+  show("relay", "other");
+  expect((await group()).ok).toBe(false);
+  expect((await bridge.request("settings", {})).ok).toBe(false);
+  close();
+  watch("desktop");
+  expect((await group()).ok).toBe(false);
+  const cmd = layoutAction.input.parse({ action: "list", windowTarget: "local_ipc" });
+  expect((await bridge.request("layout", cmd)).ok).toBe(true);
+  expect((await bridge.request("layout", { ...cmd, windowTarget: "direct" })).ok).toBe(false);
+  watch("another-relay");
+  expect((await bridge.request("layout", { ...cmd, windowTarget: "relay" })).ok).toBe(false);
+  expect(sent).toEqual(["desktop", "relay", "desktop"]);
 });

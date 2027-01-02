@@ -5,6 +5,45 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 
+fn has_entries(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        _ => true,
+    }
+}
+
+fn format_entries(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .map(|item| match item {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            parts.join(", ")
+        }
+        Value::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| match v {
+                    Value::Bool(true) => k.clone(),
+                    Value::String(s) if !s.trim().is_empty() => format!("{k}: {}", s.trim()),
+                    other => format!("{k}: {other}"),
+                })
+                .collect();
+            parts.join(", ")
+        }
+        other => other.to_string(),
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct Plugin {
@@ -32,6 +71,24 @@ enum Outcome {
     Staged(String, bool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerKind {
+    Folder,
+    Discover,
+    Stage(bool),
+}
+
+impl WorkerKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Folder => "Waiting for folder selection",
+            Self::Discover => "Reading repository",
+            Self::Stage(true) => "Linking plugin",
+            Self::Stage(false) => "Preparing plugin",
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Form {
     open: bool,
@@ -40,6 +97,7 @@ struct Form {
     preview: Option<Arc<Preview>>,
     confirm: Option<(usize, bool)>,
     worker: Option<Receiver<Result<Outcome, String>>>,
+    worker_kind: Option<WorkerKind>,
     error: Option<String>,
 }
 
@@ -73,13 +131,20 @@ impl Form {
         self.confirm = None;
         self.error = None;
         self.worker = None;
+        self.worker_kind = None;
     }
 
-    fn start(&mut self, ui: &Ui, job: impl FnOnce() -> Result<Outcome, String> + Send + 'static) {
+    fn start(
+        &mut self,
+        ui: &Ui,
+        kind: WorkerKind,
+        job: impl FnOnce() -> Result<Outcome, String> + Send + 'static,
+    ) {
         let (tx, rx) = crossbeam_channel::bounded(1);
         let ctx = ui.ctx().clone();
         self.error = None;
         self.worker = Some(rx);
+        self.worker_kind = Some(kind);
         std::thread::spawn(move || {
             let _ = tx.send(job());
             crate::pane::wake_panes(&ctx, &[crate::pane::Pane::Conversation]);
@@ -93,6 +158,7 @@ impl Form {
             Err(_) => Err("Plugin worker stopped.".into()),
         };
         self.worker = None;
+        self.worker_kind = None;
         match result {
             Ok(Outcome::Folder(Some(folder))) => {
                 self.invalidate();
@@ -133,22 +199,32 @@ pub(super) fn show(
             "Add from repo / folder"
         },
     )
+    .icon(if form.open { Icon::X } else { Icon::FolderGit2 })
     .enabled(!busy)
     .show(ui, p)
     .clicked()
     {
         form.open = !form.open;
+        if !form.open {
+            form.confirm = None;
+        }
     }
     if form.open {
         ui.add_space(8.0);
         card(ui, p, |ui| {
-            ui.label("Folder, GitHub owner/repo or Git URL");
-            ui.label(muted(
-                p,
-                "Use ?path=subfolder for a directory and #ref for a Git revision.",
-            ));
+            crate::ui::settings::field_label(ui, p, "Folder, GitHub owner/repo or Git URL");
+            ui.add_space(2.0);
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    "Use ?path=subfolder for a directory and #ref for a Git revision.",
+                ))
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            let mut discover = false;
             ui.add_enabled_ui(!busy, |ui| {
-                if text_field(
+                let field = text_field(
                     ui,
                     p,
                     "source",
@@ -156,18 +232,25 @@ pub(super) fn show(
                     "~/Projects/gust",
                     ui.available_width(),
                     Default::default(),
-                )
-                .changed()
-                {
+                );
+                if field.changed() {
                     form.invalidate();
                 }
+                if field.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !form.source.trim().is_empty()
+                {
+                    discover = true;
+                }
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(6.0);
                     #[cfg(any(target_os = "linux", windows))]
                     if TextButton::new(ButtonKind::Secondary, "Choose folder")
                         .show(ui, p)
                         .clicked()
                     {
-                        form.start(ui, || {
+                        form.start(ui, WorkerKind::Folder, || {
                             crate::file_dialog::plugin_folder().map(Outcome::Folder)
                         });
                     }
@@ -185,30 +268,49 @@ pub(super) fn show(
                         .show(ui, p)
                         .clicked()
                     {
-                        let src = source.to_owned();
-                        let host = host.to_owned();
-                        form.invalidate();
-                        form.start(ui, move || {
-                            run(&host, &["discover", "--", &src]).map(Outcome::Found)
-                        });
+                        discover = true;
                     }
                 });
             });
+            if discover {
+                let src = form.source.trim().to_owned();
+                if !src.is_empty() {
+                    let host = host.to_owned();
+                    form.invalidate();
+                    form.start(ui, WorkerKind::Discover, move || {
+                        run(&host, &["discover", "--", &src]).map(Outcome::Found)
+                    });
+                }
+            }
             if form.worker.is_some() {
-                progress_label(ui, p, "Reading repository");
+                ui.add_space(8.0);
+                let label = form.worker_kind.unwrap_or(WorkerKind::Discover).label();
+                loading_row(ui, p, label);
             }
             if let Some(e) = &form.error {
-                ui.label(egui::RichText::new(e).color(Tone::Danger.color(p)));
+                ui.add_space(8.0);
+                notice(ui, p, Icon::CircleAlert, Tone::Danger, e);
             }
         });
         if let Some(preview) = form.preview.clone() {
             if preview.plugins.is_empty() {
-                ui.label(muted(p, "No plugins found in this folder."));
+                ui.add_space(8.0);
+                let empty = if preview.local {
+                    "No plugins found in this folder."
+                } else {
+                    "No plugins found in this repository."
+                };
+                card(ui, p, |ui| {
+                    ui.label(muted(p, empty));
+                });
             }
             const PAGE: usize = 4;
             let pages = preview.plugins.len().div_ceil(PAGE);
+            form.page = form.page.min(pages.saturating_sub(1));
             if pages > 1 {
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(6.0);
                     if TextButton::new(ButtonKind::Secondary, "Previous")
                         .enabled(form.page > 0)
                         .show(ui, p)
@@ -216,7 +318,14 @@ pub(super) fn show(
                     {
                         form.page -= 1;
                     }
-                    ui.label(format!("{} of {pages}", form.page + 1));
+                    ui.label(muted(
+                        p,
+                        format!(
+                            "Page {} of {pages} · {}",
+                            form.page + 1,
+                            plural(preview.plugins.len(), "plugin")
+                        ),
+                    ));
                     if TextButton::new(ButtonKind::Secondary, "Next")
                         .enabled(form.page + 1 < pages)
                         .show(ui, p)
@@ -233,32 +342,62 @@ pub(super) fn show(
                 .skip(form.page * PAGE)
                 .take(PAGE)
             {
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.push_id(i, |ui| {
                     card(ui, p, |ui| {
-                        ui.label(egui::RichText::new(&plugin.name).strong());
-                        ui.label(muted(
-                            p,
-                            &format!("{} · {}", plugin.id, plugin.relative_path),
-                        ));
-                        ui.horizontal_wrapped(|ui| {
-                            badge(ui, p, Tone::Neutral, &plugin.adapter);
-                            if plugin.has_server {
-                                badge(ui, p, Tone::Info, "Server");
-                            }
-                            if plugin.has_client {
-                                badge(ui, p, Tone::Info, "Client");
-                            }
-                        });
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let title = if plugin.name.trim().is_empty() {
+                            plugin.id.as_str()
+                        } else {
+                            plugin.name.as_str()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(title)
+                                    .font(ui_font(Weight::SemiBold, 14.0))
+                                    .color(p.foreground),
+                            )
+                            .wrap(),
+                        );
+                        let subtitle = if plugin.relative_path.trim().is_empty() {
+                            plugin.id.clone()
+                        } else {
+                            format!("{} · {}", plugin.id, plugin.relative_path)
+                        };
+                        if !subtitle.trim().is_empty() {
+                            ui.add(egui::Label::new(muted(p, subtitle)).wrap());
+                        }
+                        if !plugin.adapter.trim().is_empty() || plugin.has_server || plugin.has_client {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::splat(5.0);
+                                if !plugin.adapter.trim().is_empty() {
+                                    badge(ui, p, Tone::Neutral, &plugin.adapter);
+                                }
+                                if plugin.has_server {
+                                    badge(ui, p, Tone::Info, "Server");
+                                }
+                                if plugin.has_client {
+                                    badge(ui, p, Tone::Info, "Client");
+                                }
+                            });
+                        }
+                        let mut declared = false;
                         for (label, data) in [
                             ("Permissions", &plugin.permissions),
                             ("Capabilities", &plugin.capabilities),
                         ] {
-                            if !data.is_null() {
-                                ui.label(format!("{label}  {data}"));
+                            if has_entries(data) {
+                                declared = true;
+                                ui.add(
+                                    egui::Label::new(muted(
+                                        p,
+                                        format!("{label} · {}", format_entries(data)),
+                                    ))
+                                    .wrap(),
+                                );
                             }
                         }
-                        if plugin.permissions.is_null() && plugin.capabilities.is_null() {
+                        if !declared {
                             ui.label(muted(p, "No permissions declared."));
                         }
                         if plugin.installed || view.plugins.iter().any(|item| item.id == plugin.id)
@@ -266,6 +405,7 @@ pub(super) fn show(
                             badge(ui, p, Tone::Success, "Installed");
                         } else {
                             ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::splat(6.0);
                                 for (label, link) in [("Install", false), ("Link", true)] {
                                     if (!link || preview.local)
                                         && TextButton::new(ButtonKind::Secondary, label)
@@ -285,20 +425,46 @@ pub(super) fn show(
                 && let Some(plugin) = preview.plugins.get(i)
             {
                 let verb = if link { "Link" } else { "Install" };
+                let target = if plugin.id.trim().is_empty() {
+                    plugin.name.as_str()
+                } else {
+                    plugin.id.as_str()
+                };
                 let choice = confirm_dialog(
                     ui.ctx(),
                     p,
                     "repo_install",
-                    430.0,
-                    &format!("{verb} and enable {}?", plugin.id),
+                    ui_row(430.0),
+                    &format!("{verb} and enable {target}?"),
                     |ui| {
-                        ui.label(&form.source);
-                        ui.label(&plugin.relative_path);
-                        ui.label(
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(form.source.trim())
+                                    .font(ui_mono(12.0))
+                                    .color(p.foreground),
+                            )
+                            .wrap(),
+                        );
+                        if !plugin.relative_path.trim().is_empty() {
+                            ui.add(egui::Label::new(muted(p, &plugin.relative_path)).wrap());
+                        }
+                        ui.add_space(10.0);
+                        notice(
+                            ui,
+                            p,
+                            Icon::TriangleAlert,
+                            Tone::Warning,
                             "Only install trusted code. This turns on daemon plugins if needed. Plugins run with the daemon’s permissions.",
                         );
                         if link {
-                            ui.label("Changes in this folder can run on the next reload.");
+                            ui.add_space(8.0);
+                            ui.add(
+                                egui::Label::new(muted(
+                                    p,
+                                    "Changes in this folder can run on the next reload.",
+                                ))
+                                .wrap(),
+                            );
                         }
                     },
                     TextButton::new(
@@ -317,7 +483,7 @@ pub(super) fn show(
                         let host = host.to_owned();
                         let id = plugin.id.clone();
                         let fingerprint = plugin.fingerprint.clone();
-                        form.start(ui, move || {
+                        form.start(ui, WorkerKind::Stage(link), move || {
                             #[derive(Deserialize)]
                             struct Staged {
                                 path: String,
@@ -386,5 +552,18 @@ mod tests {
             matches!(form.take_result(),Some(PluginAction::Install(path)) if path=="/plugins/gust")
         );
         assert!(form.take_result().is_none());
+    }
+
+    #[test]
+    fn declared_permissions_format_cleanly_without_raw_json_brackets() {
+        assert_eq!(
+            format_entries(&serde_json::json!(["fs:read", "net"])),
+            "fs:read, net"
+        );
+        assert_eq!(
+            format_entries(&serde_json::json!({"fs": true, "network": "local"})),
+            "fs, network: local"
+        );
+        assert_eq!(format_entries(&serde_json::json!(" read ")), "read");
     }
 }

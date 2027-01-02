@@ -1,9 +1,11 @@
 ---
 name: hexu-tidy
-description: Give projects, workspaces, and agents on every online Hexu or Paseo host clear names, and give each iconless project an icon. Use to tidy, rename, or clean up projects, workspaces, agents, subagents, or project icons, once or on a schedule.
+description: Give projects, workspaces, and agents on every online hexu or Paseo host clear names, and give each iconless project an icon. Use to tidy, rename, or clean up projects, workspaces, agents, subagents, or project icons, once or on a schedule.
 ---
 
-Make one pass over all online hosts, then exit. `scripts/tidy.ts` (beside this file; needs `bun` and a local Hexu or Paseo daemon) lists and edits; no args prints commands.
+Always write the product name `hexu` in lowercase, even in headings and at the start of sentences.
+
+Make one pass over all online hosts, then exit. `scripts/tidy.ts` (beside this file; needs `bun` and a local hexu or Paseo daemon) lists and edits; no args prints commands.
 
 ## Rules
 

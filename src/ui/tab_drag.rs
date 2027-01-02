@@ -5,8 +5,8 @@ use crate::motion;
 use crate::protocol::AgentStatus;
 use crate::state::{ActiveView, AppState};
 use crate::tabs_layout::{PaneContent, SplitDropZone, SplitLayout, TabGroupsState};
-use crate::theme::{Palette, ui_font};
-use crate::ui::widgets::{paint_icon_at, paint_status_indicator, paint_truncated_text};
+use crate::theme::{Palette, ui_font, ui_row};
+use crate::ui::widgets::{cached_no_wrap_galley, paint_icon_at, paint_status_indicator, paint_truncated_text};
 use egui::emath::GuiRounding as _;
 use egui::{Color32, CornerRadius, CursorIcon, Id, Key, LayerId, Order, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use fastframe_fonts::Weight;
@@ -516,11 +516,18 @@ fn paint_drop_preview(
     let layer = LayerId::new(Order::Foreground, Id::unique("hexu_ui_split_drop_preview"));
     let painter = ctx.layer_painter(layer);
 
+    let classic = p.win2k || p.macos9 || p.nextstep;
+    let preview_radius = if classic {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same(8)
+    };
+
     // Outline of the targeted pane, to tell it from the others.
     if is_split {
         painter.rect_stroke(
             target.pane_rect.shrink(2.0),
-            CornerRadius::same(8),
+            preview_radius,
             Stroke::new(1.0, p.accent_bright.gamma_multiply(0.32)),
             StrokeKind::Inside,
         );
@@ -529,12 +536,12 @@ fn paint_drop_preview(
     let fill_alpha = if p.dark { 0.17 } else { 0.13 };
     painter.rect_filled(
         preview,
-        CornerRadius::same(8),
+        preview_radius,
         p.accent_tint(fill_alpha),
     );
     painter.rect_stroke(
         preview,
-        CornerRadius::same(8),
+        preview_radius,
         Stroke::new(2.0, p.accent_bright.gamma_multiply(0.92)),
         StrokeKind::Inside,
     );
@@ -555,33 +562,58 @@ fn paint_drop_preview(
     };
 
     let font = ui_font(Weight::Medium, 12.5);
-    let galley = painter.layout_no_wrap(label.to_owned(), font, p.foreground);
+    let galley = cached_no_wrap_galley(&painter, label, font.clone(), p.foreground);
     const WIRE_W: f32 = 20.0;
     const WIRE_H: f32 = 14.0;
-    let pill_w = (12.0 + WIRE_W + 8.0 + galley.size().x + 12.0).min(preview.width() - 12.0);
-    if pill_w < 44.0 {
+    let pill_h = ui_row(30.0);
+    let max_pill_w = preview.width() - 12.0;
+    let compact_w = WIRE_W + 16.0;
+    if max_pill_w < compact_w || preview.height() < pill_h + 6.0 {
         return;
     }
-    let pill = Rect::from_center_size(preview.center(), Vec2::new(pill_w, 30.0));
-    painter.add(ctx.global_style().visuals.popup_shadow.as_shape(pill, CornerRadius::same(9)));
-    painter.rect_filled(pill, CornerRadius::same(9), p.surface1);
+    let show_label = max_pill_w >= 12.0 + WIRE_W + 8.0 + 24.0 + 12.0;
+    let pill_w = if show_label {
+        (12.0 + WIRE_W + 8.0 + galley.size().x + 12.0).min(max_pill_w)
+    } else {
+        compact_w
+    };
+    let pill_radius = if classic {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same(9)
+    };
+    let pill = Rect::from_center_size(preview.center(), Vec2::new(pill_w, pill_h));
+    painter.add(ctx.global_style().visuals.popup_shadow.as_shape(pill, pill_radius));
+    painter.rect_filled(pill, pill_radius, p.surface1);
     painter.rect_stroke(
         pill,
-        CornerRadius::same(9),
+        pill_radius,
         Stroke::new(1.0, p.accent_bright.gamma_multiply(0.85)),
         StrokeKind::Inside,
     );
     let cy = pill.center().y;
+    let wire_x = if show_label {
+        pill.left() + 12.0
+    } else {
+        (pill.center().x - WIRE_W * 0.5).round_to_pixels(painter.pixels_per_point())
+    };
     let wire = Rect::from_min_size(
-        Pos2::new(pill.left() + 10.0, (cy - WIRE_H * 0.5).round_to_pixels(painter.pixels_per_point())),
+        Pos2::new(wire_x, (cy - WIRE_H * 0.5).round_to_pixels(painter.pixels_per_point())),
         Vec2::new(WIRE_W, WIRE_H),
     );
     paint_zone_wireframe(&painter, p, wire, target.zone);
-    painter.galley(
-        Pos2::new(wire.right() + 8.0, (cy - galley.size().y * 0.5).round_to_pixels(painter.pixels_per_point())),
-        galley,
-        p.foreground,
-    );
+    if show_label {
+        let text_x = wire.right() + 8.0;
+        paint_truncated_text(
+            &painter,
+            text_x,
+            cy,
+            (pill.right() - 12.0 - text_x).max(0.0),
+            label,
+            font,
+            p.foreground,
+        );
+    }
 }
 
 /// Paints a miniature split-layout diagram highlighting which region `zone` occupies.
@@ -591,10 +623,13 @@ fn paint_zone_wireframe(
     rect: Rect,
     zone: SplitDropZone,
 ) {
-    painter.rect_filled(rect, CornerRadius::same(3), p.surface0);
+    let classic = p.win2k || p.macos9 || p.nextstep;
+    let outer_radius = if classic { CornerRadius::ZERO } else { CornerRadius::same(3) };
+    let inner_radius = if classic { CornerRadius::ZERO } else { CornerRadius::same(2) };
+    painter.rect_filled(rect, outer_radius, p.surface0);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(3),
+        outer_radius,
         Stroke::new(1.0, p.border_accent),
         StrokeKind::Inside,
     );
@@ -606,7 +641,7 @@ fn paint_zone_wireframe(
         SplitDropZone::Bottom => inner.with_min_y(inner.center().y + 0.5),
         SplitDropZone::Center => inner,
     };
-    painter.rect_filled(active, CornerRadius::same(2), p.accent_bright);
+    painter.rect_filled(active, inner_radius, p.accent_bright);
 }
 
 fn ghost_for_content<'a>(
@@ -691,22 +726,31 @@ fn paint_drag_ghost(
     let layer = LayerId::new(Order::Tooltip, Id::unique("hexu_ui_tab_drag_ghost"));
     let painter = ctx.layer_painter(layer);
     let font = ui_font(Weight::Medium, 12.5);
-    let text_w = painter
-        .layout_no_wrap(title.clone(), font.clone(), p.foreground)
+    let screen = ctx.viewport_rect();
+    let max_ghost_w = (screen.width() - 16.0).max(60.0);
+    let text_w = cached_no_wrap_galley(&painter, &title, font.clone(), p.foreground)
         .size()
         .x
-        .min(180.0);
-    let pill_w = (32.0 + text_w + 14.0).clamp(90.0, 226.0);
-    let pill_h = 28.0;
+        .min(ui_row(180.0));
+    let pill_w = (32.0 + text_w + 14.0)
+        .clamp(ui_row(90.0), ui_row(226.0))
+        .min(max_ghost_w);
+    let pill_h = ui_row(28.0);
     let size = Vec2::new(pill_w, pill_h);
-    let corner = ctx.viewport_rect().max - size - Vec2::splat(8.0);
-    let rect = Rect::from_min_size((pointer + Vec2::new(12.0, 10.0)).min(corner), size);
-    painter.add(ctx.global_style().visuals.popup_shadow.as_shape(rect, CornerRadius::same(7)));
-    painter.rect_filled(rect, CornerRadius::same(7), p.surface1);
+    let min_corner = screen.min + Vec2::splat(8.0);
+    let max_corner = (screen.max - size - Vec2::splat(8.0)).max(min_corner);
+    let rect = Rect::from_min_size((pointer + Vec2::new(12.0, 10.0)).clamp(min_corner, max_corner).round(), size);
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same(7)
+    };
+    painter.add(ctx.global_style().visuals.popup_shadow.as_shape(rect, radius));
+    painter.rect_filled(rect, radius, p.surface1);
     let border = group_color.unwrap_or(p.accent_bright).gamma_multiply(0.85);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(7),
+        radius,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );

@@ -32,8 +32,9 @@ const MAX_DETAIL_PRECONTEXT_LINES: usize = 2_000;
 const MAX_DETAIL_PRECONTEXT_BYTES: usize = 128 * 1024;
 /// Extra lines tokenized past the bottom of the viewport so small scrolls hit cache immediately.
 const LOOKAHEAD_LINES: usize = 32;
-/// Per-frame time budget for advancing incremental diff highlighting on the UI thread.
-const HIGHLIGHT_STEP_BUDGET: Duration = Duration::from_millis(2);
+/// Per-frame time budget for advancing incremental diff highlighting on the UI thread,
+/// leaving headroom for layout and painting within the 1 ms frame budget.
+const HIGHLIGHT_STEP_BUDGET: Duration = Duration::from_micros(600);
 /// Upper bounds on cached file syntax entries and total retained spans.
 const MAX_CACHED_FILES: usize = 64;
 const MAX_CACHED_SPANS: usize = 200_000;
@@ -56,19 +57,61 @@ thread_local! {
 /// plus common extensionless or suffixed filenames.
 pub fn diff_language(path: &str) -> &str {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    if name.eq_ignore_ascii_case("cargo.lock") {
+    if name.eq_ignore_ascii_case("cargo.lock")
+        || name.eq_ignore_ascii_case("poetry.lock")
+        || name.eq_ignore_ascii_case("uv.lock")
+    {
         return "toml";
     }
-    if name.starts_with("Dockerfile.") || name.starts_with("Containerfile.") {
+    if name.eq_ignore_ascii_case("flake.lock") || name.eq_ignore_ascii_case("bun.lock") {
+        return "json";
+    }
+    let lower_starts = |prefix: &str| {
+        name.len() >= prefix.len() && name.is_char_boundary(prefix.len()) && name[..prefix.len()].eq_ignore_ascii_case(prefix)
+    };
+    if lower_starts("dockerfile.")
+        || lower_starts("containerfile.")
+        || name.eq_ignore_ascii_case("dockerfile")
+        || name.eq_ignore_ascii_case("containerfile")
+    {
         return "dockerfile";
     }
-    if name.starts_with("Makefile.") || name.eq_ignore_ascii_case("gnumakefile") {
+    if lower_starts("makefile.")
+        || lower_starts("justfile.")
+        || name.eq_ignore_ascii_case("gnumakefile")
+        || name.eq_ignore_ascii_case("justfile")
+    {
         return "Makefile";
+    }
+    if name.eq_ignore_ascii_case("build")
+        || name.eq_ignore_ascii_case("build.bazel")
+        || name.eq_ignore_ascii_case("workspace")
+        || name.eq_ignore_ascii_case("workspace.bazel")
+    {
+        return "py";
+    }
+    if name.eq_ignore_ascii_case("cmakelists.txt") {
+        return "cmake";
+    }
+    if name.eq_ignore_ascii_case("gemfile")
+        || name.eq_ignore_ascii_case("rakefile")
+        || name.eq_ignore_ascii_case("podfile")
+        || name.eq_ignore_ascii_case("fastfile")
+        || name.eq_ignore_ascii_case("vagrantfile")
+    {
+        return "rb";
     }
     if matches!(
         name,
-        ".bashrc" | ".zshrc" | ".bash_profile" | ".profile" | ".zprofile" | ".zshenv"
+        ".eslintrc" | ".prettierrc" | ".babelrc" | ".swcrc"
     ) {
+        return "json";
+    }
+    if matches!(
+        name,
+        ".bashrc" | ".zshrc" | ".bash_profile" | ".profile" | ".zprofile" | ".zshenv" | ".env"
+    ) || name.starts_with(".env.")
+    {
         return "sh";
     }
     language_of(name)
@@ -313,7 +356,7 @@ static PREFETCHED_DETAILS: Mutex<VecDeque<CachedDetailDiff>> = Mutex::new(VecDeq
 
 fn keep_prefetched<T>(cache: &Mutex<VecDeque<T>>, result: T) {
     let evicted = {
-        let mut cache = cache.lock().unwrap();
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
         let evicted = (cache.len() == PREFETCHED_DIFFS)
             .then(|| cache.pop_front())
             .flatten();
@@ -345,7 +388,7 @@ pub(crate) fn prefetch_file_diff(file: &ParsedDiffFile) -> bool {
         };
         if PREFETCHED_SYNTAX
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .any(|(cached, _)| *cached == key)
         {
@@ -361,7 +404,7 @@ pub(crate) fn prefetch_file_diff(file: &ParsedDiffFile) -> bool {
 
 fn take_prefetched_file(key: FileDiffSyntaxKey, store: &mut DiffSyntaxStore, tick: u64) {
     let warmed = {
-        let mut cache = PREFETCHED_SYNTAX.lock().unwrap();
+        let mut cache = PREFETCHED_SYNTAX.lock().unwrap_or_else(|e| e.into_inner());
         cache
             .iter()
             .position(|(cached, _)| *cached == key)
@@ -518,6 +561,7 @@ pub struct DiffGalleyKey {
     diff_add_bg: [u8; 4],
     diff_del_bg: [u8; 4],
     font_size_bits: u32,
+    font_family_hash: u64,
     wrap_width_bits: u32,
     ppp_bits: u32,
     atlas_resets: u32,
@@ -550,6 +594,14 @@ impl DiffGalleyStore {
 
 thread_local! {
     static DIFF_GALLEY_CACHE: RefCell<DiffGalleyStore> = RefCell::new(DiffGalleyStore::default());
+}
+
+fn hash_font_family(family: &egui::FontFamily) -> u64 {
+    match family {
+        egui::FontFamily::Proportional => 1,
+        egui::FontFamily::Monospace => 2,
+        egui::FontFamily::Name(name) => fnv_bytes(fnv_u64(FNV_OFFSET, 3), name.as_bytes()),
+    }
 }
 
 fn hash_spans(spans: &[Span]) -> u64 {
@@ -679,6 +731,7 @@ pub fn cached_diff_galley(
         diff_add_bg: p.diff_add_bg.to_array(),
         diff_del_bg: p.diff_del_bg.to_array(),
         font_size_bits: font.size.to_bits(),
+        font_family_hash: hash_font_family(&font.family),
         wrap_width_bits: wrap_width.to_bits(),
         ppp_bits,
         atlas_resets,
@@ -792,12 +845,18 @@ pub fn parse_hunk_starts(header: &str) -> (Option<u32>, Option<u32>) {
 
 fn path_from_diff_git(line: &str) -> Option<&str> {
     let rest = line.strip_prefix("diff --git ")?;
-    if let Some((_, b)) = rest.rsplit_once(" b/") {
-        return Some(b.trim());
+    if let Some((_, b)) = rest.rsplit_once(" \"b/") {
+        return Some(b.trim().trim_end_matches('"'));
     }
-    rest.split_whitespace()
-        .last()
-        .map(|s| s.strip_prefix("b/").or_else(|| s.strip_prefix("a/")).unwrap_or(s))
+    if let Some((_, b)) = rest.rsplit_once(" b/") {
+        return Some(b.trim().trim_matches('"'));
+    }
+    rest.split_whitespace().last().map(|s| {
+        let s = s.trim_matches('"');
+        s.strip_prefix("b/")
+            .or_else(|| s.strip_prefix("a/"))
+            .unwrap_or(s)
+    })
 }
 
 fn path_from_patch_header(line: &str) -> Option<&str> {
@@ -806,7 +865,8 @@ fn path_from_patch_header(line: &str) -> Option<&str> {
         .or_else(|| line.strip_prefix("--- "))?
         .split('\t')
         .next()?
-        .trim();
+        .trim()
+        .trim_matches('"');
     if rest.is_empty() || rest == "/dev/null" {
         return None;
     }
@@ -833,6 +893,7 @@ fn pair_detail_word_diffs(rows: &mut [DetailDiffRow]) {
             continue;
         }
         let rem_start = i;
+        i += 1;
         while i < n && rows[i].sign == '-' && !rows[i].file_boundary {
             i += 1;
         }
@@ -929,7 +990,18 @@ fn build_prepared_detail_diff(detail: &ToolCallDetail, max_lines: usize) -> Prep
                     }
                     continue;
                 }
-                if text.starts_with("index ") {
+                if text.starts_with("index ")
+                    || text.starts_with("old mode ")
+                    || text.starts_with("new mode ")
+                    || text.starts_with("deleted file mode ")
+                    || text.starts_with("new file mode ")
+                    || text.starts_with("copy from ")
+                    || text.starts_with("copy to ")
+                    || text.starts_with("rename from ")
+                    || text.starts_with("rename to ")
+                    || text.starts_with("similarity index ")
+                    || text.starts_with("dissimilarity index ")
+                {
                     continue;
                 }
             }
@@ -1113,19 +1185,29 @@ fn highlight_prepared_detail(diff: &mut PreparedDetailDiff, detail: &ToolCallDet
         if row.sign == '@' {
             if let (Some(hl), Some((old_lines, new_lines))) = (active_hl.as_mut(), &precontext) {
                 let (o_start, n_start) = parse_hunk_starts(&row.text);
-                if let Some(o_target) = o_start.map(|s| s.saturating_sub(1) as usize) {
-                    let end = o_target.min(old_lines.len());
-                    while old_fed < end {
-                        hl.advance_old(old_lines[old_fed]);
-                        old_fed += 1;
-                    }
+                let o_end = o_start
+                    .map(|s| (s.saturating_sub(1) as usize).min(old_lines.len()))
+                    .unwrap_or(old_fed);
+                let n_end = n_start
+                    .map(|s| (s.saturating_sub(1) as usize).min(new_lines.len()))
+                    .unwrap_or(new_fed);
+                // Advance identical pre-hunk prefix lines once while both streams are still shared.
+                while old_fed < o_end
+                    && new_fed < n_end
+                    && old_fed == new_fed
+                    && old_lines[old_fed] == new_lines[new_fed]
+                {
+                    let _ = hl.next_line(DiffLineKind::Context, old_lines[old_fed]);
+                    old_fed += 1;
+                    new_fed += 1;
                 }
-                if let Some(n_target) = n_start.map(|s| s.saturating_sub(1) as usize) {
-                    let end = n_target.min(new_lines.len());
-                    while new_fed < end {
-                        hl.advance_new(new_lines[new_fed]);
-                        new_fed += 1;
-                    }
+                while old_fed < o_end {
+                    hl.advance_old(old_lines[old_fed]);
+                    old_fed += 1;
+                }
+                while new_fed < n_end {
+                    hl.advance_new(new_lines[new_fed]);
+                    new_fed += 1;
                 }
             }
             tokens.push(Vec::new());
@@ -1218,7 +1300,7 @@ pub(crate) fn prefetch_detail_diff(detail: &ToolCallDetail, key: DetailDiffKey) 
             .any(|entry| entry.key == key && entry.diff.highlighted)
     }) || PREFETCHED_DETAILS
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .any(|entry| entry.key == key)
     {
@@ -1250,7 +1332,7 @@ pub fn with_prepared_detail_diff<R>(
         let mut cache = cell.borrow_mut();
         if !cache.iter().any(|entry| entry.key == key) {
             let warmed = {
-                let mut ready = PREFETCHED_DETAILS.lock().unwrap();
+                let mut ready = PREFETCHED_DETAILS.lock().unwrap_or_else(|e| e.into_inner());
                 ready
                     .iter()
                     .position(|entry| entry.key == key)
@@ -1571,7 +1653,8 @@ mod tests {
     fn diff_token_colors_meet_wcag_aa_contrast_across_all_themes_and_surfaces() {
         for kind in ThemeKind::ALL {
             let p = Palette::for_theme(kind);
-            for surface in [p.surface0, p.surface1, p.surface_sidebar] {
+            let min = p.least_contrast();
+            for surface in [p.surface0, p.surface1, p.on_card().surface2, p.surface_sidebar] {
                 for diff_kind in [DiffLineKind::Context, DiffLineKind::Add, DiffLineKind::Remove] {
                     let (row_bg, accent) = diff_kind_colors(&p, diff_kind);
                     let colors = DiffColors::new(&p, surface, row_bg, accent);
@@ -1589,12 +1672,12 @@ mod tests {
                         let r_row = contrast(colors.row[token as usize], row_surface);
                         let r_word = contrast(colors.word[token as usize], word_surface);
                         assert!(
-                            r_row >= 4.5,
-                            "{kind:?} {diff_kind:?} row {token:?}: contrast {r_row:.2} < 4.5"
+                            r_row >= min,
+                            "{kind:?} {diff_kind:?} row {token:?}: contrast {r_row:.2} < {min}"
                         );
                         assert!(
-                            r_word >= 4.5,
-                            "{kind:?} {diff_kind:?} word {token:?}: contrast {r_word:.2} < 4.5"
+                            r_word >= min,
+                            "{kind:?} {diff_kind:?} word {token:?}: contrast {r_word:.2} < {min}"
                         );
                     }
                 }
@@ -1773,6 +1856,8 @@ mod tests {
             check("weights", &weighted, base_p.surface1, DiffLineKind::Add, line, &spans_rs, word, &font, 240.0);
             check("surface", &base_p, base_p.surface0, DiffLineKind::Add, line, &spans_rs, word, &font, 240.0);
             check("font_size", &base_p, base_p.surface1, DiffLineKind::Add, line, &spans_rs, word, &FontId::monospace(14.0), 240.0);
+            let bold_mono = crate::mono_font::face(12.0, true, false);
+            check("font_family", &base_p, base_p.surface1, DiffLineKind::Add, line, &spans_rs, word, &bold_mono, 240.0);
             check("wrap_width", &base_p, base_p.surface1, DiffLineKind::Add, line, &spans_rs, word, &font, 120.0);
         });
         out.textures_delta.clear();
@@ -1949,5 +2034,157 @@ mod tests {
             ..Default::default()
         };
         assert!(file_syntax_key(&too_many_bytes).is_none());
+    }
+
+    #[test]
+    fn diff_language_recognizes_common_config_and_build_files() {
+        assert_eq!(diff_language("deploy/dockerfile.prod"), "dockerfile");
+        assert_eq!(diff_language("Containerfile"), "dockerfile");
+        assert_eq!(diff_language("Containerfile.dev"), "dockerfile");
+        assert_eq!(diff_language("Justfile"), "Makefile");
+        assert_eq!(diff_language("Justfile.ci"), "Makefile");
+        assert_eq!(diff_language("BUILD"), "py");
+        assert_eq!(diff_language("pkg/BUILD.bazel"), "py");
+        assert_eq!(diff_language("WORKSPACE"), "py");
+        assert_eq!(diff_language("CMakeLists.txt"), "cmake");
+        assert_eq!(diff_language("Gemfile"), "rb");
+        assert_eq!(diff_language("flake.lock"), "json");
+        assert_eq!(diff_language("bun.lock"), "json");
+        assert_eq!(diff_language("poetry.lock"), "toml");
+        assert_eq!(diff_language("uv.lock"), "toml");
+        assert_eq!(diff_language(".prettierrc"), "json");
+        assert_eq!(diff_language(".env"), "sh");
+        assert_eq!(diff_language(".env.local"), "sh");
+    }
+
+    #[test]
+    fn quoted_git_diff_paths_resolve_language() {
+        assert_eq!(
+            path_from_diff_git(r#"diff --git "a/dir/my file.rs" "b/dir/my file.rs""#),
+            Some("dir/my file.rs")
+        );
+        assert_eq!(
+            path_from_patch_header("+++ \"b/dir/my file.rs\"\t2026-01-01"),
+            Some("dir/my file.rs")
+        );
+        assert_eq!(
+            diff_language(path_from_diff_git(r#"diff --git "a/my file.rs" "b/my file.rs""#).unwrap()),
+            "rs"
+        );
+    }
+
+    #[test]
+    fn detail_diff_skips_git_extended_headers_and_handles_boundary_removals() {
+        let patch = "\
+diff --git a/old.rs b/new.rs
+similarity index 90%
+rename from old.rs
+rename to new.rs
+new file mode 100644
+index 1111111..2222222 100644
+--- a/old.rs
++++ b/new.rs
+@@ -1,2 +1,2 @@
+-let a = 1;
++let a = 2;
+";
+        let detail = ToolCallDetail {
+            unified_diff: Some(patch.into()),
+            ..Default::default()
+        };
+        let prep = build_prepared_detail_diff(&detail, 100);
+        assert!(prep.rows.iter().all(|r| !r.text.starts_with("similarity index")));
+        assert!(prep.rows.iter().all(|r| !r.text.starts_with("rename ")));
+        assert!(prep.rows.iter().all(|r| !r.text.starts_with("new file mode")));
+
+        // A `-` row with `file_boundary = true` must not loop infinitely in `pair_detail_word_diffs`.
+        let mut rows = vec![
+            DetailDiffRow {
+                sign: '-',
+                text: "let old_val = 1;".into(),
+                old_line: Some(1),
+                new_line: None,
+                word_highlight: None,
+                lang_idx: 0,
+                file_boundary: true,
+            },
+            DetailDiffRow {
+                sign: '+',
+                text: "let new_val = 1;".into(),
+                old_line: None,
+                new_line: Some(1),
+                word_highlight: None,
+                lang_idx: 0,
+                file_boundary: false,
+            },
+        ];
+        pair_detail_word_diffs(&mut rows);
+        assert!(rows[0].word_highlight.is_some());
+        assert!(rows[1].word_highlight.is_some());
+    }
+
+    #[test]
+    fn diff_caches_stay_strictly_bounded_under_churn() {
+        clear_caches_for_test();
+        let ctx = egui::Context::default();
+        warm("rs", "fn main() {}", &ctx);
+        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let font = FontId::monospace(12.0);
+
+        for i in 0..(MAX_CACHED_FILES + 24) {
+            let file = ParsedDiffFile {
+                path: format!("src/file_{i}.rs"),
+                hunks: vec![DiffHunk {
+                    lines: vec![DiffLine {
+                        kind: "add".into(),
+                        content: format!("let v_{i} = {i};"),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let key = file_syntax_key(&file).expect("key");
+            while ensure_file_diff_highlighted(&ctx, &file, key, 0, 0) {}
+        }
+        DIFF_SYNTAX_CACHE.with(|c| {
+            let store = c.borrow();
+            assert!(store.entries.len() <= MAX_CACHED_FILES);
+            assert!(store.total_spans <= MAX_CACHED_SPANS);
+        });
+
+        for i in 0..(MAX_CACHED_DETAIL_DIFFS + 16) {
+            let detail = ToolCallDetail {
+                file_path: Some(format!("src/d_{i}.rs")),
+                unified_diff: Some(format!("@@ -1 +1 @@\n-let a = {i};\n+let b = {i};")),
+                ..Default::default()
+            };
+            with_prepared_detail_diff(&ctx, &detail, 100, |_| {});
+        }
+        DETAIL_DIFF_CACHE.with(|c| {
+            assert!(c.borrow().len() <= MAX_CACHED_DETAIL_DIFFS);
+        });
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for i in 0..(MAX_GALLEY_HALF * 3) {
+                let line = format!("let x_{i} = {i};");
+                let _ = cached_diff_galley(
+                    ui,
+                    &p,
+                    p.surface1,
+                    DiffLineKind::Add,
+                    &line,
+                    &[],
+                    None,
+                    &font,
+                    240.0,
+                );
+            }
+        });
+        out.textures_delta.clear();
+        DIFF_GALLEY_CACHE.with(|c| {
+            let store = c.borrow();
+            assert!(store.new.len() + store.old.len() <= MAX_GALLEY_HALF * 2);
+        });
     }
 }

@@ -897,6 +897,8 @@ pub struct BuiltinPluginUisConfig {
     #[serde(default = "default_true")]
     pub statistics: bool,
     #[serde(default = "default_true")]
+    pub shared_board: bool,
+    #[serde(default = "default_true")]
     pub skills: bool,
     #[serde(default = "default_true")]
     pub schedules: bool,
@@ -930,6 +932,7 @@ impl Default for BuiltinPluginUisConfig {
             spydr: true,
             quick_terminal: true,
             statistics: true,
+            shared_board: true,
             skills: true,
             schedules: true,
             agent_graph: true,
@@ -1029,6 +1032,7 @@ impl BuiltinPluginUisConfig {
                 | "hive"
                 | "quick-terminal"
                 | "paseo-statistics"
+                | "hexu-ui-shared-board"
                 | "hexu-ui-skills"
                 | "hexu-ui-schedules"
                 | "hexu-ui-agent-graph"
@@ -1053,6 +1057,7 @@ impl BuiltinPluginUisConfig {
             "hive" => self.use_spydr(),
             "quick-terminal" => self.enabled && self.quick_terminal,
             "paseo-statistics" => self.use_statistics(),
+            "hexu-ui-shared-board" => self.enabled && self.shared_board,
             "hexu-ui-skills" => self.use_skills(),
             "hexu-ui-schedules" => self.use_schedules(),
             "hexu-ui-agent-graph" => self.use_agent_graph(),
@@ -1078,6 +1083,7 @@ impl BuiltinPluginUisConfig {
             "hive" => self.spydr = enabled,
             "quick-terminal" => self.quick_terminal = enabled,
             "paseo-statistics" => self.statistics = enabled,
+            "hexu-ui-shared-board" => self.shared_board = enabled,
             "hexu-ui-skills" => self.skills = enabled,
             "hexu-ui-schedules" => self.schedules = enabled,
             "hexu-ui-agent-graph" => self.agent_graph = enabled,
@@ -1599,6 +1605,9 @@ pub struct AppConfig {
     /// Draws no more frames than the display shows. Off, motion is drawn as fast as it can be.
     #[serde(default = "default_true")]
     pub vsync: bool,
+    /// Requests VRR-compatible presentation on supported DX12 surfaces.
+    #[serde(default)]
+    pub adaptive_sync: bool,
     /// Optional manual frame rate cap, in frames per second. `None` leaves animated repaints uncapped.
     #[serde(default)]
     pub max_fps: Option<u32>,
@@ -1858,6 +1867,7 @@ impl Default for AppConfig {
             animate_home: true,
             arena_visualizations: true,
             vsync: true,
+            adaptive_sync: false,
             max_fps: None,
             download_updates: true,
             restart_on_update: true,
@@ -2077,6 +2087,7 @@ impl AppConfig {
                         spydr: false,
                         quick_terminal: false,
                         statistics: false,
+                        shared_board: false,
                         skills: false,
                         schedules: false,
                         agent_graph: false,

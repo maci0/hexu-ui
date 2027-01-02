@@ -32,7 +32,7 @@ impl GraphicsBackend {
 
     pub fn detail_text(&self) -> String {
         match self {
-            Self::WebGpu { adapter } => match adapter.as_deref().filter(|s| !s.is_empty()) {
+            Self::WebGpu { adapter } => match adapter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(name) => format!("{name}, WebGPU"),
                 None => "WebGPU".to_owned(),
             },
@@ -40,11 +40,11 @@ impl GraphicsBackend {
                 renderer,
                 fallback_reason,
             } => {
-                let mut text = match renderer.as_deref().filter(|s| !s.is_empty()) {
+                let mut text = match renderer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(name) => format!("{name}, WebGL2"),
                     None => "WebGL2".to_owned(),
                 };
-                if let Some(reason) = fallback_reason.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(reason) = fallback_reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     text.push_str(" (fallback: ");
                     text.push_str(reason);
                     text.push(')');
@@ -87,8 +87,10 @@ mod boot {
         let old = get_canvas(document, canvas_id)?;
         let fresh: HtmlCanvasElement = document.create_element("canvas")?.dyn_into()?;
         fresh.set_id(canvas_id);
-        if let Some(label) = old.get_attribute("aria-label") {
-            let _ = fresh.set_attribute("aria-label", &label);
+        for attr in ["aria-label", "tabindex", "class", "role"] {
+            if let Some(value) = old.get_attribute(attr) {
+                let _ = fresh.set_attribute(attr, &value);
+            }
         }
         if let Some(parent) = old.parent_node() {
             parent.replace_child(&fresh, &old)?;
@@ -270,15 +272,29 @@ mod boot {
         match start_webgl2(canvas, initial_url.clone(), demo, initial_theme, None).await {
             Ok(label) => Ok(label),
             Err(gl_err) => {
-                if preference == RendererPreference::WebGl2Only || !has_webgpu {
-                    return Err(gl_err);
+                if preference == RendererPreference::WebGl2Only {
+                    return Err(JsValue::from_str(&format!(
+                        "WebGL2 initialization failed (fallback disabled by ?renderer=webgl2): {}",
+                        js_value_to_string(&gl_err)
+                    )));
                 }
-                log::warn!(
-                    "WebGL2 unavailable, falling back to WebGPU: {}",
-                    js_value_to_string(&gl_err)
-                );
+                if !has_webgpu {
+                    return Err(JsValue::from_str(&format!(
+                        "WebGL2 initialization failed and WebGPU (navigator.gpu) is unavailable in this browser: {}",
+                        js_value_to_string(&gl_err)
+                    )));
+                }
+                let gl_msg = js_value_to_string(&gl_err);
+                log::warn!("WebGL2 unavailable, falling back to WebGPU: {gl_msg}");
                 let fresh = recreate_canvas(&document, canvas_id)?;
-                start_webgpu(fresh, initial_url, demo, initial_theme).await
+                start_webgpu(fresh, initial_url, demo, initial_theme)
+                    .await
+                    .map_err(|gpu_err| {
+                        JsValue::from_str(&format!(
+                            "WebGL2 failed ({gl_msg}); WebGPU fallback also failed ({})",
+                            js_value_to_string(&gpu_err)
+                        ))
+                    })
             }
         }
     }
@@ -286,3 +302,38 @@ mod boot {
 
 #[cfg(target_arch = "wasm32")]
 pub use boot::start_hexu_ui_web;
+
+#[cfg(test)]
+mod tests {
+    use super::GraphicsBackend;
+
+    #[test]
+    fn graphics_backend_labels_and_details() {
+        let webgpu = GraphicsBackend::WebGpu {
+            adapter: Some("Apple M3".to_owned()),
+        };
+        assert_eq!(webgpu.short_label(), "WebGPU");
+        assert_eq!(webgpu.detail_text(), "Apple M3, WebGPU");
+
+        let webgpu_anon = GraphicsBackend::WebGpu {
+            adapter: Some(String::new()),
+        };
+        assert_eq!(webgpu_anon.detail_text(), "WebGPU");
+
+        let webgl = GraphicsBackend::WebGl2 {
+            renderer: Some("ANGLE (Metal)".to_owned()),
+            fallback_reason: Some("no adapter".to_owned()),
+        };
+        assert_eq!(webgl.short_label(), "WebGL2");
+        assert_eq!(
+            webgl.detail_text(),
+            "ANGLE (Metal), WebGL2 (fallback: no adapter)"
+        );
+
+        let webgl_plain = GraphicsBackend::WebGl2 {
+            renderer: Some("   ".to_owned()),
+            fallback_reason: Some("  \t ".to_owned()),
+        };
+        assert_eq!(webgl_plain.detail_text(), "WebGL2");
+    }
+}

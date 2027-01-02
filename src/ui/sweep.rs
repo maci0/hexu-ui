@@ -6,15 +6,15 @@ use crate::navigate::{DAY, WEEK};
 use crate::pane;
 use crate::protocol::WorkspaceDescriptor;
 use crate::state::{AppState, ConnectionState};
-use crate::theme::{Palette, identity_color, ui_font, ui_row};
+use crate::theme::{Palette, icon_px, identity_color, ui_font, ui_mono, ui_row};
 use crate::ui::plugins::{list_card, opening_row};
 use crate::ui::timeline::show_unconnected;
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, TextButton, Tone, badge, card, clicked_alone, empty_state, hairline, key_cap, muted,
-    notice, page, page_header, paint_icon, paint_meter, paint_path, paint_project_icon, paint_truncated_text,
-    tool_chip, tooltip, ui_text,
+    ButtonKind, CONTROL_HEIGHT, TextButton, Tone, badge, card, clicked_alone, empty_state, hairline, key_cap,
+    lines_tooltip, muted, notice, page, page_header, paint_hairline, paint_icon, paint_meter, paint_path,
+    paint_project_icon, paint_truncated_text, tool_chip, tooltip, tooltip_text,
 };
-use egui::{Align, CornerRadius, Key, Layout, Modifiers, Pos2, Sense, Stroke, Ui, Vec2};
+use egui::{Align, CornerRadius, Key, Layout, Modifiers, Pos2, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 use fastframe_fonts::Weight;
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -246,7 +246,7 @@ fn shortcut(ui: &Ui, state: &AppState) -> Option<Action> {
                 Key::A => Action::Archive,
                 Key::O => Action::Open,
                 Key::N | Key::ArrowRight => Action::Skip,
-                Key::ArrowLeft => Action::Previous,
+                Key::P | Key::ArrowLeft => Action::Previous,
                 Key::Z => Action::Undo,
                 _ => return true,
             };
@@ -266,20 +266,46 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
     let mut row_text = std::mem::take(&mut state.sweep.row_text);
     page(ui, "sweep", 1120.0, |ui| {
         page_header(ui, &p, "Sweep", "Review workspaces quiet for at least a week.", |ui| {
+            let connected = matches!(state.connection, ConnectionState::Connected(_));
+            let can_archive_matching = state.sweep.queue.len() > 1 && !state.sweep.bulk.busy() && connected;
             let archive = TextButton::new(ButtonKind::Secondary, "Archive matching")
-                .enabled(state.sweep.queue.len() > 1 && !state.sweep.bulk.busy()
-                    && matches!(state.connection, ConnectionState::Connected(_)))
+                .enabled(can_archive_matching)
                 .show(ui, &p);
             if clicked_alone(&archive) {
                 action = Some(Action::ArchiveMatching);
             }
-            key_cap(ui, &p, "Z");
-            let undo = TextButton::new(ButtonKind::Ghost, "Undo").icon(Icon::Undo2)
-                .enabled(!state.sweep.undo.is_empty()).show(ui, &p);
-            if clicked_alone(&undo) {
-                action = Some(Action::Undo);
+            if can_archive_matching {
+                tooltip(archive, &p, "Review and archive all matching workspaces", None);
+            } else {
+                let reason = if !connected {
+                    "Connect to a daemon to archive workspaces"
+                } else if state.sweep.bulk.busy() {
+                    "Bulk archive is already in progress"
+                } else {
+                    "Requires at least two matching workspaces"
+                };
+                archive.on_disabled_hover_ui(|ui| tooltip_text(ui, &p, reason, None));
             }
-            tooltip(undo, &p, "Undo the last Keep or Snooze", None);
+            ui.add_space(4.0);
+            let can_undo = !state.sweep.undo.is_empty();
+            let undo_btn = TextButton::new(ButtonKind::Ghost, "Undo").icon(Icon::Undo2).enabled(can_undo);
+            let undo_size = Vec2::new(
+                undo_btn.width(ui) + 4.0 + super::widgets::badge_width(ui, "Z"),
+                ui_row(CONTROL_HEIGHT),
+            );
+            ui.allocate_ui_with_layout(undo_size, Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let undo = undo_btn.show(ui, &p);
+                if clicked_alone(&undo) {
+                    action = Some(Action::Undo);
+                }
+                if can_undo {
+                    tooltip(undo, &p, "Undo the last Keep or Snooze", None);
+                } else {
+                    undo.on_disabled_hover_ui(|ui| tooltip_text(ui, &p, "Nothing to undo yet", None));
+                }
+                key_cap(ui, &p, "Z");
+            });
         });
         if state.sweep.left == 0 && show_unconnected(ui, state, &p) {
             return;
@@ -354,8 +380,10 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
 fn progress(ui: &mut Ui, p: &Palette, sweep: &Sweep) {
     let reviewed = sweep.reviewed();
     let left = sweep.left + sweep.pending.len();
-    let summary = ui_text(format!("{reviewed} reviewed · {left} left"), 13.0, p.foreground).strong();
-    let counts = muted(p, format!("{} kept   ·   {} snoozed   ·   {} archived", sweep.kept, sweep.undo.len() - sweep.kept, sweep.archived));
+    let summary = RichText::new(format!("{reviewed} reviewed · {left} left"))
+        .font(ui_font(Weight::SemiBold, 13.0))
+        .color(p.foreground);
+    let counts = muted(p, format!("{} kept · {} snoozed · {} archived", sweep.kept, sweep.undo.len().saturating_sub(sweep.kept), sweep.archived));
     if ui.available_width() < ui_row(410.0) {
         ui.label(summary);
         ui.label(counts);
@@ -366,7 +394,7 @@ fn progress(ui: &mut Ui, p: &Palette, sweep: &Sweep) {
         });
     }
     let (track, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 7.0), Sense::hover());
-    paint_meter(ui, p, track, reviewed as f32 / (reviewed + left) as f32, p.accent);
+    paint_meter(ui, p, track, reviewed as f32 / (reviewed + left) as f32, p.meter());
     ui.add_space(14.0);
 }
 
@@ -383,22 +411,32 @@ fn age(state: &AppState, touched: Option<i64>) -> String {
 
 fn workspace(ui: &mut Ui, state: &AppState, id: &str, action: &mut Option<Action>) {
     let p = &state.palette;
-    let ws = &state.workspaces[id];
+    let Some(ws) = state.workspaces.get(id) else {
+        return;
+    };
     card(ui, p, |ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-        let (head, slot) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(48.0)), Sense::hover());
-        project_icon(ui, state, ws, head.left_center() + Vec2::new(20.0, 0.0), 38.0);
-        let left = head.left() + 52.0;
+        let icon_size = icon_px(38.0);
+        let (head, slot) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(48.0).max(icon_size + 6.0)), Sense::hover());
+        project_icon(ui, state, ws, head.left_center() + Vec2::new((icon_size * 0.5).max(20.0), 0.0), 38.0);
+        let left = head.left() + icon_size + 14.0;
         let label = age(state, state.sweep.queue[state.sweep.at].1);
         let mut tags = ui.new_child(egui::UiBuilder::new().max_rect(head).layout(Layout::right_to_left(Align::Center)));
         let tag = badge(&mut tags, p, Tone::Accent, &label);
-        let width = tag.rect.left() - left - 8.0;
+        let width = (tag.rect.left() - left - 8.0).max(0.0);
         let y = head.center().y;
         paint_truncated_text(ui.painter(), left, y - ui_row(10.0), width, ws.title_across_projects(),
             ui_font(Weight::SemiBold, 18.0), p.foreground);
-        paint_truncated_text(ui.painter(), left, y + ui_row(12.0), width, ws.name_beside_title(),
+        let subtitle = ws.name_beside_title();
+        paint_truncated_text(ui.painter(), left, y + ui_row(12.0), width, subtitle,
             ui_font(Weight::Regular, 13.0), p.foreground_muted);
-        tooltip(slot, p, ws.title_across_projects(), None);
+        if slot.hovered() {
+            let mut tip = vec![(ws.title_across_projects().to_owned(), false)];
+            if !subtitle.is_empty() {
+                tip.push((subtitle.to_owned(), false));
+            }
+            lines_tooltip(slot, p, &tip);
+        }
 
         ui.add_space(4.0);
         let (line, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(21.0)), Sense::hover());
@@ -414,7 +452,7 @@ fn workspace(ui: &mut Ui, state: &AppState, id: &str, action: &mut Option<Action
         let w = paint_truncated_text(ui.painter(), line.left() + 21.0, line.center().y, line.width() * 0.46,
             &label, text.clone(), p.foreground_muted);
         let start = line.left() + w + 32.0;
-        paint_path(ui.painter(), start, line.center().y, line.right() - start, ws.directory(), text, p.foreground_muted);
+        paint_path(ui.painter(), start, line.center().y, (line.right() - start).max(0.0), ws.directory(), text, p.foreground_muted);
         tooltip(resp, p, ws.directory(), None);
         ui.horizontal_wrapped(|ui| {
             if let Some(branch) = ws.branch.as_deref().filter(|branch| !branch.is_empty()) {
@@ -422,9 +460,64 @@ fn workspace(ui: &mut Ui, state: &AppState, id: &str, action: &mut Option<Action
                 let galley = super::widgets::cached_no_wrap_galley(ui.painter(), branch, font.clone(), p.foreground);
                 let size = Vec2::new((galley.size().x + 36.0).ceil().min(ui.available_width()), ui_row(24.0));
                 let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-                ui.painter().rect_filled(rect, 5, Tone::Neutral.badge_fill(p));
+                let fill = Tone::Neutral.badge_fill(p);
+                if p.win2k {
+                    ui.painter().rect(
+                        rect,
+                        CornerRadius::ZERO,
+                        crate::win2k::FACE,
+                        Stroke::new(1.0, crate::win2k::SHADOW),
+                        StrokeKind::Inside,
+                    );
+                } else if p.macos9 || p.nextstep {
+                    ui.painter().rect(
+                        rect,
+                        CornerRadius::ZERO,
+                        fill,
+                        Stroke::new(1.0, p.border),
+                        StrokeKind::Inside,
+                    );
+                } else if let Some(g) = p.glass
+                    && g.kind == crate::theme::GlassKind::LiquidGlass
+                {
+                    let r = (rect.height() * 0.5).round() as u8;
+                    ui.painter().rect(
+                        rect,
+                        CornerRadius::same(r),
+                        fill,
+                        Stroke::new(1.0, g.bevel_outer),
+                        StrokeKind::Inside,
+                    );
+                    super::glass::paint_top_specular_rim(
+                        ui.painter(),
+                        rect,
+                        f32::from(r),
+                        g.rim_top.gamma_multiply(0.70),
+                    );
+                } else {
+                    let r = if p.winxp { 3 } else { 5 };
+                    if p.high_contrast {
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(r),
+                            fill,
+                            Stroke::new(1.0, p.border),
+                            StrokeKind::Inside,
+                        );
+                    } else {
+                        ui.painter().rect_filled(rect, CornerRadius::same(r), fill);
+                    }
+                    if let Some(g) = p.glass {
+                        super::glass::paint_top_specular_rim(
+                            ui.painter(),
+                            rect,
+                            f32::from(r),
+                            g.rim_top.gamma_multiply(0.55),
+                        );
+                    }
+                }
                 paint_icon(ui, Icon::GitBranch, rect.left_center() + Vec2::new(14.0, 0.0), 14.0, p.foreground_muted);
-                paint_truncated_text(ui.painter(), rect.left() + 26.0, rect.center().y, rect.width() - 34.0, branch, font, p.foreground);
+                paint_truncated_text(ui.painter(), rect.left() + 26.0, rect.center().y, (rect.width() - 34.0).max(0.0), branch, font, p.foreground);
                 tooltip(resp, p, branch, None);
             }
             let (status, tone, _) = git_status(ws);
@@ -432,8 +525,8 @@ fn workspace(ui: &mut Ui, state: &AppState, id: &str, action: &mut Option<Action
             if let Some(stat) = ws.diff_stat.filter(|s| s.additions > 0 || s.deletions > 0) {
                 ui.add_space(4.0);
                 ui.label(muted(p, "Diff"));
-                ui.label(ui_text(format!("+{}", stat.additions), 13.0, p.diff_add_text).strong());
-                ui.label(ui_text(format!("−{}", stat.deletions), 13.0, p.diff_del_text).strong());
+                ui.label(RichText::new(format!("+{}", stat.additions)).font(ui_mono(12.0)).color(p.diff_add_text));
+                ui.label(RichText::new(format!("−{}", stat.deletions)).font(ui_mono(12.0)).color(p.diff_del_text));
             }
         });
         ui.add_space(6.0);
@@ -476,12 +569,12 @@ fn signals(ui: &mut Ui, state: &AppState, ws: &WorkspaceDescriptor) {
     ui.add_space(8.0);
     let agents = state.agents_in(&ws.id);
     ui.horizontal_wrapped(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(18.0, ui_row(20.0)), Sense::hover());
         paint_icon(ui, Icon::Bot, rect.center(), 16.0, p.foreground_muted);
         if agents.is_empty() {
             ui.label(muted(p, "No agents"));
         } else {
-            ui.label(ui_text(plural(agents.len(), "agent"), 13.0, p.foreground).strong());
+            ui.label(RichText::new(plural(agents.len(), "agent")).font(ui_font(Weight::SemiBold, 13.0)).color(p.foreground));
             // Only idle workspaces enter Sweep.
             badge(ui, p, Tone::Neutral, if agents.len() == 1 { "Idle" } else { "All idle" });
         }
@@ -503,12 +596,15 @@ fn signals(ui: &mut Ui, state: &AppState, ws: &WorkspaceDescriptor) {
         let (line, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(22.0)), Sense::hover());
         let w = paint_truncated_text(ui.painter(), line.left(), line.center().y, line.width() * 0.6, a.display_title(),
             ui_font(Weight::Medium, 13.0), p.foreground);
-        paint_truncated_text(ui.painter(), line.left() + w + 10.0, line.center().y, line.width() - w - 10.0,
+        paint_truncated_text(ui.painter(), line.left() + w + 10.0, line.center().y, (line.width() - w - 10.0).max(0.0),
             &detail, ui_font(Weight::Regular, 12.0), p.foreground_muted);
-        resp.on_hover_ui(|ui| {
-            ui.label(a.display_title());
-            ui.label(muted(p, detail));
-        });
+        if resp.hovered() {
+            let mut lines = vec![(a.display_title().to_owned(), false)];
+            if !detail.is_empty() {
+                lines.push((detail, false));
+            }
+            lines_tooltip(resp, p, &lines);
+        }
         let (body, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(56.0)), Sense::hover());
         super::switcher::paint_message(ui, p, body, state.agent_message(&a.id, 360, true));
     }
@@ -528,7 +624,8 @@ fn actions(ui: &mut Ui, p: &Palette, can_skip: bool, action: &mut Option<Action>
             if choice == Action::Open && ui.available_rect_before_wrap().width() < ui_row(205.0) {
                 ui.end_row();
             }
-            let button = TextButton::new(kind, label).icon(icon).enabled(choice != Action::Skip || can_skip);
+            let enabled = choice != Action::Skip || can_skip;
+            let button = TextButton::new(kind, label).icon(icon).enabled(enabled);
             let size = Vec2::new(button.width(ui) + 4.0 + super::widgets::badge_width(ui, key), ui_row(CONTROL_HEIGHT));
             ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -536,7 +633,13 @@ fn actions(ui: &mut Ui, p: &Palette, can_skip: bool, action: &mut Option<Action>
                 if clicked_alone(&btn) {
                     *action = Some(choice);
                 }
-                tooltip(btn, p, tip, None);
+                if enabled {
+                    tooltip(btn, p, tip, None);
+                } else {
+                    btn.on_disabled_hover_ui(|ui| {
+                        tooltip_text(ui, p, "No other workspaces in this queue", None);
+                    });
+                }
                 key_cap(ui, p, key);
             });
         }
@@ -548,15 +651,22 @@ fn up_next(ui: &mut Ui, state: &AppState, action: &mut Option<Action>, text: &mu
     let sweep = &state.sweep;
     let count = sweep.queue.len() - 1;
     list_card(ui, p, |ui| {
-        ui.horizontal(|ui| {
+        let head = Vec2::new(ui.available_width(), ui_row(42.0));
+        ui.allocate_ui_with_layout(head, Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            ui.set_min_height(ui_row(42.0));
             ui.add_space(14.0);
-            ui.label(ui_text("Up next", 14.0, p.foreground).strong());
+            ui.label(RichText::new("Up next").font(ui_font(Weight::SemiBold, 14.0)).color(p.foreground));
             badge(ui, p, Tone::Neutral, &count.to_string());
         });
         hairline(ui, p);
         let height = ui_row(56.0);
+        let card_bottom = if p.win2k || p.macos9 || p.nextstep {
+            0
+        } else if p.winxp {
+            3
+        } else {
+            7
+        };
         let mut rows = |ui: &mut Ui| {
             let size = Vec2::new(ui.available_width(), height * count as f32);
             let (block, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -566,11 +676,13 @@ fn up_next(ui: &mut Ui, state: &AppState, action: &mut Option<Action>, text: &mu
             for n in first..end.min(count) {
                 let index = (sweep.at + 1 + n) % sweep.queue.len();
                 let (id, touched) = &sweep.queue[index];
-                let ws = &state.workspaces[id];
+                let Some(ws) = state.workspaces.get(id) else {
+                    continue;
+                };
                 let top = block.top() + height * n as f32;
                 let row = egui::Rect::from_x_y_ranges(block.x_range(), top..=top + height);
                 if n > 0 {
-                    ui.painter().hline(row.x_range(), row.top(), Stroke::new(1.0, p.border));
+                    paint_hairline(ui, p, row);
                 }
                 let name = ws.title_across_projects();
                 let (status, color) = match dirty(ws) {
@@ -578,33 +690,37 @@ fn up_next(ui: &mut Ui, state: &AppState, action: &mut Option<Action>, text: &mu
                     Some(true) => ("Changes", p.status_warning),
                     None => ("Unknown", p.foreground_muted),
                 };
-                let count = state.agents_in(id).len();
+                let agents_count = state.agents_in(id).len();
                 text.clear();
                 write!(text, "Review {name}, {status}, ").unwrap();
                 let start = text.len();
                 if let Some(at) = touched {
-                    write!(text, "{}d quiet  ·  ", (state.frame_now_secs - at) / DAY).unwrap();
+                    write!(text, "{}d quiet · ", (state.frame_now_secs - at) / DAY).unwrap();
                 }
-                match count {
+                match agents_count {
                     0 => text.push_str("No agents"),
                     1 => text.push_str("1 agent"),
                     n => write!(text, "{n} agents").unwrap(),
                 }
-                let resp = opening_row(ui, p, row, ui.scope_id().with(id), text, CornerRadius::same(5));
-                super::widgets::paint_focus_ring(ui, p, row, &resp);
+                let bottom = if n + 1 == count { card_bottom } else { 0 };
+                let radius = CornerRadius { nw: 0, ne: 0, sw: bottom, se: bottom };
+                let resp = opening_row(ui, p, row, ui.scope_id().with(id), text, radius);
                 let detail = &text[start..];
                 if clicked_alone(&resp) {
                     *action = Some(Action::Jump(index));
                 }
+                if resp.hovered() {
+                    lines_tooltip(resp, p, &[(name.to_owned(), false), (format!("{status} · {detail}"), false)]);
+                }
                 project_icon(ui, state, ws, row.left_center() + Vec2::new(26.0, 0.0), 26.0);
                 let x = row.left() + 50.0;
                 let y = row.center().y;
-                let width = row.right() - x - 30.0;
+                let width = (row.right() - x - 30.0).max(0.0);
                 paint_truncated_text(ui.painter(), x, y - ui_row(10.0), width, name, ui_font(Weight::Medium, 13.0), p.foreground);
                 let font = ui_font(Weight::Regular, 12.0);
                 let w = paint_truncated_text(ui.painter(), x, y + ui_row(10.0), width, status, font.clone(),
                     p.status_text(color, p.surface1));
-                paint_truncated_text(ui.painter(), x + w + 10.0, y + ui_row(10.0), width - w - 10.0,
+                paint_truncated_text(ui.painter(), x + w + 10.0, y + ui_row(10.0), (width - w - 10.0).max(0.0),
                     detail, font, p.foreground_muted);
             }
         };

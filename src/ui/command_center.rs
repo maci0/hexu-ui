@@ -1,5 +1,5 @@
 use crate::client::UiCommand;
-use crate::display::{model_name, relative_time, single_line_summary};
+use crate::display::{model_name, relative_time};
 use crate::motion::Pill;
 use crate::clipboard::write_clipboard_text;
 use crate::config::{ContentWidthPreset, DensityPreset, SidebarSort};
@@ -9,7 +9,7 @@ use crate::keybindings::ShortcutAction;
 use crate::session::kept_scroll;
 use crate::state::{ActiveView, AppState, CommandScope, ExplorerTab};
 use crate::plugin_aot::AotPluginTheme;
-use crate::theme::{Palette, ThemeKind, ui_font, ui_mono, ui_row};
+use crate::theme::{Palette, ThemeKind, icon_px, ui_font, ui_mono, ui_row};
 use crate::theme_list::{ThemeGroup, ThemeGroups, ThemeRef, plugin_theme_name};
 use crate::toast::Toast;
 use crate::ui::explorer;
@@ -17,12 +17,13 @@ use crate::ui::tabs;
 use crate::ui::theme_rows::paint_sample;
 use crate::ui::widgets::{
     MenuRow, menu_row, menu_separator, Tone, cached_no_wrap_galley, dialog_backdrop, hairline, hover_fill, key_cap, key_hints,
-    paint_file_icon, paint_focus_ring, paint_hover, paint_icon, paint_spinner, paint_status_indicator, paint_truncated_text,
-    put_line_edit, row_galley_top, scroll_into_view, selected_fill, truncated_galley,
+    middle_elided_galley, paint_file_icon, paint_focus_ring, paint_hover, paint_icon, paint_spinner, paint_status_indicator,
+    paint_truncated_text, paint_waiting_ring, put_line_edit, row_galley_top, scroll_into_view, selected_fill, tooltip,
+    truncated_galley,
 };
 use egui::emath::GuiRounding as _;
 use egui::{
-    Color32, CornerRadius, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, TextFormat, Ui,
+    CornerRadius, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, TextFormat, Ui,
     Vec2, text::LayoutJob, text::TextWrapping,
 };
 use fastframe_fonts::Weight;
@@ -422,9 +423,10 @@ impl Command {
         Self::ALL.into_iter().chain(Self::SYSTEM)
     }
 
-    /// Whether the command has to be chosen twice. One Enter too many should not archive work.
+    /// Whether the command has to be chosen twice. One Enter too many should not archive work or
+    /// restart the window.
     const fn asks_first(self) -> bool {
-        matches!(self, Self::ArchiveAgent | Self::ArchiveWorkspace)
+        matches!(self, Self::ArchiveAgent | Self::ArchiveWorkspace | Self::Restart)
     }
 
     fn is_available(self, state: &AppState) -> bool {
@@ -451,8 +453,10 @@ impl Command {
                 .and_then(|id| state.agents.get(id))
                 .is_some_and(|a| a.snapshot.is_running()),
             Self::CloseTab => {
-                matches!(state.active_view, ActiveView::Spydr | ActiveView::Cua)
-                    || state.selected_agent_id.is_some()
+                matches!(
+                    state.active_view,
+                    ActiveView::Spydr | ActiveView::Cua | ActiveView::Browser
+                ) || state.selected_agent_id.is_some()
             }
             Self::ArchiveAgent | Self::NewTabGroup => {
                 state.selected_agent_id.is_some()
@@ -591,7 +595,7 @@ impl Command {
             Self::NextTab => "Next tab",
             Self::PrevTab => "Previous tab",
             Self::FocusComposer => "Focus message box",
-            Self::ToggleDictation => "Start/stop dictation",
+            Self::ToggleDictation => "Start or stop dictation",
             Self::ToggleSidebar => "Toggle sidebar",
             Self::ToggleTasksCard => "Toggle sidebar Tasks card",
             Self::ToggleExplorer => "Toggle explorer",
@@ -849,21 +853,31 @@ impl Command {
             Self::NewTabGroup => mapped(ShortcutAction::NewTabGroup),
             Self::ToggleBroadcastAll => mapped(ShortcutAction::ToggleBroadcast),
             Self::NextAttention => mapped(ShortcutAction::NextAttention),
-            Self::StepWorkspace { back: true } if !cfg!(target_os = "macos") => {
-                Cow::Borrowed("Alt+Left")
-            }
-            Self::StepWorkspace { back: false } if !cfg!(target_os = "macos") => {
-                Cow::Borrowed("Alt+Right")
-            }
+            Self::StepWorkspace { back: true } => Cow::Borrowed(if cfg!(target_os = "macos") {
+                "Ctrl+Cmd+Left"
+            } else {
+                "Alt+Left"
+            }),
+            Self::StepWorkspace { back: false } => Cow::Borrowed(if cfg!(target_os = "macos") {
+                "Ctrl+Cmd+Right"
+            } else {
+                "Alt+Right"
+            }),
             Self::NextTab => Cow::Borrowed("Ctrl+Tab"),
             Self::PrevTab => Cow::Borrowed("Ctrl+Shift+Tab"),
             Self::FocusComposer => mapped(ShortcutAction::FocusComposer),
             Self::ToggleDictation => mapped(ShortcutAction::ToggleDictation),
             Self::ToggleSidebar => mapped(ShortcutAction::ToggleSidebar),
             Self::ToggleExplorer => mapped(ShortcutAction::ToggleExplorer),
-            Self::Find => Cow::Borrowed("Ctrl+F"),
-            Self::AnswerRequest { allow: true } => Cow::Borrowed("Alt+Enter"),
-            Self::AnswerRequest { allow: false } => Cow::Borrowed("Alt+Shift+Backspace"),
+            Self::Find => Cow::Borrowed(if cfg!(target_os = "macos") { "Cmd+F" } else { "Ctrl+F" }),
+            Self::AnswerRequest { allow: true } => {
+                Cow::Borrowed(if cfg!(target_os = "macos") { "Opt+Enter" } else { "Alt+Enter" })
+            }
+            Self::AnswerRequest { allow: false } => Cow::Borrowed(if cfg!(target_os = "macos") {
+                "Opt+Shift+Backspace"
+            } else {
+                "Alt+Shift+Backspace"
+            }),
             Self::ToggleFocus => mapped(ShortcutAction::FocusMode),
             Self::CycleTheme => mapped(ShortcutAction::CycleTheme),
             Self::Stroll => mapped(ShortcutAction::Stroll),
@@ -1225,14 +1239,17 @@ struct PaletteStateKey {
     listed_agents_len: usize,
     files_ptr: usize,
     files_len: usize,
+    file_listing_revision: u64,
     diff_files_ptr: usize,
     diff_files_len: usize,
+    diff_version: u64,
     recent_hash: u64,
     selected_workspace_id: Option<String>,
     selected_agent_id: Option<String>,
     active_view: ActiveView,
-    flags: u32,
+    flags: u64,
     aot_count: usize,
+    aot_hash: u64,
     plugins_revision: u64,
     workspace_names: crate::config::WorkspaceNames,
     ws_tabs_gt_one: bool,
@@ -1256,28 +1273,42 @@ impl PaletteStateKey {
     fn from_state(state: &AppState) -> Self {
         let mut rh = std::collections::hash_map::DefaultHasher::new();
         state.command_center.recent.hash(&mut rh);
-        let flags = u32::from(state.is_split())
-            | (u32::from(state.broadcast.active) << 1)
-            | (u32::from(state.waits_for_approval()) << 2)
-            | (u32::from(state.closed_tabs.is_empty()) << 3)
-            | (u32::from(state.config.experimental_aot_plugins) << 4)
-            | (u32::from(state.config.timeline_tasks.enabled) << 5)
-            | (u32::from(state.has_resources_view() || state.features().network_tunnel) << 6)
-            | (u32::from(state.use_builtin_subscriptions()) << 7)
-            | (u32::from(state.use_builtin_aliases()) << 8)
-            | (u32::from(state.use_builtin_cleanup()) << 9)
-            | (u32::from(state.config.builtin_plugin_uis.use_yolo()) << 10)
-            | (u32::from(state.config.builtin_plugin_uis.use_spydr()) << 11)
-            | (u32::from(state.config.builtin_plugin_uis.use_statistics()) << 12)
-            | (u32::from(state.config.builtin_plugin_uis.use_skills()) << 13)
-            | (u32::from(state.config.builtin_plugin_uis.use_schedules()) << 14)
-            | (u32::from(state.config.builtin_plugin_uis.use_agent_graph()) << 15)
-            | (u32::from(state.config.builtin_plugin_uis.use_agent_arena()) << 16)
-            | (u32::from(state.config.builtin_plugin_uis.use_resources()) << 17)
-            | (u32::from(state.config.builtin_plugin_uis.use_import_sessions()) << 18)
-            | (u32::from(state.config.builtin_plugin_uis.use_bug_reports()) << 19)
-            | (u32::from(standard_local_daemon(state)) << 20)
-            | (u32::from(state.features().workspace_board) << 21);
+        let flags = u64::from(state.is_split())
+            | (u64::from(state.broadcast.active) << 1)
+            | (u64::from(state.waits_for_approval()) << 2)
+            | (u64::from(state.closed_tabs.is_empty()) << 3)
+            | (u64::from(state.config.experimental_aot_plugins) << 4)
+            | (u64::from(state.config.timeline_tasks.enabled) << 5)
+            | (u64::from(state.has_resources_view() || state.features().network_tunnel) << 6)
+            | (u64::from(state.use_builtin_subscriptions()) << 7)
+            | (u64::from(state.use_builtin_aliases()) << 8)
+            | (u64::from(state.use_builtin_cleanup()) << 9)
+            | (u64::from(state.config.builtin_plugin_uis.use_yolo()) << 10)
+            | (u64::from(state.config.builtin_plugin_uis.use_spydr()) << 11)
+            | (u64::from(state.config.builtin_plugin_uis.use_statistics()) << 12)
+            | (u64::from(state.config.builtin_plugin_uis.use_skills()) << 13)
+            | (u64::from(state.config.builtin_plugin_uis.use_schedules()) << 14)
+            | (u64::from(state.config.builtin_plugin_uis.use_agent_graph()) << 15)
+            | (u64::from(state.config.builtin_plugin_uis.use_agent_arena()) << 16)
+            | (u64::from(state.config.builtin_plugin_uis.use_resources()) << 17)
+            | (u64::from(state.config.builtin_plugin_uis.use_import_sessions()) << 18)
+            | (u64::from(state.config.builtin_plugin_uis.use_bug_reports()) << 19)
+            | (u64::from(standard_local_daemon(state)) << 20)
+            | (u64::from(state.features().workspace_board) << 21)
+            | (u64::from(state.config.builtin_plugin_uis.use_map()) << 22)
+            | (u64::from(state.config.builtin_plugin_uis.use_sweep()) << 23)
+            | (u64::from(state.config.builtin_plugin_uis.use_visual_ask()) << 24)
+            | (u64::from(state.selected_subagent_count() > 0) << 25)
+            | (u64::from(state.sortie_available()) << 26)
+            | (u64::from(state.cua_available()) << 27)
+            | (u64::from(state.manager_available()) << 28)
+            | (u64::from(super::quick_terminal::is_usable(state)) << 29)
+            | (u64::from(state.config.zen_mode) << 30)
+            | (u64::from(matches!(state.connection, crate::state::ConnectionState::Connected(_))) << 31)
+            | (u64::from(state.browser.handle.is_some()) << 32)
+            | (u64::from(state.is_split_visible()) << 33)
+            | (u64::from(state.is_split_pane_maximized()) << 34)
+            | (u64::from(!state.config.focus_sets.is_empty()) << 35);
         let selected_pinned = state
             .selected_workspace_id
             .as_deref()
@@ -1292,6 +1323,16 @@ impl PaletteStateKey {
             .as_deref()
             .is_some_and(|id| state.tab_groups.group_of(id).is_some());
         let tabs = state.workspace_tab_count_up_to_two();
+        let mut aot_count = 0usize;
+        let mut ah = std::collections::hash_map::DefaultHasher::new();
+        for (pid, out) in state.aot_plugins.loaded_outputs() {
+            aot_count += 1;
+            pid.hash(&mut ah);
+            state.lists_compiled(pid).hash(&mut ah);
+            (out.screens.as_ptr() as usize, out.screens.len()).hash(&mut ah);
+            (out.commands.as_ptr() as usize, out.commands.len()).hash(&mut ah);
+            (out.themes.as_ptr() as usize, out.themes.len()).hash(&mut ah);
+        }
         Self {
             profiles: state.supports_profiles().then_some(state.profile_revision),
             subscriptions_revision: state.subscriptions_revision,
@@ -1303,14 +1344,17 @@ impl PaletteStateKey {
             listed_agents_len: state.listed_agent_ids.len(),
             files_ptr: state.explorer.files.as_ptr() as usize,
             files_len: state.explorer.files.len(),
+            file_listing_revision: state.explorer.file_listing_revision,
             diff_files_ptr: state.explorer.diff_files.as_ptr() as usize,
             diff_files_len: state.explorer.diff_files.len(),
+            diff_version: state.explorer.diff_version,
             recent_hash: rh.finish(),
             selected_workspace_id: state.selected_workspace_id.clone(),
             selected_agent_id: state.selected_agent_id.clone(),
             active_view: state.active_view,
             flags,
-            aot_count: state.aot_plugins.loaded_outputs().count(),
+            aot_count,
+            aot_hash: ah.finish(),
             plugins_revision: state.plugins_revision,
             workspace_names: state.config.workspace_names,
             ws_tabs_gt_one: state.selected_agent_id.is_some() && tabs > 1,
@@ -2395,9 +2439,8 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
         state.prefetch_palette_highlight(ctx, None, None);
         return;
     }
-    if !egui::Popup::is_any_open(ctx)
-        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-    {
+    let popup_open = egui::Popup::is_any_open(ctx);
+    if !popup_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         state.close_command_center(ctx);
         return;
     }
@@ -2431,42 +2474,44 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
     let mut switch_scope: Option<CommandScope> = None;
     let mut reset_scope_on_backspace = false;
 
-    ctx.input_mut(|i| {
-        if i.consume_key(Modifiers::SHIFT, Key::Tab) {
-            switch_scope = Some(active_scope.prev());
-        } else if i.consume_key(Modifiers::NONE, Key::Tab) {
-            switch_scope = Some(active_scope.next());
-        } else if query_empty
-            && state.command_center.scope != CommandScope::All
-            && i.consume_key(Modifiers::NONE, Key::Backspace)
-        {
-            reset_scope_on_backspace = true;
-        }
-        if total_count > 0 {
-            let selected = &mut state.command_center.selected_index;
-            if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
-                *selected = if *selected == last { 0 } else { *selected + 1 };
-                moved = true;
-            } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
-                *selected = if *selected == 0 { last } else { *selected - 1 };
-                moved = true;
-            } else if i.consume_key(Modifiers::NONE, Key::PageDown) {
-                *selected = (*selected + PAGE).min(last);
-                moved = true;
-            } else if i.consume_key(Modifiers::NONE, Key::PageUp) {
-                *selected = selected.saturating_sub(PAGE);
-                moved = true;
-            } else if query_empty && i.consume_key(Modifiers::NONE, Key::Home) {
-                *selected = 0;
-                moved = true;
-            } else if query_empty && i.consume_key(Modifiers::NONE, Key::End) {
-                *selected = last;
-                moved = true;
-            } else if i.consume_key(Modifiers::NONE, Key::Enter) {
-                chosen = nth_item(&sections, *selected).and_then(|s| s.row.to_item(state));
+    if !popup_open {
+        ctx.input_mut(|i| {
+            if i.consume_key(Modifiers::SHIFT, Key::Tab) {
+                switch_scope = Some(active_scope.prev());
+            } else if i.consume_key(Modifiers::NONE, Key::Tab) {
+                switch_scope = Some(active_scope.next());
+            } else if query_empty
+                && state.command_center.scope != CommandScope::All
+                && i.consume_key(Modifiers::NONE, Key::Backspace)
+            {
+                reset_scope_on_backspace = true;
             }
-        }
-    });
+            if total_count > 0 {
+                let selected = &mut state.command_center.selected_index;
+                if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    *selected = if *selected == last { 0 } else { *selected + 1 };
+                    moved = true;
+                } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    *selected = if *selected == 0 { last } else { *selected - 1 };
+                    moved = true;
+                } else if i.consume_key(Modifiers::NONE, Key::PageDown) {
+                    *selected = (*selected + PAGE).min(last);
+                    moved = true;
+                } else if i.consume_key(Modifiers::NONE, Key::PageUp) {
+                    *selected = selected.saturating_sub(PAGE);
+                    moved = true;
+                } else if query_empty && i.consume_key(Modifiers::NONE, Key::Home) {
+                    *selected = 0;
+                    moved = true;
+                } else if query_empty && i.consume_key(Modifiers::NONE, Key::End) {
+                    *selected = last;
+                    moved = true;
+                } else if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    chosen = nth_item(&sections, *selected).and_then(|s| s.row.to_item(state));
+                }
+            }
+        });
+    }
 
     if let Some(next_scope) = switch_scope {
         apply_scope_switch(state, next_scope, from_prefix);
@@ -2475,6 +2520,8 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
     } else if reset_scope_on_backspace {
         state.command_center.scope = CommandScope::All;
         state.command_center.selected_index = 0;
+        state.command_center.confirming = false;
+        state.command_center.typed_at = None;
         ctx.request_discard("palette scope cleared");
     }
 
@@ -2513,12 +2560,15 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
         _ => "open",
     };
     let search = &state.command_center.conversation_search;
-    let footer_context = if !search.query.is_empty() && search.busy() {
-        Some("Searching conversations".to_owned())
-    } else if !search.query.is_empty() && search.failed {
+    let show_search_status = active_scope == CommandScope::Conversations
+        || sections.is_empty()
+        || matches!(selected_item.as_ref(), Some(Item::Conversation(_)));
+    let footer_context = if show_search_status && !search.query.is_empty() && search.busy() {
+        Some("Searching conversations…".to_owned())
+    } else if show_search_status && !search.query.is_empty() && search.failed {
         Some("Showing matches from loaded conversations".to_owned())
-    } else if search.more {
-        Some("More conversations match. Refine your search".to_owned())
+    } else if show_search_status && search.more {
+        Some("More conversations match. Refine your search.".to_owned())
     } else {
         selected_item.as_ref().and_then(|item| item.footer_context(state))
     };
@@ -2532,7 +2582,8 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
         .fold(ui_row(34.0), f32::max);
     let (top_margin, list_max_h) = palette_vertical_budget(screen.height(), search_h, scope_h, footer_h, row_h);
     let list_max_h = height_of_whole_rows(sections.iter().map(|(title, items)| (*title, items.len())), list_max_h);
-    let width = ((screen.width() - 32.0).max(240.0).min(ui_row(PANEL_WIDTH))).round_to_pixels(ppp);
+    let min_width = 240.0_f32.min(screen.width());
+    let width = (screen.width() - 32.0).clamp(min_width, ui_row(PANEL_WIDTH)).round_to_pixels(ppp);
     let pos = Pos2::new(
         (screen.center().x - width * 0.5).round_to_pixels(ppp),
         (screen.top() + top_margin).round_to_pixels(ppp),
@@ -2552,11 +2603,12 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {
+            let radius = panel_radius(&p);
             let frame = egui::Frame::new()
                 .fill(p.surface1)
                 .stroke(Stroke::new(1.0, p.surface1.blend(p.border_accent)))
-                .corner_radius(CornerRadius::same(12))
-                .shadow(ui.visuals().window_shadow)
+                .corner_radius(CornerRadius::same(radius))
+                .shadow(p.shadow(ui.visuals().window_shadow))
                 .show(ui, |ui| {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -2568,6 +2620,7 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
                         active_scope,
                         from_prefix,
                         total_count,
+                        popup_open,
                         &mut clicked_scope,
                     );
                     hairline(ui, &p);
@@ -2593,16 +2646,17 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
                         })
                     });
                     hairline(ui, &p);
-                    show_footer(ui, &p, footer_h, enter_hint, footer_context.as_deref());
+                    show_footer(ui, &p, footer_h, total_count > 0, enter_hint, footer_context.as_deref());
                 });
             if let Some(g) = p.glass {
-                super::glass::paint_glass_overlay_chrome(ui.painter(), frame.response.rect, 12.0, g, 0.92);
+                super::glass::paint_glass_overlay_chrome(ui.painter(), frame.response.rect, f32::from(radius), g, 0.92);
             }
         });
 
     if let Some(next_scope) = clicked_scope {
         state.prefetch_palette_highlight(ctx, None, None);
         apply_scope_switch(state, next_scope, from_prefix);
+        ctx.request_repaint();
         return;
     }
 
@@ -2633,17 +2687,47 @@ pub fn show_command_center(ctx: &egui::Context, state: &mut AppState) {
         let is_theme = matches!(item, Item::Theme(_) | Item::PluginTheme { .. });
         let takes_own_focus = matches!(
             item,
-            Item::Command(Command::AddProject | Command::Stroll | Command::Settings)
+            Item::Conversation(_)
+                | Item::AotScreen { .. }
+                | Item::Command(
+                    Command::AddProject
+                        | Command::Stroll
+                        | Command::Settings
+                        | Command::ExperimentalSettings
+                        | Command::SetupWizard
+                        | Command::FeatureTour
+                        | Command::LocalDaemonControl
+                        | Command::LocalDaemonStart
+                        | Command::LocalDaemonStop
+                        | Command::LocalDaemonRestart
+                        | Command::LocalDaemonLogs
+                        | Command::LocalDaemonDoctor
+                        | Command::Find
+                        | Command::ToggleQuickTerminal
+                        | Command::Open(_)
+                        | Command::TerminalTabs
+                        | Command::BrowserTabs
+                        | Command::CuaDesktopTab
+                        | Command::ToggleVibeMode
+                )
         );
         palette.open = false;
         state.prefetch_palette_highlight(ctx, None, None);
         if !is_theme {
             state.restore_theme_preview(ctx);
         }
-        if !takes_own_focus {
-            state.focus_composer = true;
-        }
         run(ctx, state, item);
+        let composer_view = matches!(state.active_view, ActiveView::Conversation | ActiveView::NewWorkspace);
+        let modal_or_overlay = state.find.open
+            || state.loss_question.is_some()
+            || state.yolo_confirm_open
+            || state.add_project.open
+            || state.quick_terminal.is_visible();
+        if !takes_own_focus && composer_view && !modal_or_overlay {
+            state.focus_composer = true;
+        } else if modal_or_overlay {
+            state.focus_composer = false;
+        }
     }
 }
 
@@ -2694,6 +2778,36 @@ fn height_of_whole_rows<'a>(sections: impl Iterator<Item = (&'a str, usize)>, ma
     max
 }
 
+const fn panel_radius(p: &Palette) -> u8 {
+    if p.macos9 || p.win2k || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        12
+    }
+}
+
+const fn item_radius(p: &Palette) -> u8 {
+    if p.macos9 || p.win2k || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        6
+    }
+}
+
+const fn badge_radius(p: &Palette) -> u8 {
+    if p.macos9 || p.win2k || p.nextstep {
+        0
+    } else if p.winxp {
+        3
+    } else {
+        5
+    }
+}
+
 fn apply_scope_switch(state: &mut AppState, next_scope: CommandScope, had_prefix: bool) {
     if had_prefix {
         let trimmed = state.command_center.query.trim_start();
@@ -2704,6 +2818,7 @@ fn apply_scope_switch(state: &mut AppState, next_scope: CommandScope, had_prefix
     state.command_center.scope = next_scope;
     state.command_center.selected_index = 0;
     state.command_center.confirming = false;
+    state.command_center.typed_at = None;
 }
 
 fn scope_icon(scope: CommandScope) -> Icon {
@@ -2737,6 +2852,7 @@ fn show_search(
     active_scope: CommandScope,
     from_prefix: bool,
     total_count: usize,
+    popup_open: bool,
     clicked_scope: &mut Option<CommandScope>,
 ) {
     let ppp = ui.pixels_per_point();
@@ -2747,7 +2863,7 @@ fn show_search(
     let icon_tint = if active_scope == CommandScope::All {
         p.foreground_muted
     } else {
-        p.accent_bright
+        p.accent_text()
     };
     let icon_at = Pos2::new(rect.left() + 24.0, cy);
     paint_icon(ui, scope_icon(active_scope), icon_at, 16.0, icon_tint);
@@ -2757,52 +2873,58 @@ fn show_search(
     // Inline active scope chip when an explicit scope pill is active (not prefix-typed).
     if active_scope != CommandScope::All && !from_prefix {
         let label = active_scope.label();
-        let galley = cached_no_wrap_galley(
+        let max_chip_w = (rect.width() * 0.36).max(64.0);
+        let galley = truncated_galley(
             ui.painter(),
             label,
             ui_font(Weight::Medium, 12.0),
             p.foreground,
+            (max_chip_w - 28.0).max(24.0),
         );
-        let chip_w = (galley.size().x + 24.0).ceil();
+        let chip_w = (galley.size().x + 28.0).ceil();
         let chip_h = ui_row(22.0);
         let chip_rect = Rect::from_min_size(
             Pos2::new(left_x, cy - chip_h * 0.5),
             Vec2::new(chip_w, chip_h),
         )
         .round_to_pixels(ppp);
-        let chip_resp = ui.interact(
-            chip_rect,
-            ui.scope_id().with("scope_chip_clear"),
-            Sense::click(),
-        );
+        let chip_resp = ui
+            .interact(
+                chip_rect,
+                ui.scope_id().with("scope_chip_clear"),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         chip_resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("Clear {label} scope"))
         });
         let bg = if chip_resp.hovered() {
-            hover_fill(p).blend(selected_fill(p))
+            selected_fill(p).blend(hover_fill(p))
         } else {
             selected_fill(p)
         };
         ui.painter().rect(
             chip_rect,
-            CornerRadius::same(6),
+            CornerRadius::same(item_radius(p)),
             bg,
             Stroke::new(1.0, p.border),
             StrokeKind::Inside,
         );
         paint_focus_ring(ui, p, chip_rect, &chip_resp);
-        let p = &p.on_selection();
+        let chip_p = &p.in_row_on(true, p.surface1.blend(bg));
         let text_top = row_galley_top(ui.painter(), cy, &galley);
         ui.painter()
-            .galley_with_override_text_color(Pos2::new(chip_rect.left() + 7.0, text_top), galley, p.foreground);
+            .galley_with_override_text_color(Pos2::new(chip_rect.left() + 8.0, text_top), galley, chip_p.foreground);
         paint_icon(
             ui,
             Icon::X,
-            Pos2::new(chip_rect.right() - 9.0, cy),
+            Pos2::new(chip_rect.right() - 10.0, cy),
             11.0,
-            p.foreground_muted,
+            if chip_resp.hovered() { chip_p.foreground } else { chip_p.foreground_muted },
         );
-        if chip_resp.clicked() {
+        let chip_tip = format!("Clear {label} filter");
+        let chip_shortcut = state.command_center.query.is_empty().then_some("Backspace");
+        if tooltip(chip_resp, p, &chip_tip, chip_shortcut).clicked() {
             *clicked_scope = Some(CommandScope::All);
         }
         left_x = chip_rect.right() + 8.0;
@@ -2811,12 +2933,17 @@ fn show_search(
     // Right side: clear button (when query non-empty) + result count.
     let mut right_x = rect.right() - 14.0;
     if !state.command_center.query.is_empty() {
-        let clear_rect =
-            Rect::from_center_size(Pos2::new(right_x - 10.0, cy), Vec2::splat(ui_row(22.0)))
-                .round_to_pixels(ppp);
-        let clear_resp = ui.interact(clear_rect, ui.scope_id().with("cmd_clear"), Sense::click());
+        let clear_size = ui_row(22.0);
+        let clear_rect = Rect::from_min_size(
+            Pos2::new(right_x - clear_size, cy - clear_size * 0.5),
+            Vec2::splat(clear_size),
+        )
+        .round_to_pixels(ppp);
+        let clear_resp = ui
+            .interact(clear_rect, ui.scope_id().with("cmd_clear"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         clear_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Clear search"));
-        paint_hover(ui, p, clear_resp.id, clear_rect, CornerRadius::same(5), clear_resp.hovered());
+        paint_hover(ui, p, clear_resp.id, clear_rect, CornerRadius::same(badge_radius(p)), clear_resp.hovered());
         paint_focus_ring(ui, p, clear_rect, &clear_resp);
         paint_icon(
             ui,
@@ -2829,36 +2956,43 @@ fn show_search(
                 p.foreground_muted
             },
         );
-        if clear_resp.clicked() {
+        if tooltip(clear_resp, p, "Clear search", None).clicked() {
             state.command_center.query.clear();
             state.command_center.selected_index = 0;
             state.command_center.confirming = false;
+            state.command_center.typed_at = None;
         }
         right_x = clear_rect.left() - 6.0;
     }
 
-    let count_text = if state.command_center.query.is_empty() {
-        String::new()
-    } else if total_count == 1 {
-        "1 match".to_owned()
-    } else {
-        format!("{total_count} matches")
-    };
-    let count_galley = cached_no_wrap_galley(
-        ui.painter(),
-        &count_text,
-        ui_font(Weight::Regular, 12.0),
-        p.foreground_extra_muted,
-    );
-    let count_x = right_x - count_galley.size().x;
-    if count_x > left_x + 120.0 {
-        let top = row_galley_top(ui.painter(), cy, &count_galley);
-        ui.painter()
-            .galley(Pos2::new(count_x, top), count_galley, p.foreground_extra_muted);
-        right_x = count_x - 10.0;
+    let conv_search = &state.command_center.conversation_search;
+    let conv_searching = matches!(active_scope, CommandScope::All | CommandScope::Conversations)
+        && !conv_search.query.is_empty()
+        && conv_search.busy();
+    if !state.command_center.query.is_empty() && (total_count > 0 || !conv_searching) {
+        let count_text = if active_scope == CommandScope::Conversations && conv_search.more && total_count > 0 {
+            format!("{total_count}+ matches")
+        } else if total_count == 1 {
+            "1 match".to_owned()
+        } else {
+            format!("{total_count} matches")
+        };
+        let count_galley = cached_no_wrap_galley(
+            ui.painter(),
+            &count_text,
+            ui_font(Weight::Regular, 12.0),
+            p.foreground_extra_muted,
+        );
+        let count_x = right_x - count_galley.size().x;
+        if count_x > left_x + 120.0 {
+            let top = row_galley_top(ui.painter(), cy, &count_galley);
+            ui.painter()
+                .galley(Pos2::new(count_x, top), count_galley, p.foreground_extra_muted);
+            right_x = count_x - 10.0;
+        }
     }
 
-    let line = Rect::from_x_y_ranges(left_x..=right_x.max(left_x + 40.0), rect.y_range());
+    let line = Rect::from_x_y_ranges(left_x..=right_x.max(left_x), rect.y_range());
     let id = field_id();
     if state.command_center.just_opened {
         ui.memory_mut(|memory| memory.request_focus(id));
@@ -2879,7 +3013,7 @@ fn show_search(
         state.command_center.selected_index = 0;
         state.command_center.confirming = false;
     }
-    if !resp.has_focus() {
+    if !popup_open && !resp.has_focus() {
         resp.request_focus();
     }
     if state.command_center.just_opened {
@@ -2897,22 +3031,30 @@ fn show_scope_bar(
     clicked_scope: &mut Option<CommandScope>,
 ) {
     let ppp = ui.pixels_per_point();
-    let size = Vec2::new(ui.available_width(), height);
-    let (bar, _) = ui.allocate_exact_size(size, Sense::hover());
-    let cy = bar.center().y;
-    let mut x = bar.left() + 12.0;
-    let pill = Pill::new(ui, egui::Id::unique("palette_scope_pill"));
+    let avail_w = ui.available_width();
+    let pill_h = ui_row(22.0);
+    let radius = item_radius(p);
 
-    for scope in CommandScope::ALL {
+    struct ScopeLayout {
+        scope: CommandScope,
+        active: bool,
+        has_chat_icon: bool,
+        prefix_w: f32,
+        pill_w: f32,
+        label_galley: Arc<egui::Galley>,
+        prefix_galley: Option<Arc<egui::Galley>>,
+        text_color: egui::Color32,
+        accent_color: egui::Color32,
+    }
+
+    let mut total_w = 24.0_f32;
+    let mut items = Vec::with_capacity(CommandScope::ALL.len());
+    for (idx, scope) in CommandScope::ALL.into_iter().enumerate() {
         let active = scope == active_scope;
-        let on_bar = p;
-        let p = &p.when_selected(active);
+        let sp = p.when_selected(active);
         let label = scope.label();
-        let text_color = if active {
-            p.foreground
-        } else {
-            p.foreground_muted
-        };
+        let text_color = if active { sp.foreground } else { sp.foreground_muted };
+        let accent_color = if active { sp.accent_text() } else { sp.foreground_extra_muted };
         let label_galley = cached_no_wrap_galley(
             ui.painter(),
             label,
@@ -2922,69 +3064,111 @@ fn show_scope_bar(
         let prefix_galley = scope.prefix().map(|ch| {
             let mut buf = [0u8; 4];
             let s = ch.encode_utf8(&mut buf);
-            cached_no_wrap_galley(
-                ui.painter(),
-                s,
-                ui_mono(11.0),
-                if active {
-                    p.accent_text()
-                } else {
-                    p.foreground_extra_muted
-                },
-            )
+            cached_no_wrap_galley(ui.painter(), s, ui_mono(11.0), accent_color)
         });
         let has_chat_icon = scope == CommandScope::Conversations;
-        let prefix_w = if has_chat_icon { 18.0 } else {
+        let chat_icon_px = icon_px(12.0);
+        let prefix_w = if has_chat_icon {
+            chat_icon_px + 5.0
+        } else {
             prefix_galley.as_ref().map_or(0.0, |g| g.size().x + 5.0)
         };
         let pill_w = (label_galley.size().x + prefix_w + 16.0).ceil();
-        let pill_h = ui_row(22.0);
-        let pill_rect = Rect::from_min_size(
-            Pos2::new(x, cy - pill_h * 0.5),
-            Vec2::new(pill_w, pill_h),
-        )
-        .round_to_pixels(ppp);
-        if pill_rect.right() > bar.right() - 12.0 {
-            break;
+        if idx > 0 {
+            total_w += 5.0;
         }
-        let resp = ui.interact(
-            pill_rect,
-            ui.scope_id().with(("scope_pill", scope as u8)),
-            Sense::click(),
-        );
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), active, label));
-        let bare = !active || pill.select(ui, resp.id, pill_rect);
-        paint_focus_ring(ui, on_bar, pill_rect, &resp);
-        paint_hover(ui, on_bar, resp.id, pill_rect, CornerRadius::same(6), bare && resp.hovered());
-        let mut cx = pill_rect.left() + 8.0;
-        if has_chat_icon {
-            let tint = if active { p.accent_bright } else { p.foreground_muted };
-            paint_icon(ui, Icon::MessageSquare, Pos2::new(cx + 6.0, cy), 12.0, tint);
-            cx += prefix_w;
-        }
-        if let Some(pg) = prefix_galley {
-            let pw = pg.size().x;
-            let top = row_galley_top(ui.painter(), cy, &pg);
-            ui.painter().galley(
-                Pos2::new(cx, top),
-                pg,
-                if active {
-                    p.accent_bright
-                } else {
-                    p.foreground_extra_muted
-                },
-            );
-            cx += pw + 5.0;
-        }
-        let top = row_galley_top(ui.painter(), cy, &label_galley);
-        ui.painter()
-            .galley(Pos2::new(cx, top), label_galley, text_color);
-        if resp.clicked() && !active {
-            *clicked_scope = Some(scope);
-        }
-        x = pill_rect.right() + 5.0;
+        total_w += pill_w;
+        items.push(ScopeLayout {
+            scope,
+            active,
+            has_chat_icon,
+            prefix_w,
+            pill_w,
+            label_galley,
+            prefix_galley,
+            text_color,
+            accent_color,
+        });
     }
-    pill.paint_styled(ui, p, 6, selected_fill(p));
+
+    let last_scope_key = egui::Id::unique("palette_scope_last_active");
+    let scope_changed = ui.ctx().data_mut(|d| {
+        let prev = d.get_temp::<CommandScope>(last_scope_key);
+        d.insert_temp(last_scope_key, active_scope);
+        prev != Some(active_scope)
+    });
+
+    let paint_pills = |ui: &mut Ui, bar: Rect, scroll_active: bool| {
+        let cy = bar.center().y;
+        let mut x = bar.left() + 12.0;
+        let pill = Pill::new(ui, egui::Id::unique("palette_scope_pill"));
+        for item in items {
+            let pill_rect = Rect::from_min_size(
+                Pos2::new(x, cy - pill_h * 0.5),
+                Vec2::new(item.pill_w, pill_h),
+            )
+            .round_to_pixels(ppp);
+            let resp = ui
+                .interact(
+                    pill_rect,
+                    ui.scope_id().with(("scope_pill", item.scope as u8)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let label = item.scope.label();
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), item.active, label)
+            });
+            if scroll_active && scope_changed && item.active {
+                ui.scroll_to_rect(pill_rect.expand2(Vec2::new(8.0, 0.0)), None);
+            }
+            let bare = !item.active || pill.select(ui, resp.id, pill_rect);
+            paint_focus_ring(ui, p, pill_rect, &resp);
+            paint_hover(ui, p, resp.id, pill_rect, CornerRadius::same(radius), bare && resp.hovered());
+            let mut cx = pill_rect.left() + 8.0;
+            if item.has_chat_icon {
+                let tint = if item.active { item.accent_color } else { p.foreground_muted };
+                paint_icon(ui, Icon::MessageSquare, Pos2::new(cx + icon_px(12.0) * 0.5, cy), 12.0, tint);
+                cx += item.prefix_w;
+            }
+            if let Some(pg) = item.prefix_galley {
+                let pw = pg.size().x;
+                let top = row_galley_top(ui.painter(), cy, &pg);
+                ui.painter().galley(Pos2::new(cx, top), pg, item.accent_color);
+                cx += pw + 5.0;
+            }
+            let top = row_galley_top(ui.painter(), cy, &item.label_galley);
+            ui.painter().galley(Pos2::new(cx, top), item.label_galley, item.text_color);
+            let mut prefix_buf = [0u8; 4];
+            let shortcut = item.scope.prefix().map(|ch| ch.encode_utf8(&mut prefix_buf) as &str);
+            let tip = if item.scope == CommandScope::All {
+                "Show all categories".to_owned()
+            } else {
+                format!("Filter by {label}")
+            };
+            if tooltip(resp, p, &tip, shortcut).clicked() && !item.active {
+                *clicked_scope = Some(item.scope);
+            }
+            x = pill_rect.right() + 5.0;
+        }
+        pill.paint_styled(ui, p, radius, selected_fill(p));
+    };
+
+    if total_w <= avail_w {
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(avail_w, height), Sense::hover());
+        paint_pills(ui, bar, false);
+    } else {
+        egui::ScrollArea::horizontal()
+            .id_salt("palette_scope_scroll")
+            .max_width(avail_w)
+            .max_height(height)
+            .auto_shrink([false, true])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
+                paint_pills(ui, bar, true);
+            });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3010,14 +3194,37 @@ fn show_sections(
         let rect = Rect::from_min_size(Pos2::new(left_x, origin.y + LIST_PAD), Vec2::new(inner_w, empty_h));
         let search = &state.command_center.conversation_search;
         let searching = !search.query.is_empty() && search.busy();
+        let connected = matches!(state.connection, crate::state::ConnectionState::Connected(_));
+        let files_loading = scope == CommandScope::Files
+            && state.selected_directory().is_some()
+            && state.explorer.file_error.is_none()
+            && !state.explorer.files_loaded
+            && connected;
+        let files_failed = scope == CommandScope::Files
+            && state.selected_directory().is_some()
+            && state.explorer.file_error.is_some();
+        let conv_failed = scope == CommandScope::Conversations && !clean_query.is_empty() && search.failed;
+        let busy = searching || files_loading;
         let msg = if scope == CommandScope::Conversations && clean_query.is_empty() {
             "Search messages, session titles or IDs"
         } else if searching {
-            "Searching conversations"
+            "Searching conversations…"
         } else if scope == CommandScope::Files && state.selected_directory().is_none() {
             "Open a workspace to search files"
+        } else if files_failed {
+            "Could not load workspace files"
+        } else if files_loading {
+            "Loading workspace files…"
+        } else if scope == CommandScope::Files && clean_query.is_empty() {
+            "No files in this workspace"
+        } else if scope == CommandScope::Workspaces && clean_query.is_empty() {
+            "No workspaces or agents yet"
+        } else if conv_failed {
+            "No matching loaded conversations"
         } else if scope == CommandScope::Conversations {
             "No matching conversations"
+        } else if scope != CommandScope::All && !clean_query.is_empty() {
+            "No matches. Press Tab to switch scope."
         } else {
             "No matches"
         };
@@ -3028,12 +3235,21 @@ fn show_sections(
             p.foreground_muted,
             (inner_w - 44.0).max(0.0),
         );
-        let has_icon = searching || scope == CommandScope::Conversations;
+        let has_icon = busy || files_failed || conv_failed || scope == CommandScope::Conversations;
         let icon_width = if has_icon { 24.0 } else { 0.0 };
         let x = rect.center().x - (galley.size().x + icon_width) * 0.5;
         let center = Pos2::new(x + 7.0, rect.center().y);
-        if searching {
-            paint_spinner(ui.painter(), center, 6.0, p.accent_bright, state.anim_time());
+        if busy {
+            if crate::motion::is_on() {
+                paint_spinner(ui.painter(), center, 6.0, p.accent_text(), state.anim_time());
+                ui.ctx().request_repaint();
+            } else {
+                paint_waiting_ring(ui.painter(), center, 6.0, p.accent_text());
+            }
+        } else if files_failed {
+            paint_icon(ui, Icon::TriangleAlert, center, 14.0, p.status_text(p.status_danger, p.surface1));
+        } else if conv_failed {
+            paint_icon(ui, Icon::TriangleAlert, center, 14.0, p.status_text(p.status_warning, p.surface1));
         } else if has_icon {
             paint_icon(ui, Icon::MessageSquare, center, 14.0, p.foreground_muted);
         }
@@ -3052,6 +3268,7 @@ fn show_sections(
     }
     ui.set_height(inner_h + 2.0 * LIST_PAD);
 
+    let row_radius = item_radius(p);
     let mut highlight_matcher = (!clean_query.is_empty()).then(|| Matcher::new(clean_query));
     let selected_idx = state.command_center.selected_index;
     let pill = Pill::new(ui, egui::Id::unique("palette_pill"));
@@ -3071,29 +3288,48 @@ fn show_sections(
                 Vec2::new(inner_w, header_h),
             );
             let hcy = hrect.center().y;
-            let title_galley = cached_no_wrap_galley(
-                ui.painter(),
-                title,
-                ui_font(Weight::Medium, 11.0),
-                p.foreground_extra_muted,
-            );
-            let title_top = row_galley_top(ui.painter(), hcy, &title_galley);
-            ui.painter().galley(
-                Pos2::new(hrect.left() + 8.0, title_top),
-                title_galley,
-                p.foreground_extra_muted,
-            );
-            let count_str = items.len().to_string();
+            let count_str = if *title == CONVERSATION_SECTION && state.command_center.conversation_search.more {
+                format!("{}+", items.len())
+            } else {
+                items.len().to_string()
+            };
             let count_galley = cached_no_wrap_galley(
                 ui.painter(),
                 &count_str,
                 ui_font(Weight::Regular, 11.0),
                 p.foreground_extra_muted,
             );
+            let count_x = hrect.right() - ROW_PAD_RIGHT - count_galley.size().x;
             let count_top = row_galley_top(ui.painter(), hcy, &count_galley);
             ui.painter().galley(
-                Pos2::new(hrect.right() - ROW_PAD_RIGHT - count_galley.size().x, count_top),
+                Pos2::new(count_x, count_top),
                 count_galley,
+                p.foreground_extra_muted,
+            );
+            let title_x = hrect.left() + 8.0;
+            let max_title_w = (count_x - title_x - 8.0).max(0.0);
+            let title_font = ui_font(Weight::Medium, 11.0);
+            let title_galley = cached_no_wrap_galley(
+                ui.painter(),
+                title,
+                title_font.clone(),
+                p.foreground_extra_muted,
+            );
+            let title_galley = if title_galley.size().x <= max_title_w {
+                title_galley
+            } else {
+                truncated_galley(
+                    ui.painter(),
+                    title,
+                    title_font,
+                    p.foreground_extra_muted,
+                    max_title_w,
+                )
+            };
+            let title_top = row_galley_top(ui.painter(), hcy, &title_galley);
+            ui.painter().galley(
+                Pos2::new(title_x, title_top),
+                title_galley,
                 p.foreground_extra_muted,
             );
         }
@@ -3122,7 +3358,13 @@ fn show_sections(
                     Vec2::new(inner_w, row_h),
                 );
                 if moved {
-                    let above = if selected_idx == 0 { ui_row(32.0) } else { 0.0 };
+                    let above = if selected_idx == 0 {
+                        ui_row(32.0)
+                    } else if j == 0 {
+                        header_h
+                    } else {
+                        0.0
+                    };
                     let target = rect.with_min_y(rect.top() - above);
                     scroll_into_view(ui, target);
                 }
@@ -3139,18 +3381,26 @@ fn show_sections(
                 Pos2::new(left_x, origin.y + row_y),
                 Vec2::new(inner_w, row_h),
             );
-            let resp = ui.interact(
-                rect,
-                ui.scope_id().with(("palette_row", index + i)),
-                Sense::click(),
-            );
+            let resp = ui
+                .interact(
+                    rect,
+                    ui.scope_id().with(("palette_row", index)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             if selected && moved {
-                let above = if index == 0 { ui_row(32.0) } else { 0.0 };
+                let above = if index == 0 {
+                    ui_row(32.0)
+                } else if j == 0 {
+                    header_h
+                } else {
+                    0.0
+                };
                 let target = rect.with_min_y(rect.top() - above);
                 scroll_into_view(ui, target);
             }
             let bare = !selected || pill.select(ui, egui::Id::unique(("palette_row", index)), rect);
-            paint_hover(ui, p, resp.id, rect, CornerRadius::same(6), bare && resp.hovered());
+            paint_hover(ui, p, resp.id, rect, CornerRadius::same(row_radius), bare && resp.hovered());
             resp.widget_info(|| {
                 let name = scored.row.label(state);
                 let is_plugin = matches!(&scored.row, RowRef::Owned(item) if matches!(**item, Item::PluginTheme { .. }));
@@ -3172,7 +3422,11 @@ fn show_sections(
                 let fill = if selected { selected_fill(p) } else { hover_fill(p) };
                 let p = &p.in_row_on(selected || hot, p.surface1.blend(fill));
                 if let Item::Conversation(hit) = &item {
-                    paint_conversation(ui, state, p, hit, rect, selected);
+                    let snippet_matches = highlight_matcher
+                        .as_mut()
+                        .and_then(|m| m.score(&hit.snippet))
+                        .map_or_else(Vec::new, |(_, idx)| idx);
+                    paint_conversation(ui, state, p, hit, &matches, &snippet_matches, rect, selected);
                 } else {
                     paint_item(ui, state, p, &item, &matches, rect, asks);
                 }
@@ -3189,7 +3443,7 @@ fn show_sections(
         y = items_bottom;
         base_index = section_end_idx;
     }
-    pill.paint_styled(ui, p, 6, selected_fill(p));
+    pill.paint_styled(ui, p, row_radius, selected_fill(p));
 }
 
 /// Paints `text` on one truncated line with fuzzy-matched character indices highlighted in accent.
@@ -3202,6 +3456,35 @@ fn paint_highlighted_text(
     matches: &[usize],
     p: &Palette,
 ) {
+    paint_highlighted_text_styled(
+        painter,
+        left_x,
+        center_y,
+        max_width,
+        text,
+        matches,
+        14.0,
+        Weight::Regular,
+        p.foreground,
+        Weight::SemiBold,
+        p.accent_text(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_highlighted_text_styled(
+    painter: &egui::Painter,
+    left_x: f32,
+    center_y: f32,
+    max_width: f32,
+    text: &str,
+    matches: &[usize],
+    size: f32,
+    normal_weight: Weight,
+    normal_color: egui::Color32,
+    match_weight: Weight,
+    match_color: egui::Color32,
+) {
     if max_width <= 8.0 || text.is_empty() {
         return;
     }
@@ -3212,19 +3495,19 @@ fn paint_highlighted_text(
             center_y,
             max_width,
             text,
-            ui_font(Weight::Regular, 14.0),
-            p.foreground,
+            ui_font(normal_weight, size),
+            normal_color,
         );
         return;
     }
     let normal_fmt = TextFormat {
-        font_id: ui_font(Weight::Regular, 14.0),
-        color: p.foreground,
+        font_id: ui_font(normal_weight, size),
+        color: normal_color,
         ..Default::default()
     };
     let match_fmt = TextFormat {
-        font_id: ui_font(Weight::SemiBold, 14.0),
-        color: p.accent_text(),
+        font_id: ui_font(match_weight, size),
+        color: match_color,
         ..Default::default()
     };
     let mut job = LayoutJob::default();
@@ -3267,7 +3550,7 @@ fn paint_highlighted_text(
     }
     let galley = painter.layout_job(job);
     let top = row_galley_top(painter, center_y, &galley);
-    painter.galley(Pos2::new(left_x, top), galley, p.foreground);
+    painter.galley(Pos2::new(left_x, top), galley, normal_color);
 }
 
 /// Paints a small tinted pill matching `widgets::badge`, anchored to `right_x`, returning the new left x.
@@ -3290,76 +3573,149 @@ pub(super) fn paint_inline_pill(
         Vec2::new(w, h),
     )
     .round_to_pixels(ppp);
-    ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+    if p.high_contrast || p.eink {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(badge_radius(p)),
+            fill,
+            Stroke::new(1.0, p.border_accent),
+            StrokeKind::Inside,
+        );
+    } else {
+        ui.painter().rect_filled(rect, CornerRadius::same(badge_radius(p)), fill);
+    }
     let top = row_galley_top(ui.painter(), center_y, &galley);
     ui.painter()
         .galley(Pos2::new(rect.left() + 6.0, top), galley, color);
     rect.left() - 8.0
 }
 
+/// Paints an inline pill only if at least `min_title_w` remains to the right of `min_left`.
+fn paint_inline_pill_if_fits(
+    ui: &Ui,
+    p: &Palette,
+    min_left: f32,
+    right_x: f32,
+    center_y: f32,
+    tone: Tone,
+    text: &str,
+    min_title_w: f32,
+) -> f32 {
+    let galley = cached_no_wrap_galley(
+        ui.painter(),
+        text,
+        ui_font(Weight::Medium, 11.0),
+        p.foreground,
+    );
+    let needed = (galley.size().x + 12.0).ceil() + 8.0;
+    if right_x - needed >= min_left + min_title_w {
+        paint_inline_pill(ui, p, right_x, center_y, tone, text)
+    } else {
+        right_x
+    }
+}
+
 /// Pixel-snapped 3-color theme swatch (`sidebar | surface | accent`).
 fn paint_theme_chip(ui: &Ui, p: &Palette, center: Pos2, colors: &[Palette]) {
     let rect = Rect::from_center_size(center, Vec2::new(28.0, 22.0)).round_to_pixels(ui.pixels_per_point());
-    paint_sample(ui.painter(), rect, colors, p.border_accent);
+    let outline = if p.classic_controls() && p.surface1 == selected_fill(p) {
+        p.foreground_extra_muted
+    } else {
+        p.border_accent
+    };
+    paint_sample(ui.painter(), rect, colors, outline);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_conversation(
     ui: &Ui,
     state: &AppState,
     p: &Palette,
     hit: &Hit,
+    title_matches: &[usize],
+    snippet_matches: &[usize],
     rect: Rect,
     selected: bool,
 ) {
     let entry = state.agents.get(&hit.agent_id);
     let cy = rect.center().y;
-    let tint = p.accent_bright;
+    let tint = p.accent_text();
     let icon_at = Pos2::new(rect.left() + 21.0, cy);
-    let tile = Rect::from_center_size(icon_at, Vec2::splat(27.0));
-    ui.painter().rect_filled(tile, CornerRadius::same(8), tint.gamma_multiply(0.12));
+    let tile_radius = if p.macos9 || p.win2k || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        8
+    };
+    let tile = Rect::from_center_size(icon_at, Vec2::splat(27.0)).round_to_pixels(ui.pixels_per_point());
+    ui.painter().rect_filled(tile, CornerRadius::same(tile_radius), tint.gamma_multiply(0.12));
     paint_icon(ui, Icon::MessageSquare, icon_at, 15.0, tint);
 
     let left = rect.left() + 44.0;
     let mut right = rect.right() - ROW_PAD_RIGHT;
     if selected {
-        paint_icon(ui, Icon::ArrowRight, Pos2::new(right - 6.0, cy), 13.0, tint);
-        right -= 23.0;
+        paint_icon(ui, Icon::ArrowRight, Pos2::new(right - 7.0, cy), 13.0, tint);
+        right -= 22.0;
     }
     let title_y = cy - ui_row(9.0);
     let secondary_y = cy + ui_row(9.0);
     let secondary_font = ui_font(Weight::Regular, 12.0);
     let mut title_right = right;
     if let Some(entry) = entry
-        && let Some(secs) = entry.updated_secs
-        && right - left > 200.0
+        && right - left > 180.0
     {
-        let age = relative_time(secs, state.frame_now_secs);
-        let label = cached_no_wrap_galley(ui.painter(), &age, secondary_font.clone(), p.foreground_muted);
-        let x = right - label.size().x;
-        let y = row_galley_top(ui.painter(), title_y, &label);
-        ui.painter().galley(Pos2::new(x, y), label, p.foreground_muted);
-        title_right = x - 12.0;
-        let room = (right - left) * 0.35;
+        if let Some(secs) = entry.updated_secs {
+            let age = relative_time(secs, state.frame_now_secs);
+            let label = cached_no_wrap_galley(ui.painter(), &age, secondary_font.clone(), p.foreground_muted);
+            if title_right - label.size().x - 12.0 >= left + 80.0 {
+                let x = title_right - label.size().x;
+                let y = row_galley_top(ui.painter(), title_y, &label);
+                ui.painter().galley(Pos2::new(x, y), label, p.foreground_muted);
+                title_right = x - 12.0;
+            }
+        }
         let project = &entry.project_label;
-        let label = truncated_galley(ui.painter(), project, secondary_font.clone(), p.foreground_extra_muted, room);
-        let x = title_right - label.size().x;
-        let y = row_galley_top(ui.painter(), title_y, &label);
-        ui.painter().galley(Pos2::new(x, y), label, p.foreground_extra_muted);
-        title_right = x - 12.0;
+        let room = ((title_right - left - 96.0).max(0.0)).min((right - left) * 0.35);
+        if !hit.snippet.is_empty() && !project.is_empty() && room >= 28.0 {
+            let label = truncated_galley(ui.painter(), project, secondary_font.clone(), p.foreground_extra_muted, room);
+            let x = title_right - label.size().x;
+            let y = row_galley_top(ui.painter(), title_y, &label);
+            ui.painter().galley(Pos2::new(x, y), label, p.foreground_extra_muted);
+            title_right = x - 12.0;
+        }
     }
-    paint_truncated_text(
-        ui.painter(), left, title_y, title_right - left, hit.title(state),
-        ui_font(Weight::Medium, 14.0), p.foreground,
+    paint_highlighted_text_styled(
+        ui.painter(),
+        left,
+        title_y,
+        title_right - left,
+        hit.title(state),
+        title_matches,
+        14.0,
+        Weight::Medium,
+        p.foreground,
+        Weight::SemiBold,
+        tint,
     );
 
-    let snippet = if hit.snippet.is_empty() {
-        entry.map_or("", |entry| entry.project_label.as_str())
+    let (snippet, snippet_hl): (&str, &[usize]) = if hit.snippet.is_empty() {
+        (entry.map_or("", |entry| entry.project_label.as_str()), &[])
     } else {
-        &hit.snippet
+        (&hit.snippet, snippet_matches)
     };
-    paint_truncated_text(
-        ui.painter(), left, secondary_y, right - left, snippet,
-        secondary_font, p.foreground_muted,
+    paint_highlighted_text_styled(
+        ui.painter(),
+        left,
+        secondary_y,
+        right - left,
+        snippet,
+        snippet_hl,
+        12.0,
+        Weight::Regular,
+        p.foreground_muted,
+        Weight::SemiBold,
+        tint,
     );
 }
 
@@ -3377,17 +3733,26 @@ fn paint_item(
     let left = rect.left() + 34.0;
     let mut right = rect.right() - ROW_PAD_RIGHT;
 
-    let paint_detail = |ui: &Ui, right_edge: f32, detail: &str, max_frac: f32| -> f32 {
-        if detail.is_empty() {
+    let paint_detail_from = |ui: &Ui, min_left: f32, right_edge: f32, detail: &str, max_frac: f32, middle: bool| -> f32 {
+        let avail = right_edge - min_left;
+        let max_w = (avail * max_frac).min((avail - 72.0).max(0.0));
+        if detail.is_empty() || avail < 96.0 || max_w < 24.0 {
             return right_edge;
         }
         let font = ui_font(Weight::Regular, 12.0);
         let tint = p.foreground_extra_muted;
-        let galley = truncated_galley(ui.painter(), detail, font, tint, (right_edge - left) * max_frac);
+        let galley = if middle {
+            middle_elided_galley(ui.painter(), detail, font, tint, max_w)
+        } else {
+            truncated_galley(ui.painter(), detail, font, tint, max_w)
+        };
         let x = right_edge - galley.size().x;
         let top = row_galley_top(ui.painter(), cy, &galley);
         ui.painter().galley(Pos2::new(x, top), galley, tint);
         x - 10.0
+    };
+    let paint_detail = |ui: &Ui, right_edge: f32, detail: &str, max_frac: f32| -> f32 {
+        paint_detail_from(ui, left, right_edge, detail, max_frac, false)
     };
 
     match item {
@@ -3403,7 +3768,7 @@ fn paint_item(
                 right = paint_detail(ui, right, &rel, 0.2);
             }
             if state.workspace_is_pinned(id) {
-                paint_icon(ui, Icon::Pin, Pos2::new(right - 6.0, cy), 12.0, p.accent_bright);
+                paint_icon(ui, Icon::Pin, Pos2::new(right - 6.0, cy), 12.0, p.accent_text());
                 right -= 18.0;
             }
             let meta = ws.name_beside_title();
@@ -3470,23 +3835,40 @@ fn paint_item(
                 "D" => Tone::Danger,
                 _ => Tone::Warning,
             };
-            right = paint_inline_pill(ui, p, right, cy, tone, status);
-            if *additions > 0 || *deletions > 0 {
-                let stats = format!("+{additions} −{deletions}");
-                let galley = cached_no_wrap_galley(
-                    ui.painter(),
-                    &stats,
-                    ui_mono(11.0),
-                    p.foreground_extra_muted,
-                );
-                let x = right - galley.size().x;
-                let top = row_galley_top(ui.painter(), cy, &galley);
-                ui.painter()
-                    .galley(Pos2::new(x, top), galley, p.foreground_extra_muted);
-                right = x - 10.0;
+            right = paint_inline_pill_if_fits(ui, p, left, right, cy, tone, status, 48.0);
+            if (*additions > 0 || *deletions > 0) && right - left > 120.0 {
+                let mono = ui_mono(11.0);
+                let del_color = p.status_text(p.diff_del_text, p.surface1);
+                let add_color = p.status_text(p.diff_add_text, p.surface1);
+                let del_galley = (*deletions > 0).then(|| {
+                    cached_no_wrap_galley(ui.painter(), &format!("−{deletions}"), mono.clone(), del_color)
+                });
+                let add_galley = (*additions > 0).then(|| {
+                    cached_no_wrap_galley(ui.painter(), &format!("+{additions}"), mono, add_color)
+                });
+                let stats_w = add_galley.as_ref().map_or(0.0, |g| g.size().x)
+                    + del_galley.as_ref().map_or(0.0, |g| g.size().x)
+                    + if add_galley.is_some() && del_galley.is_some() { 5.0 } else { 0.0 };
+                if right - stats_w - 10.0 >= left + 64.0 {
+                    let mut x = right;
+                    if let Some(galley) = del_galley {
+                        x -= galley.size().x;
+                        let top = row_galley_top(ui.painter(), cy, &galley);
+                        ui.painter().galley(Pos2::new(x, top), galley, del_color);
+                        if add_galley.is_some() {
+                            x -= 5.0;
+                        }
+                    }
+                    if let Some(galley) = add_galley {
+                        x -= galley.size().x;
+                        let top = row_galley_top(ui.painter(), cy, &galley);
+                        ui.painter().galley(Pos2::new(x, top), galley, add_color);
+                    }
+                    right = x - 10.0;
+                }
             }
             if !dir.is_empty() {
-                right = paint_detail(ui, right, dir, 0.36);
+                right = paint_detail_from(ui, left, right, dir, 0.36, true);
             }
             paint_highlighted_text(ui.painter(), left, cy, right - left, name, matches, p);
         }
@@ -3500,7 +3882,7 @@ fn paint_item(
                 .rsplit_once('/')
                 .map_or("", |(parent, _)| parent);
             if !dir.is_empty() {
-                right = paint_detail(ui, right, dir, 0.42);
+                right = paint_detail_from(ui, left, right, dir, 0.42, true);
             }
             paint_highlighted_text(ui.painter(), left, cy, right - left, name, matches, p);
         }
@@ -3508,36 +3890,66 @@ fn paint_item(
             let tint = if asks {
                 p.status_danger
             } else if command.is_active(state) {
-                p.accent_bright
+                p.accent_text()
             } else {
                 p.foreground_muted
             };
             paint_icon(ui, command.icon(), icon_at, 16.0, tint);
             if asks {
-                let galley = cached_no_wrap_galley(
+                let confirm_room = (right - left - 64.0).max(0.0);
+                let confirm_font = ui_font(Weight::Medium, 12.0);
+                let full_confirm = "Once more to confirm";
+                let full_w = cached_no_wrap_galley(
                     ui.painter(),
-                    "Once more to confirm",
-                    ui_font(Weight::Regular, 12.0),
+                    full_confirm,
+                    confirm_font.clone(),
                     p.status_danger,
+                )
+                .size()
+                .x;
+                let confirm_copy = if full_w <= confirm_room {
+                    full_confirm
+                } else {
+                    "Confirm"
+                };
+                let galley = truncated_galley(
+                    ui.painter(),
+                    confirm_copy,
+                    confirm_font,
+                    p.status_danger,
+                    confirm_room,
                 );
-                let x = right - galley.size().x;
-                let top = row_galley_top(ui.painter(), cy, &galley);
-                ui.painter().galley(Pos2::new(x, top), galley, p.status_danger);
-                right = x - 10.0;
+                if galley.size().x > 0.0 {
+                    let x = right - galley.size().x;
+                    let top = row_galley_top(ui.painter(), cy, &galley);
+                    ui.painter().galley(Pos2::new(x, top), galley, p.status_danger);
+                    right = x - 10.0;
+                }
             } else {
                 let shortcut = command.shortcut(state);
                 if !shortcut.is_empty() {
-                    let mut child = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(rect.with_max_x(right))
-                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                    );
-                    key_cap(&mut child, p, &shortcut);
-                    right = child.cursor().right() - 8.0;
+                    let cap_w = cached_no_wrap_galley(
+                        ui.painter(),
+                        &shortcut,
+                        ui_font(Weight::Medium, 11.0),
+                        p.foreground_muted,
+                    )
+                    .size()
+                    .x
+                    + 10.0;
+                    if right - cap_w - 8.0 >= left + 84.0 {
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(rect.with_max_x(right))
+                                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        );
+                        key_cap(&mut child, p, &shortcut);
+                        right = child.cursor().right() - 8.0;
+                    }
                 }
                 if let Some((badge_text, accent)) = command.status_badge(state) {
                     let tone = if accent { Tone::Accent } else { Tone::Neutral };
-                    right = paint_inline_pill(ui, p, right, cy, tone, &badge_text);
+                    right = paint_inline_pill_if_fits(ui, p, left, right, cy, tone, &badge_text, 64.0);
                 } else if command.is_active(state) {
                     paint_check(ui, p, right, cy);
                     right -= 22.0;
@@ -3557,17 +3969,22 @@ fn paint_item(
             title: label, icon, ..
         } => {
             paint_icon(ui, *icon, icon_at, 16.0, p.foreground_muted);
-            right = paint_inline_pill(ui, p, right, cy, Tone::Neutral, "Screen");
+            right = paint_inline_pill_if_fits(ui, p, left, right, cy, Tone::Neutral, "Screen", 64.0);
             paint_highlighted_text(ui.painter(), left, cy, right - left, label, matches, p);
         }
         Item::Profile { title, icon, .. } => {
             paint_icon(ui, *icon, icon_at, 16.0, p.foreground_muted);
-            right = paint_inline_pill(ui, p, right, cy, Tone::Neutral, "Profile");
+            right = paint_inline_pill_if_fits(ui, p, left, right, cy, Tone::Neutral, "Profile", 64.0);
             paint_highlighted_text(ui.painter(), left, cy, right - left, title, matches, p);
         }
-        Item::Account { title: label, icon, .. } | Item::AotCommand { title: label, icon, .. } => {
+        Item::Account { title: label, icon, .. } => {
             paint_icon(ui, *icon, icon_at, 16.0, p.foreground_muted);
-            right = paint_inline_pill(ui, p, right, cy, Tone::Neutral, "Plugin");
+            right = paint_inline_pill_if_fits(ui, p, left, right, cy, Tone::Neutral, "Account", 64.0);
+            paint_highlighted_text(ui.painter(), left, cy, right - left, label, matches, p);
+        }
+        Item::AotCommand { title: label, icon, .. } => {
+            paint_icon(ui, *icon, icon_at, 16.0, p.foreground_muted);
+            right = paint_inline_pill_if_fits(ui, p, left, right, cy, Tone::Neutral, "Plugin", 64.0);
             paint_highlighted_text(ui.painter(), left, cy, right - left, label, matches, p);
         }
         Item::Theme(kind) => {
@@ -3589,7 +4006,7 @@ fn paint_item(
             } else {
                 "Light"
             };
-            right = paint_detail(ui, right, mode_tag, 0.2);
+            right = paint_detail_from(ui, title_left, right, mode_tag, 0.25, false);
             paint_highlighted_text(
                 ui.painter(),
                 title_left,
@@ -3613,8 +4030,8 @@ fn paint_item(
                 paint_check(ui, p, right, cy);
                 right -= 22.0;
             }
-            right = paint_detail(ui, right, if *dark { "Dark" } else { "Light" }, 0.2);
-            right = paint_inline_pill(ui, p, right, cy, Tone::Neutral, "Plugin");
+            right = paint_detail_from(ui, title_left, right, if *dark { "Dark" } else { "Light" }, 0.25, false);
+            right = paint_inline_pill_if_fits(ui, p, title_left, right, cy, Tone::Neutral, "Plugin", 64.0);
             paint_highlighted_text(
                 ui.painter(),
                 title_left,
@@ -3630,11 +4047,11 @@ fn paint_item(
 
 fn paint_check(ui: &Ui, p: &Palette, right: f32, center_y: f32) {
     let center = Pos2::new(right - 7.0, center_y);
-    paint_icon(ui, Icon::Check, center, 14.0, p.accent_bright);
+    paint_icon(ui, Icon::Check, center, 14.0, p.accent_text());
 }
 
 /// Footer with keyboard hints on the left and contextual detail on the right.
-fn show_footer(ui: &mut Ui, p: &Palette, height: f32, enter: &str, context: Option<&str>) {
+fn show_footer(ui: &mut Ui, p: &Palette, height: f32, has_results: bool, enter: &str, context: Option<&str>) {
     let size = Vec2::new(ui.available_width(), height);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let inner = rect.shrink2(Vec2::new(14.0, 0.0));
@@ -3643,19 +4060,23 @@ fn show_footer(ui: &mut Ui, p: &Palette, height: f32, enter: &str, context: Opti
             .max_rect(inner)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    key_hints(&mut row, p, &[("↑↓", "select"), ("Enter", enter), ("Tab", "filter"), ("Esc", "close")]);
+    if has_results {
+        key_hints(&mut row, p, &[("↑↓", "select"), ("Enter", enter), ("Tab", "filter"), ("Esc", "close")]);
+    } else {
+        key_hints(&mut row, p, &[("Tab", "filter"), ("Esc", "close")]);
+    }
 
     if let Some(ctx_text) = context {
         let used = row.cursor().left() - inner.left();
         let avail = (inner.width() - used - 12.0).max(0.0);
         if avail > 70.0 {
-            let galley = super::widgets::middle_elided_galley(
-                ui.painter(),
-                ctx_text,
-                ui_font(Weight::Regular, 12.0),
-                p.foreground_extra_muted,
-                avail,
-            );
+            let font = ui_font(Weight::Regular, 12.0);
+            let is_path = ctx_text.contains('/') || ctx_text.contains('\\') || ctx_text.starts_with('~');
+            let galley = if is_path {
+                middle_elided_galley(ui.painter(), ctx_text, font, p.foreground_extra_muted, avail)
+            } else {
+                truncated_galley(ui.painter(), ctx_text, font, p.foreground_extra_muted, avail)
+            };
             let x = inner.right() - galley.size().x;
             let top = row_galley_top(ui.painter(), inner.center().y, &galley);
             ui.painter()
@@ -3761,7 +4182,11 @@ fn run(ctx: &egui::Context, state: &mut AppState, item: Item) {
             }
         }
         Command::CloseTab => {
-            if state.active_view == ActiveView::Spydr {
+            if state.active_view == ActiveView::Browser {
+                super::browser::close_active_tab(state);
+            } else if state.active_view == ActiveView::Cua {
+                state.close_cua_tab();
+            } else if state.active_view == ActiveView::Spydr {
                 state.close_spydr_tab();
             } else if let Some(id) = state.selected_agent_id.clone() {
                 state.ask_to_close_tab(&id);
@@ -3917,7 +4342,7 @@ fn run(ctx: &egui::Context, state: &mut AppState, item: Item) {
             state.config.timeline_tasks.sidebar_tasks_card ^= true;
             state.config.save();
             let shown = state.config.timeline_tasks.sidebar_tasks_card;
-            state.show_toast(Toast::done(if shown { "The tasks card is shown" } else { "The tasks card is hidden" }));
+            state.show_toast(Toast::done(if shown { "Tasks card shown" } else { "Tasks card hidden" }));
         }
         Command::ToggleExplorer => {
             state.show_right_explorer = !state.show_right_explorer || state.focus_mode;
@@ -4495,9 +4920,9 @@ mod tests {
 
     #[test]
     fn texts_a_row_does_not_show_match_only_by_whole_words_or_parts() {
-        let find = |query: &str| Matcher::new(query).candidate_words("Restart Paseo", &["reload update relaunch"]);
+        let find = |query: &str| Matcher::new(query).candidate_words("Restart hexu", &["reload update relaunch"]);
         assert!(find("upd").is_some());
-        assert!(find("paseo relo").is_some(), "words from both texts, in any order");
+        assert!(find("hexu relo").is_some(), "words from both texts, in any order");
         assert!(find("arch").is_none(), "letters from here and there");
         assert!(find("load").is_none(), "the middle of a word");
         assert!(find("?").is_none());
@@ -4767,5 +5192,118 @@ mod tests {
             state.config.settings_level,
             crate::config::SettingsLevel::Experimental
         );
+    }
+
+    #[test]
+    fn palette_cache_hits_and_invalidates_on_command_availability_changes() {
+        let mut state = test_state();
+        let first = cached_matching_sections(&state, CommandScope::Commands, "");
+        let second = cached_matching_sections(&state, CommandScope::Commands, "");
+        assert!(Arc::ptr_eq(&first, &second), "unchanged state must reuse cached Arc");
+
+        state.config.zen_mode = true;
+        let after_zen = cached_matching_sections(&state, CommandScope::Commands, "");
+        assert!(!Arc::ptr_eq(&first, &after_zen), "zen_mode change must invalidate cache");
+        let has_stroll = after_zen.iter().flat_map(|(_, items)| items).any(|s| {
+            matches!(s.row.to_item(&state), Some(Item::Command(Command::Stroll)))
+        });
+        assert!(!has_stroll, "Stroll is unavailable in Zen Mode");
+
+        let after_zen_again = cached_matching_sections(&state, CommandScope::Commands, "");
+        assert!(Arc::ptr_eq(&after_zen, &after_zen_again));
+
+        state.config.builtin_plugin_uis.map = false;
+        let after_map = cached_matching_sections(&state, CommandScope::Commands, "");
+        assert!(!Arc::ptr_eq(&after_zen, &after_map), "use_map change must invalidate cache");
+
+        let files_first = cached_matching_sections(&state, CommandScope::Files, "");
+        let files_second = cached_matching_sections(&state, CommandScope::Files, "");
+        assert!(Arc::ptr_eq(&files_first, &files_second));
+        state.explorer.file_listing_revision += 1;
+        let files_after_rev = cached_matching_sections(&state, CommandScope::Files, "");
+        assert!(!Arc::ptr_eq(&files_first, &files_after_rev), "file_listing_revision must invalidate cache");
+
+        state.explorer.diff_version += 1;
+        let files_after_diff = cached_matching_sections(&state, CommandScope::Files, "");
+        assert!(!Arc::ptr_eq(&files_after_rev, &files_after_diff), "diff_version must invalidate cache");
+    }
+
+    #[test]
+    fn restart_from_palette_requires_confirmation_and_find_does_not_steal_focus() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.command_center.open_with_scope(CommandScope::Commands);
+        state.command_center.query = "Restart hexu".into();
+        palette_frame(&ctx, &mut state, 1.0, vec![]);
+        palette_frame(&ctx, &mut state, 1.1, crate::ui::tests::key_press(Key::Enter));
+        assert!(state.command_center.open && state.command_center.confirming);
+        assert!(!state.restart_requested);
+        palette_frame(&ctx, &mut state, 1.2, crate::ui::tests::key_press(Key::Enter));
+        assert!(!state.command_center.open);
+        assert!(state.restart_requested);
+
+        state.focus_composer = false;
+        state.command_center.open_with_scope(CommandScope::Commands);
+        state.command_center.query = "Find in conversation".into();
+        palette_frame(&ctx, &mut state, 2.0, vec![]);
+        palette_frame(&ctx, &mut state, 2.1, crate::ui::tests::key_press(Key::Enter));
+        assert!(!state.command_center.open);
+        assert!(state.find.open);
+        assert!(!state.focus_composer, "opening Find must not steal focus back to composer");
+
+        state.find.open = false;
+        state.command_center.open_with_scope(CommandScope::Commands);
+        state.command_center.query = "Experimental settings".into();
+        palette_frame(&ctx, &mut state, 3.0, vec![]);
+        palette_frame(&ctx, &mut state, 3.1, crate::ui::tests::key_press(Key::Enter));
+        assert_eq!(state.active_view, ActiveView::Settings);
+        assert!(!state.focus_composer, "opening Settings must not leave focus_composer stuck true");
+    }
+
+    #[test]
+    fn narrow_palette_keeps_all_scope_pills_reachable_and_resets_confirming_on_backspace() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        ctx.enable_accesskit();
+        state.command_center.open_with_scope(CommandScope::Themes);
+        let narrow = Rect::from_min_size(Pos2::ZERO, Vec2::new(280.0, 500.0));
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(narrow),
+            time: Some(1.0),
+            ..Default::default()
+        }, |ui| show_command_center(ui.ctx(), &mut state));
+        out.textures_delta.clear();
+        let nodes = out.platform_output.accesskit_update.unwrap().nodes;
+        for scope in CommandScope::ALL {
+            assert!(
+                nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::RadioButton && n.label() == Some(scope.label())),
+                "missing scope pill {} on narrow viewport",
+                scope.label(),
+            );
+        }
+
+        // Also verify very narrow (< 240px) viewport clamps panel width inside screen bounds
+        // and renders diff files / commands / conversation hits cleanly.
+        state.explorer.diff_files.push(ParsedDiffFile {
+            path: "src/ui/command_center.rs".into(),
+            status: Some("M".into()),
+            additions: 14,
+            deletions: 0,
+            ..Default::default()
+        });
+        state.command_center.open_with_scope(CommandScope::Files);
+        let tiny = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 420.0));
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(tiny),
+            time: Some(1.2),
+            ..Default::default()
+        }, |ui| show_command_center(ui.ctx(), &mut state));
+        out.textures_delta.clear();
+        let panel = ctx.memory(|m| m.area_rect(egui::Id::unique("paseo_cmd_panel"))).unwrap();
+        assert!(panel.left() >= 0.0 && panel.right() <= 200.0, "panel {panel:?} overflowed 200px viewport");
+
+        state.command_center.open_with_scope(CommandScope::Commands);
+        state.command_center.confirming = true;
+        palette_frame(&ctx, &mut state, 1.5, crate::ui::tests::key_press(Key::Backspace));
+        assert_eq!(state.command_center.scope, CommandScope::All);
+        assert!(!state.command_center.confirming);
     }
 }

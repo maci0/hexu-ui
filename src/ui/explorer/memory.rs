@@ -8,23 +8,30 @@ use crate::icons::Icon;
 use crate::manager::{MEMORY_CATEGORIES, ManagerMemoryDraft, ManagerMemoryEntry, ManagerMemorySort};
 use crate::pane::Pane;
 use crate::state::{AppState, ConnectionState};
-use crate::theme::{Palette, ui_font, ui_row};
+use crate::theme::{Palette, ui_font, ui_px, ui_row};
 use crate::ui::composer::take_enter;
 use crate::ui::widgets::{
     ButtonKind, CONTROL_HEIGHT, FieldStyle, IconButton, MenuRow, SelectStyle, TextButton, Tone,
-    badge, confirm_removal, empty_state, growing_field, hairline, menu_row, muted, notice,
-    search_field, select, text_field, tooltip,
+    badge, busy_button, cached_no_wrap_galley, confirm_removal, empty_state, frame_ctx_uid,
+    frame_render_metrics, growing_field, hairline, menu_row, muted, notice, search_field, select,
+    text_field, tooltip,
 };
 use egui::{
-    Align, CornerRadius, Frame, Id, Key, Label, Layout, Margin, Modifiers, RichText, Role,
-    ScrollArea, Sense, Stroke, Ui, Vec2, WidgetInfo,
+    Align, CornerRadius, Frame, Id, Key, Label, Layout, Margin, Modifiers, Pos2, Rect, RichText,
+    Role, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2, WidgetInfo,
 };
 use fastframe_fonts::Weight;
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash as _, Hasher as _};
+use std::sync::Arc;
 
 /// Minimum gap between `created_at` and `updated_at` before both are shown on a card.
 const MEANINGFUL_DIFF_SECS: i64 = 60;
+const MAX_MEMORY_CACHE_ENTRIES: usize = 8;
+const MAX_MEMORY_CARD_HEIGHTS: usize = 1024;
+const CARD_GAP: f32 = 8.0;
 
 #[derive(Debug)]
 enum Action {
@@ -256,6 +263,146 @@ fn available_categories(entries: &[ManagerMemoryEntry]) -> Vec<(String, usize)> 
     out
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MemoryCacheKey {
+    entries_hash: u64,
+    query: String,
+    category_filter: Option<String>,
+    sort: ManagerMemorySort,
+}
+
+#[derive(Clone, Debug)]
+struct MemoryViewData {
+    categories: Vec<(String, usize)>,
+    shown_indices: Vec<usize>,
+    shown_words: usize,
+    shown_bytes: usize,
+}
+
+struct CachedMemoryView {
+    key: MemoryCacheKey,
+    data: Arc<MemoryViewData>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct MemoryViewCacheStore {
+    entries: Vec<CachedMemoryView>,
+    clock: u64,
+    hits: u64,
+    rebuilds: u64,
+}
+
+#[derive(Default)]
+struct MemoryCardHeightCache {
+    layout_key: ([u32; 6], u64),
+    heights: HashMap<(u64, bool, bool), f32>,
+    hits: u64,
+    misses: u64,
+}
+
+thread_local! {
+    static MEMORY_VIEW_CACHE: RefCell<MemoryViewCacheStore> = RefCell::new(MemoryViewCacheStore::default());
+    static MEMORY_CARD_HEIGHTS: RefCell<MemoryCardHeightCache> = RefCell::new(MemoryCardHeightCache::default());
+}
+
+fn hash_memory_entry(entry: &ManagerMemoryEntry) -> u64 {
+    let mut h = crate::ui::widgets::FxHasher::default();
+    entry.key.hash(&mut h);
+    entry.value.hash(&mut h);
+    entry.category.hash(&mut h);
+    entry.tags.hash(&mut h);
+    entry.created_at.hash(&mut h);
+    entry.updated_at.hash(&mut h);
+    h.finish()
+}
+
+fn hash_memory_entries(entries: &[ManagerMemoryEntry]) -> u64 {
+    let mut h = crate::ui::widgets::FxHasher::default();
+    entries.len().hash(&mut h);
+    for entry in entries {
+        hash_memory_entry(entry).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn cached_memory_view(
+    entries: &[ManagerMemoryEntry],
+    query: &str,
+    category_filter: Option<&str>,
+    sort: ManagerMemorySort,
+) -> Arc<MemoryViewData> {
+    let entries_hash = hash_memory_entries(entries);
+    MEMORY_VIEW_CACHE.with(|cell| {
+        let mut store = cell.borrow_mut();
+        store.clock = store.clock.wrapping_add(1);
+        let clock = store.clock;
+
+        if let Some(cached) = store.entries.iter_mut().find(|item| {
+            item.key.entries_hash == entries_hash
+                && item.key.sort == sort
+                && item.key.query == query
+                && item.key.category_filter.as_deref() == category_filter
+        }) {
+            cached.last_used = clock;
+            let data = cached.data.clone();
+            store.hits = store.hits.wrapping_add(1);
+            return data;
+        }
+
+        let categories = available_categories(entries);
+        let shown_indices = filter_and_sort_indices(entries, query, category_filter, sort);
+        let (shown_words, shown_bytes) =
+            shown_indices.iter().fold((0usize, 0usize), |(w, b), &idx| {
+                let entry = &entries[idx];
+                (w + entry.content_words(), b + entry.content_bytes())
+            });
+        let data = Arc::new(MemoryViewData {
+            categories,
+            shown_indices,
+            shown_words,
+            shown_bytes,
+        });
+        store.rebuilds = store.rebuilds.wrapping_add(1);
+        if store.entries.len() >= MAX_MEMORY_CACHE_ENTRIES {
+            if let Some((evict_idx, _)) = store
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, item)| item.last_used)
+            {
+                store.entries.swap_remove(evict_idx);
+            }
+        }
+        store.entries.push(CachedMemoryView {
+            key: MemoryCacheKey {
+                entries_hash,
+                query: query.to_owned(),
+                category_filter: category_filter.map(str::to_owned),
+                sort,
+            },
+            data: data.clone(),
+            last_used: clock,
+        });
+        data
+    })
+}
+
+fn estimate_card_height(entry: &ManagerMemoryEntry, width: f32, editing: bool, asks: bool) -> f32 {
+    if editing {
+        return ui_row(216.0);
+    }
+    let inner_w = (width - 24.0).max(80.0);
+    let chars_per_line = (inner_w / ui_row(7.2)).max(12.0);
+    let mut lines: f32 = 0.0;
+    for line in entry.value.lines() {
+        lines += (line.chars().count() as f32 / chars_per_line).ceil().max(1.0);
+    }
+    let value_h = lines.max(1.0) * ui_row(18.0);
+    let confirm_h = if asks { ui_row(CONTROL_HEIGHT) + 8.0 } else { 0.0 };
+    (ui_row(24.0) + value_h + ui_row(16.0) + ui_row(24.0) + 46.0 + confirm_h).ceil()
+}
+
 fn category_tone(category: &str) -> Tone {
     match category {
         "preference" => Tone::Accent,
@@ -279,8 +426,12 @@ fn is_match(entry: &ManagerMemoryEntry, query: &str) -> bool {
 pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
     if !state.manager_available() {
         if matches!(state.connection, ConnectionState::Connected(_)) {
-            let detail = "Turn the Manager plugin on in the settings to see what it remembers.";
-            empty_state(ui, p, Icon::Brain, "The Manager is off", detail, None);
+            let detail = "Turn the Manager plugin on in Settings to see what it remembers.";
+            let open_settings = TextButton::new(ButtonKind::Secondary, "Plugin settings");
+            if empty_state(ui, p, Icon::Brain, "The Manager is off", detail, Some(open_settings)) {
+                crate::ui::settings::open_plugins_section();
+                state.open_view(crate::state::ActiveView::Settings);
+            }
         } else {
             show_waiting(ui, p, &state.connection, "Loading memories");
         }
@@ -290,19 +441,44 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         state.refresh_manager_memories();
     }
     let mut action = None;
+    if (state.manager.memory.adding || state.manager.memory.editing_key.is_some())
+        && ui.memory(|m| m.focused().is_none())
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+    {
+        if state.manager.memory.adding {
+            action = Some(Action::Added(false));
+        } else if let Some(key) = state.manager.memory.editing_key.clone() {
+            action = Some(Action::Edited(key, false));
+        }
+    }
     let count = state.manager.memory.entries.len();
-    if count > 0 {
-        show_bar(ui, state, p, &mut action);
+    let query = state.manager.memory.filter.trim().to_lowercase();
+    let category_filter = state.manager.memory.category_filter.clone();
+    let sort = state.manager.memory.sort;
+    let view = if count > 0 {
+        Some(cached_memory_view(
+            &state.manager.memory.entries,
+            &query,
+            category_filter.as_deref(),
+            sort,
+        ))
+    } else {
+        None
+    };
+    if let Some(view) = view.as_ref() {
+        show_bar(ui, state, p, &view.categories, &mut action);
     }
     let area = ScrollArea::vertical()
         .id_salt("explorer_memory_scroll")
         .auto_shrink([false, false]);
     tab_scroll(ui, "explorer/memory", area, |ui, area| {
-        area.show(ui, |ui| {
+        area.show_viewport(ui, |ui, viewport| {
+            let content_top = ui.cursor().top();
             Frame::new().inner_margin(Margin::same(MARGIN as i8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 8.0;
-                show_facts(ui, state, p, &mut action);
+                ui.spacing_mut().item_spacing.y = CARD_GAP;
+                show_facts(ui, state, p, view.as_deref(), content_top, viewport, &mut action);
             });
         })
     });
@@ -311,8 +487,13 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, p: &Palette) {
     }
 }
 
-fn show_bar(ui: &mut Ui, state: &mut AppState, p: &Palette, action: &mut Option<Action>) {
-    let categories = available_categories(&state.manager.memory.entries);
+fn show_bar(
+    ui: &mut Ui,
+    state: &mut AppState,
+    p: &Palette,
+    categories: &[(String, usize)],
+    action: &mut Option<Action>,
+) {
     let total_count = state.manager.memory.entries.len();
     let current_sort = state.manager.memory.sort;
     let current_category = state.manager.memory.category_filter.clone();
@@ -345,14 +526,31 @@ fn show_bar(ui: &mut Ui, state: &mut AppState, p: &Palette, action: &mut Option<
                             Action::Add
                         });
                     }
-                    let button = TextButton::new(ButtonKind::Secondary, "Compress").icon(Icon::Sparkles);
-                    let button = button.enabled(!ensuring).show(ui, p);
-                    if tooltip(button, p, &compress_tip, None).clicked() {
+                    let button = busy_button(
+                        TextButton::new(ButtonKind::Secondary, "Compress").icon(Icon::Sparkles),
+                        ensuring,
+                    )
+                    .show(ui, p);
+                    if tooltip(button, p, &compress_tip, None).clicked() && !ensuring {
                         *action = Some(Action::Compress);
                     }
                     let width = ui.available_width().max(40.0);
                     let filter = &mut state.manager.memory.filter;
-                    search_field(ui, p, "manager_memory_filter", filter, "Filter memories", width);
+                    let resp = search_field(
+                        ui,
+                        p,
+                        "manager_memory_filter",
+                        filter,
+                        "Filter memories",
+                        width,
+                    );
+                    if resp.lost_focus()
+                        && !filter.is_empty()
+                        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                    {
+                        filter.clear();
+                        resp.request_focus();
+                    }
                 },
             );
 
@@ -363,13 +561,13 @@ fn show_bar(ui: &mut Ui, state: &mut AppState, p: &Palette, action: &mut Option<
                     let gap = 6.0;
                     ui.spacing_mut().item_spacing.x = gap;
                     let inner = (ui.available_width() - gap).max(0.0);
-                    let sort_w = (inner * 0.54).floor().min(180.0).max((inner * 0.5).floor());
-                    let cat_w = (inner - sort_w).floor().min(168.0).max(0.0);
+                    let sort_w = (inner * 0.54).floor().min(ui_row(180.0));
+                    let cat_w = (inner - sort_w).floor().min(ui_row(168.0)).max(0.0);
 
                     let sort_style = SelectStyle {
                         icon: Some(Icon::Clock),
                         width: Some(sort_w),
-                        menu_width: 204.0,
+                        menu_width: ui_row(204.0),
                         tooltip: "Sort memories",
                         ..Default::default()
                     };
@@ -391,7 +589,7 @@ fn show_bar(ui: &mut Ui, state: &mut AppState, p: &Palette, action: &mut Option<
                     let cat_style = SelectStyle {
                         icon: Some(Icon::ListFilter),
                         width: Some(cat_w),
-                        menu_width: 176.0,
+                        menu_width: ui_row(176.0),
                         tooltip: "Filter by category",
                         ..Default::default()
                     };
@@ -406,7 +604,7 @@ fn show_bar(ui: &mut Ui, state: &mut AppState, p: &Palette, action: &mut Option<
                         if menu_row(ui, p, all_row).clicked() {
                             *action = Some(Action::SetCategoryFilter(None));
                         }
-                        for (cat, cat_count) in &categories {
+                        for (cat, cat_count) in categories {
                             let detail = cat_count.to_string();
                             let row = MenuRow {
                                 label: cat,
@@ -425,7 +623,16 @@ fn show_bar(ui: &mut Ui, state: &mut AppState, p: &Palette, action: &mut Option<
     hairline(ui, p);
 }
 
-fn show_facts(ui: &mut Ui, state: &mut AppState, p: &Palette, action: &mut Option<Action>) {
+#[allow(clippy::too_many_arguments)]
+fn show_facts(
+    ui: &mut Ui,
+    state: &mut AppState,
+    p: &Palette,
+    view: Option<&MemoryViewData>,
+    content_top: f32,
+    viewport: Rect,
+    action: &mut Option<Action>,
+) {
     if let Some(error) = &state.manager.memory.error {
         notice(ui, p, Icon::CircleAlert, Tone::Danger, error);
         if TextButton::new(ButtonKind::Secondary, "Dismiss").show(ui, p).clicked() {
@@ -455,13 +662,15 @@ fn show_facts(ui: &mut Ui, state: &mut AppState, p: &Palette, action: &mut Optio
         return;
     }
 
-    let query = state.manager.memory.filter.trim().to_lowercase();
+    let query = state.manager.memory.filter.trim();
     let category_filter = state.manager.memory.category_filter.clone();
     let sort = state.manager.memory.sort;
     let has_filter = !query.is_empty() || category_filter.is_some();
 
-    let entries = std::mem::take(&mut state.manager.memory.entries);
-    let shown_indices = filter_and_sort_indices(&entries, &query, category_filter.as_deref(), sort);
+    let Some(view) = view else {
+        return;
+    };
+    let shown_indices = &view.shown_indices;
     let shown = shown_indices.len();
 
     if !has_filter {
@@ -478,24 +687,17 @@ fn show_facts(ui: &mut Ui, state: &mut AppState, p: &Palette, action: &mut Optio
             (false, Some(cat)) => format!("No facts in {cat}"),
             _ => "No facts match the filter".to_owned(),
         };
-        ui.label(muted(p, message));
-        if TextButton::new(ButtonKind::Secondary, "Clear filters")
-            .icon(Icon::X)
-            .show(ui, p)
-            .clicked()
-        {
+        let clear = TextButton::new(ButtonKind::Secondary, "Clear filters").icon(Icon::X);
+        if empty_state(ui, p, Icon::Search, "No matching facts", &message, Some(clear)) {
             *action = Some(Action::ClearFilters);
         }
+        return;
     } else {
-        let (shown_words, shown_bytes) = shown_indices.iter().fold((0usize, 0usize), |(w, b), &idx| {
-            let entry = &entries[idx];
-            (w + entry.content_words(), b + entry.content_bytes())
-        });
         let summary = format!(
             "{shown} of {} · {} · {}",
             plural(count, "fact"),
-            plural(shown_words, "word"),
-            format_file_size(shown_bytes as u64)
+            plural(view.shown_words, "word"),
+            format_file_size(view.shown_bytes as u64)
         );
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), ui_row(CONTROL_HEIGHT)),
@@ -514,19 +716,111 @@ fn show_facts(ui: &mut Ui, state: &mut AppState, p: &Palette, action: &mut Optio
         );
     }
 
-    for idx in shown_indices {
+    let entries = std::mem::take(&mut state.manager.memory.entries);
+    let list_w = ui.available_width().max(80.0);
+    let (ppp_bits, atlas_generation) = frame_render_metrics(ui.ctx());
+    let layout_key = (
+        [
+            list_w.to_bits(),
+            ui_px(13.0).to_bits(),
+            ui_row(100.0).to_bits(),
+            u32::from(p.has_classic_font()),
+            ppp_bits,
+            atlas_generation,
+        ],
+        frame_ctx_uid(),
+    );
+    let editing_key = state.manager.memory.editing_key.clone();
+    let confirm_key = state.manager.memory.confirm_delete_key.clone();
+
+    let mut tops = Vec::with_capacity(shown + 1);
+    let mut card_keys = Vec::with_capacity(shown);
+    let mut y = 0.0f32;
+    MEMORY_CARD_HEIGHTS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.layout_key != layout_key {
+            cache.layout_key = layout_key;
+            cache.heights.clear();
+        }
+        for &idx in shown_indices {
+            let entry = &entries[idx];
+            let is_editing = editing_key.as_deref() == Some(entry.key.as_str());
+            let is_asks = confirm_key.as_deref() == Some(entry.key.as_str());
+            let card_key = (hash_memory_entry(entry), is_editing, is_asks);
+            let h = if let Some(&cached_h) = cache.heights.get(&card_key) {
+                cache.hits = cache.hits.wrapping_add(1);
+                cached_h
+            } else {
+                cache.misses = cache.misses.wrapping_add(1);
+                estimate_card_height(entry, list_w, is_editing, is_asks)
+            };
+            tops.push(y);
+            card_keys.push((card_key, h));
+            y += h + CARD_GAP;
+        }
+    });
+    let total_list_h = (y - CARD_GAP).max(0.0);
+    tops.push(y);
+
+    let list_offset = (ui.cursor().top() - content_top).max(0.0);
+    let vis_min = (viewport.min.y - list_offset).max(0.0);
+    let vis_max = (viewport.max.y - list_offset).max(0.0);
+    let first = tops
+        .partition_point(|&top| top < vis_min)
+        .saturating_sub(1)
+        .min(shown);
+    let last = tops
+        .partition_point(|&top| top <= vis_max)
+        .min(shown);
+
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(list_w, total_list_h), Sense::hover());
+    let mut height_changed = false;
+    let mut measured_updates: Vec<((u64, bool, bool), f32)> = Vec::new();
+    for pos in first..last {
+        let idx = shown_indices[pos];
         let entry = &entries[idx];
+        let (card_key, est_h) = card_keys[pos];
+        let card_top = outer.top() + tops[pos];
+        let slot = Rect::from_min_size(Pos2::new(outer.left(), card_top), Vec2::new(list_w, 10_000.0));
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("memory_card", &entry.key))
+                .max_rect(slot)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        child.set_width(list_w);
+        child.spacing_mut().item_spacing.y = 0.0;
+        let before_y = child.cursor().top();
         let memory = &mut state.manager.memory;
         if memory.editing_key.as_ref() == Some(&entry.key) {
             if let Some(is_saved) =
-                show_form(ui, p, &entry.key, "Edit fact", &mut memory.edit_draft)
+                show_form(&mut child, p, &entry.key, "Edit fact", &mut memory.edit_draft)
             {
                 *action = Some(Action::Edited(entry.key.clone(), is_saved));
             }
         } else {
             let asks = memory.confirm_delete_key.as_ref() == Some(&entry.key);
-            show_fact(ui, p, entry, sort, state.frame_now_secs, asks, action);
+            show_fact(&mut child, p, entry, sort, state.frame_now_secs, asks, action);
         }
+        let actual_h = (child.cursor().top() - before_y).ceil();
+        if actual_h > 0.0 && (actual_h - est_h).abs() > 1.0 {
+            height_changed = true;
+            measured_updates.push((card_key, actual_h));
+        }
+    }
+    if !measured_updates.is_empty() {
+        MEMORY_CARD_HEIGHTS.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.heights.len() + measured_updates.len() > MAX_MEMORY_CARD_HEIGHTS {
+                cache.heights.clear();
+            }
+            for (k, h) in measured_updates {
+                cache.heights.insert(k, h);
+            }
+        });
+    }
+    if height_changed {
+        ui.ctx().request_repaint();
     }
     state.manager.memory.entries = entries;
 }
@@ -596,9 +890,16 @@ fn focus_id() -> Id {
 }
 
 fn show_card(ui: &mut Ui, p: &Palette, content: impl FnOnce(&mut Ui)) {
+    let radius = if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(8)
+    };
     let frame = Frame::new().fill(p.surface1).stroke(Stroke::new(1.0, p.border));
     frame
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(radius)
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -649,16 +950,32 @@ fn show_fact(
                 ui.add_space(4.0);
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let key = RichText::new(&entry.key)
-                    .font(ui_font(Weight::SemiBold, 13.0))
-                    .color(p.foreground);
-                ui.add(Label::new(key).truncate());
+                let font = ui_font(Weight::SemiBold, 13.0);
+                let avail = ui.available_width();
+                let key_resp = ui.add(
+                    Label::new(RichText::new(&entry.key).font(font.clone()).color(p.foreground))
+                        .truncate()
+                        .sense(Sense::hover()),
+                );
+                if key_resp.contains_pointer() {
+                    let full_w = cached_no_wrap_galley(
+                        ui.painter(),
+                        &entry.key,
+                        font,
+                        egui::Color32::PLACEHOLDER,
+                    )
+                    .size()
+                    .x;
+                    if full_w > avail + 1.0 {
+                        tooltip(key_resp, p, &entry.key, None);
+                    }
+                }
             });
         });
         let text = RichText::new(&entry.value)
             .font(ui_font(Weight::Regular, 13.0))
             .color(p.foreground);
-        ui.add(Label::new(text).wrap());
+        ui.add(Label::new(text).wrap().selectable(true));
         let dates = RichText::new(&timestamps.dates)
             .font(ui_font(Weight::Regular, 11.0))
             .color(p.foreground_extra_muted);
@@ -667,21 +984,32 @@ fn show_fact(
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(4.0);
-            badge(ui, p, category_tone(&entry.category), &entry.category);
+            let category = entry.category.trim();
+            if !category.is_empty() {
+                badge(ui, p, category_tone(category), category);
+            }
             for tag in &entry.tags {
-                badge(ui, p, Tone::Neutral, &format!("#{tag}"));
+                let clean = tag.trim().trim_start_matches('#');
+                if !clean.is_empty() {
+                    badge(ui, p, Tone::Neutral, &format!("#{clean}"));
+                }
             }
         });
         if asks {
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                ui.set_min_height(ui_row(CONTROL_HEIGHT));
-                ui.label(muted(p, "Delete this fact?"));
-                ui.add_space(8.0);
-                if let Some(is_sure) = confirm_removal(ui, p, "Delete") {
-                    *action = Some(Action::Delete(entry.key.clone(), is_sure));
-                }
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), ui_row(CONTROL_HEIGHT)),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if let Some(is_sure) = confirm_removal(ui, p, "Delete") {
+                        *action = Some(Action::Delete(entry.key.clone(), is_sure));
+                    }
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(Label::new(muted(p, "Delete this fact?")).truncate());
+                    });
+                },
+            );
         }
     });
 }
@@ -727,7 +1055,7 @@ fn show_form(
             ui.spacing_mut().item_spacing.x = 6.0;
             show_category(ui, p, id, draft);
             let hint = "Tags: review, writing";
-            let width = ui.available_width();
+            let width = ui.available_width().max(40.0);
             let tags = text_field(
                 ui,
                 p,
@@ -746,8 +1074,11 @@ fn show_form(
         if tags.has_focus() && saves(ui) {
             answer = Some(true);
         }
-        // Escape has taken the focus from the field.
-        if [&key, &text, &tags].iter().any(|field| field.lost_focus())
+        // Escape closes the form whether a text field had focus or focus moved to a button/select.
+        let escape_from_field = [&key, &text, &tags].iter().any(|field| field.lost_focus());
+        let escape_unfocused =
+            !egui::Popup::is_any_open(ui.ctx()) && ui.memory(|m| m.focused().is_none());
+        if (escape_from_field || escape_unfocused)
             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             answer = Some(false);
@@ -755,8 +1086,11 @@ fn show_form(
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let save = TextButton::new(ButtonKind::Primary, "Save").enabled(is_complete);
-            if save.show(ui, p).clicked() {
+            let save = TextButton::new(ButtonKind::Primary, "Save")
+                .enabled(is_complete)
+                .show(ui, p)
+                .on_disabled_hover_text("Enter both a name and what to remember");
+            if save.clicked() {
                 answer = Some(true);
             }
             if TextButton::new(ButtonKind::Secondary, "Cancel")
@@ -771,14 +1105,18 @@ fn show_form(
 }
 
 fn show_category(ui: &mut Ui, p: &Palette, id: &str, draft: &mut ManagerMemoryDraft) {
-    const WIDTH: f32 = 112.0;
+    let width = ui_row(112.0).min((ui.available_width() * 0.45).max(80.0));
     let style = SelectStyle {
-        width: Some(WIDTH),
-        menu_width: WIDTH,
+        width: Some(width),
+        menu_width: ui_row(120.0),
         tooltip: "Category",
         ..Default::default()
     };
-    let current = draft.category.clone();
+    let current = if draft.category.trim().is_empty() {
+        "note".to_owned()
+    } else {
+        draft.category.clone()
+    };
     select(ui, p, ("memory_category", id), &current, style, |ui| {
         for category in MEMORY_CATEGORIES {
             let row = MenuRow {
@@ -833,7 +1171,7 @@ mod tests {
         state.connection = ConnectionState::Connected(Default::default());
         state.plugins.push(PluginListItem {
             id: crate::manager::PLUGIN.into(),
-            name: Some("Paseo Manager".into()),
+            name: Some("Hexu Manager".into()),
             enabled: true,
             status: "running".into(),
             ..Default::default()
@@ -1303,5 +1641,117 @@ mod tests {
         click_text(&ctx, &mut state, screen, "All categories");
         click_text(&ctx, &mut state, screen, "preference");
         assert_eq!(state.manager.memory.category_filter.as_deref(), Some("preference"));
+    }
+
+    #[test]
+    fn memory_list_cache_hits_and_invalidates_on_input_changes() {
+        let mut entries = vec![
+            entry("alpha", "First fact", "preference", "2026-12-30T00:00:00Z", "2026-12-30T00:00:00Z"),
+            entry("beta", "Second fact", "workflow", "2026-12-31T00:00:00Z", "2026-12-31T00:00:00Z"),
+        ];
+        let counts = || MEMORY_VIEW_CACHE.with(|c| (c.borrow().rebuilds, c.borrow().hits));
+
+        let (r0, h0) = counts();
+        let first = cached_memory_view(&entries, "", None, ManagerMemorySort::RecentlyUpdated);
+        let second = cached_memory_view(&entries, "", None, ManagerMemorySort::RecentlyUpdated);
+        assert!(Arc::ptr_eq(&first, &second));
+        let (r1, h1) = counts();
+        assert_eq!(r1 - r0, 1, "first call should build once");
+        assert_eq!(h1 - h0, 1, "second identical call should hit cache");
+
+        // Changing query, category, sort, or entry content invalidates cleanly.
+        let filtered = cached_memory_view(&entries, "alpha", None, ManagerMemorySort::RecentlyUpdated);
+        assert_eq!(filtered.shown_indices, vec![0]);
+        let cat = cached_memory_view(&entries, "", Some("workflow"), ManagerMemorySort::RecentlyUpdated);
+        assert_eq!(cat.shown_indices, vec![1]);
+        let sorted = cached_memory_view(&entries, "", None, ManagerMemorySort::NameAsc);
+        assert_eq!(sorted.shown_indices, vec![0, 1]);
+
+        entries[0].value = "Updated first fact".into();
+        let updated = cached_memory_view(&entries, "", None, ManagerMemorySort::RecentlyUpdated);
+        assert!(!Arc::ptr_eq(&first, &updated));
+    }
+
+    #[test]
+    fn memory_tab_virtualizes_large_fact_list_to_visible_cards() {
+        let (ctx, mut state, _rx) = manager_memory_state();
+        state.manager.memory.entries = (0..500)
+            .map(|i| {
+                entry(
+                    &format!("fact_{i:04}"),
+                    &format!("Detailed memory entry number {i} for virtualization testing."),
+                    "note",
+                    "2026-12-30T00:00:00Z",
+                    "2026-12-30T00:00:00Z",
+                )
+            })
+            .collect();
+        state.manager.memory_count = 500;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 640.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| show_right_explorer(ui, &mut state),
+        );
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+        let painted = texts.iter().filter(|t| t.starts_with("fact_")).count();
+        assert!(
+            painted > 0 && painted < 25,
+            "expected viewport culling to paint only visible memory cards, got {painted}"
+        );
+    }
+
+    #[test]
+    fn memory_card_height_cache_hits_and_invalidates_on_font_size_change() {
+        let (ctx, mut state, _rx) = manager_memory_state();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 640.0));
+        let run = |state: &mut AppState| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| show_right_explorer(ui, state),
+            );
+            out.textures_delta.clear();
+        };
+        crate::theme::set_ui_font_size(crate::config::DEFAULT_UI_FONT_SIZE);
+        run(&mut state);
+        let hits_before = MEMORY_CARD_HEIGHTS.with(|c| c.borrow().hits);
+        run(&mut state);
+        let hits_after = MEMORY_CARD_HEIGHTS.with(|c| c.borrow().hits);
+        assert!(hits_after > hits_before, "second frame should hit cached card heights");
+
+        // Shrinking UI font below default changes ui_px without changing ui_row; cache must invalidate.
+        crate::theme::set_ui_font_size(crate::config::DEFAULT_UI_FONT_SIZE - 2.0);
+        let misses_before = MEMORY_CARD_HEIGHTS.with(|c| c.borrow().misses);
+        run(&mut state);
+        let misses_after = MEMORY_CARD_HEIGHTS.with(|c| c.borrow().misses);
+        crate::theme::set_ui_font_size(crate::config::DEFAULT_UI_FONT_SIZE);
+        assert!(misses_after > misses_before, "shrinking font size must invalidate card height cache");
+    }
+
+    #[test]
+    fn memory_tab_when_manager_disabled_offers_plugin_settings_shortcut() {
+        let (ctx, mut state, _rx) = manager_memory_state();
+        state.plugins.clear();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 640.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| show_right_explorer(ui, &mut state),
+        );
+        let texts = collect_texts(&out);
+        out.textures_delta.clear();
+        assert!(texts.iter().any(|t| t == "The Manager is off"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Plugin settings"), "{texts:?}");
+
+        click_text(&ctx, &mut state, screen, "Plugin settings");
+        assert_eq!(state.active_view, crate::state::ActiveView::Settings);
     }
 }

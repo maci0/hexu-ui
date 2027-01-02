@@ -43,44 +43,111 @@ pub(super) fn chrome_rail_key(
     state.focus_mode.hash(&mut h);
     tabs_on_left.hash(&mut h);
     state.is_split().hash(&mut h);
+    state.is_split_visible().hash(&mut h);
+    if let Some(layout) = &state.split_layout {
+        layout.active_pane.hash(&mut h);
+        layout.maximized_pane().hash(&mut h);
+        for pid in layout.pane_ids() {
+            pid.hash(&mut h);
+            layout.content_of_pane(pid).hash(&mut h);
+        }
+    }
     state.block_details.is_some().hash(&mut h);
     overview::is_open(state).hash(&mut h);
     state.update_ready.hash(&mut h);
     state.yolo_mode.hash(&mut h);
     state.vibe.is_running().hash(&mut h);
+    state.vibe.shows_dock_orb().hash(&mut h);
     state.config.zen_mode.hash(&mut h);
+    state.zen_panels.in_zen().hash(&mut h);
+    state.zen_panels.tabs().to_bits().hash(&mut h);
+    state.zen_panels.bar().to_bits().hash(&mut h);
     state.command_center.open.hash(&mut h);
     state.browser.handle.is_some().hash(&mut h);
     state.browser.active_isolated_profile.is_some().hash(&mut h);
     state.browser.tabs.len().hash(&mut h);
+    state.browser.closing.len().hash(&mut h);
     state.browser.selected_tab_id.hash(&mut h);
+    state.cua.tailremote_tab_id.hash(&mut h);
     for tab in &state.browser.tabs {
         tab.browser_id.hash(&mut h);
+        tab.workspace_id.hash(&mut h);
         tab.title.hash(&mut h);
         tab.url.hash(&mut h);
+        tab.is_loading.hash(&mut h);
     }
     state.terminal_tabs.entries.len().hash(&mut h);
     state.terminal_tabs.selected.hash(&mut h);
     state.terminal_tabs.creating.hash(&mut h);
+    state.terminal_tabs.workspace.hash(&mut h);
+    state.terminal_tabs.cwd.hash(&mut h);
     for entry in &state.terminal_tabs.entries {
         entry.id.hash(&mut h);
         entry.name.hash(&mut h);
+        entry.title.hash(&mut h);
+        entry.is_script.hash(&mut h);
+        state.terminal_command_status(&entry.id).hash(&mut h);
     }
     state.config.builtin_plugin_uis.use_agent_arena().hash(&mut h);
     state
         .arena
         .is_pinned_for_active(state.selected_workspace_id.as_deref())
         .hash(&mut h);
+    state
+        .arena
+        .session(state.selected_workspace_id.as_deref())
+        .round
+        .as_ref()
+        .is_some_and(crate::arena::Round::active)
+        .hash(&mut h);
     state.has_spydr_tab().hash(&mut h);
     state.has_cua_tab().hash(&mut h);
     state.cua_available().hash(&mut h);
     state.cua.tab_open.hash(&mut h);
     state.cua.tab_dismissed.hash(&mut h);
+    state.cua.pending_call.is_some().hash(&mut h);
     state.cua_tab_title().hash(&mut h);
+    state.cua_is_remote_host().hash(&mut h);
+    state.cua_remote_host_label().hash(&mut h);
     state.daemon_url.hash(&mut h);
     matches!(state.connection, ConnectionState::Connected(_)).hash(&mut h);
     state.selected_directory().hash(&mut h);
+    state.config.ui_font_size.to_bits().hash(&mut h);
+    state.config.timeline_tasks.use_kanban_board().hash(&mut h);
+    for action in [
+        ShortcutAction::ToggleSidebar,
+        ShortcutAction::ToggleExplorer,
+        ShortcutAction::FocusMode,
+        ShortcutAction::VibeMode,
+        ShortcutAction::ZenMode,
+        ShortcutAction::CommandCenter,
+        ShortcutAction::SplitDown,
+        ShortcutAction::SplitRight,
+        ShortcutAction::UnsplitAll,
+        ShortcutAction::NewAgent,
+        ShortcutAction::NewWorkspace,
+    ] {
+        state.config.keybindings.display_for(action).hash(&mut h);
+    }
     state.open_tabs.len().hash(&mut h);
+    state.closed_tabs.len().hash(&mut h);
+    if let Some(ws) = state.selected_workspace_id.as_deref()
+        && let Some(order) = state.tab_order.get(ws)
+    {
+        order.hash(&mut h);
+    }
+    state.tab_filter_query().hash(&mut h);
+    state.tab_groups.pinned_tabs().hash(&mut h);
+    state.tab_groups.groups.len().hash(&mut h);
+    for group in &state.tab_groups.groups {
+        group.id.hash(&mut h);
+        group.name.hash(&mut h);
+        group.collapsed.hash(&mut h);
+        group.color.hash(&mut h);
+        group.members.hash(&mut h);
+    }
+    state.broadcast.active.hash(&mut h);
+    state.broadcast.targets.hash(&mut h);
     width.to_bits().hash(&mut h);
     chrome.to_bits().hash(&mut h);
     shell_right.to_bits().hash(&mut h);
@@ -332,11 +399,15 @@ pub(super) fn show_tab_rail(
 
     right -= 14.0 + 8.0;
     // In the classic themes the icons are below the middle of the bar.
-    let beside_icons = |right: f32| Rect::from_x_y_ranges(bar.left()..=right, cy - BAR_HEIGHT * 0.5..=cy + BAR_HEIGHT * 0.5);
-    if state.active_view == ActiveView::Conversation && state.is_split() {
+    let beside_icons = |right: f32| {
+        let min_x = left.min(right);
+        Rect::from_x_y_ranges(min_x..=right.max(min_x), cy - BAR_HEIGHT * 0.5..=cy + BAR_HEIGHT * 0.5)
+    };
+    if state.active_view == ActiveView::Conversation && state.is_split() && right - left >= 44.0 {
         let area = beside_icons(right);
         let layout = egui::Layout::right_to_left(egui::Align::Center);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(layout));
+        child.set_clip_rect(area.intersect(ui.clip_rect()));
         let button = TextButton::new(ButtonKind::Secondary, "Unsplit").icon(Icon::SquareMinus);
         let resp = button.show(&mut child, p);
         right -= resp.rect.width() + 8.0;
@@ -347,17 +418,18 @@ pub(super) fn show_tab_rail(
         }
     }
     // The sidebar has a button for it too.
-    if state.update_ready && sidebar_hidden {
+    if state.update_ready && sidebar_hidden && right - left >= 44.0 {
         let area = beside_icons(right);
         let layout = egui::Layout::right_to_left(egui::Align::Center);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(layout));
+        child.set_clip_rect(area.intersect(ui.clip_rect()));
         let button = TextButton::new(ButtonKind::Primary, "Restart to update");
         let resp = button.icon(Icon::CircleArrowUp).show(&mut child, p);
         right -= resp.rect.width() + 8.0;
         let tip = "A new build is installed. You come back to this view.";
         state.restart_requested |= tooltip(resp, p, tip, None).clicked();
     }
-    if state.yolo_mode && sidebar_hidden {
+    if state.yolo_mode && sidebar_hidden && right - left >= 44.0 {
         if crate::motion::effect(crate::motion::Effect::StatusMotion) {
             crate::render_cache::mark_dynamic_animation();
         }
@@ -365,16 +437,24 @@ pub(super) fn show_tab_rail(
         let area = beside_icons(right);
         let layout = egui::Layout::right_to_left(egui::Align::Center);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(layout));
+        child.set_clip_rect(area.intersect(ui.clip_rect()));
         let button = TextButton::new(ButtonKind::Danger, "YOLO");
         let resp = button.icon(Icon::Zap).show(&mut child, p);
+        let radius = if p.win2k || p.macos9 || p.nextstep {
+            CornerRadius::ZERO
+        } else if p.winxp {
+            CornerRadius::same(4)
+        } else {
+            CornerRadius::same(6)
+        };
         child.painter().rect_filled(
             resp.rect,
-            CornerRadius::same(6),
+            radius,
             p.dot_warning.gamma_multiply(0.08 + 0.22 * phase),
         );
         child.painter().rect_stroke(
             resp.rect,
-            CornerRadius::same(6),
+            radius,
             Stroke::new(1.0, p.dot_warning.gamma_multiply(0.15 + 0.45 * phase)),
             StrokeKind::Inside,
         );
@@ -424,7 +504,8 @@ pub(super) fn show_tab_rail(
     let agent_right = if tabs_on_left {
         tools_right
     } else {
-        let span = tools_right..=right - NEW_TAB_WIDTH - reserve;
+        let span_end = (right - NEW_TAB_WIDTH - reserve).max(tools_right);
+        let span = tools_right..=span_end;
         if chrome < 1.0 {
             pane::paint_direct(|| tabs::show_tabs(ui, state, p, bar, span, cy))
         } else {
@@ -442,92 +523,227 @@ pub(super) fn show_tab_rail(
     };
     let agent_key = state.config.keybindings.display_for(agent_action);
     let new_x = tabs_right + 18.0;
-    let from = motion::mark(ui);
     let menu_id = id.with("new_tab_menu");
-    let menu = IconButton::new(Icon::Plus, "New tab")
-        .active(egui::Popup::is_id_open(ui.ctx(), menu_id))
-        .show_at(ui, p, Pos2::new(new_x, cy), id.with("new"));
-    let glide = id.with(("new", &state.selected_workspace_id));
-    let by = flow::toward(glide, new_x - left, 0.3) - (new_x - left);
-    if by != 0.0 {
-        motion::shift(ui, from, across(by), ui.clip_rect());
+    if new_x + 14.0 <= right + 8.0 {
+        let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
+        let escape_pressed = menu_open && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let from = motion::mark(ui);
+        let menu = IconButton::new(Icon::Plus, "New tab")
+            .active(menu_open)
+            .show_at(ui, p, Pos2::new(new_x, cy), id.with("new"));
+        let glide = id.with(("new", &state.selected_workspace_id));
+        let by = flow::toward(glide, new_x - left, 0.3) - (new_x - left);
+        if by != 0.0 {
+            motion::shift(ui, from, across(by), ui.clip_rect());
+        }
+        let can_create_terminal = cfg!(hexu_ui_ghostty)
+            && matches!(state.connection, ConnectionState::Connected(_))
+            && state.selected_directory().is_some()
+            && !state.terminal_tabs.creating;
+        let can_open_desktop = matches!(state.connection, ConnectionState::Connected(_));
+        let desktop_label = if state.cua_is_remote_host() {
+            "Remote desktop"
+        } else {
+            "Desktop"
+        };
+        egui::Popup::menu(&menu)
+            .id(menu_id)
+            .gap(4.0)
+            .show(|ui| {
+                let menu_w = ui_row(192.0).min((ui.ctx().viewport_rect().width() - 24.0).max(160.0));
+                ui.set_width(menu_w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let agent = widgets::menu_row(
+                    ui,
+                    p,
+                    widgets::MenuRow {
+                        icon: Some(agent_icon),
+                        label: agent_label,
+                        shortcut: &agent_key,
+                        ..Default::default()
+                    },
+                );
+                let browser = ui.add_enabled_ui(state.browser.handle.is_some(), |ui| {
+                    widgets::menu_row(
+                        ui,
+                        p,
+                        widgets::MenuRow {
+                            icon: Some(Icon::Globe),
+                            label: "New browser tab",
+                            ..Default::default()
+                        },
+                    )
+                });
+                let terminal = ui.add_enabled_ui(can_create_terminal, |ui| {
+                    widgets::menu_row(
+                        ui,
+                        p,
+                        widgets::MenuRow {
+                            icon: Some(Icon::SquareTerminal),
+                            label: "New terminal",
+                            ..Default::default()
+                        },
+                    )
+                });
+                let desktop = ui.add_enabled_ui(can_open_desktop, |ui| {
+                    widgets::menu_row(
+                        ui,
+                        p,
+                        widgets::MenuRow {
+                            icon: Some(Icon::Monitor),
+                            label: desktop_label,
+                            ..Default::default()
+                        },
+                    )
+                });
+                if agent.clicked() {
+                    ui.close();
+                    let ws = state.selected_workspace_id.clone();
+                    state.open_new_agent_in_workspace(ws);
+                } else if browser.inner.clicked() {
+                    ui.close();
+                    browser::open_blank_tab(state);
+                } else if terminal.inner.clicked() {
+                    ui.close();
+                    state.create_terminal_tab();
+                } else if desktop.inner.clicked() {
+                    ui.close();
+                    state.open_cua_tab();
+                }
+            });
+        if menu_open && !egui::Popup::is_id_open(ui.ctx(), menu_id) && escape_pressed {
+            menu.request_focus();
+        }
     }
-    let can_create_terminal = cfg!(hexu_ui_ghostty)
-        && matches!(state.connection, ConnectionState::Connected(_))
-        && state.selected_directory().is_some()
-        && !state.terminal_tabs.creating;
-    let can_open_desktop = matches!(state.connection, ConnectionState::Connected(_));
-    let desktop_label = if state.cua_is_remote_host() {
-        "Remote desktop"
-    } else {
-        "Desktop"
-    };
-    egui::Popup::menu(&menu)
-        .id(menu_id)
-        .gap(4.0)
-        .show(|ui| {
-            ui.set_width(192.0);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let agent = widgets::menu_row(
-                ui,
-                p,
-                widgets::MenuRow {
-                    icon: Some(agent_icon),
-                    label: agent_label,
-                    shortcut: &agent_key,
-                    ..Default::default()
-                },
-            );
-            let browser = ui.add_enabled_ui(state.browser.handle.is_some(), |ui| {
-                widgets::menu_row(
-                    ui,
-                    p,
-                    widgets::MenuRow {
-                        icon: Some(Icon::Globe),
-                        label: "New browser tab",
-                        ..Default::default()
-                    },
-                )
-            });
-            let terminal = ui.add_enabled_ui(can_create_terminal, |ui| {
-                widgets::menu_row(
-                    ui,
-                    p,
-                    widgets::MenuRow {
-                        icon: Some(Icon::SquareTerminal),
-                        label: "New terminal",
-                        ..Default::default()
-                    },
-                )
-            });
-            let desktop = ui.add_enabled_ui(can_open_desktop, |ui| {
-                widgets::menu_row(
-                    ui,
-                    p,
-                    widgets::MenuRow {
-                        icon: Some(Icon::Monitor),
-                        label: desktop_label,
-                        ..Default::default()
-                    },
-                )
-            });
-            if agent.clicked() {
-                ui.close();
-                let ws = state.selected_workspace_id.clone();
-                state.open_new_agent_in_workspace(ws);
-            } else if browser.inner.clicked() {
-                ui.close();
-                browser::open_blank_tab(state);
-            } else if terminal.inner.clicked() {
-                ui.close();
-                state.create_terminal_tab();
-            } else if desktop.inner.clicked() {
-                ui.close();
-                state.open_cua_tab();
-            }
-        });
     if chrome < 1.0 {
         flow::fade_since(ui, tabs_from, chrome);
     }
     tabs_from
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::BrowserTabSummary;
+    use crate::protocol::TerminalInfo;
+    use crate::tabs_layout::{PaneContent, SplitPreset};
+
+    #[test]
+    fn chrome_rail_key_is_stable_and_invalidates_on_rail_state_changes() {
+        let (_ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.selected_workspace_id = Some("w1".into());
+        for i in 0..2 {
+            let id = format!("tab-{i}");
+            let snap = crate::protocol::AgentSnapshot {
+                id: id.clone(),
+                provider: "claude".into(),
+                cwd: "/tmp/repo".into(),
+                status: "idle".into(),
+                workspace_id: Some("w1".into()),
+                title: Some(format!("Tab {i}")),
+                ..Default::default()
+            };
+            state
+                .agents
+                .insert(id.clone(), crate::state::AgentEntry::from_snapshot(snap, None));
+            state.open_tabs.push(id);
+        }
+        state.rebuild_sorted_agents();
+        state.select_agent("tab-0".into());
+        let key = |s: &AppState| chrome_rail_key(s, false, 960.0, 1.0, 1280.0);
+
+        let base = key(&state);
+        assert_eq!(base, key(&state), "unchanged state must produce a cache hit");
+
+        // Closing a tab (mutating closed_tabs while open_tabs shrinks or stays) invalidates key.
+        state.closed_tabs.insert("tab-1".into());
+        let after_close = key(&state);
+        assert_ne!(after_close, base);
+
+        // Collapsing a tab group invalidates key.
+        let gid = state.create_tab_group(Some("tab-0".into()), Some("Work".into()));
+        let after_group = key(&state);
+        assert_ne!(after_group, after_close);
+        state.toggle_tab_group_collapsed(&gid);
+        let after_collapse = key(&state);
+        assert_ne!(after_collapse, after_group);
+
+        // Browser loading state changes invalidate key.
+        state.browser.tabs.push(BrowserTabSummary {
+            browser_id: "br-1".into(),
+            workspace_id: "w1".into(),
+            url: "https://example.test".into(),
+            title: "Docs".into(),
+            is_loading: false,
+            ..Default::default()
+        });
+        let before_load = key(&state);
+        state.browser.tabs[0].is_loading = true;
+        assert_ne!(key(&state), before_load);
+
+        // Terminal title changes invalidate key.
+        state.terminal_tabs.entries.push(TerminalInfo {
+            id: "t-1".into(),
+            name: "Terminal 1".into(),
+            title: Some("zsh".into()),
+            cwd: "/tmp".into(),
+            is_script: Some(false),
+            handoff: None,
+        });
+        let before_term_title = key(&state);
+        state.terminal_tabs.entries[0].title = Some("cargo test".into());
+        assert_ne!(key(&state), before_term_title);
+
+        // Switching active split pane invalidates key even when active_view stays Conversation.
+        state.apply_split_preset_contents(
+            vec![
+                PaneContent::agent("tab-0"),
+                PaneContent::terminal(Some("t-1".into()), Some("w1".into())),
+            ],
+            SplitPreset::SideBySide,
+        );
+        let panes = state.split_layout.as_ref().unwrap().pane_ids();
+        let before_focus = key(&state);
+        let other = panes.into_iter().find(|&p| p != state.split_layout.as_ref().unwrap().active_pane).unwrap();
+        state.focus_split_pane(other);
+        assert_ne!(key(&state), before_focus);
+
+        // Filtering open tabs invalidates key.
+        let before_filter = key(&state);
+        state.filter_open_tabs = true;
+        state.sidebar_filter = "tab-0".into();
+        assert_ne!(key(&state), before_filter);
+
+        // Pinning a different tab (same pinned count) invalidates key.
+        state.tab_groups.toggle_pin("tab-0");
+        let before_pin_swap = key(&state);
+        state.tab_groups.toggle_pin("tab-0");
+        state.tab_groups.toggle_pin("tab-1");
+        assert_ne!(key(&state), before_pin_swap);
+
+        // Swapping broadcast targets (same target count) invalidates key.
+        state.set_broadcast_targets(vec!["tab-0".into()]);
+        let before_bc_swap = key(&state);
+        state.set_broadcast_targets(vec!["tab-1".into()]);
+        assert_ne!(key(&state), before_bc_swap);
+
+        // Reordering workspace tabs (same tab count) invalidates key.
+        state.set_workspace_tab_order(vec!["tab-0".into(), "tab-1".into()]);
+        let before_reorder = key(&state);
+        state.set_workspace_tab_order(vec!["tab-1".into(), "tab-0".into()]);
+        assert_ne!(key(&state), before_reorder);
+
+        // CUA pending call and tailremote browser tab filtering invalidate key.
+        let before_cua_pending = key(&state);
+        state.cua.pending_call = Some(1);
+        assert_ne!(key(&state), before_cua_pending);
+        let before_tailremote = key(&state);
+        state.cua.tailremote_tab_id = Some("br-1".into());
+        assert_ne!(key(&state), before_tailremote);
+
+        // UI font size changes invalidate key.
+        let before_font = key(&state);
+        state.config.ui_font_size += 1.0;
+        assert_ne!(key(&state), before_font);
+    }
 }

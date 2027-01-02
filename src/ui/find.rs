@@ -6,9 +6,12 @@ use crate::markdown::RowCursor;
 use crate::state::{AgentTimeline, AppState, TimelineRow, TimelineRowKind};
 use crate::theme::{Palette, ui_font, ui_row};
 use crate::ui::composer::take_enter;
+use crate::ui::glass;
 use crate::ui::overview;
-use crate::ui::widgets::{IconButton, cached_no_wrap_galley, paint_icon, put_line_edit, row_galley_top};
-use crate::win2k::{self, Edge};
+use crate::ui::widgets::{
+    IconButton, cached_no_wrap_galley, field_fill, paint_icon, put_line_edit, row_galley_top,
+};
+use crate::{macos9, nextstep, win2k::{self, Edge}, winxp};
 use egui::layers::ShapeIdx;
 use egui::{Color32, CornerRadius, Galley, Id, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
 use fastframe_fonts::Weight;
@@ -371,6 +374,18 @@ impl Find {
         self.open();
     }
 
+    fn clear_results(&mut self) {
+        self.hits = Hits::default();
+        self.at = 0;
+        self.searched = None;
+        self.go = false;
+        self.typed = None;
+        self.asked = None;
+        self.places.clear();
+        self.wants_older = false;
+        self.history_match = None;
+    }
+
     fn close(&mut self) {
         let query = std::mem::take(&mut self.query);
         *self = Self { query, has_room: self.has_room, ..Self::default() };
@@ -378,6 +393,10 @@ impl Find {
 
     /// Looks for the query again if it or the conversation changed.
     fn search(&mut self, agent_id: &str, tl: &mut AgentTimeline) {
+        if self.query.is_empty() {
+            self.clear_results();
+            return;
+        }
         let last = tl.rows.last().map_or(0, |row| match &row.kind {
             TimelineRowKind::Assistant { md, .. } => md.source.len(),
             _ => 0,
@@ -431,6 +450,12 @@ impl Find {
             return;
         }
         // First match at/below here, else closest above (matches follow row order).
+        if self.wants_older && !self.hits.is_empty() {
+            self.wants_older = false;
+            self.at = self.hits.len() - 1;
+            self.go = true;
+            return;
+        }
         let from = self.first_row.and_then(|id| tl.rows.iter().position(|row| row.id == id)).unwrap_or(0);
         let above = self.hits.start(self.hits.0.partition_point(|row| row.index < from));
         self.at = above.min(self.hits.len().saturating_sub(1));
@@ -440,7 +465,7 @@ impl Find {
     /// Goes to the next match, or to the one before it. `older` tells of matches that are not loaded.
     fn step(&mut self, forward: bool, older: usize) {
         let count = self.hits.len();
-        if !forward && self.at == 0 && older > 0 {
+        if (count == 0 || (!forward && self.at == 0)) && older > 0 {
             self.wants_older = true;
             return;
         }
@@ -450,11 +475,16 @@ impl Find {
         }
     }
 
-    /// Matches before the oldest message that is loaded.
-    fn older(&self, before: Option<u64>) -> usize {
-        let Some(before) = before else {
+    /// Matches before the oldest message that is loaded for `agent_id` and the active query.
+    fn older(&self, agent_id: Option<&str>, before: Option<u64>) -> usize {
+        let (Some(agent_id), Some(before)) = (agent_id, before) else {
             return 0;
         };
+        if self.query.is_empty()
+            || self.asked.as_ref().is_none_or(|(agent, query)| agent != agent_id || query != &self.query)
+        {
+            return 0;
+        }
         self.places.iter().filter(|(seq, _)| *seq < before).map(|(_, count)| count).sum()
     }
 
@@ -643,9 +673,11 @@ fn show_covered(ui: &Ui, origin: Pos2, galley: &Galley, covered: &[(usize, Rect)
 /// Looks for the query before the conversation is drawn. Returns whether the view has to go to the
 /// current match.
 pub fn prepare(state: &mut AppState, agent_id: &str) {
-    if !state.find.open || state.find.query.is_empty()
-        || state.selected_agent_id.as_deref() != Some(agent_id)
-    {
+    if !state.find.open || state.selected_agent_id.as_deref() != Some(agent_id) {
+        return;
+    }
+    if state.find.query.is_empty() {
+        state.find.clear_results();
         return;
     }
     let find = &mut state.find;
@@ -661,9 +693,10 @@ pub fn prepare(state: &mut AppState, agent_id: &str) {
         }
     }
     let older_than = tl.older_than();
+    let has_error = tl.error.is_some();
     let mut load_history_match = false;
     if let Some(target) = &mut find.history_match {
-        if target.agent_id != agent_id || !find.hits.is_empty() || tl.error.is_some() {
+        if target.agent_id != agent_id || !find.hits.is_empty() || has_error {
             find.history_match = None;
         } else if !tl.is_fetching() && !tl.is_fetching_older() {
             if older_than.is_some_and(|before| target.seq < before)
@@ -690,7 +723,7 @@ pub fn prepare(state: &mut AppState, agent_id: &str) {
     if load_history_match {
         state.fetch_older(agent_id);
     } else if state.find.wants_older {
-        if state.find.older(older_than) > 0 {
+        if !has_error && state.find.older(Some(agent_id), older_than) > 0 {
             state.fetch_older(agent_id);
         } else {
             state.find.wants_older = false;
@@ -739,16 +772,26 @@ pub fn follow(ui: &Ui, find: &mut Find, at: Option<(Rect, bool)>) {
 pub fn show_bar(ui: &Ui, state: &mut AppState, p: &Palette, view: Rect, has_card: bool) {
     const WIDTH: f32 = 340.0;
     const MIN_WIDTH: f32 = 240.0;
+    const MIN_INPUT_WIDTH: f32 = 44.0;
     const PAD: f32 = 8.0;
+    const NAV_BUTTONS_WIDTH: f32 = 24.0 * 3.0 + 4.0;
+    const CLOSE_ONLY_WIDTH: f32 = 24.0;
     if !state.find.open {
         return;
     }
-    let older_than = state.selected_agent_id.as_ref().and_then(|id| state.timelines.get(id)?.older_than());
-    let loading = state.find.wants_older || state.find.history_match.is_some();
+    let p = &p.on_own_surface();
+    let agent_id = state.selected_agent_id.as_deref();
+    let timeline = agent_id.and_then(|id| state.timelines.get(id));
+    let older_than = timeline.and_then(|tl| tl.older_than());
+    let fetching_initial = timeline.is_some_and(|tl| tl.is_fetching() && tl.rows.is_empty());
+    let loading = state.find.wants_older
+        || state.find.history_match.is_some()
+        || (fetching_initial && !state.find.query.is_empty());
     let time = state.anim_time();
+    let older = state.find.older(agent_id, older_than);
     let find = &mut state.find;
-    let older = find.older(older_than);
     let id = Id::unique("find_in_conversation");
+    let field = field_id();
     let mut right = view.right() - 20.0;
     if has_card && view.width() - overview::space() - 12.0 >= MIN_WIDTH {
         right = view.right() - overview::space();
@@ -757,81 +800,205 @@ pub fn show_bar(ui: &Ui, state: &mut AppState, p: &Palette, view: Rect, has_card
         state.overview_over = false;
         ui.ctx().request_repaint();
     }
-    let width = WIDTH.min(right - view.left() - 12.0);
+    let width = WIDTH.min((right - view.left() - 12.0).max(0.0));
+    if width <= 1.0 {
+        return;
+    }
     let size = Vec2::new(width, ui_row(38.0));
     let bar = Rect::from_min_size(Pos2::new((right - width).round(), view.top() + 12.0), size);
     let (mut close, mut step) = (false, None);
     egui::Area::new(id.with("bar")).order(egui::Order::Middle).fixed_pos(bar.min).show(ui.ctx(), |ui| {
-        let (rect, _) = ui.allocate_exact_size(size, Sense::click());
-        ui.painter().add(ui.visuals().popup_shadow.as_shape(rect, CornerRadius::same(10)));
-        let stroke = Stroke::new(1.0, p.surface1.blend(p.border_accent));
-        ui.painter().rect(rect, CornerRadius::same(10), p.surface1, stroke, StrokeKind::Inside);
-        let cy = rect.center().y;
-        paint_icon(ui, Icon::Search, Pos2::new(rect.left() + 18.0, cy), 14.0, p.foreground_muted);
-
-        let button = |icon, tip, keys, right: f32, salt: &str| {
-            let at = Pos2::new(rect.right() - PAD - 12.0 - right, cy);
-            IconButton::new(icon, tip).shortcut(keys).small().show_at(ui, p, at, id.with(salt)).clicked()
-        };
-        close |= button(Icon::X, "Close", "Esc", 0.0, "close");
-        if button(Icon::ChevronDown, "Next match", "Enter", 26.0, "next") {
-            step = Some(true);
-        }
-        if button(Icon::ChevronUp, "Previous match", "Shift+Enter", 52.0, "previous") {
-            step = Some(false);
-        }
-
-        let mut right = rect.right() - PAD - 24.0 * 3.0 - 10.0;
-        let mut left = rect.left() + 34.0;
-        if p.win2k {
-            let well = Rect::from_x_y_ranges(left - 2.0..=right + 4.0, cy - 12.0..=cy + 12.0);
-            win2k::paint_bevel(ui.painter(), well, win2k::WINDOW, Edge::Sunken);
-            left += 4.0;
-            right -= 2.0;
-        }
-        if loading {
-            crate::ui::widgets::paint_spinner(ui.painter(), Pos2::new(right - 6.0, cy), 5.0, p.foreground_muted, time);
-            ui.ctx().request_repaint();
-            right -= 20.0;
-        } else if !find.query.is_empty() {
-            let text = match find.hits.len() {
-                0 if older > 0 => format!("{older} older"),
-                0 => "No matches".to_owned(),
-                count => format!("{} of {}", older + find.at + 1, older + count),
-            };
-            let galley = cached_no_wrap_galley(ui.painter(), &text, ui_font(Weight::Regular, 12.0), p.foreground_muted);
-            right -= galley.size().x;
-            let at = Pos2::new(right, row_galley_top(ui.painter(), cy, &galley));
-            ui.painter().galley(at, galley, p.foreground_muted);
-            right -= 8.0;
-        }
-
-        let field = field_id();
+        let (rect, bar_resp) = ui.allocate_exact_size(size, Sense::click());
         let focused = ui.memory(|m| m.has_focus(field));
-        if focused {
+        let bar_focused = focused
+            || ui.memory(|m| {
+                [id.with("previous"), id.with("next"), id.with("close")]
+                    .into_iter()
+                    .any(|bid| m.has_focus(bid))
+            });
+        let radius = if p.win2k || p.macos9 || p.nextstep {
+            CornerRadius::ZERO
+        } else if p.winxp {
+            CornerRadius::same(4)
+        } else {
+            CornerRadius::same(10)
+        };
+        let shadow = p.shadow(ui.visuals().popup_shadow);
+        if shadow != egui::Shadow::NONE {
+            ui.painter().add(shadow.as_shape(rect, radius));
+        }
+        if p.win2k {
+            win2k::paint_bevel(ui.painter(), rect, p.surface1, Edge::Raised);
+        } else {
+            let stroke = if p.classic_controls() {
+                ui.visuals().window_stroke
+            } else if focused {
+                Stroke::new(
+                    if p.high_contrast { 2.0 } else { 1.0 },
+                    p.surface1.blend(p.border_focus),
+                )
+            } else {
+                Stroke::new(1.0, p.surface1.blend(p.border_accent))
+            };
+            ui.painter().rect(rect, radius, p.surface1, stroke, StrokeKind::Inside);
+            if let Some(g) = p.glass {
+                glass::paint_glass_overlay_chrome(ui.painter(), rect, f32::from(radius.nw), g, 0.9);
+            }
+        }
+
+        let cy = rect.center().y;
+        let show_nav = width >= PAD + MIN_INPUT_WIDTH + 6.0 + NAV_BUTTONS_WIDTH + PAD;
+        let show_icon = show_nav && width >= 34.0 + MIN_INPUT_WIDTH + 6.0 + NAV_BUTTONS_WIDTH + PAD;
+        let mut left = if show_icon {
+            paint_icon(ui, Icon::Search, Pos2::new(rect.left() + 18.0, cy), 14.0, p.foreground_muted);
+            rect.left() + 34.0
+        } else {
+            rect.left() + PAD
+        };
+        let buttons_width = if show_nav { NAV_BUTTONS_WIDTH } else { CLOSE_ONLY_WIDTH };
+        let mut right = rect.right() - PAD - buttons_width - 6.0;
+
+        let counter_bg = if p.classic_controls() {
+            let half_well = (ui_row(24.0) * 0.5).min((rect.height() * 0.5 - 4.0).max(0.0));
+            let well = Rect::from_x_y_ranges(left - 2.0..=right + 4.0, cy - half_well..=cy + half_well);
+            if well.width() > 6.0 {
+                let hovered = ui.rect_contains_pointer(well);
+                if p.win2k {
+                    win2k::paint_bevel(ui.painter(), well, field_fill(p), Edge::Sunken);
+                } else if p.macos9 {
+                    macos9::field(ui.painter(), well, focused, hovered);
+                } else if p.nextstep {
+                    nextstep::field(ui.painter(), well, focused, hovered);
+                } else if p.winxp {
+                    winxp::paint_field_frame(ui.painter(), well, focused, hovered);
+                }
+                left += 4.0;
+                right -= 2.0;
+                field_fill(p)
+            } else {
+                p.surface1
+            }
+        } else {
+            p.surface1
+        };
+
+        if loading {
+            if right - left >= MIN_INPUT_WIDTH + 20.0 {
+                let center = Pos2::new(right - 6.0, cy);
+                crate::ui::widgets::paint_spinner(
+                    ui.painter(),
+                    center,
+                    5.0,
+                    p.foreground_muted,
+                    time,
+                );
+                let spinner_rect = Rect::from_center_size(center, Vec2::splat(16.0));
+                let spinner_resp = ui.interact(spinner_rect, id.with("loading"), Sense::hover());
+                let loading_tip = if fetching_initial {
+                    "Loading messages"
+                } else {
+                    "Searching older messages"
+                };
+                crate::ui::widgets::tooltip(spinner_resp, p, loading_tip, None);
+                if crate::motion::effect(crate::motion::Effect::StatusMotion) {
+                    ui.ctx().request_repaint();
+                }
+                right -= 20.0;
+            }
+        } else if !find.query.is_empty() {
+            let (full, compact, color) = match find.hits.len() {
+                0 if older > 0 => (format!("{older} older"), format!("{older}+"), p.foreground_muted),
+                0 => (
+                    "No matches".to_owned(),
+                    "0".to_owned(),
+                    p.status_text(p.status_warning, counter_bg),
+                ),
+                count => (
+                    format!("{} of {}", older + find.at + 1, older + count),
+                    format!("{}/{}", older + find.at + 1, older + count),
+                    p.foreground_muted,
+                ),
+            };
+            let counter_room = right - left - MIN_INPUT_WIDTH - 8.0;
+            if counter_room > 0.0 {
+                let font = ui_font(Weight::Regular, 12.0);
+                let full_galley = cached_no_wrap_galley(ui.painter(), &full, font.clone(), color);
+                let galley = if full_galley.size().x <= counter_room {
+                    Some(full_galley)
+                } else {
+                    let compact_galley = cached_no_wrap_galley(ui.painter(), &compact, font, color);
+                    (compact_galley.size().x <= counter_room).then_some(compact_galley)
+                };
+                if let Some(galley) = galley {
+                    right -= galley.size().x;
+                    let at = Pos2::new(right, row_galley_top(ui.painter(), cy, &galley));
+                    ui.painter().galley(at, galley, color);
+                    right -= 8.0;
+                }
+            }
+        }
+
+        if bar_focused {
             ui.input_mut(|i| {
-                if take_enter(&mut i.events, |m| m.shift) {
+                if i.consume_key(Modifiers::NONE, Key::Escape) {
+                    close = true;
+                } else if focused && take_enter(&mut i.events, |m| m.shift && !m.command && !m.ctrl && !m.alt) {
                     step = Some(false);
-                } else if take_enter(&mut i.events, |m| m.is_none()) {
+                } else if focused && take_enter(&mut i.events, |m| m.is_none()) {
                     step = Some(true);
                 }
             });
         }
-        let text_rect = Rect::from_x_y_ranges(left..=right, rect.y_range());
-        let font = ui_font(Weight::Regular, 13.0);
-        let resp = put_line_edit(ui, p, text_rect, field, &mut find.query, "Find in conversation", font, false);
-        if resp.changed() {
-            find.history_match = None;
-            find.typed = Some(Instant::now());
-            ui.ctx().request_repaint_after(SETTLE);
+        if right - left >= 4.0 {
+            let text_rect = Rect::from_x_y_ranges(left..=right, rect.y_range());
+            let font = ui_font(Weight::Regular, 13.0);
+            let resp = put_line_edit(ui, p, text_rect, field, &mut find.query, "Find in conversation", font, false);
+            if resp.changed() {
+                if find.query.is_empty() {
+                    find.clear_results();
+                    ui.ctx().request_repaint();
+                } else {
+                    find.history_match = None;
+                    find.wants_older = false;
+                    find.typed = Some(Instant::now());
+                    ui.ctx().request_repaint_after(SETTLE);
+                }
+            }
+            if std::mem::take(&mut find.focus) {
+                resp.request_focus();
+                let mut edit = egui::TextEdit::load_state(ui.ctx(), field).unwrap_or_default();
+                let (from, to) = (egui::text::CCursor::new(0), egui::text::CCursor::new(find.query.chars().count()));
+                edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(from, to)));
+                edit.store(ui.ctx(), field);
+            } else if bar_resp.clicked() {
+                resp.request_focus();
+            }
         }
-        if std::mem::take(&mut find.focus) {
-            resp.request_focus();
-            let mut edit = egui::TextEdit::load_state(ui.ctx(), field).unwrap_or_default();
-            let (from, to) = (egui::text::CCursor::new(0), egui::text::CCursor::new(find.query.chars().count()));
-            edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(from, to)));
-            edit.store(ui.ctx(), field);
+
+        let close_x = if show_nav {
+            rect.right() - PAD - 12.0
+        } else {
+            (rect.right() - PAD - 12.0).max(rect.center().x)
+        };
+        let mut button = |icon, tip, keys, right_offset: f32, salt: &str, enabled: bool| {
+            let at = Pos2::new(close_x - right_offset, cy);
+            ui.add_enabled_ui(enabled, |ui| {
+                IconButton::new(icon, tip).shortcut(keys).small().show_at(ui, p, at, id.with(salt))
+            })
+            .inner
+            .clicked()
+        };
+        if show_nav {
+            let has_query = !find.query.is_empty();
+            let can_step = has_query && (!find.hits.is_empty() || (older > 0 && !loading));
+            if button(Icon::ChevronUp, "Previous match", "Shift+Enter", 52.0, "previous", can_step) {
+                step = Some(false);
+            }
+            if button(Icon::ChevronDown, "Next match", "Enter", 26.0, "next", can_step) {
+                step = Some(true);
+            }
         }
+        close |= button(Icon::X, "Close", "Esc", 0.0, "close", true);
     });
     if let Some(forward) = step {
         find.step(forward, older);
@@ -870,9 +1037,9 @@ pub fn take_keys(i: &mut egui::InputState, state: &mut AppState) {
             None
         };
         if let Some(forward) = step {
-            let id = state.selected_agent_id.as_ref();
+            let id = state.selected_agent_id.as_deref();
             let older_than = id.and_then(|id| state.timelines.get(id)?.older_than());
-            let older = state.find.older(older_than);
+            let older = state.find.older(id, older_than);
             state.find.step(forward, older);
         }
     }
@@ -975,7 +1142,7 @@ mod tests {
         find.search("a", &mut timeline(vec![user(1, "x x"), user(2, "x x")]));
         find.step(true, 0);
         let output = ctx.run_ui(Default::default(), |ui| {
-            let galley = ui.painter().layout_no_wrap("x x".into(), egui::FontId::default(), Color32::WHITE);
+            let galley = ui.painter().layout_no_wrap("x x".into(), egui::FontId::default(), state.palette.foreground);
             let origin = Pos2::new(0.0, ui.clip_rect().bottom() + 500.0);
             begin(&find, &state.palette);
             enter_row(Some(2));
@@ -1163,9 +1330,14 @@ mod tests {
         find.asked = Some(("a".into(), "x".into()));
         let answer = serde_json::json!({ "locations": [{ "seq": 2, "count": 3 }, { "seq": 9 }] });
         find.take_places("a", "other", &answer);
-        assert_eq!(find.older(Some(7)), 0);
+        assert_eq!(find.older(Some("a"), Some(7)), 0);
         find.take_places("a", "x", &answer);
-        assert_eq!((find.older(Some(7)), find.older(None)), (3, 0));
+        assert_eq!((find.older(Some("a"), Some(7)), find.older(Some("a"), None)), (3, 0));
+        // Stale daemon counts are ignored for another agent or edited query.
+        assert_eq!(find.older(Some("b"), Some(7)), 0);
+        find.query = "xy".into();
+        assert_eq!(find.older(Some("a"), Some(7)), 0);
+        find.query = "x".into();
         find.step(false, 3);
         assert!(find.wants_older);
         tl.rows.insert(0, user(2, "x x x"));
@@ -1187,5 +1359,240 @@ mod tests {
         let mut hidden = Find { open: true, query: "wks_secret".into(), ..Default::default() };
         hidden.search("a", &mut tl);
         assert_eq!(hidden.hits.len(), 0);
+    }
+
+    #[test]
+    fn stepping_into_older_history_from_zero_loaded_hits_clears_loading() {
+        let mut find = Find { open: true, query: "needle".into(), ..Default::default() };
+        let mut tl = timeline(vec![user(10, "nothing here")]);
+        find.search("a", &mut tl);
+        assert!(find.hits.is_empty());
+        find.asked = Some(("a".into(), "needle".into()));
+        let answer = serde_json::json!({ "locations": [{ "seq": 4, "count": 2 }] });
+        find.take_places("a", "needle", &answer);
+        find.step(false, 2);
+        assert!(find.wants_older);
+
+        tl.rows.insert(0, user(4, "needle and needle"));
+        find.search("a", &mut tl);
+        assert!(!find.wants_older, "loading should stop once older matches arrive");
+        assert_eq!(find.hits.get(find.at), Some(Hit { row: 4, nth: 1 }));
+        assert!(find.go);
+    }
+
+    #[test]
+    fn forward_step_loads_older_matches_when_loaded_hits_are_empty() {
+        let mut find = Find { open: true, query: "needle".into(), ..Default::default() };
+        find.asked = Some(("a".into(), "needle".into()));
+        find.take_places("a", "needle", &serde_json::json!({ "locations": [{ "seq": 4, "count": 2 }] }));
+        assert_eq!(find.older(Some("a"), Some(10)), 2);
+        find.step(true, 2);
+        assert!(find.wants_older, "Enter / Next when only older matches exist should fetch older history");
+    }
+
+    #[test]
+    fn clearing_query_drops_stale_hits_and_daemon_places() {
+        let mut find = Find { open: true, query: "needle".into(), ..Default::default() };
+        let mut tl = timeline(vec![user(10, "needle")]);
+        find.search("a", &mut tl);
+        find.asked = Some(("a".into(), "needle".into()));
+        find.take_places("a", "needle", &serde_json::json!({ "locations": [{ "seq": 2, "count": 3 }] }));
+        assert_eq!(find.hits.len(), 1);
+        assert_eq!(find.older(Some("a"), Some(10)), 3);
+
+        find.query.clear();
+        find.search("a", &mut tl);
+        assert!(find.hits.is_empty());
+        assert_eq!(find.older(Some("a"), Some(10)), 0);
+        assert!(!find.go);
+    }
+
+    #[test]
+    fn find_bar_stays_within_bounds_across_narrow_widths_and_themes() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.find.open = true;
+        state.find.query = "nonexistent-search-query".into();
+        for theme in crate::theme::ThemeKind::ALL {
+            let p = Palette::for_theme(theme);
+            for width in [120.0, 180.0, 240.0, 360.0] {
+                let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 400.0));
+                let input = egui::RawInput { screen_rect: Some(view), ..Default::default() };
+                let out = ctx.run_ui(input, |ui| {
+                    show_bar(ui, &mut state, &p, view, false);
+                });
+                let bar_rect = ctx
+                    .memory(|m| m.area_rect(Id::unique("find_in_conversation").with("bar")))
+                    .expect("bar area exists");
+                assert!(
+                    bar_rect.left() >= view.left() && bar_rect.right() <= view.right(),
+                    "{theme:?} width={width}: {bar_rect:?}"
+                );
+                // Counter text must never paint left of the bar or over the search icon.
+                for clipped in &out.shapes {
+                    if let Shape::Text(text) = &clipped.shape
+                        && matches!(text.galley.text(), "No matches" | "0")
+                    {
+                        assert!(
+                            text.pos.x >= bar_rect.left() + 34.0,
+                            "{theme:?} width={width}: counter overlapped icon at {:?}",
+                            text.pos
+                        );
+                    }
+                }
+                out.drop_without_applying_deltas();
+            }
+        }
+    }
+
+    #[test]
+    fn escape_while_find_bar_is_focused_closes_bar_and_focuses_composer() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 400.0));
+        let run = |ctx: &egui::Context, state: &mut AppState, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(view),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let p = state.palette;
+                show_bar(ui, state, &p, view, false);
+            })
+            .drop_without_applying_deltas();
+        };
+
+        // 1. Escape while the text input has focus closes the bar.
+        state.find.open();
+        state.focus_composer = false;
+        run(&ctx, &mut state, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(field_id())));
+        run(
+            &ctx,
+            &mut state,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!state.find.open);
+        assert!(state.focus_composer);
+
+        // 2. Escape while a Find bar button has focus also closes the bar.
+        state.find.open = true;
+        state.focus_composer = false;
+        let close_id = Id::unique("find_in_conversation").with("close");
+        ctx.memory_mut(|m| m.request_focus(close_id));
+        run(&ctx, &mut state, vec![]);
+        assert!(ctx.memory(|m| m.has_focus(close_id)));
+        run(
+            &ctx,
+            &mut state,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!state.find.open);
+        assert!(state.focus_composer);
+    }
+
+    #[test]
+    fn next_button_loads_older_matches_and_initial_fetch_hides_no_matches() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        let view = Rect::from_min_size(Pos2::ZERO, Vec2::new(480.0, 400.0));
+        state.selected_agent_id = Some("a".into());
+        state.find.open = true;
+        state.find.query = "needle".into();
+
+        // While initial timeline fetch is still in flight, show loading rather than "No matches".
+        state.fetch_timeline("a");
+        let out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(view), ..Default::default() },
+            |ui| {
+                let p = state.palette;
+                show_bar(ui, &mut state, &p, view, false);
+            },
+        );
+        let has_no_matches = out.shapes.iter().any(|c| match &c.shape {
+            Shape::Text(t) => matches!(t.galley.text(), "No matches" | "0"),
+            _ => false,
+        });
+        assert!(!has_no_matches, "initial timeline fetch should not flash No matches");
+        out.drop_without_applying_deltas();
+
+        // When loaded rows have no hits but older history has matches, clicking Next fetches older.
+        let mut tl = timeline(vec![user(10, "unrelated")]);
+        tl.apply_page(crate::protocol::TimelinePage {
+            entries: vec![crate::protocol::TimelineEntry {
+                seq: 10,
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                item: crate::protocol::TimelineItem::UserMessage {
+                    text: "unrelated".into(),
+                    message_id: None,
+                    images: Vec::new(),
+                },
+            }],
+            has_more: true,
+            oldest_cursor: Some(crate::protocol::TimelineCursor {
+                epoch: "e1".into(),
+                seq: 10,
+            }),
+            epoch: "e1".into(),
+            truncated: false,
+            total_count: None,
+            revision: None,
+        });
+        state.timelines.insert("a".into(), tl);
+        state.find.asked = Some(("a".into(), "needle".into()));
+        state.find.take_places("a", "needle", &serde_json::json!({ "locations": [{ "seq": 4, "count": 2 }] }));
+
+        let run_bar = |ctx: &egui::Context, state: &mut AppState, events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(view), events, ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                let p = state.palette;
+                show_bar(ui, state, &p, view, false);
+            });
+            out.drop_without_applying_deltas();
+        };
+        // Settle the bar's area rect, then click the Next match button.
+        run_bar(&ctx, &mut state, vec![]);
+        let bar_rect = ctx
+            .memory(|m| m.area_rect(Id::unique("find_in_conversation").with("bar")))
+            .expect("bar area exists");
+        let next_pos = Pos2::new(bar_rect.right() - 8.0 - 12.0 - 26.0, bar_rect.center().y);
+        run_bar(&ctx, &mut state, vec![egui::Event::PointerMoved(next_pos)]);
+        run_bar(
+            &ctx,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(next_pos),
+                egui::Event::PointerButton {
+                    pos: next_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        run_bar(
+            &ctx,
+            &mut state,
+            vec![
+                egui::Event::PointerMoved(next_pos),
+                egui::Event::PointerButton {
+                    pos: next_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(state.find.wants_older, "Next button should fetch older history when only older matches exist");
     }
 }

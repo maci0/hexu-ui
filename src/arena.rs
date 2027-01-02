@@ -28,15 +28,17 @@ pub enum Theme {
     Samurai,
     Space,
     Western,
+    Atlantis,
 }
 
 impl Theme {
-    pub const ALL: [(Self, &str); 5] = [
+    pub const ALL: [(Self, &str); 6] = [
         (Self::Gladiators, "Gladiators"),
         (Self::Pirates, "Pirates"),
         (Self::Samurai, "Samurai"),
         (Self::Space, "Space"),
         (Self::Western, "Wild West"),
+        (Self::Atlantis, "Atlantis"),
     ];
 }
 

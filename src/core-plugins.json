@@ -1,0 +1,27 @@
+{
+  "pins": ["ui"],
+  "instances": [
+    { "id": "skills", "plugin": "skills-catalog", "provides": { "skills.catalog": 1 } },
+    { "id": "files", "plugin": "files-presentation", "provides": { "files.presentation": 1 } },
+    { "id": "activity", "plugin": "activity-presentation", "provides": { "activity.presentation": 1 } },
+    { "id": "account", "plugin": "provider-account", "provides": { "provider.account": 1 } },
+    { "id": "selection", "plugin": "updates-selection", "provides": { "updates.selection": 1 } },
+    { "id": "replacement", "plugin": "updates-replacement", "provides": { "updates.replacement": 1 } },
+    { "id": "endpoint", "plugin": "endpoint", "provides": { "connectivity.endpoint": 1 } },
+    { "id": "paseo-home", "plugin": "paseo-home", "provides": { "host.paseo-home": 1 } },
+    {
+      "id": "ui",
+      "plugin": "ui-host",
+      "needs": {
+        "skills.catalog": { "version": 1 },
+        "files.presentation": { "version": 1 },
+        "activity.presentation": { "version": 1 },
+        "provider.account": { "version": 1 },
+        "updates.selection": { "version": 1 },
+        "updates.replacement": { "version": 1 },
+        "connectivity.endpoint": { "version": 1 },
+        "host.paseo-home": { "version": 1 }
+      }
+    }
+  ]
+}

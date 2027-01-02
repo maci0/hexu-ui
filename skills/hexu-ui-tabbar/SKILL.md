@@ -3,6 +3,8 @@ name: hexu-ui-tabbar
 description: Organize open agent tabs in the hexu desktop tab bar. List tabs, create/rename/recolor/collapse/expand/dissolve groups, and move or remove tabs.
 ---
 
+Always write the product name `hexu` in lowercase, even in headings and at the start of sentences.
+
 Run locally while hexu desktop runs:
 
 1. `hexu-ui tabbar '{"action":"list"}'` -> active workspace, open tabs, group/tab IDs. Multiple instances: `--instance PID` with a reported PID.

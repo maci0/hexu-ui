@@ -19,7 +19,9 @@ async fn serve(socket: TcpStream) {
     let mut entries =
         vec![json!({"item":{"type":"assistant_message","text":"Ready for a message."}})];
     while let Some(Ok(Message::Text(text))) = ws.next().await {
-        let frame: Value = serde_json::from_str(&text).unwrap();
+        let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
         if frame["type"] == "hello" {
             match frame["auth"]["password"].as_str() {
                 Some("wait") => continue,

@@ -1,7 +1,7 @@
 //! Filled shapes and lines with soft edges, all in one mesh. Everything in the hive that moves is
 //! drawn with it, so a frame adds no shape per bee or cell.
 
-use crate::ui::widgets::FxHasher;
+use crate::ui::widgets::{FxBuildHasher, FxHasher};
 use egui::epaint::{Vertex, WHITE_UV};
 use egui::{Color32, Mesh, Pos2, Vec2};
 use std::cell::RefCell;
@@ -15,7 +15,7 @@ const SIZES: f32 = 20.0;
 const MOST_STAMPS: usize = 600;
 
 thread_local! {
-    static STAMPS: RefCell<HashMap<u64, Mesh>> = RefCell::default();
+    static STAMPS: RefCell<HashMap<u64, Mesh, FxBuildHasher>> = RefCell::default();
 }
 
 /// Where a drawing stands: the place of its origin, and where its own axes point on screen.

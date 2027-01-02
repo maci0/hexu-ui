@@ -69,15 +69,13 @@ impl Map {
         let mut groups = HashMap::new();
         for &i in &roster.order {
             let b = &g.bodies[i];
-            let owner = b.provider_parent.as_ref().unwrap_or(&b.id);
-            let snap = scene.graph.entry(&scene.state.agents, owner).map(|entry| &entry.snapshot);
+            let snap = art::body_snapshot(scene, b);
             let ws = snap.and_then(|s| s.workspace_id.as_deref()).filter(|s| !s.is_empty());
             // Fall back to a project only for agents without a workspace.
             let key = (ws, ws.is_none().then_some(b.system));
             let chapter = *groups.entry(key).or_insert_with(|| {
-                let name = ws.map_or(g.systems[b.system].name.as_str(), |id| {
-                    scene.state.workspaces.get(id).map_or(id, |w| w.title.as_deref().unwrap_or(&w.name))
-                });
+                let name =
+                    ws.map_or(g.systems[b.system].name.as_str(), |id| art::workspace_title(scene, id).unwrap_or(id));
                 map.chapters.push(Chapter {
                     name: name.to_owned(),
                     center: Pos2::ZERO,
@@ -92,14 +90,7 @@ impl Map {
             group.members.push(i);
             let seat = &mut map.seats[i];
             seat.chapter = chapter;
-            if b.archived {
-                seat.retire = Some(
-                    snap.and_then(|s| s.archived_at.as_deref())
-                        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
-                        .map_or(b.updated, |at| at.as_second())
-                        .max(b.created),
-                );
-            }
+            seat.retire = art::archived_at(b, snap);
             seat.parent = roster.nodes[i].parent.filter(|&p| roster.nodes[p].position.is_some());
             if let Some(parent) = seat.parent {
                 seat.lineage = format!("From {}", g.bodies[parent].title);
@@ -248,17 +239,10 @@ struct Clock {
 
 impl Clock {
     fn new(scene: &Scene<'_>, moves: bool) -> Self {
-        let (first, last) = scene.graph.galaxy.span;
         let past = scene.graph.view.time;
         let time = past.unwrap_or_else(|| jiff::Timestamp::now().as_nanosecond() as f64 * 1e-9);
-        let trip = if past.is_some() { (last - first) as f64 / REPLAY_SECS } else { 1.5 };
-        Self {
-            time,
-            past: past.is_some(),
-            trip: trip.max(1.0),
-            phase: angle(scene.graph.view.animation, 1.0),
-            motion: moves,
-        }
+        let trip = if past.is_some() { art::replay_unit(scene.graph.galaxy.span) } else { 1.5 };
+        Self { time, past: past.is_some(), trip, phase: angle(scene.graph.view.animation, 1.0), motion: moves }
     }
 
     fn now(self) -> i64 {
@@ -305,45 +289,27 @@ pub(in crate::ui::agent_graph) fn show(scene: &mut Scene<'_>, ui: &mut Ui) -> Op
     let mut hall = std::mem::take(&mut roster.guild);
     let p = scene.state.palette;
     let area = scene.view;
-    let time = ui.input(|i| i.time);
-    let moves = motion::effect(motion::Effect::GraphAndArena);
-    let view = &mut scene.graph.view;
-    let elapsed = (time - view.drawn).clamp(0.0, 0.1);
-    view.drawn = time;
-    view.rect = area;
-    view.card = Rect::NOTHING;
-    if moves {
-        view.animation += elapsed;
-    }
+    let mut tick = art::begin_frame(scene, ui, true, true);
 
     ui.painter().rect_filled(area, 0, p.surface0);
-    let top = area.with_max_y(area.top() + ui_row(52.0));
-    let mut fit = toolbar(scene, ui, top, &mut hall.speed);
-    let keys = !egui::Popup::is_any_open(ui.ctx()) && ui.memory(|m| m.focused().is_none());
-    let pressed = |key| keys && ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-    if pressed(Key::Space) && !scene.graph.galaxy.bodies.is_empty() {
-        scene.start_replay();
-    }
-    fit |= pressed(Key::F);
+    let top = area.with_max_y(area.top() + ui_row(48.0));
+    ui.painter().rect_filled(top, 0, p.surface1);
+    let mut fit = toolbar(scene, ui, top, tick.now, &mut hall.speed);
+    ui.painter().hline(top.x_range(), top.bottom(), Stroke::new(1.0, p.border));
+    tick.free = art::keys_free(ui);
+    fit |= tick.key(ui, Key::F);
     // Resolve scrub, play and live before projecting even one hero or label.
     let was_past = scene.graph.view.time.is_some();
-    if !scene.graph.galaxy.bodies.is_empty() {
-        scene.play(elapsed * SPEEDS[hall.speed].0);
-        if area.width() >= 200.0 {
-            scene.show_time_line(ui);
-        }
-    }
-    let clock = Clock::new(scene, moves);
+    let show_timeline =
+        !scene.graph.galaxy.bodies.is_empty() && area.width() >= 200.0 && area.height() > top.height() + ui_row(110.0);
+    tick.step_replay(scene, ui, SPEEDS[hall.speed].0, show_timeline);
+    let clock = Clock::new(scene, tick.moves);
     let g = &mut scene.graph.galaxy;
     g.hide_archived = !scene.graph.view.archived;
     // The shared engine queues wall-clock flights. Only consume those live:
     // historical paths below sample link.times at fractional replay time.
-    if clock.past || was_past || !moves {
-        g.flights.clear();
-    } else if !g.flights.is_empty() {
-        g.advance(elapsed as f32, None);
-    }
-    if (moves && !g.bodies.is_empty()) || scene.graph.view.playing {
+    art::sync_live_flights(g, tick.dt, !clock.past && !was_past, tick.moves);
+    if (tick.moves && !g.bodies.is_empty()) || scene.graph.view.playing {
         motion::next_frame(ui.ctx());
     }
 
@@ -355,43 +321,23 @@ pub(in crate::ui::agent_graph) fn show(scene: &mut Scene<'_>, ui: &mut Ui) -> Op
     if fit {
         hall.camera = None;
     }
-    let space = area.with_min_y(top.bottom()).with_max_y(scene.time_line_rect().top() - 6.0);
-    let footer = space.with_min_y(space.bottom() - ui_row(56.0));
+    let bottom = if show_timeline { scene.time_line_rect().top() - 6.0 } else { area.bottom() };
+    let space = area.with_min_y(top.bottom()).with_max_y(bottom);
+    let footer = space.with_min_y(space.bottom() - ui_row(54.0));
     let field = space.with_max_y(footer.top());
-    let open = if field.is_positive() { hall.draw(scene, ui, &roster, field, footer, clock, keys) } else { None };
+    let open = if field.is_positive() { hall.draw(scene, ui, &roster, field, footer, clock, tick.free) } else { None };
     roster.guild = hall;
     scene.graph.view.roster = roster;
     open
 }
 
-fn toolbar(scene: &mut Scene<'_>, ui: &mut Ui, area: Rect, speed: &mut usize) -> bool {
-    let p = scene.state.palette;
-    let sky = std::mem::replace(&mut scene.p, p);
+fn toolbar(scene: &mut Scene<'_>, ui: &mut Ui, area: Rect, now: f64, speed: &mut usize) -> bool {
+    let p = scene.p;
     let mut fit = false;
-    let row = egui::UiBuilder::new()
-        .max_rect(area.shrink2(vec2(10.0, 0.0)))
-        .layout(egui::Layout::right_to_left(egui::Align::Center));
-    ui.scope_builder(row, |ui| {
-        ui.visuals_mut().override_text_color = Some(p.foreground);
-        ui.spacing_mut().item_spacing.x = 4.0;
+    art::rtl_bar(ui, area, 10.0, 4.0, |ui| {
         scene.mode_menu(ui);
-        scene.show_project_filter(ui, motion::now());
-        let view = &mut scene.graph.view;
-        let tip = if view.archived { "Hide archived agents" } else { "Show archived agents" };
-        if IconButton::new(Icon::Archive, tip).active(view.archived).show(ui, &p).clicked() {
-            view.archived = !view.archived;
-            if !view.archived
-                && view
-                    .selected
-                    .as_ref()
-                    .and_then(|id| scene.graph.galaxy.find(id))
-                    .is_some_and(|i| scene.graph.galaxy.bodies[i].archived)
-            {
-                view.selected = None;
-                view.follows = false;
-            }
-            fit = true;
-        }
+        fit |= art::archive_toggle(scene, ui, &p, true);
+        scene.show_project_filter(ui, now);
         fit |= IconButton::new(Icon::Maximize2, "Show everything").shortcut("F").show(ui, &p).clicked();
         let button = TextButton::new(ButtonKind::Ghost, SPEEDS[*speed].1).icon(Icon::Gauge).show(ui, &p);
         if widgets::tooltip(button, &p, "Change replay speed", None).clicked() {
@@ -400,10 +346,14 @@ fn toolbar(scene: &mut Scene<'_>, ui: &mut Ui, area: Rect, speed: &mut usize) ->
         let room = ui.available_rect_before_wrap();
         if room.width() > 54.0 {
             paint_icon(ui, Icon::Swords, room.left_center() + Vec2::X * 14.0, 20.0, p.status_warning);
-            text(ui.painter(), room.with_min_x(room.left() + 34.0), "Guild Hall", 17.0, p.foreground);
+            let title = scene.graph.galaxy.only().map_or_else(
+                || "Guild Hall".to_owned(),
+                |s| format!("Guild Hall · {}", scene.graph.galaxy.systems[s].name),
+            );
+            let title_box = room.with_min_x(room.left() + 34.0).with_max_x((room.right() - 8.0).max(room.left() + 34.0));
+            text(ui.painter(), title_box, &title, 17.0, p.foreground);
         }
     });
-    scene.p = sky;
     fit
 }
 
@@ -430,7 +380,14 @@ impl Hall {
         let paint = &ui.painter().with_clip_rect(field.intersect(ui.clip_rect()));
         paint.add(Shape::Mesh(Paper::mesh(&mut self.paper, paint, field, p)));
         if roster.order.is_empty() {
-            center(paint, field, "No agents in view", 14.0, p.foreground);
+            let note = if scene.graph.galaxy.only().is_some() {
+                Some("Clear the project filter to show all agents")
+            } else {
+                None
+            };
+            art::empty_state(paint, field, p, "No agents in view", note);
+            ui.painter().rect_filled(footer, 0, p.surface1);
+            ui.painter().hline(footer.x_range(), footer.top(), Stroke::new(1.0, p.border));
             return None;
         }
         let g = &scene.graph.galaxy;
@@ -449,7 +406,7 @@ impl Hall {
         } else if let Some(at) = ui.input(|i| i.pointer.hover_pos()).filter(|pt| field.contains(*pt))
             && !egui::Popup::is_any_open(ui.ctx())
         {
-            let by = ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta.y * 0.0024).exp());
+            let by = art::zoom_input(ui, 0.0024);
             if by != 1.0 {
                 camera.zoom_at(field, at, by);
                 self.camera = Some(camera);
@@ -461,36 +418,14 @@ impl Hall {
             view.follows = false;
         }
         if !egui::Popup::is_any_open(ui.ctx()) {
-            let count = roster.order.len() as isize;
-            let pressed = |key| keys && ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-            let delta = if let Some(key) = ScrollKey::pending(ui.ctx()) {
-                ScrollKey::clear(ui.ctx());
-                match key {
-                    ScrollKey::Line(by) => by as isize,
-                    ScrollKey::Page(by) => 6 * by as isize,
-                    ScrollKey::End(by) => count * by as isize,
-                }
-            } else if pressed(Key::ArrowLeft) {
-                -1
-            } else if pressed(Key::ArrowRight) {
-                1
-            } else {
-                0
-            };
-            open = pressed(Key::Enter);
-            if delta != 0 {
-                let mut candidates = roster.order.iter().copied().filter(present).peekable();
-                let current = selected.or_else(|| candidates.peek().copied());
-                let start = current.and_then(|i| candidates.clone().position(|j| j == i)).unwrap_or(0);
-                let target = start.saturating_add_signed(delta);
-                if let Some(i) = candidates.clone().nth(target).or_else(|| candidates.last()) {
-                    selected = Some(i);
-                    view.selected = Some(g.bodies[i].id.clone());
-                    view.follows = false;
-                    camera.focus = map.seats[i].at;
-                    camera.zoom = camera.zoom.max(0.8);
-                    self.camera = Some(camera);
-                }
+            open = keys && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+            if let Some(i) = art::step_selection(ui, &roster.order, |i| present(&i), selected, 6, keys) {
+                selected = Some(i);
+                view.selected = Some(g.bodies[i].id.clone());
+                view.follows = false;
+                camera.focus = map.seats[i].at;
+                camera.zoom = camera.zoom.max(0.8);
+                self.camera = Some(camera);
             }
         }
 
@@ -498,11 +433,17 @@ impl Hall {
         let bounds = world.expand(86.0);
         map.visible(bounds, g, clock.now(), &mut self.visible);
         let board = BoardMap { paint, p, field, camera, map, clock, g };
+        let mut any_born = false;
         for group in &map.chapters {
-            if group.first <= clock.now() && Rect::from_center_size(group.center, group.radius * 2.0).intersects(bounds)
-            {
-                board.table(group);
+            if group.first <= clock.now() {
+                any_born = true;
+                if Rect::from_center_size(group.center, group.radius * 2.0).intersects(bounds) {
+                    board.table(group);
+                }
             }
+        }
+        if !any_born && clock.past {
+            art::empty_state(paint, field, p, "Waiting for the first agent", None);
         }
         let mut hover = None;
         for &i in &self.visible {
@@ -529,8 +470,11 @@ impl Hall {
             }
             if (resp.hovered() || resp.has_focus()) && !floor.dragged() {
                 hover = Some(i);
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
             }
+            paint_focus_ring(ui, &p, r, &resp);
         }
         let focus = hover.or(selected);
         for &i in &self.visible {
@@ -556,18 +500,23 @@ impl Hall {
         if let Some(i) = hover.filter(|_| !egui::Popup::is_any_open(ui.ctx())) {
             board.callout(i);
         }
+        ui.painter().rect_filled(footer, 0, p.surface1);
+        ui.painter().hline(footer.x_range(), footer.top(), Stroke::new(1.0, p.border));
         if let Some(i) = selected {
-            let row = egui::UiBuilder::new()
-                .max_rect(footer.shrink2(vec2(10.0, 0.0)))
-                .layout(egui::Layout::right_to_left(egui::Align::Center));
             let b = &g.bodies[i];
-            ui.scope_builder(row, |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if IconButton::new(Icon::X, "Close").show(ui, &p).clicked() {
+            let (status_color, _, _) = clock.status(&map.seats[i], b, p);
+            art::rtl_bar(ui, footer, 10.0, 6.0, |ui| {
+                if IconButton::new(Icon::X, "Close").shortcut("Esc").show(ui, &p).clicked() {
                     view.selected = None;
                     view.follows = false;
                 }
-                open |= TextButton::new(ButtonKind::Primary, "Open agent").enabled(!b.archived).show(ui, &p).clicked();
+                let open_btn = TextButton::new(ButtonKind::Primary, "Open agent").enabled(!b.archived).show(ui, &p);
+                open |= open_btn.clicked();
+                if b.archived {
+                    open_btn.on_disabled_hover_ui(|ui| {
+                        widgets::tooltip_text(ui, &p, "Archived agents cannot be opened", None);
+                    });
+                }
                 if let Some(parent) = map.seats[i].parent.filter(present)
                     && IconButton::new(Icon::ChevronUp, "Go to parent").show(ui, &p).clicked()
                 {
@@ -576,17 +525,21 @@ impl Hall {
                     self.camera = Some(camera);
                 }
                 let r = ui.available_rect_before_wrap().shrink2(vec2(4.0, 3.0));
-                text(ui.painter(), half(r, false), &b.title, 14.0, p.foreground);
-                detail(ui.painter(), half(r, true), &board.summary(i), p.foreground_muted);
+                if r.width() > 24.0 {
+                    ui.painter().circle_filled(r.left_center() + vec2(4.0, 0.0), 4.0, status_color);
+                    let body = r.with_min_x(r.left() + 16.0);
+                    text(ui.painter(), half(body, false), &b.title, 14.0, p.foreground);
+                    detail(ui.painter(), half(body, true), &board.summary(i), p.foreground_muted);
+                }
             });
             if open && !b.archived {
                 return Some(b.id.clone());
             }
         } else {
-            let hint = if footer.width() > 520.0 {
-                "Drag to pan    ·    Scroll to zoom    ·    Click to inspect    ·    Double-click to open"
+            let hint = if footer.width() > ui_row(480.0) {
+                "Drag to pan · Scroll to zoom · Click to inspect · Double-click to open"
             } else {
-                "Drag to pan    ·    Scroll to zoom"
+                "Drag to pan · Scroll to zoom"
             };
             center(ui.painter(), footer, hint, 12.0, p.foreground_muted);
         }
@@ -624,11 +577,7 @@ fn polygon(points: impl Into<Vec<Pos2>>, color: Color32) -> Shape {
 // A triangle fan gives a soft falloff without textures or concentric bands.
 fn glow(at: Pos2, radius: Vec2, color: Color32) -> Shape {
     let mut mesh = Mesh::default();
-    mesh.colored_vertex(at, color);
-    for i in 0..24 {
-        mesh.colored_vertex(at + radius * Vec2::angled(TAU * i as f32 / 24.0), color.gamma_multiply(0.0));
-        mesh.add_triangle(0, i + 1, (i + 1) % 24 + 1);
-    }
+    art::add_radial_glow(&mut mesh, at, radius, color, 24);
     Shape::mesh(mesh)
 }
 
@@ -909,7 +858,9 @@ impl BoardMap<'_> {
                 break;
             }
             let stamp = link.times[end - 1];
-            let Some(t) = self.clock.progress(stamp) else { break };
+            let Some(t) = self.clock.progress(stamp) else {
+                break;
+            };
             self.dispatch(link.from, link.to, link.kind, t);
             end = link.times[..end].partition_point(|&time| time < stamp);
         }
@@ -1006,7 +957,14 @@ impl BoardMap<'_> {
             pen.add(glow(mark, Vec2::splat((28.0 + wave * 4.0) * z), p.dot_warning));
             pen.circle_filled(mark, 13.0 * z, p.surface0);
             pen.circle_stroke(mark, 13.0 * z, Stroke::new(1.7, p.dot_warning));
-            paint_cached_text(pen, mark, Align2::CENTER_CENTER, "!", ui_font(Weight::Bold, 20.0 * z), gold(p));
+            paint_cached_text(
+                pen,
+                mark,
+                Align2::CENTER_CENTER,
+                "!",
+                ui_font(Weight::Bold, (20.0 * z).clamp(10.0, 28.0)),
+                gold(p),
+            );
         } else {
             pen.circle_filled(mark, 7.0 * z, p.surface0);
             pen.circle_filled(mark, 4.5 * z, status);
@@ -1033,7 +991,10 @@ impl BoardMap<'_> {
         if let Some(n) = self.clock.entries(b) {
             // Each doubling of history earns a level. The inspector gives the exact count.
             let level = format!("Lv {}", n.max(1).ilog2() + 1);
-            let badge = Rect::from_center_size(at + vec2(-32.0, 21.0) * z, vec2(43.0, 17.0) * z);
+            let badge = Rect::from_center_size(
+                at + vec2(-32.0, 21.0) * z,
+                vec2((43.0 * z).max(36.0), (17.0 * z).max(14.0)),
+            );
             pen.rect_filled(badge, 3, panel);
             outline(pen, badge, 3, 1.0, trim);
             center(pen, badge, &level, (11.0 * z).clamp(9.0, 15.0), alpha);
@@ -1079,7 +1040,7 @@ impl BoardMap<'_> {
         let seat = &self.map.seats[i];
         let at = self.screen(seat.at);
         let room = self.field.shrink(7.0);
-        let size = vec2(room.width().clamp(1.0, 374.0), 60.0);
+        let size = vec2(room.width().clamp(1.0, ui_row(374.0)), ui_row(60.0).min(room.height().max(1.0)));
         let y = at.y - 52.0 * self.camera.zoom - size.y;
         let y = if y < room.top() { at.y + 80.0 * self.camera.zoom } else { y };
         let pos = pos2(
@@ -1167,126 +1128,71 @@ fn portrait(pen: &Painter, p: Palette, at: Pos2, z: f32, seed: u32, dye: Color32
 mod tests {
     use super::*;
     use crate::agent_graph::{HistoryRead, Speaker, Talk};
-    use crate::config::AppConfig;
     use crate::protocol::{AgentSnapshot, AgentUsage};
     use crate::state::{ActiveView, AgentEntry};
+    use art::{ViewHarness, primary_button as button, text_at as label};
     use egui::Event;
 
     const FIRST: i64 = 1_767_225_600;
     const SIZE: Vec2 = vec2(1240.0, 760.0);
 
-    struct Party {
-        ctx: egui::Context,
-        state: AppState,
-        time: f64,
-    }
-
-    fn label(out: &egui::FullOutput, name: &str) -> Option<Pos2> {
-        out.shapes.iter().find_map(|s| match &s.shape {
-            Shape::Text(t) if t.galley.text() == name => Some(t.pos + t.galley.size() * 0.5),
-            _ => None,
-        })
-    }
-
-    fn button(pos: Pos2, pressed: bool) -> Event {
-        Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE }
-    }
-
-    impl Party {
-        fn new(theme: ThemeKind) -> Self {
-            let ctx = egui::Context::default();
-            egui_extras::install_image_loaders(&ctx);
-            fastframe_icons::install::<Icon>(&ctx);
-            let rendering = fastframe_text::detect();
-            let mut fonts = fastframe_fonts::FontSetup::default()
-                .primary(fastframe_fonts::Primary::Inter)
-                .system_fallbacks(false)
-                .definitions();
-            rendering.apply_to(&mut fonts);
-            ctx.set_fonts(fonts);
-            crate::theme::apply_theme(&ctx, theme, &rendering);
-            let mut state =
-                AppState::new("ws://127.0.0.1:1/ws".into(), None, theme, rendering, None, AppConfig::default());
-            state.config.agent_graph_mode = GraphMode::Guild;
-            state.open_view(ActiveView::AgentGraph);
-            let iso = |n| jiff::Timestamp::from_second(FIRST + n).unwrap().to_string();
-            for (k, name) in ["Sable", "Finch", "Moss", "Hawthorn", "Flint", "Cinder", "Wren"].iter().enumerate() {
-                let n = k as i64;
-                let parent = match k {
-                    1 | 2 | 3 => Some("Sable"),
-                    5 => Some("Flint"),
-                    _ => None,
-                };
-                let snapshot = AgentSnapshot {
-                    id: name.to_string(),
-                    title: Some(name.to_string()),
-                    cwd: "/work/atlas".into(),
-                    workspace_id: Some(if k < 4 { "Northwatch" } else { "Ember Vale" }.into()),
-                    created_at: Some(iso(n * 10)),
-                    updated_at: Some(iso(150)),
-                    archived_at: (k == 6).then(|| iso(170)),
-                    status: if k == 0 || k == 5 { "running" } else { "idle" }.into(),
-                    last_usage: Some(AgentUsage {
-                        context_window_used_tokens: Some(24 + k as u64 * 13),
-                        context_window_max_tokens: Some(100),
-                        ..Default::default()
-                    }),
-                    pending_permissions: (k == 1).then(|| vec![Default::default()]),
-                    labels: parent.map(|id| [("paseo.parent-agent-id".to_owned(), id.to_owned())].into()),
+    fn party(theme: ThemeKind) -> ViewHarness {
+        let mut h = ViewHarness::new(theme, GraphMode::Guild, "ws://127.0.0.1:1/ws", SIZE, 0.03);
+        let state = &mut h.state;
+        state.open_view(ActiveView::AgentGraph);
+        let iso = |n| jiff::Timestamp::from_second(FIRST + n).unwrap().to_string();
+        for (k, name) in ["Sable", "Finch", "Moss", "Hawthorn", "Flint", "Cinder", "Wren"].iter().enumerate() {
+            let n = k as i64;
+            let parent = match k {
+                1 | 2 | 3 => Some("Sable"),
+                5 => Some("Flint"),
+                _ => None,
+            };
+            let snapshot = AgentSnapshot {
+                id: name.to_string(),
+                title: Some(name.to_string()),
+                cwd: "/work/atlas".into(),
+                workspace_id: Some(if k < 4 { "Northwatch" } else { "Ember Vale" }.into()),
+                created_at: Some(iso(n * 10)),
+                updated_at: Some(iso(150)),
+                archived_at: (k == 6).then(|| iso(170)),
+                status: if k == 0 || k == 5 { "running" } else { "idle" }.into(),
+                last_usage: Some(AgentUsage {
+                    context_window_used_tokens: Some(24 + k as u64 * 13),
+                    context_window_max_tokens: Some(100),
                     ..Default::default()
-                };
-                let entry = AgentEntry::from_snapshot(snapshot, None);
-                if k == 6 {
-                    state.graph.add_archived([entry]);
-                } else {
-                    state.agents.insert(name.to_string(), entry);
-                }
-                let talks = match k {
-                    1 => vec![Talk { from: Speaker::You, at: FIRST + 99, text: "Deploy".into() }],
-                    4 => vec![Talk { from: Speaker::Agent("Sable".into()), at: FIRST + 100, text: "Ready".into() }],
-                    _ => Vec::new(),
-                };
-                let read = HistoryRead {
-                    entries: 200 + k as u64 * 151,
-                    growth: vec![(FIRST + 92, 8)],
-                    talks,
-                    ..Default::default()
-                };
-                state.graph.learn(name.to_string(), Some(read));
-            }
-            state.graph.sync_when_due(&state.agents, |_| state.palette.accent);
-            state.graph.galaxy.measure_activity(FIRST + 300);
-            Self { ctx, state, time: 0.0 }
-        }
-
-        fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
-            let mut out = self.render(events);
-            out.textures_delta.clear();
-            out
-        }
-
-        fn render(&mut self, events: Vec<Event>) -> egui::FullOutput {
-            self.time += 0.03;
-            motion::tick(self.time, true);
-            let input = egui::RawInput {
-                time: Some(self.time),
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
-                events,
+                }),
+                pending_permissions: (k == 1).then(|| vec![Default::default()]),
+                labels: parent.map(|id| [("paseo.parent-agent-id".to_owned(), id.to_owned())].into()),
                 ..Default::default()
             };
-            self.ctx.run_ui(input, |ui| show_agent_graph(ui, &mut self.state))
+            let entry = AgentEntry::from_snapshot(snapshot, None);
+            if k == 6 {
+                state.graph.add_archived([entry]);
+            } else {
+                state.agents.insert(name.to_string(), entry);
+            }
+            let talks = match k {
+                1 => vec![Talk { from: Speaker::You, at: FIRST + 99, text: "Deploy".into() }],
+                4 => vec![Talk { from: Speaker::Agent("Sable".into()), at: FIRST + 100, text: "Ready".into() }],
+                _ => Vec::new(),
+            };
+            let read = HistoryRead {
+                entries: 200 + k as u64 * 151,
+                growth: vec![(FIRST + 92, 8)],
+                talks,
+                ..Default::default()
+            };
+            state.graph.learn(name.to_string(), Some(read));
         }
-
-        fn click(&mut self, at: Pos2) {
-            self.frame(vec![Event::PointerMoved(at)]);
-            self.frame(vec![button(at, true)]);
-            self.frame(vec![button(at, false)]);
-        }
+        state.graph.sync_when_due(&state.agents, |_| state.palette.accent);
+        state.graph.galaxy.measure_activity(FIRST + 300);
+        h
     }
 
     #[test]
     fn seeking_hides_future_heroes_lineage_and_live_badges() {
-        let mut party = Party::new(ThemeKind::PaseoDark);
+        let mut party = party(ThemeKind::PaseoDark);
         party.state.graph.view.selected = Some("Finch".into());
         let live = party.frame(vec![]);
         assert!(label(&live, "!").is_some() && label(&live, "Open agent").is_some());
@@ -1334,7 +1240,7 @@ mod tests {
 
     #[test]
     fn the_seal_tracks_the_message_and_vanishes_on_rewind() {
-        let mut party = Party::new(ThemeKind::PaseoDark);
+        let mut party = party(ThemeKind::PaseoDark);
         party.state.graph.view.time = Some((FIRST + 105) as f64);
         let out = party.frame(vec![]);
         let graph = &party.state.graph;
@@ -1378,7 +1284,7 @@ mod tests {
                 assert!(seat.at.distance(other.at) > 110.0);
             }
         }
-        let mut party = Party::new(ThemeKind::PaseoDark);
+        let mut party = party(ThemeKind::PaseoDark);
         party.frame(vec![]);
         let graph = &party.state.graph;
         let map = &graph.view.roster.guild.map;
@@ -1393,7 +1299,7 @@ mod tests {
 
     #[test]
     fn timeline_buttons_speed_pause_scrub_and_return_live() {
-        let mut party = Party::new(ThemeKind::Light);
+        let mut party = party(ThemeKind::Light);
         let initial = party.frame(vec![]);
         assert!(label(&initial, "Live").is_some());
         party.click(label(&initial, "1×").unwrap());
@@ -1417,7 +1323,7 @@ mod tests {
 
     #[test]
     fn pointer_anchor_pan_and_double_click_open_the_projected_hero() {
-        let mut party = Party::new(ThemeKind::PaseoDark);
+        let mut party = party(ThemeKind::PaseoDark);
         let live = party.frame(vec![]);
         let field = party.state.graph.view.roster.guild.paper.as_ref().unwrap().rect;
         let start = field.min + Vec2::splat(45.0);
@@ -1466,12 +1372,15 @@ mod tests {
     #[test]
     fn guild_renders_and_replays_in_dark_and_light() {
         use crate::ui::shader::offscreen;
-        let Some(render) = offscreen::render_state() else { return };
+        let Some(render) = offscreen::render_state() else {
+            return;
+        };
         for (theme, name) in [(ThemeKind::PaseoDark, "guild-dark"), (ThemeKind::Light, "guild-light")] {
-            let mut party = Party::new(theme);
+            let mut party = party(theme);
             let live = party.render(vec![]);
             assert!(label(&live, "Northwatch").is_some() && label(&live, "Ember Vale").is_some());
-            let pixels = |party: &Party, out| offscreen::pixels(&party.ctx, &render, out, SIZE, Default::default());
+            let pixels =
+                |party: &ViewHarness, out| offscreen::pixels(&party.ctx, &render, out, SIZE, Default::default());
             let live = pixels(&party, live);
             party.state.graph.view.time = Some((FIRST + 105) as f64);
             let past = party.render(vec![]);

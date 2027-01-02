@@ -9,11 +9,15 @@ use crate::theme::{Palette, ui_font, ui_mono, ui_row};
 use crate::ui::plugins::{PAGE_WIDTH, list_card, section_title};
 use crate::ui::question::{asked, title as request_title};
 use crate::ui::widgets::{
-    CONTROL_HEIGHT, ButtonKind, TextButton, Tone, card, hairline, hover_fill, muted, page, page_header,
-    notice, paint_icon, paint_truncated_text, pulse_phase, segmented_control,
+    ButtonKind, CONTROL_HEIGHT, TextButton, Tone, cached_no_wrap_galley, card, confirm_removal,
+    hairline, lines_tooltip, muted, neutral_fill, notice, page, page_header, paint_focus_ring,
+    paint_hover, paint_icon, paint_truncated_text, pulse_phase, row_galley_top, segmented_control,
+    text_tooltip, tooltip, truncated_galley, until_next_second,
 };
+use egui::emath::GuiRounding as _;
 use egui::{
-    Align, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Role, Sense, Stroke, Ui, Vec2, WidgetInfo,
+    Align, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Role, Sense, Stroke,
+    StrokeKind, Ui, Vec2, WidgetInfo,
 };
 use fastframe_fonts::Weight;
 use serde::{Deserialize, Serialize};
@@ -21,6 +25,16 @@ use serde::{Deserialize, Serialize};
 /// Space between a card's edge and the icons and text of its rows.
 const ROW_PAD: f32 = 16.0;
 const ROW_ICON: f32 = 26.0;
+
+fn radius_for(p: &Palette, modern: u8) -> CornerRadius {
+    if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(modern.min(4))
+    } else {
+        CornerRadius::same(modern)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,12 +105,15 @@ pub fn show_yolo_screen(ui: &mut Ui, state: &mut AppState) {
     let mut filter: AuditFilter = recall("yolo/audit_filter").unwrap_or_default();
     let mut action: Option<YoloPageAction> = None;
 
-    page(ui, "paseo_yolo_screen", PAGE_WIDTH, |ui| {
+    page(ui, "hexu_yolo_screen", PAGE_WIDTH, |ui| {
         let subtitle = "Choose whether agents ask before they run commands or change files.";
         page_header(ui, &p, "YOLO mode", subtitle, |_| {});
         if let Some(plugin) = state.yolo_plugin.as_ref().filter(|plugin| plugin.enabled) {
             let end = match plugin.expires_at {
-                Some(at) => format!(" It stops in {}.", countdown(at / 1000, now_secs)),
+                Some(at) => {
+                    ui.ctx().request_repaint_after(until_next_second());
+                    format!(" It stops in {}.", countdown(at / 1000, now_secs))
+                }
                 None => String::new(),
             };
             let text = format!(
@@ -188,10 +205,18 @@ fn show_hero_card(ui: &mut Ui, state: &mut AppState, p: &Palette, enabled: bool,
         .filter(|a| a.snapshot.is_running())
         .count();
 
-    egui::Frame::new()
-        .fill(p.surface1)
+    let card_fill = if p.win2k || p.nextstep {
+        Color32::TRANSPARENT
+    } else if p.glass.is_some() {
+        Color32::from_rgba_unmultiplied(p.surface1.r(), p.surface1.g(), p.surface1.b(), 212)
+    } else {
+        p.surface1
+    };
+    let card_radius = radius_for(p, 8);
+    let shown = egui::Frame::new()
+        .fill(card_fill)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(card_radius)
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -212,23 +237,27 @@ fn show_hero_card(ui: &mut Ui, state: &mut AppState, p: &Palette, enabled: bool,
                     );
                     let dim = p.status_warning.gamma_multiply(0.65);
                     let bright = if p.dark {
-                        p.dot_warning.lerp_to_gamma(Color32::WHITE, 0.25)
+                        p.dot_warning.lerp_to_gamma(p.foreground, 0.25)
                     } else {
                         p.dot_warning
                     };
                     paint_icon(ui, icon, center, 21.0, dim.lerp_to_gamma(bright, phase));
                 } else {
-                    ui.painter()
-                        .circle_filled(center, 21.0, tint.gamma_multiply(0.14));
-                    paint_icon(ui, icon, center, 21.0, tint);
+                    let icon_fill = tint.gamma_multiply(0.14);
+                    ui.painter().circle_filled(center, 21.0, icon_fill);
+                    let icon_tint = p.status_text(tint, p.surface1.blend(icon_fill));
+                    paint_icon(ui, icon, center, 21.0, icon_tint);
                 }
 
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new(title)
-                            .font(ui_font(Weight::SemiBold, 19.0))
-                            .color(p.foreground),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(title)
+                                .font(ui_font(Weight::SemiBold, 19.0))
+                                .color(p.foreground),
+                        )
+                        .wrap(),
                     );
                     ui.add(egui::Label::new(muted(p, detail)).wrap());
                 });
@@ -240,88 +269,123 @@ fn show_hero_card(ui: &mut Ui, state: &mut AppState, p: &Palette, enabled: bool,
                 button = button.icon(Icon::Zap);
             }
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                 if button.show(ui, p).clicked() {
                     state.request_toggle_yolo_mode();
                 }
                 if !enabled {
                     return;
                 }
+                let ctrl_h = ui_row(CONTROL_HEIGHT);
                 let Some(until) = state.yolo_until else {
-                    ui.label(muted(p, "Stays on until you turn it off"));
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(0.0, ctrl_h),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(egui::Label::new(muted(p, "Stays on until you turn it off")).wrap());
+                        },
+                    );
                     return;
                 };
                 if TextButton::new(ButtonKind::Secondary, "Add 15 min").show(ui, p).clicked() {
                     state.extend_yolo_mode(15);
                 }
-                if TextButton::new(ButtonKind::Secondary, "Keep on").show(ui, p).clicked() {
+                let keep_resp = TextButton::new(ButtonKind::Secondary, "Keep on").show(ui, p);
+                if tooltip(
+                    keep_resp,
+                    p,
+                    "Remove the timer so auto-approval stays on until you turn it off",
+                    None,
+                )
+                .clicked()
+                {
                     state.yolo_until = None;
                 }
-                ui.label(muted(p, format!("Turns off in {}", countdown(until, now))));
+                ui.allocate_ui_with_layout(
+                    Vec2::new(0.0, ctrl_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(muted(p, format!("Turns off in {}", countdown(until, now))))
+                                .wrap(),
+                        );
+                    },
+                );
             });
             if enabled && state.yolo_until.is_some() {
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                ui.ctx().request_repaint_after(until_next_second());
             }
 
             ui.add_space(16.0);
             hairline(ui, p);
             ui.add_space(12.0);
 
+            let warn_stat = p.status_text(Tone::Warning.color(p), p.surface1);
+            let accent_stat = p.status_text(Tone::Accent.color(p), p.surface1);
             let stats = [
                 (
                     "Auto-approved",
                     auto_approved,
-                    if auto_approved > 0 {
-                        Tone::Warning.color(p)
-                    } else {
-                        p.foreground
-                    },
+                    if auto_approved > 0 { warn_stat } else { p.foreground },
                 ),
                 (
                     "Waiting approvals",
                     waiting_approvals,
-                    if waiting_approvals > 0 {
-                        Tone::Warning.color(p)
-                    } else {
-                        p.foreground
-                    },
+                    if waiting_approvals > 0 { warn_stat } else { p.foreground },
                 ),
                 (
                     "Waiting questions",
                     waiting_questions,
-                    if waiting_questions > 0 {
-                        Tone::Accent.color(p)
-                    } else {
-                        p.foreground
-                    },
+                    if waiting_questions > 0 { accent_stat } else { p.foreground },
                 ),
                 ("Running agents", running_agents, p.foreground),
             ];
-            let col_w = ((ui.available_width() - 36.0) / 4.0).floor().max(110.0);
+            let avail = ui.available_width();
+            let cols = if avail >= ui_row(480.0) {
+                4.0
+            } else if avail >= ui_row(240.0) {
+                2.0
+            } else {
+                1.0
+            };
+            let col_w = ((avail - 12.0 * (cols - 1.0)) / cols).floor().min(avail).max(1.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(12.0, 8.0);
                 for (label, value, color) in stats {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(col_w, ui_row(38.0)),
+                        Vec2::new(col_w, ui_row(40.0)),
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_min_width(col_w);
+                            ui.set_max_width(col_w);
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.label(
                                 RichText::new(value.to_string())
                                     .font(ui_font(Weight::SemiBold, 18.0))
                                     .color(color),
                             );
-                            ui.label(
-                                RichText::new(label)
-                                    .font(ui_font(Weight::Regular, 11.5))
-                                    .color(p.foreground_muted),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(label)
+                                        .font(ui_font(Weight::Regular, 11.5))
+                                        .color(p.foreground_muted),
+                                )
+                                .truncate(),
                             );
                         },
                     );
                 }
             });
         });
+    if let Some(g) = p.glass {
+        super::glass::paint_glass_overlay_chrome(
+            ui.painter(),
+            shown.response.rect,
+            f32::from(card_radius.nw),
+            g,
+            0.78,
+        );
+    }
 }
 
 struct WaitingRequest {
@@ -379,11 +443,28 @@ fn show_waiting_section(
     section_title(ui, p, "Waiting right now", Some(waiting.len()));
 
     list_card(ui, p, |ui| {
-        for (i, item) in waiting.iter().enumerate() {
-            if i > 0 {
-                hairline(ui, p);
-            }
-            show_waiting_row(ui, p, item, action);
+        let wide = ui.available_width() >= ui_row(440.0);
+        let row_h = if wide {
+            ui_row(34.0) + 20.0
+        } else {
+            ui_row(34.0) + ui_row(CONTROL_HEIGHT) + 28.0
+        };
+        let top_y = ui.cursor().top();
+        let view = ui.clip_rect();
+        let count = waiting.len();
+        let first = ((view.top() - top_y) / row_h).floor().max(0.0) as usize;
+        let last = (((view.bottom() - top_y) / row_h).ceil().max(0.0) as usize).min(count);
+        let skipped_top = first.min(count);
+        if skipped_top > 0 {
+            ui.add_space(skipped_top as f32 * row_h);
+        }
+        for (offset, item) in waiting[first.min(last)..last].iter().enumerate() {
+            let idx = first + offset;
+            show_waiting_row(ui, p, item, idx > 0, wide, row_h, action);
+        }
+        let rendered_end = last.max(skipped_top);
+        if rendered_end < count {
+            ui.add_space((count - rendered_end) as f32 * row_h);
         }
     });
 }
@@ -392,6 +473,9 @@ fn show_waiting_row(
     ui: &mut Ui,
     p: &Palette,
     item: &WaitingRequest,
+    draw_top_rule: bool,
+    wide: bool,
+    row_h: f32,
     action: &mut Option<YoloPageAction>,
 ) {
     let is_question = item.request.kind == "question";
@@ -418,91 +502,133 @@ fn show_waiting_row(
         }
     };
 
-    egui::Frame::new()
-        .inner_margin(Margin::symmetric(ROW_PAD as i8, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.set_min_height(ui_row(34.0));
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let (icon_box, _) = ui.allocate_exact_size(Vec2::splat(ROW_ICON), Sense::hover());
-                let (icon, tint) = if is_question {
-                    (Icon::MessageCircleQuestionMark, p.accent_bright)
-                } else {
-                    (Icon::for_provider(&item.provider), p.status_warning)
-                };
-                ui.painter().rect_filled(
-                    icon_box,
-                    CornerRadius::same(6),
-                    tint.gamma_multiply(0.14),
-                );
-                paint_icon(ui, icon, icon_box.center(), 14.0, tint);
+    let (row_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+    if draw_top_rule {
+        ui.painter()
+            .hline(row_rect.x_range(), row_rect.top(), Stroke::new(1.0, p.border));
+    }
+    let inner = row_rect.shrink2(Vec2::new(ROW_PAD, 10.0));
+    let mut row_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    row_ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+    let hit_radius = radius_for(p, 6);
+    let icon_radius = radius_for(p, 6);
 
-                let buttons_w = if is_question || approve_answer.is_none() {
-                    84.0
-                } else {
-                    148.0
-                };
-                let text_w = (ui.available_width() - buttons_w - 8.0).max(80.0);
-                let (text_rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(text_w, ui_row(34.0)), Sense::click());
-                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Open {title}. {subtitle}")));
-                if resp.hovered() || resp.has_focus() {
-                    ui.painter()
-                        .rect_filled(text_rect.expand2(Vec2::new(4.0, 2.0)), CornerRadius::same(6), hover_fill(p));
-                }
-                let cy = text_rect.center().y;
-                paint_truncated_text(
-                    ui.painter(),
-                    text_rect.left(),
-                    cy - ui_row(8.5),
-                    text_w,
-                    &title,
-                    ui_font(Weight::Medium, 13.0),
-                    p.foreground,
-                );
-                paint_truncated_text(
-                    ui.painter(),
-                    text_rect.left(),
-                    cy + ui_row(8.5),
-                    text_w,
-                    &subtitle,
-                    ui_font(Weight::Regular, 12.0),
-                    p.foreground_muted,
-                );
-                if resp.clicked() {
-                    *action = Some(YoloPageAction::OpenAgent(item.agent_id.clone()));
-                }
+    let allow_label = item.request.allow_label();
+    let buttons_w = if is_question || approve_answer.is_none() {
+        let label = if is_question { "Answer" } else { "Open" };
+        TextButton::new(ButtonKind::Secondary, label).width(&row_ui)
+    } else {
+        TextButton::new(ButtonKind::Danger, "Deny").width(&row_ui)
+            + TextButton::new(ButtonKind::Primary, allow_label).width(&row_ui)
+            + 6.0
+    };
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if is_question || approve_answer.is_none() {
-                        let label = if is_question { "Answer" } else { "Open" };
-                        if TextButton::new(ButtonKind::Secondary, label).show(ui, p).clicked() {
-                            *action = Some(YoloPageAction::OpenAgent(item.agent_id.clone()));
-                        }
-                    } else if let Some(allow_answer) = approve_answer {
-                        if TextButton::new(ButtonKind::Danger, "Deny").show(ui, p).clicked() {
-                            *action = Some(YoloPageAction::RespondPermission {
-                                agent_id: item.agent_id.clone(),
-                                request_id: item.request.id.clone(),
-                                answer: PermissionAnswer::Deny {
-                                    action_id: None,
-                                    message: None,
-                                },
-                            });
-                        }
-                        if TextButton::new(ButtonKind::Primary, item.request.allow_label()).show(ui, p).clicked() {
-                            *action = Some(YoloPageAction::RespondPermission {
-                                agent_id: item.agent_id.clone(),
-                                request_id: item.request.id.clone(),
-                                answer: allow_answer,
-                            });
-                        }
-                    }
+    // Laid out right-to-left so the primary action sits rightmost, matching card & dialog bars.
+    let render_buttons = |ui: &mut Ui, action: &mut Option<YoloPageAction>| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if is_question || approve_answer.is_none() {
+            let label = if is_question { "Answer" } else { "Open" };
+            if TextButton::new(ButtonKind::Secondary, label).show(ui, p).clicked() {
+                *action = Some(YoloPageAction::OpenAgent(item.agent_id.clone()));
+            }
+        } else if let Some(allow_answer) = approve_answer.clone() {
+            if TextButton::new(ButtonKind::Primary, allow_label).show(ui, p).clicked() {
+                *action = Some(YoloPageAction::RespondPermission {
+                    agent_id: item.agent_id.clone(),
+                    request_id: item.request.id.clone(),
+                    answer: allow_answer,
                 });
-            });
+            }
+            if TextButton::new(ButtonKind::Danger, "Deny").show(ui, p).clicked() {
+                *action = Some(YoloPageAction::RespondPermission {
+                    agent_id: item.agent_id.clone(),
+                    request_id: item.request.id.clone(),
+                    answer: PermissionAnswer::Deny {
+                        action_id: None,
+                        message: None,
+                    },
+                });
+            }
+        }
+    };
+
+    row_ui.horizontal(|ui| {
+        ui.set_min_height(ui_row(34.0));
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let (icon_box, _) = ui.allocate_exact_size(Vec2::splat(ROW_ICON), Sense::hover());
+        let (icon, raw_tint) = if is_question {
+            (Icon::MessageCircleQuestionMark, p.accent_bright)
+        } else {
+            (Icon::for_provider(&item.provider), p.status_warning)
+        };
+        let icon_fill = raw_tint.gamma_multiply(0.14);
+        ui.painter().rect_filled(icon_box, icon_radius, icon_fill);
+        let icon_tint = p.status_text(raw_tint, p.surface1.blend(icon_fill));
+        paint_icon(ui, icon, icon_box.center(), 14.0, icon_tint);
+
+        let text_w = if wide {
+            (ui.available_width() - buttons_w - 10.0).max(0.0)
+        } else {
+            ui.available_width().max(0.0)
+        };
+        let (text_rect, resp) =
+            ui.allocate_exact_size(Vec2::new(text_w, ui_row(34.0)), Sense::click());
+        crate::render_cache::record_widget(&resp);
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| {
+            WidgetInfo::labeled(Role::Button, true, format!("Open {title}. {subtitle}"))
         });
+        let hit_rect = text_rect.expand2(Vec2::new(4.0, 2.0));
+        let hot = resp.hovered() || resp.has_focus();
+        paint_hover(ui, p, resp.id, hit_rect, hit_radius, hot);
+        paint_focus_ring(ui, p, hit_rect, &resp);
+        let cy = text_rect.center().y;
+        let title_galley = truncated_galley(
+            ui.painter(),
+            &title,
+            ui_font(Weight::Medium, 13.0),
+            Color32::PLACEHOLDER,
+            text_w,
+        );
+        let sub_galley = truncated_galley(
+            ui.painter(),
+            &subtitle,
+            ui_font(Weight::Regular, 12.0),
+            Color32::PLACEHOLDER,
+            text_w,
+        );
+        let elided = title_galley.elided || sub_galley.elided || text_w <= 8.0;
+        if text_w > 8.0 {
+            let title_y = row_galley_top(ui.painter(), cy - ui_row(8.5), &title_galley);
+            let sub_y = row_galley_top(ui.painter(), cy + ui_row(8.5), &sub_galley);
+            ui.painter()
+                .galley(Pos2::new(text_rect.left(), title_y), title_galley, p.foreground);
+            ui.painter()
+                .galley(Pos2::new(text_rect.left(), sub_y), sub_galley, p.foreground_muted);
+        }
+        if resp.clicked() {
+            *action = Some(YoloPageAction::OpenAgent(item.agent_id.clone()));
+        }
+        if elided {
+            text_tooltip(resp, p, &format!("{title}\n{subtitle}"), ui_font(Weight::Regular, 12.0));
+        }
+
+        if wide {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                render_buttons(ui, action);
+            });
+        }
+    });
+
+    if !wide {
+        row_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            render_buttons(ui, action);
+        });
+    }
 }
 
 fn show_audit_section(
@@ -513,18 +639,22 @@ fn show_audit_section(
     filter: &mut AuditFilter,
     action: &mut Option<YoloPageAction>,
 ) {
+    let confirm_id = ui.make_persistent_id("yolo_confirm_clear_log");
     let total = state.yolo_audit_log.len();
     if total == 0 {
+        ui.ctx().data_mut(|d| d.remove::<bool>(confirm_id));
         show_policy_card(ui, p);
         return;
     }
 
+    let mut confirming = ui.ctx().data(|d| d.get_temp::<bool>(confirm_id)).unwrap_or(false);
     let filtered: Vec<&YoloAuditEntry> = state
         .yolo_audit_log
         .iter()
         .filter(|entry| filter.matches(&entry.kind))
         .collect();
 
+    let single_line = ui.available_width() >= ui_row(if confirming { 580.0 } else { 520.0 });
     ui.horizontal(|ui| {
         ui.set_min_height(ui_row(CONTROL_HEIGHT));
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -533,17 +663,45 @@ fn show_audit_section(
                 .font(ui_font(Weight::SemiBold, 13.0))
                 .color(p.foreground),
         );
-        ui.label(muted(p, filtered.len().to_string()));
+        let count_label = if *filter == AuditFilter::All {
+            filtered.len().to_string()
+        } else {
+            format!("{} of {total}", filtered.len())
+        };
+        ui.label(muted(p, count_label));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            if TextButton::new(ButtonKind::Ghost, "Clear").show(ui, p).clicked() {
-                *action = Some(YoloPageAction::ClearLog);
+            if confirming {
+                if let Some(confirmed) = confirm_removal(ui, p, "Clear") {
+                    confirming = false;
+                    if confirmed {
+                        *action = Some(YoloPageAction::ClearLog);
+                    }
+                }
+            } else {
+                let clear_resp = TextButton::new(ButtonKind::Ghost, "Clear").show(ui, p);
+                if tooltip(clear_resp, p, "Clear auto-approval history", None).clicked() {
+                    confirming = true;
+                }
             }
-            if let Some(picked) = segmented_control(ui, p, &AuditFilter::CHOICES, *filter) {
+            if single_line
+                && let Some(picked) = segmented_control(ui, p, &AuditFilter::CHOICES, *filter)
+            {
                 *filter = picked;
             }
         });
     });
+    if !single_line {
+        ui.add_space(6.0);
+        if let Some(picked) = segmented_control(ui, p, &AuditFilter::CHOICES, *filter) {
+            *filter = picked;
+        }
+    }
+    if confirming {
+        ui.ctx().data_mut(|d| d.insert_temp(confirm_id, true));
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<bool>(confirm_id));
+    }
     ui.add_space(6.0);
 
     if filtered.is_empty() {
@@ -551,163 +709,256 @@ fn show_audit_section(
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(16, 18))
                 .show(ui, |ui| {
-                    ui.label(muted(p, format!("No {} recorded yet.", filter.empty_noun())));
+                    ui.add(
+                        egui::Label::new(muted(
+                            p,
+                            format!("No {} recorded yet.", filter.empty_noun()),
+                        ))
+                        .wrap(),
+                    );
                 });
         });
         return;
     }
 
     list_card(ui, p, |ui| {
+        let top_y = ui.cursor().top();
+        let view = ui.clip_rect();
+        let end = filtered.len() - 1;
+        let classic = p.win2k || p.macos9 || p.nextstep;
+        let end_radius = if classic { 0 } else if p.winxp { 3 } else { 7 };
+        let mut y = top_y;
+        let mut skipped_top = 0.0_f32;
+        let mut skipped_bot = 0.0_f32;
+        let mut rendered_any = false;
         for (i, entry) in filtered.iter().enumerate() {
-            if i > 0 {
-                hairline(ui, p);
+            let row_h = ui_row(if entry.detail.is_empty() { 38.0 } else { 52.0 });
+            if y + row_h < view.top() {
+                skipped_top += row_h;
+            } else if y > view.bottom() {
+                skipped_bot += row_h;
+            } else {
+                if !rendered_any && skipped_top > 0.0 {
+                    ui.add_space(skipped_top);
+                }
+                rendered_any = true;
+                let corners = (
+                    if i == 0 { end_radius } else { 0 },
+                    if i == end { end_radius } else { 0 },
+                );
+                let can_open = state.agents.contains_key(&entry.agent_id);
+                show_audit_row(ui, p, entry, now_secs, can_open, corners, i > 0, action);
             }
-            let can_open = state.agents.contains_key(&entry.agent_id);
-            show_audit_row(ui, p, entry, now_secs, can_open, action);
+            y += row_h;
+        }
+        if !rendered_any && skipped_top > 0.0 {
+            ui.add_space(skipped_top);
+        }
+        if skipped_bot > 0.0 {
+            ui.add_space(skipped_bot);
         }
     });
 }
 
+#[expect(clippy::too_many_arguments, reason = "one call site")]
 fn show_audit_row(
     ui: &mut Ui,
     p: &Palette,
     entry: &YoloAuditEntry,
     now_secs: i64,
     can_open: bool,
+    (top, bottom): (u8, u8),
+    draw_top_rule: bool,
     action: &mut Option<YoloPageAction>,
 ) {
     let has_detail = !entry.detail.is_empty();
     let row_h = ui_row(if has_detail { 52.0 } else { 38.0 });
-    let (rect, resp) = ui.allocate_exact_size(
+    let (rect, mut resp) = ui.allocate_exact_size(
         Vec2::new(ui.available_width(), row_h),
         if can_open { Sense::click() } else { Sense::hover() },
     );
+    if draw_top_rule {
+        ui.painter()
+            .hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.border));
+    }
     if can_open {
+        crate::render_cache::record_widget(&resp);
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         let name = format!("Open {}. {}, {}", entry.agent_title, entry.title, entry.action_label);
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
+    } else {
+        let name = format!("{}, {}, {}", entry.agent_title, entry.title, entry.action_label);
+        resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &name));
     }
-    if can_open && (resp.hovered() || resp.has_focus()) {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::ZERO, hover_fill(p));
+    let hovered = can_open && (resp.hovered() || resp.has_focus());
+    let radius = CornerRadius { nw: top, ne: top, sw: bottom, se: bottom };
+    paint_hover(ui, p, resp.id, rect, radius, hovered);
+    if can_open {
+        paint_focus_ring(ui, p, rect, &resp);
     }
+
+    let badge_radius = radius_for(p, 5);
+    let icon_radius = radius_for(p, 6);
 
     let icon_rect = Rect::from_center_size(
         Pos2::new(rect.left() + ROW_PAD + ROW_ICON * 0.5, rect.center().y),
         Vec2::splat(ROW_ICON),
     );
-    ui.painter().rect_filled(
-        icon_rect,
-        CornerRadius::same(6),
-        p.dot_warning.gamma_multiply(0.14),
-    );
+    let icon_fill = p.dot_warning.gamma_multiply(0.14);
+    ui.painter().rect_filled(icon_rect, icon_radius, icon_fill);
+    let icon_tint = p.status_text(p.status_warning, p.surface1.blend(icon_fill));
     paint_icon(
         ui,
         Icon::for_provider(&entry.provider),
         icon_rect.center(),
         14.0,
-        p.status_warning,
+        icon_tint,
     );
 
     let ago = relative_time(entry.timestamp_secs, now_secs);
-    let time_galley = ui.painter().layout_no_wrap(
-        ago,
+    let time_galley = cached_no_wrap_galley(
+        ui.painter(),
+        &ago,
         ui_font(Weight::Regular, 11.5),
-        p.foreground_extra_muted,
+        Color32::PLACEHOLDER,
     );
-    let action_galley = ui.painter().layout_no_wrap(
-        entry.action_label.clone(),
+    let badge_fill = Tone::Warning.badge_fill(p);
+    let badge_fg = p.status_text(Tone::Warning.color(p), p.surface1.blend(badge_fill));
+    let action_galley = cached_no_wrap_galley(
+        ui.painter(),
+        &entry.action_label,
         ui_font(Weight::Medium, 11.0),
-        Tone::Warning.color(p),
+        Color32::PLACEHOLDER,
     );
     let pill_w = (action_galley.size().x + 12.0).ceil();
     let pill_h = ui_row(18.0);
     let right_x = rect.right() - ROW_PAD;
+    let text_left = icon_rect.right() + 10.0;
     let top_y = if has_detail {
         rect.center().y - ui_row(9.5)
     } else {
         rect.center().y
     };
 
-    // Right: timestamp + action badge on top line.
+    // Right: timestamp + action badge on top line (action badge hides on ultra-narrow rows).
     let time_left = right_x - time_galley.size().x;
-    ui.painter().galley(
-        Pos2::new(time_left, top_y - time_galley.size().y * 0.5),
-        time_galley,
-        p.foreground_extra_muted,
-    );
-    let pill_rect = Rect::from_min_size(
-        Pos2::new(time_left - 8.0 - pill_w, top_y - pill_h * 0.5),
-        Vec2::new(pill_w, pill_h),
-    );
-    ui.painter().rect_filled(
-        pill_rect,
-        CornerRadius::same(5),
-        Tone::Warning.fill(p).gamma_multiply(0.14),
-    );
-    ui.painter().galley(
-        pill_rect.center() - action_galley.size() * 0.5,
-        action_galley,
-        Tone::Warning.color(p),
-    );
+    let mut top_right = right_x;
+    if time_left >= text_left + ui_row(48.0) {
+        ui.painter().galley(
+            Pos2::new(time_left, row_galley_top(ui.painter(), top_y, &time_galley)),
+            time_galley,
+            p.foreground_extra_muted,
+        );
+        top_right = time_left - 8.0;
+    }
+    let paint_pill_rect = |rect: Rect, fill: Color32| {
+        if p.win2k || p.high_contrast {
+            ui.painter()
+                .rect(rect, badge_radius, fill, Stroke::new(1.0, p.border), StrokeKind::Inside);
+        } else {
+            ui.painter().rect_filled(rect, badge_radius, fill);
+        }
+    };
+    let show_action_pill = top_right - text_left >= pill_w + ui_row(56.0);
+    let pill_top = (top_y - pill_h * 0.5).round_to_pixels(ui.pixels_per_point());
+    if show_action_pill {
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(top_right - pill_w, pill_top),
+            Vec2::new(pill_w, pill_h),
+        );
+        paint_pill_rect(pill_rect, badge_fill);
+        let text_x = pill_rect.center().x - action_galley.size().x * 0.5;
+        let text_y = row_galley_top(ui.painter(), pill_rect.center().y, &action_galley);
+        ui.painter().galley(Pos2::new(text_x, text_y), action_galley, badge_fg);
+        top_right = pill_rect.left() - 10.0;
+    } else {
+        top_right = (top_right - 2.0).max(text_left);
+    }
 
     // Left: title + kind pill on top line, monospace detail + agent title on second line.
-    let text_left = icon_rect.right() + 10.0;
     let kind_label = match entry.kind.as_str() {
         "tool" => "Tool",
         "plan" => "Plan",
         "mode" => "Mode",
         _ => "Approval",
     };
-    let kind_galley = ui.painter().layout_no_wrap(
-        kind_label.to_owned(),
+    let kind_galley = cached_no_wrap_galley(
+        ui.painter(),
+        kind_label,
         ui_font(Weight::Medium, 10.5),
-        p.foreground_muted,
+        Color32::PLACEHOLDER,
     );
     let kind_w = (kind_galley.size().x + 10.0).ceil();
-    let max_title_w = (pill_rect.left() - 10.0 - text_left - kind_w - 8.0).max(40.0);
-    let title_w = paint_truncated_text(
+    let avail_for_title = (top_right - text_left).max(0.0);
+    let show_kind = avail_for_title >= kind_w + ui_row(48.0);
+    let max_title_w = if show_kind {
+        (avail_for_title - kind_w - 8.0).max(0.0)
+    } else {
+        avail_for_title
+    };
+    let title_galley = truncated_galley(
         ui.painter(),
-        text_left,
-        top_y,
-        max_title_w,
         &entry.title,
         ui_font(Weight::Medium, 13.0),
-        p.foreground,
+        Color32::PLACEHOLDER,
+        max_title_w,
     );
-    let kind_rect = Rect::from_min_size(
-        Pos2::new(text_left + title_w + 8.0, top_y - pill_h * 0.5),
-        Vec2::new(kind_w, pill_h),
-    );
-    ui.painter().rect_filled(
-        kind_rect,
-        CornerRadius::same(5),
-        p.foreground.gamma_multiply(if p.dark { 0.07 } else { 0.06 }),
-    );
-    ui.painter().galley(
-        kind_rect.center() - kind_galley.size() * 0.5,
-        kind_galley,
-        p.foreground_muted,
-    );
+    let title_elided = title_galley.elided || max_title_w <= 8.0;
+    let title_w = if max_title_w > 8.0 && !entry.title.is_empty() {
+        let w = title_galley.size().x;
+        let y = row_galley_top(ui.painter(), top_y, &title_galley);
+        ui.painter().galley(Pos2::new(text_left, y), title_galley, p.foreground);
+        w
+    } else {
+        0.0
+    };
+    let mut top_cursor = text_left + title_w + 8.0;
+    let kind_rect = Rect::from_min_size(Pos2::new(top_cursor, pill_top), Vec2::new(kind_w, pill_h));
+    if show_kind && kind_rect.right() <= top_right {
+        paint_pill_rect(kind_rect, neutral_fill(p));
+        let text_x = kind_rect.center().x - kind_galley.size().x * 0.5;
+        let text_y = row_galley_top(ui.painter(), kind_rect.center().y, &kind_galley);
+        ui.painter()
+            .galley(Pos2::new(text_x, text_y), kind_galley, p.foreground_muted);
+        top_cursor = kind_rect.right() + 8.0;
+    }
+    if !has_detail && !entry.agent_title.is_empty() {
+        let agent_room = (top_right - top_cursor).max(0.0);
+        if agent_room >= ui_row(72.0) {
+            paint_truncated_text(
+                ui.painter(),
+                top_cursor,
+                top_y,
+                agent_room,
+                &entry.agent_title,
+                ui_font(Weight::Regular, 12.0),
+                p.foreground_muted,
+            );
+        }
+    }
 
     if has_detail {
         let bot_y = rect.center().y + ui_row(10.0);
-        let agent_galley = ui.painter().layout_no_wrap(
-            entry.agent_title.clone(),
-            ui_font(Weight::Regular, 11.5),
-            p.foreground_muted,
-        );
-        let agent_w = agent_galley.size().x.min(180.0);
-        let agent_left = right_x - agent_w;
-        paint_truncated_text(
-            ui.painter(),
-            agent_left,
-            bot_y,
-            agent_w,
-            &entry.agent_title,
-            ui_font(Weight::Regular, 11.5),
-            p.foreground_muted,
-        );
-        let detail_w = (agent_left - 12.0 - text_left).max(40.0);
+        let bot_room = (right_x - text_left).max(0.0);
+        let detail_w = if !entry.agent_title.is_empty() && bot_room >= ui_row(160.0) {
+            let agent_font = ui_font(Weight::Regular, 11.5);
+            let max_agent_w = (bot_room * 0.4).max(0.0).min(180.0);
+            let agent_galley = truncated_galley(
+                ui.painter(),
+                &entry.agent_title,
+                agent_font,
+                Color32::PLACEHOLDER,
+                max_agent_w,
+            );
+            let agent_w = agent_galley.size().x;
+            let agent_left = right_x - agent_w;
+            let agent_top = row_galley_top(ui.painter(), bot_y, &agent_galley);
+            ui.painter()
+                .galley(Pos2::new(agent_left, agent_top), agent_galley, p.foreground_muted);
+            (agent_left - 12.0 - text_left).max(0.0)
+        } else {
+            bot_room
+        };
         paint_truncated_text(
             ui.painter(),
             text_left,
@@ -721,6 +972,29 @@ fn show_audit_row(
 
     if can_open && resp.clicked() {
         *action = Some(YoloPageAction::OpenAgent(entry.agent_id.clone()));
+    }
+    crate::render_cache::record_tooltip_rect(rect);
+    if has_detail {
+        let header = if entry.agent_title.is_empty() {
+            format!("{} ({})", entry.title, entry.action_label)
+        } else {
+            format!("{} · {} ({})", entry.agent_title, entry.title, entry.action_label)
+        };
+        lines_tooltip(resp, p, &[(header, false), (entry.detail.clone(), true)]);
+    } else if !entry.agent_title.is_empty() {
+        tooltip(
+            resp,
+            p,
+            &format!("{} · {} ({})", entry.agent_title, entry.title, entry.action_label),
+            None,
+        );
+    } else if title_elided {
+        tooltip(
+            resp,
+            p,
+            &format!("{} ({})", entry.title, entry.action_label),
+            None,
+        );
     }
 }
 
@@ -741,13 +1015,13 @@ fn show_policy_card(ui: &mut Ui, p: &Palette) {
     card(ui, p, |ui| {
         let beside = ui.available_width() >= ui_row(520.0);
         let width = if beside {
-            ((ui.available_width() - 24.0) * 0.5).floor()
+            ((ui.available_width() - 24.0) * 0.5).floor().max(0.0)
         } else {
-            ui.available_width()
+            ui.available_width().max(0.0)
         };
         let columns = |ui: &mut Ui| {
             ui.spacing_mut().item_spacing = Vec2::new(24.0, 16.0);
-            let tint = p.status_warning;
+            let tint = p.status_text(p.status_warning, p.surface1);
             policy_column(ui, p, width, "Approved for you", Icon::Zap, tint, &approved);
             let tint = p.foreground_muted;
             policy_column(ui, p, width, "Still up to you", Icon::ShieldCheck, tint, &guarded);
@@ -774,25 +1048,36 @@ fn policy_column(
         Layout::top_down(Align::Min),
         |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            ui.label(
-                RichText::new(heading)
-                    .font(ui_font(Weight::SemiBold, 13.0))
-                    .color(p.foreground),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(heading)
+                        .font(ui_font(Weight::SemiBold, 13.0))
+                        .color(p.foreground),
+                )
+                .wrap(),
             );
             for line in items {
-                let (row, _) =
+                let (row, resp) =
                     ui.allocate_exact_size(Vec2::new(width, ui_row(20.0)), Sense::hover());
                 let cy = row.center().y;
-                paint_icon(ui, icon, Pos2::new(row.left() + 7.0, cy), 13.0, tint);
-                paint_truncated_text(
+                paint_icon(ui, icon, Pos2::new(row.left() + 7.0, cy), 14.0, tint);
+                let room = (width - 22.0).max(0.0);
+                let galley = truncated_galley(
                     ui.painter(),
-                    row.left() + 22.0,
-                    cy,
-                    width - 22.0,
                     line,
                     ui_font(Weight::Regular, 12.5),
-                    p.foreground_muted,
+                    Color32::PLACEHOLDER,
+                    room,
                 );
+                let elided = galley.elided || room <= 8.0;
+                if room > 8.0 {
+                    let top = row_galley_top(ui.painter(), cy, &galley);
+                    ui.painter()
+                        .galley(Pos2::new(row.left() + 22.0, top), galley, p.foreground_muted);
+                }
+                if elided {
+                    tooltip(resp, p, line, None);
+                }
             }
         },
     );
@@ -1041,5 +1326,212 @@ mod tests {
         events.send(answer("yolo.disable", false)).unwrap();
         state.drain_daemon_events(&ctx);
         assert!(!texts(&mut state));
+    }
+
+    #[test]
+    fn clearing_audit_log_requires_confirmation_and_long_lists_scale_with_visible_rows() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        for i in 0..300 {
+            state.yolo_audit_log.push_back(YoloAuditEntry {
+                timestamp_secs: 1_000 + i,
+                agent_id: "agent-0".into(),
+                agent_title: "Builder".into(),
+                provider: "claude".into(),
+                kind: "tool".into(),
+                title: format!("Audit item {i:03}"),
+                detail: format!("cargo check --item {i}"),
+                action_label: "Allow once".into(),
+            });
+        }
+
+        let mut t = 1.0;
+        let mut click_text = |state: &mut AppState, label: &str| -> bool {
+            let mut run = |events: Vec<egui::Event>| {
+                t += 1.0;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 640.0))),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| show_yolo_screen(ui, state));
+                });
+                out.textures_delta.clear();
+                out.shapes.into_iter().find_map(|clipped| match clipped.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+            };
+            let Some(at) = run(Vec::new()) else {
+                return false;
+            };
+            let btn = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            run(vec![egui::Event::PointerMoved(at)]);
+            run(vec![btn(true)]);
+            run(vec![btn(false)]);
+            true
+        };
+
+        // Only visible audit rows should be painted out of 300 entries.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 640.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| show_yolo_screen(ui, &mut state));
+            },
+        );
+        out.textures_delta.clear();
+        let painted: usize = out
+            .shapes
+            .iter()
+            .filter(|clipped| matches!(&clipped.shape, egui::Shape::Text(t) if t.galley.text().starts_with("Audit item ")))
+            .count();
+        assert!(painted > 0 && painted < 30, "painted {painted} of 300 audit rows");
+
+        // First click on Clear opens confirmation without wiping the log; Keep cancels.
+        assert!(click_text(&mut state, "Clear"));
+        assert_eq!(state.yolo_audit_log.len(), 300);
+        assert!(click_text(&mut state, "Keep"));
+        assert_eq!(state.yolo_audit_log.len(), 300);
+
+        // Confirming Clear empties the log.
+        assert!(click_text(&mut state, "Clear"));
+        assert_eq!(state.yolo_audit_log.len(), 300);
+        assert!(click_text(&mut state, "Clear"));
+        assert!(state.yolo_audit_log.is_empty());
+    }
+
+    #[test]
+    fn waiting_row_places_allow_right_of_deny_and_narrow_widths_do_not_panic() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        let req: AgentPermissionRequest = serde_json::from_value(json!({
+            "id": "p1",
+            "kind": "tool",
+            "name": "Bash",
+            "detail": { "type": "shell", "command": "cargo test --locked" }
+        }))
+        .unwrap();
+        state.agents.insert(
+            "a1".into(),
+            AgentEntry::from_snapshot(
+                AgentSnapshot {
+                    id: "a1".into(),
+                    provider: "claude".into(),
+                    title: Some("Worker".into()),
+                    pending_permissions: Some(vec![req]),
+                    ..Default::default()
+                },
+                None,
+            ),
+        );
+        state.rebuild_sorted_agents();
+        state.yolo_audit_log.push_back(YoloAuditEntry {
+            timestamp_secs: 1_000,
+            agent_id: "a1".into(),
+            agent_title: "Worker".into(),
+            provider: "claude".into(),
+            kind: "tool".into(),
+            title: "Run shell command".into(),
+            detail: "cargo test --locked".into(),
+            action_label: "Allow for this session".into(),
+        });
+
+        // Wide layout: Allow (primary) sits to the right of Deny.
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| show_yolo_screen(ui, &mut state));
+            },
+        );
+        let mut allow_x = None;
+        let mut deny_x = None;
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                match t.galley.text() {
+                    "Allow" | "Allow once" => allow_x = Some(t.visual_bounding_rect().center().x),
+                    "Deny" => deny_x = Some(t.visual_bounding_rect().center().x),
+                    _ => {}
+                }
+            }
+        }
+        out.textures_delta.clear();
+        let (allow_x, deny_x) = (allow_x.expect("allow button"), deny_x.expect("deny button"));
+        assert!(allow_x > deny_x, "Allow ({allow_x}) should be right of Deny ({deny_x})");
+
+        // Narrow layout across modern and classic themes renders cleanly without overflow or panic.
+        for kind in [ThemeKind::Light, ThemeKind::Windows2000, ThemeKind::WinXp] {
+            state.palette = Palette::for_theme(kind);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 600.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| show_yolo_screen(ui, &mut state));
+                },
+            );
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn single_line_audit_row_displays_agent_title_and_filtered_count() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.yolo_audit_log.push_back(YoloAuditEntry {
+            timestamp_secs: 1_000,
+            agent_id: "a1".into(),
+            agent_title: "Release bot".into(),
+            provider: "claude".into(),
+            kind: "plan".into(),
+            title: "Approve plan".into(),
+            detail: String::new(),
+            action_label: "Allow once".into(),
+        });
+        state.yolo_audit_log.push_back(YoloAuditEntry {
+            timestamp_secs: 1_001,
+            agent_id: "a2".into(),
+            agent_title: "Build bot".into(),
+            provider: "claude".into(),
+            kind: "tool".into(),
+            title: "Run tests".into(),
+            detail: "cargo test".into(),
+            action_label: "Allow once".into(),
+        });
+        remember("yolo/audit_filter", AuditFilter::Plan);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| show_yolo_screen(ui, &mut state));
+            },
+        );
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        out.textures_delta.clear();
+        remember("yolo/audit_filter", AuditFilter::All);
+        assert!(texts.iter().any(|t| t == "1 of 2"), "texts={texts:?}");
+        assert!(texts.iter().any(|t| t == "Release bot"), "texts={texts:?}");
+        assert!(!texts.iter().any(|t| t == "Build bot"), "texts={texts:?}");
     }
 }

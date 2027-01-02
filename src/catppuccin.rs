@@ -105,8 +105,8 @@ pub const fn latte(base: Palette) -> Palette {
         dot_danger: rgb(0xB20D30),
         dot_success: rgb(0x29651B),
         dot_idle: rgb(0x7C7F93),    // Overlay 2
-        diff_add_text: rgb(0x2D701E),
-        diff_del_text: rgb(0xC40E35),
+        diff_add_text: rgb(0x29651B),
+        diff_del_text: rgb(0xB20D30),
         diff_add_bg: veil(0x40A02B, 38),
         diff_del_bg: veil(0xD20F39, 30),
         ..base
@@ -225,6 +225,12 @@ mod tests {
                 let hovered = surface.blend(hover_fill(&p));
                 assert!(contrast(p.foreground, surface.blend(selected_fill(&p))) >= 4.5, "{kind:?}");
                 assert!(contrast(p.foreground_muted, hovered) >= 4.5, "{kind:?} hover");
+            }
+            for surface in [p.surface0, p.surface1] {
+                for (text, fill) in [(p.diff_add_text, p.diff_add_bg), (p.diff_del_text, p.diff_del_bg)] {
+                    let under = surface.blend(fill);
+                    assert!(contrast(text, under) >= 4.5, "{kind:?} diff {text:?} on {under:?}");
+                }
             }
             for fill in [p.accent, p.accent_hover, p.destructive] {
                 assert_eq!(p.on_accent(fill), p.accent_foreground, "{kind:?}");

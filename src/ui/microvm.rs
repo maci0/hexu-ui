@@ -4,20 +4,25 @@ use super::settings::{
     SettingsAction, field_label, row_rule, section_gap, section_heading, setting_row, setting_row_with, slider_row, status_row_with,
 };
 use super::widgets::{
-    ButtonKind, CONTROL_HEIGHT, FieldStyle, IconButton, TextButton, Tone, badge, busy_button, card,
-    command_box, confirm_dialog, copy_button, fact_row, fold_row, growing_field_with_id, label_at, loading_mark, loading_row,
-    muted, notice, page, page_header, paint_icon, segmented_control, text_field,
+    ButtonKind, CONTROL_HEIGHT, FieldStyle, FxHasher, IconButton, TextButton, Tone, badge,
+    badge_width, busy_button, card, command_box, confirm_dialog, copy_button, fact_row, fold_row,
+    frame_ctx_uid, frame_render_metrics, growing_field_with_id, label_at, loading_mark,
+    loading_row, muted, notice, page, page_header, paint_icon, segmented_control, text_field,
+    wrapped_galley,
 };
 use crate::display::home_relative;
 use crate::icons::Icon;
 use crate::microvm::smol::{self, Action, Status};
 use crate::microvm::{self, Check, CheckStatus, DEFAULT_IMAGE, DEFAULT_IMAGE_VERSION, Job, Panel, Runtime, Settings, Setup};
 use crate::state::{ActiveView, AppState, ConnectionState};
-use crate::theme::{Palette, ui_font, ui_mono, ui_row};
+use crate::theme::{Palette, ui_font, ui_mono, ui_px, ui_row};
 use crate::toast::Toast;
-use egui::{Align, Id, Layout, RichText, Ui};
+use egui::{Align, Id, Layout, Pos2, RichText, Sense, Ui, Vec2};
 use fastframe_fonts::Weight;
+use std::cell::RefCell;
+use std::hash::Hasher as _;
 use std::path::Path;
+use std::sync::Arc;
 
 const CHECKING_SMOLVM: &str = "Checking smolvm";
 const GUIDE: &str = "https://github.com/hexuai/hexu/blob/main/docs/research/agent-microvms.md";
@@ -25,16 +30,34 @@ const LOGIN_GUIDE: &str = "https://github.com/hexuai/hexu/blob/main/docs/researc
 const LOCAL_BUILD: &str = "https://github.com/hexuai/hexu/blob/main/docs/research/agent-microvms.md#build-an-image-with-tools";
 const ALPINE_NOTICE: &str = "The default image is Alpine Linux. Programs that need glibc do not run there, and Git, curl and ripgrep are missing.";
 
+fn guide_link_button(ui: &mut Ui, p: &Palette, label: &str, url: &str) -> Option<String> {
+    let err_id = ui.make_persistent_id(("guide-link-err", url));
+    if TextButton::new(ButtonKind::Secondary, label).icon(Icon::ExternalLink).show(ui, p).clicked() {
+        match crate::browser::open_link(ui.ctx(), url, None, false) {
+            Ok(()) => ui.data_mut(|d| d.remove::<String>(err_id)),
+            Err(reason) => ui.data_mut(|d| {
+                d.insert_temp(err_id, reason);
+            }),
+        }
+    }
+    ui.data(|d| d.get_temp::<String>(err_id))
+}
+
 fn guide_button(ui: &mut Ui, p: &Palette, label: &str, url: &str) {
-    if TextButton::new(ButtonKind::Secondary, label).icon(Icon::ExternalLink).show(ui, p).clicked()
-        && let Err(reason) = crate::browser::open_link(ui.ctx(), url, None, false)
-    {
+    if let Some(reason) = guide_link_button(ui, p, label, url) {
+        ui.add_space(6.0);
         notice(ui, p, Icon::TriangleAlert, Tone::Warning, &reason);
     }
 }
 
 fn default_image_details(ui: &mut Ui, p: &Palette) {
-    ui.label(muted(p, format!("OpenCode {DEFAULT_IMAGE_VERSION} under the MIT license, a download of about 141 MB:")));
+    ui.add(
+        egui::Label::new(muted(
+            p,
+            format!("OpenCode {DEFAULT_IMAGE_VERSION} under the MIT license, a download of about 141 MB:"),
+        ))
+        .wrap(),
+    );
     ui.add_space(4.0);
     ui.add(egui::Label::new(RichText::new(DEFAULT_IMAGE).font(ui_mono(12.0)).color(p.foreground_muted))
         .wrap().selectable(true));
@@ -48,10 +71,14 @@ fn image_field(ui: &mut Ui, p: &Palette, cfg: &mut Settings) -> bool {
     let (changed, reset) = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let reset = TextButton::new(ButtonKind::Secondary, "Reset to default").enabled(!is_default);
-        let width = ui.available_width() - reset.width(ui) - 8.0;
+        let width = (ui.available_width() - reset.width(ui) - 8.0).max(80.0);
         let style = FieldStyle { mono: true, ..Default::default() };
         let changed = text_field(ui, p, "Image", value, "Default image", width, style).changed();
-        (changed, reset.show(ui, p).clicked())
+        let reset_clicked = reset
+            .show(ui, p)
+            .on_disabled_hover_text("Already using the default image")
+            .clicked();
+        (changed, reset_clicked)
     }).inner;
     if changed && is_default && !custom.trim().is_empty() {
         cfg.image = custom;
@@ -73,7 +100,11 @@ fn image_release(ui: &mut Ui, p: &Palette) {
         Some(Err(reason)) => format!("Could not check for a newer release: {reason}"),
         None => format!("The default image contains OpenCode {DEFAULT_IMAGE_VERSION}."),
     };
-    let color = if matches!(found, Some(Err(_))) { p.status_danger } else { p.foreground_muted };
+    let color = if matches!(found, Some(Err(_))) {
+        p.status_text(p.status_danger, p.surface1)
+    } else {
+        p.foreground_muted
+    };
     let mut check = false;
     setting_row_with(ui, p, ("OpenCode release", &detail, color), |ui| {
         let button = TextButton::new(ButtonKind::Secondary, if busy { "Checking" } else { "Check for updates" });
@@ -106,7 +137,7 @@ fn image_test(ui: &mut Ui, p: &Palette, cfg: &Settings) {
     setting_row(ui, p, "Test run", detail, |ui| {
         let button = TextButton::new(ButtonKind::Secondary, if busy { "Running" } else { "Run test" });
         let button = busy_button(button.enabled(runtime.is_some() && !busy), busy).show(ui, p);
-        run = button.on_disabled_hover_text(if busy { "The test runs" } else { "smolvm has to pass the system checks first" }).clicked();
+        run = button.on_disabled_hover_text(if busy { "Test is already running" } else { "smolvm has to pass the system checks first" }).clicked();
     });
     if run && let Some(runtime) = runtime {
         let job = microvm::test_run(ui.ctx().clone(), runtime.clone(), cfg.clone());
@@ -195,15 +226,21 @@ fn check_line(ui: &mut Ui, p: &Palette, check: &Check, is_next: bool) {
         CheckStatus::Unknown => (Icon::Info, Tone::Info),
     };
     let width = ui.available_width();
+    let badge_room = if is_next { badge_width(ui, "Next step") + 12.0 } else { 0.0 };
     let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = width - TEXT_LEFT - if is_next { ui_row(80.0) } else { 0.0 };
+    job.wrap.max_width = (width - TEXT_LEFT - badge_room).max(40.0);
     for (text, weight, color) in [(check.label, Weight::Medium, p.foreground), ("  ", Weight::Regular, p.foreground), (check.detail, Weight::Regular, p.foreground_muted)] {
         job.append(text, 0.0, egui::TextFormat::simple(ui_font(weight, 13.0), color));
     }
     let galley = ui.painter().layout_job(job);
     let middle = galley.rows.first().map_or(18.0, |row| row.size.y) * 0.5;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, galley.size().y), egui::Sense::hover());
-    paint_icon(ui, icon, rect.min + egui::vec2(8.0, middle), 16.0, tone.color(p));
+    let height = if is_next {
+        galley.size().y.max(ui_row(20.0))
+    } else {
+        galley.size().y
+    };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    paint_icon(ui, icon, rect.min + egui::vec2(8.0, middle), 16.0, p.status_text(tone.color(p), p.surface1));
     label_at(ui, rect.min + egui::vec2(TEXT_LEFT, 0.0), galley);
     if is_next {
         let line = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + middle), egui::vec2(width, ui_row(20.0)));
@@ -261,7 +298,7 @@ fn show_checks(ui: &mut Ui, p: &Palette, cfg: &Settings, setup: &Setup) {
 
 fn show_install(ui: &mut Ui, p: &Palette, setup: Option<&Setup>, view: &InstallView, action: &mut SettingsAction) {
     let install = setup.and_then(|setup| setup.install.as_ref());
-    let is_missing = setup.is_some_and(|setup| setup.checks[0].status == CheckStatus::Missing);
+    let is_missing = setup.is_some_and(|setup| setup.checks.first().is_some_and(|c| c.status == CheckStatus::Missing));
     if install.is_none() && !is_missing && !view.running && !view.terminal && view.status.is_none() {
         return;
     }
@@ -269,18 +306,19 @@ fn show_install(ui: &mut Ui, p: &Palette, setup: Option<&Setup>, view: &InstallV
     let confirmation = ui.make_persistent_id("confirm-smolvm-install");
     let available = view.unavailable.is_none() && !view.running;
     let (detail, color) = match (&view.status, view.unavailable) {
-        _ if view.running => ("The command runs in the terminal.", p.foreground_muted),
-        (Some(Err(error)), _) => (error.as_str(), p.status_danger),
+        _ if view.running => ("Installation is running in the terminal.", p.foreground_muted),
+        (Some(Err(error)), _) => (error.as_str(), p.status_text(p.status_danger, p.surface1)),
         (Some(Ok(())), _) => ("The command finished.", p.foreground_muted),
         _ if install.is_none() => ("There is no guided install for this system and processor.", p.foreground_muted),
         (None, Some(reason)) => (reason, p.foreground_muted),
         (None, None) => ("Runs the command below in a local terminal.", p.foreground_muted),
     };
     setting_row_with(ui, p, ("Install smolvm", detail, color), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
         if install.is_some() {
             let label = if view.running { "Installing" } else if view.status.is_some() { "Try again" } else { "Install" };
             let button = busy_button(TextButton::new(ButtonKind::Primary, label).enabled(available), view.running).show(ui, p);
-            if button.on_disabled_hover_text(view.unavailable.unwrap_or("The command runs in the terminal")).clicked() {
+            if button.on_disabled_hover_text(view.unavailable.unwrap_or("Installation is running in the terminal")).clicked() {
                 ui.data_mut(|d| d.insert_temp(confirmation, true));
             }
         }
@@ -305,7 +343,15 @@ fn show_install(ui: &mut Ui, p: &Palette, setup: Option<&Setup>, view: &InstallV
         }
         let answer = confirm_dialog(
             ui.ctx(), p, "microvm/confirm-install", ui_row(440.0), "Install smolvm?",
-            |ui| { ui.label("hexu opens a local terminal and runs the command shown on this page. If it asks for your password, enter it in that terminal."); },
+            |ui| {
+                ui.add(
+                    egui::Label::new(muted(
+                        p,
+                        "Hexu opens a local terminal and runs the command shown on this page. If it asks for your password, enter it in that terminal.",
+                    ))
+                    .wrap(),
+                );
+            },
             TextButton::new(ButtonKind::Primary, "Run in terminal"),
         );
         if answer.is_some() {
@@ -373,6 +419,17 @@ pub(super) fn settings(ui: &mut Ui, p: &Palette, cfg: &mut Settings, view: &Inst
         &mut cfg.harness,
         "Non-interactive command",
     );
+    match serde_json::from_str::<Vec<String>>(&cfg.harness) {
+        Ok(argv) if !argv.is_empty() => {}
+        Ok(_) => {
+            notice(ui, p, Icon::TriangleAlert, Tone::Warning, "Command must include at least one argument.");
+            ui.add_space(12.0);
+        }
+        Err(_) => {
+            notice(ui, p, Icon::CircleAlert, Tone::Danger, "Command must be a valid JSON array of strings, e.g. [\"opencode\", \"run\"].");
+            ui.add_space(12.0);
+        }
+    }
     action.config_changed |= image_field(ui, p, cfg);
     if cfg.image == DEFAULT_IMAGE {
         ui.add_space(8.0);
@@ -385,12 +442,23 @@ pub(super) fn settings(ui: &mut Ui, p: &Palette, cfg: &mut Settings, view: &Inst
         image_release(ui, p);
     }
     row_rule(ui, p);
+    let mut link_errors = Vec::new();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::Vec2::splat(8.0);
-        guide_button(ui, p, "Login guide", LOGIN_GUIDE);
-        guide_button(ui, p, "Optional local build", LOCAL_BUILD);
-        guide_button(ui, p, "Setup and isolation limits", GUIDE);
+        for (label, url) in [
+            ("Login guide", LOGIN_GUIDE),
+            ("Optional local build", LOCAL_BUILD),
+            ("Setup and isolation limits", GUIDE),
+        ] {
+            if let Some(reason) = guide_link_button(ui, p, label, url) {
+                link_errors.push(reason);
+            }
+        }
     });
+    for reason in link_errors {
+        ui.add_space(6.0);
+        notice(ui, p, Icon::TriangleAlert, Tone::Warning, &reason);
+    }
 }
 
 fn local_workspace(state: &AppState) -> bool {
@@ -424,13 +492,13 @@ fn draft_runtime(ctx: &egui::Context, state: &AppState) -> Result<Runtime, Block
     }
     if state.microvm.busy() {
         let folder = old().unwrap_or_else(|| "another workspace".to_owned());
-        return other(&format!("A microVM agent still runs in {folder}"));
+        return other(&format!("A microVM agent is still running in {folder}"));
     }
     if state.composer_microvm.busy() || state.manager_microvm_busy() {
-        return other("The machine of a workspace is busy");
+        return other("A workspace machine is already busy");
     }
     if !state.new_workspace_images.is_empty() {
-        return other("MicroVM agents cannot take pictures");
+        return other("MicroVM agents do not support image attachments");
     }
     if state.new_workspace.fork_context.is_some() {
         return other("MicroVM agents cannot continue a fork");
@@ -490,9 +558,15 @@ pub(super) fn confirm_destroy(ctx: &egui::Context, p: &Palette, pending: &mut Op
         ui_row(440.0),
         "Destroy workspace machine?",
         |ui| {
-            ui.label(format!(
-                "This stops {name} and deletes its disks and saved RAM. Changes to shared host files remain."
-            ));
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    format!(
+                        "This stops {name} and deletes its disks and saved RAM. Changes to shared host files remain."
+                    ),
+                ))
+                .wrap(),
+            );
         },
         TextButton::new(ButtonKind::Danger, "Destroy machine"),
     );
@@ -551,7 +625,7 @@ fn session_card(ui: &mut Ui, p: &Palette, panel: &mut Panel, rt: &Runtime, cfg: 
     let machine = known.and_then(|session| session.machine.as_ref());
     let mut action = None;
     let (title, dot) = match machine {
-        _ if busy => (panel.doing, p.dot_idle),
+        _ if busy => (panel.doing, p.dot_running),
         Some(machine) => match machine.status {
             Status::Running => ("Running", p.dot_success),
             Status::Suspended => ("Suspended", p.dot_warning),
@@ -563,7 +637,7 @@ fn session_card(ui: &mut Ui, p: &Palette, panel: &mut Panel, rt: &Runtime, cfg: 
     let detail = match machine {
         Some(machine) => format!("{} · {}", machine.name(), machine.limits),
         None if known.is_some() || busy => "It keeps its files from one task to the next.".to_owned(),
-        None => "Check it again to go on.".to_owned(),
+        None => "Recheck to continue.".to_owned(),
     };
     let matches = machine.is_none_or(|machine| machine.matches(cfg));
     card(ui, p, |ui| {
@@ -573,7 +647,7 @@ fn session_card(ui: &mut Ui, p: &Palette, panel: &mut Panel, rt: &Runtime, cfg: 
                 loading_mark(ui, p);
                 return;
             }
-            if IconButton::new(Icon::RefreshCw, "Check again").show(ui, p).clicked() {
+            if IconButton::new(Icon::RefreshCw, "Recheck machine").show(ui, p).clicked() {
                 action = Some(Action::Refresh);
             }
             let Some(machine) = machine else {
@@ -610,7 +684,13 @@ fn session_card(ui: &mut Ui, p: &Palette, panel: &mut Panel, rt: &Runtime, cfg: 
         }
         if !busy && known.is_some() && !rt.smol.ram {
             ui.add_space(8.0);
-            ui.label(muted(p, "This smolvm keeps files only. A newer one can also suspend to RAM."));
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    "This smolvm keeps files only. A newer one can also suspend to RAM.",
+                ))
+                .wrap(),
+            );
         }
     });
     let name = machine.map(|machine| machine.name().to_owned());
@@ -636,14 +716,29 @@ fn task_card(ui: &mut Ui, p: &Palette, panel: &mut Panel, running: bool, ready: 
             }
         });
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.set_min_height(ui_row(CONTROL_HEIGHT));
-            ui.spacing_mut().item_spacing.x = 12.0;
-            let button = TextButton::new(ButtonKind::Primary, "Run in microVM");
-            let button = busy_button(button, running).enabled(ready && !running && !prompt.trim().is_empty());
-            start = button.show(ui, p).clicked();
-            ui.label(muted(p, "The output appears when the task ends. It can take 30 minutes at most."));
-        });
+        let enabled = ready && !running && !prompt.trim().is_empty();
+        let button_label = if running { "Running" } else { "Run in microVM" };
+        let button = busy_button(TextButton::new(ButtonKind::Primary, button_label), running).enabled(enabled);
+        let disabled_reason = if running {
+            "A task is currently running"
+        } else if !ready {
+            "Start the workspace machine first"
+        } else {
+            "Enter a task description first"
+        };
+        let hint = "The output appears when the task ends. It can take 30 minutes at most.";
+        if ui.available_width() < ui_row(420.0) {
+            start = button.show(ui, p).on_disabled_hover_text(disabled_reason).clicked();
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(muted(p, hint)).wrap());
+        } else {
+            ui.horizontal(|ui| {
+                ui.set_min_height(ui_row(CONTROL_HEIGHT));
+                ui.spacing_mut().item_spacing.x = 12.0;
+                start = button.show(ui, p).on_disabled_hover_text(disabled_reason).clicked();
+                ui.add(egui::Label::new(muted(p, hint)).wrap());
+            });
+        }
     });
     start
 }
@@ -679,6 +774,108 @@ fn image_download_error(error: &str) -> bool {
         .iter().any(|marker| error.contains(marker))
 }
 
+const OUTPUT_DIRECT_MAX_LINES: usize = 24;
+const OUTPUT_DIRECT_MAX_BYTES: usize = 4096;
+const OUTPUT_LAYOUT_CACHE_MAX: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OutputLayoutKey {
+    text_hash: u64,
+    text_len: usize,
+    width_q: u32,
+    font_size_bits: u32,
+    classic_font: bool,
+    ctx_uid: u64,
+    ppp_bits: u32,
+    atlas_generation: u32,
+}
+
+#[derive(Clone, Copy)]
+struct OutputLineLayout {
+    start: usize,
+    end: usize,
+    y: f32,
+    height: f32,
+}
+
+struct OutputLayout {
+    lines: Vec<OutputLineLayout>,
+    total_height: f32,
+}
+
+thread_local! {
+    static OUTPUT_LAYOUT_CACHE: RefCell<Vec<(OutputLayoutKey, Arc<OutputLayout>)>> =
+        const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static OUTPUT_LAYOUT_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static OUTPUT_VISIBLE_ROWS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn output_hash(text: &str) -> u64 {
+    let mut hasher = FxHasher::default();
+    hasher.write(text.as_bytes());
+    hasher.finish()
+}
+
+fn output_layout(ui: &Ui, p: &Palette, text: &str, text_hash: u64, width: f32) -> Arc<OutputLayout> {
+    let (ppp_bits, atlas_generation) = frame_render_metrics(ui.ctx());
+    let key = OutputLayoutKey {
+        text_hash,
+        text_len: text.len(),
+        width_q: (width.max(0.0) * 2.0).round() as u32,
+        font_size_bits: ui_px(12.0).to_bits(),
+        classic_font: p.has_classic_font(),
+        ctx_uid: frame_ctx_uid(),
+        ppp_bits,
+        atlas_generation,
+    };
+    if let Some(hit) = OUTPUT_LAYOUT_CACHE.with_borrow(|cache| {
+        cache.iter().find(|(k, _)| *k == key).map(|(_, layout)| Arc::clone(layout))
+    }) {
+        return hit;
+    }
+    #[cfg(test)]
+    OUTPUT_LAYOUT_BUILDS.set(OUTPUT_LAYOUT_BUILDS.get() + 1);
+
+    let font = ui_mono(12.0);
+    let line_h = ui.fonts(|f| f.row_height(&font));
+    let wrap_w = width.max(40.0);
+    let mut lines = Vec::new();
+    let mut y = 0.0_f32;
+    let mut offset = 0usize;
+    for raw in text.split('\n') {
+        let start = offset;
+        let end = start + raw.len();
+        offset = end + 1;
+        let clean = raw.strip_suffix('\r').unwrap_or(raw);
+        let height = if clean.is_empty() {
+            line_h
+        } else {
+            let galley = wrapped_galley(ui, clean, font.clone(), p.foreground, wrap_w);
+            galley.size().y.max(line_h)
+        };
+        lines.push(OutputLineLayout {
+            start,
+            end: start + clean.len(),
+            y,
+            height,
+        });
+        y += height;
+    }
+    let layout = Arc::new(OutputLayout {
+        lines,
+        total_height: y,
+    });
+    OUTPUT_LAYOUT_CACHE.with_borrow_mut(|cache| {
+        if cache.len() >= OUTPUT_LAYOUT_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push((key, Arc::clone(&layout)));
+    });
+    layout
+}
+
 fn output_card(ui: &mut Ui, p: &Palette, result: &Result<String, String>) {
     let (tone, status, text) = match result {
         Ok(text) => (Tone::Success, "Completed", text),
@@ -686,19 +883,80 @@ fn output_card(ui: &mut Ui, p: &Palette, result: &Result<String, String>) {
         Err(text) => (Tone::Danger, "Failed", text),
     };
     card(ui, p, |ui| {
+        let trimmed = text.trim_end();
+        let empty = trimmed.trim().is_empty();
+        let line_count = if empty {
+            0
+        } else {
+            trimmed.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1
+        };
         ui.horizontal(|ui| {
             ui.set_min_height(ui_row(24.0));
             badge(ui, p, tone, status);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| copy_button(ui, p, "Copy the output", text));
+            if line_count > OUTPUT_DIRECT_MAX_LINES {
+                ui.label(muted(p, format!("{line_count} lines")));
+            }
+            if !empty {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    copy_button(ui, p, "Copy the output", text)
+                });
+            }
         });
         ui.add_space(8.0);
         code_well_frame(&p.on_card()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let text = if text.trim().is_empty() { "No output" } else { text.trim_end() };
-            let text = RichText::new(text).font(ui_mono(12.0)).color(p.foreground);
-            ui.add(egui::Label::new(text).wrap().selectable(true));
+            if empty {
+                let body = RichText::new("No output")
+                    .font(ui_font(Weight::Regular, 12.0))
+                    .color(p.foreground_muted);
+                ui.add(egui::Label::new(body).wrap().selectable(false));
+            } else if line_count <= OUTPUT_DIRECT_MAX_LINES && trimmed.len() <= OUTPUT_DIRECT_MAX_BYTES {
+                let body = RichText::new(trimmed)
+                    .font(ui_mono(12.0))
+                    .color(p.foreground);
+                ui.add(egui::Label::new(body).wrap().selectable(true));
+            } else {
+                let text_hash = output_hash(trimmed);
+                egui::ScrollArea::vertical()
+                    .id_salt(("microvm_output", status, text_hash, trimmed.len()))
+                    .max_height(ui_row(420.0))
+                    .auto_shrink([false, true])
+                    .show_viewport(ui, |ui, viewport| {
+                        let width = ui.available_width();
+                        let layout = output_layout(ui, p, trimmed, text_hash, width);
+                        let (area, _) = ui.allocate_exact_size(
+                            Vec2::new(width, layout.total_height),
+                            Sense::hover(),
+                        );
+                        let first = layout
+                            .lines
+                            .partition_point(|row| row.y + row.height < viewport.min.y);
+                        let font = ui_mono(12.0);
+                        let wrap_w = width.max(40.0);
+                        #[cfg(test)]
+                        let mut drawn = 0usize;
+                        for row in &layout.lines[first..] {
+                            if row.y > viewport.max.y {
+                                break;
+                            }
+                            let line_text = &trimmed[row.start..row.end];
+                            if !line_text.is_empty() {
+                                let galley =
+                                    wrapped_galley(ui, line_text, font.clone(), p.foreground, wrap_w);
+                                label_at(ui, Pos2::new(area.left(), area.top() + row.y), galley);
+                            }
+                            #[cfg(test)]
+                            {
+                                drawn += 1;
+                            }
+                        }
+                        #[cfg(test)]
+                        OUTPUT_VISIBLE_ROWS_DRAWN.set(drawn);
+                    });
+            }
         });
         if status == "Image download failed" {
+            ui.add_space(10.0);
             guide_button(ui, p, "Optional local build", LOCAL_BUILD);
         }
     });
@@ -722,26 +980,30 @@ pub(super) fn show_panel(ui: &mut Ui, state: &mut AppState) -> Option<f32> {
         let running = panel.busy();
         page_header(ui, p, "MicroVM agent", &home_relative(Path::new(&folder)), |ui| {
             let button = TextButton::new(ButtonKind::Secondary, "Back to chat").icon(Icon::ArrowLeft).enabled(!running);
-            back = button.show(ui, p).clicked();
+            back = button.show(ui, p).on_disabled_hover_text("Wait for the current task to finish").clicked();
         });
         let modes = [(false, "One-shot"), (true, "Persistent")];
         let picked = ui.add_enabled_ui(!running, |ui| segmented_control(ui, p, &modes, panel.persistent));
         if let Some(persistent) = picked.inner {
             panel.persistent = persistent;
+            panel.run_when_ready = false;
             panel.session = None;
             panel.machine = None;
             panel.output = None;
             panel.confirm_destroy = None;
         }
         ui.add_space(4.0);
-        ui.label(muted(
-            p,
-            if panel.persistent {
-                "Tasks run in one machine of this workspace, which stays as it is when you leave."
-            } else {
-                "Each task runs in a new machine that is gone afterwards."
-            },
-        ));
+        ui.add(
+            egui::Label::new(muted(
+                p,
+                if panel.persistent {
+                    "Tasks run in one machine of this workspace, which stays as it is when you leave."
+                } else {
+                    "Each task runs in a new machine that is gone afterwards."
+                },
+            ))
+            .wrap(),
+        );
         ui.add_space(12.0);
         let check = available.then(|| inventory(ui.ctx(), false));
         if check.as_ref().is_some_and(|job| job.get().is_none()) {
@@ -1079,5 +1341,124 @@ mod tests {
         ctx.run_ui(Default::default(), |ui| assert!(show_panel(ui, &mut state).is_none()))
             .textures_delta
             .clear();
+    }
+
+    #[test]
+    fn large_output_virtualizes_visible_rows_and_hits_bounded_layout_cache() {
+        let (ctx, state) = crate::ui::tests::test_ctx_and_state();
+        OUTPUT_LAYOUT_CACHE.with_borrow_mut(Vec::clear);
+        OUTPUT_LAYOUT_BUILDS.set(0);
+        OUTPUT_VISIBLE_ROWS_DRAWN.set(0);
+
+        let lines: String = (0..1_500)
+            .map(|i| format!("line {i:04}: build step completed"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let output = Ok(lines);
+
+        let draw = |width: f32, res: &Result<String, String>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| output_card(ui, &state.palette, res));
+            out.textures_delta.clear();
+        };
+
+        draw(760.0, &output);
+        let builds_after_first = OUTPUT_LAYOUT_BUILDS.get();
+        let drawn_first = OUTPUT_VISIBLE_ROWS_DRAWN.get();
+        assert_eq!(builds_after_first, 1, "initial frame builds output layout once");
+        assert!(
+            drawn_first > 0 && drawn_first < 80,
+            "must render only visible rows out of 1,500 lines, drew {drawn_first}"
+        );
+
+        // Second frame at same width must hit the cross-frame cache.
+        draw(760.0, &output);
+        assert_eq!(
+            OUTPUT_LAYOUT_BUILDS.get(),
+            builds_after_first,
+            "steady frame must hit output layout cache"
+        );
+
+        // Changing viewport width invalidates the key and rebuilds once.
+        draw(520.0, &output);
+        assert_eq!(
+            OUTPUT_LAYOUT_BUILDS.get(),
+            builds_after_first + 1,
+            "width change must invalidate output layout cache"
+        );
+
+        // Cache remains strictly bounded at OUTPUT_LAYOUT_CACHE_MAX.
+        for n in 0..(OUTPUT_LAYOUT_CACHE_MAX + 3) {
+            let distinct = Ok((0..40).map(|i| format!("run-{n}-row-{i}")).collect::<Vec<_>>().join("\n"));
+            draw(760.0, &distinct);
+        }
+        assert!(
+            OUTPUT_LAYOUT_CACHE.with_borrow(Vec::len) <= OUTPUT_LAYOUT_CACHE_MAX,
+            "output layout cache must stay bounded"
+        );
+    }
+
+    #[test]
+    fn next_step_check_line_clears_badge_height_and_narrow_task_card_stacks_hint() {
+        let (ctx, state) = crate::ui::tests::test_ctx_and_state();
+        let check = Check {
+            id: "smolvm",
+            label: "smolvm",
+            detail: "Not installed",
+            status: CheckStatus::Missing,
+        };
+        let mut line_h = 0.0;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let top = ui.cursor().top();
+                check_line(ui, &state.palette, &check, true);
+                line_h = ui.cursor().top() - top;
+            },
+        );
+        out.textures_delta.clear();
+        assert!(
+            line_h >= ui_row(20.0),
+            "next-step check line should allocate at least badge row height, got {line_h}"
+        );
+
+        let mut panel = Panel::default();
+        let mut narrow_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(340.0, 400.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = task_card(ui, &state.palette, &mut panel, false, true);
+            },
+        );
+        narrow_out.textures_delta.clear();
+        let btn_rect = narrow_out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Run in microVM" => Some(t.visual_bounding_rect()),
+            _ => None,
+        }).expect("Run in microVM button");
+        let hint_rect = narrow_out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().contains("The output appears") => Some(t.visual_bounding_rect()),
+            _ => None,
+        }).expect("task hint");
+        assert!(
+            hint_rect.top() >= btn_rect.bottom(),
+            "narrow task card should stack hint below button: btn={btn_rect:?}, hint={hint_rect:?}"
+        );
     }
 }

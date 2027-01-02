@@ -13,7 +13,6 @@ for (const size of [16, 32, 48, 64, 128, 256, 512, 1024]) {
   const png = await render(size, size <= 32 ? compact : "");
   await Bun.write(`${size}x${size}/hexu.png`, png);
 }
-await Bun.write("../../../../docs/images/logo.png", Bun.file("1024x1024/hexu.png"));
 
 const ios = await render(1024, "#bleed {display:inline}");
 await Bun.write("../../mobile/ios/Assets.xcassets/AppIcon.appiconset/hexu.png", ios);

@@ -3,19 +3,28 @@ use super::{
     section_heading, status_row,
 };
 use crate::display::plural;
-use crate::theme::{ui_font, ui_row};
+use crate::theme::{ui_font, ui_mono, ui_row};
 use crate::config::{AppConfig, SavedHost};
 use crate::hexu_cli::{self, Daemon, Report, Severity, Trouble};
-use crate::ui::widgets::{busy_button, loading_row, paint_cached_text};
-use egui::{Align, Align2, Layout, Sense, UiBuilder, Vec2};
+use crate::ui::widgets::{FxHasher, busy_button, fact_row, loading_row};
+use egui::{Rect, Sense, Vec2};
 use fastframe_fonts::Weight;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 mod findings;
 use findings::{Action, Item};
 
+static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_snapshot_id() -> u64 {
+    NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// What the checks on the worker thread found.
 struct Snapshot {
+    id: u64,
     report: Result<Report, Trouble>,
     json: String,
     checked: String,
@@ -28,6 +37,44 @@ struct Snapshot {
 type Check = Arc<OnceLock<Snapshot>>;
 type Install = Arc<OnceLock<Result<(), String>>>;
 
+#[derive(Clone)]
+struct FindingsCache {
+    key: (u64, u64),
+    items: Arc<Vec<Item>>,
+    layout_key: (u32, u32),
+    heights: Vec<f32>,
+}
+
+fn findings_cache_id() -> egui::Id {
+    egui::Id::unique("settings/doctor/findings-cache")
+}
+
+fn hosts_fingerprint(hosts: &[SavedHost]) -> u64 {
+    let mut hasher = FxHasher::default();
+    hosts.len().hash(&mut hasher);
+    for host in hosts {
+        (
+            host.id.as_str(),
+            host.label.as_str(),
+            host.ws_url.as_str(),
+            host.relay_url.as_deref(),
+            host.server_id.as_deref(),
+            host.is_relay,
+        )
+            .hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn estimated_item_height(item: &Item) -> f32 {
+    let base = ui_row(38.0);
+    if item.fix.is_some() || item.action.is_some() {
+        base + ui_row(32.0)
+    } else {
+        base
+    }
+}
+
 impl Snapshot {
     fn take() -> Self {
         let (report, json) = match hexu_cli::doctor() {
@@ -37,6 +84,7 @@ impl Snapshot {
         // Tests must not read the files of the user.
         let state = crate::session::state_dir().filter(|_| !cfg!(test));
         Self {
+            id: next_snapshot_id(),
             report,
             json,
             checked: jiff::Timestamp::now()
@@ -68,6 +116,7 @@ fn in_background<T: Send + Sync + 'static>(
 
 fn start(ctx: &egui::Context) -> Check {
     in_background(ctx, Snapshot::take, |error| Snapshot {
+        id: next_snapshot_id(),
         report: Err(Trouble::Failed(error)),
         json: String::new(),
         checked: String::new(),
@@ -97,9 +146,7 @@ pub(super) fn warning(ui: &Ui, hosts: &[SavedHost]) -> bool {
         || hosts.iter().any(findings::lacks_key)
         || ui
             .data(|d| d.get_temp::<Check>(check_id()))
-            .is_some_and(|check| check.get().is_some_and(|snapshot| {
-                findings::list(snapshot, hosts).iter().any(|item| item.severity != Severity::Info)
-            }))
+            .is_some_and(|check| check.get().is_some_and(|snapshot| findings::has_warning(snapshot, hosts)))
 }
 
 pub(super) fn show(
@@ -129,10 +176,28 @@ pub(super) fn show(
             check
         });
     let Some(snapshot) = check.get() else {
-        loading_row(ui, p, "Checking the local installation");
+        card(ui, p, |ui| {
+            loading_row(ui, p, "Checking the local installation");
+        });
         return;
     };
-    let items = findings::list(snapshot, &config.hosts);
+    let cache_key = (snapshot.id, hosts_fingerprint(&config.hosts));
+    let mut cache_dirty = false;
+    let mut cache = ui
+        .data(|d| d.get_temp::<FindingsCache>(findings_cache_id()))
+        .filter(|cached| cached.key == cache_key)
+        .unwrap_or_else(|| {
+            cache_dirty = true;
+            let items = Arc::new(findings::list(snapshot, &config.hosts));
+            let heights = vec![0.0; items.len()];
+            FindingsCache {
+                key: cache_key,
+                items,
+                layout_key: (0, 0),
+                heights,
+            }
+        });
+    let items = Arc::clone(&cache.items);
     let has_outdated_skills = super::skills::warning(ui.ctx());
     let count = items.iter().filter(|item| item.severity != Severity::Info).count() + usize::from(has_outdated_skills);
     let detail = match &snapshot.report {
@@ -165,29 +230,76 @@ pub(super) fn show(
         if !items.is_empty() || has_outdated_skills {
             row_rule(ui, p);
         }
+        let card_width = ui.available_width();
+        let layout_key = (card_width.round().to_bits(), ui_row(18.0).to_bits());
+        if cache.layout_key != layout_key {
+            cache.layout_key = layout_key;
+            cache.heights.fill(0.0);
+            cache_dirty = true;
+        }
+        let mut first_group = true;
         for severity in [Severity::Error, Severity::Warning, Severity::Info] {
-            let found: Vec<&Item> = items.iter().filter(|item| item.severity == severity).collect();
+            let has_items = items.iter().any(|item| item.severity == severity);
             let skills = severity == Severity::Warning && has_outdated_skills;
-            if found.is_empty() && !skills {
+            if !has_items && !skills {
                 continue;
+            }
+            if !std::mem::take(&mut first_group) {
+                ui.add_space(12.0);
             }
             let name = match severity {
                 Severity::Error => "Errors",
                 Severity::Warning => "Warnings",
                 Severity::Info => "Info",
             };
-            ui.label(muted(p, name));
+            ui.label(
+                RichText::new(name)
+                    .font(ui_font(Weight::Medium, 12.0))
+                    .color(p.foreground_muted),
+            );
             ui.add_space(4.0);
-            for item in found {
+            let mut shown_in_group = 0usize;
+            for (idx, item) in items.iter().enumerate() {
+                if item.severity != severity {
+                    continue;
+                }
+                if shown_in_group > 0 {
+                    ui.add_space(8.0);
+                }
+                shown_in_group += 1;
+                let cached_h = cache.heights.get(idx).copied().unwrap_or(0.0);
+                let est_h = if cached_h > 0.0 {
+                    cached_h
+                } else {
+                    estimated_item_height(item)
+                };
+                let probe = Rect::from_min_size(ui.cursor().min, Vec2::new(card_width, est_h));
+                let has_install_status = matches!(item.action, Some(Action::InstallService)) && install.is_some();
+                if !has_install_status && !ui.is_rect_visible(probe.expand(48.0)) {
+                    ui.allocate_exact_size(Vec2::new(card_width, est_h), Sense::hover());
+                    continue;
+                }
+                let start_y = ui.cursor().min.y;
                 show_item(ui, p, item, install.as_ref(), &mut clicked);
-                ui.add_space(8.0);
+                let measured = (ui.cursor().min.y - start_y).max(1.0);
+                if let Some(slot) = cache.heights.get_mut(idx)
+                    && (*slot - measured).abs() > 0.5
+                {
+                    *slot = measured;
+                    cache_dirty = true;
+                }
             }
             if skills {
+                if shown_in_group > 0 {
+                    ui.add_space(8.0);
+                }
                 super::skills::issues(ui, p, active);
-                ui.add_space(8.0);
             }
         }
     });
+    if cache_dirty {
+        ui.data_mut(|d| d.insert_temp(findings_cache_id(), cache));
+    }
     match clicked {
         Some(Action::Open(section, _)) => {
             super::go_to(active, section);
@@ -212,9 +324,12 @@ pub(super) fn show(
         return;
     };
     ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(muted(p, snapshot.checked.as_str()));
-        crate::ui::widgets::copy_button(ui, p, "Copy the report as JSON", &snapshot.json);
+        if !snapshot.json.is_empty() {
+            crate::ui::widgets::copy_button(ui, p, "Copy the report as JSON", &snapshot.json);
+        }
     });
     let listener = match report.listener.as_str() {
         "daemon" => "Owned by the daemon",
@@ -229,17 +344,17 @@ pub(super) fn show(
     section_gap(ui);
     section_heading(ui, p, "Daemon", "Where the local daemon is expected and what answers there.");
     card(ui, p, |ui| {
-        fact(ui, p, "Target endpoint", &report.endpoint);
-        fact(ui, p, "Configured endpoint", &report.configured_endpoint);
-        fact(ui, p, "Listener", listener);
-        fact(ui, p, "Running executable", executable);
+        fact_row(ui, p, "Target endpoint", &report.endpoint);
+        fact_row(ui, p, "Configured endpoint", &report.configured_endpoint);
+        fact_row(ui, p, "Listener", listener);
+        fact_row(ui, p, "Running executable", executable);
     });
     section_gap(ui);
     section_heading(ui, p, "Installation", "The release and the folders it uses.");
     card(ui, p, |ui| {
-        fact(ui, p, "Release", release);
-        fact(ui, p, "Installation prefix", &report.prefix);
-        fact(ui, p, "Daemon home", &report.home);
+        fact_row(ui, p, "Release", release);
+        fact_row(ui, p, "Installation prefix", &report.prefix);
+        fact_row(ui, p, "Daemon home", &report.home);
     });
 }
 
@@ -256,7 +371,7 @@ fn show_item(ui: &mut Ui, p: &Palette, item: &Item, install: Option<&Install>, c
     }
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
         if let Some(action) = &item.action {
             let installing = matches!(action, Action::InstallService) && install.is_some_and(|job| job.get().is_none());
             let button = TextButton::new(ButtonKind::Secondary, action.label());
@@ -265,7 +380,7 @@ fn show_item(ui: &mut Ui, p: &Palette, item: &Item, install: Option<&Install>, c
             }
         }
         if let Some(fix) = &item.fix {
-            ui.label(RichText::new(fix).monospace().color(p.foreground_muted));
+            ui.add(egui::Label::new(RichText::new(fix).font(ui_mono(12.0)).color(p.foreground_muted)).wrap());
             crate::ui::widgets::copy_button(ui, p, "Copy the command", fix);
         }
     });
@@ -275,24 +390,6 @@ fn show_item(ui: &mut Ui, p: &Palette, item: &Item, install: Option<&Install>, c
         ui.add_space(4.0);
         super::notice(ui, p, super::Icon::CircleAlert, super::Tone::Danger, error);
     }
-}
-
-/// A name with its value, which shows whole on hover where it is cut.
-fn fact(ui: &mut Ui, p: &Palette, name: &str, value: &str) {
-    if ui.available_width() < ui_row(380.0) {
-        ui.label(muted(p, name));
-        ui.label(RichText::new(value).color(p.foreground));
-        ui.add_space(8.0);
-        return;
-    }
-    let size = Vec2::new(ui.available_width(), ui_row(24.0));
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let font = ui_font(Weight::Regular, 13.0);
-    paint_cached_text(ui.painter(), rect.left_center(), Align2::LEFT_CENTER, name, font.clone(), p.foreground_muted);
-    let area = rect.with_min_x(rect.left() + ui_row(160.0));
-    let columns = Layout::left_to_right(Align::Center);
-    let mut cell = ui.new_child(UiBuilder::new().max_rect(area).layout(columns));
-    cell.add(egui::Label::new(RichText::new(value).font(font).color(p.foreground)).truncate());
 }
 
 #[cfg(test)]

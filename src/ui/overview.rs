@@ -18,8 +18,9 @@ use crate::ui::subagents::{
 };
 use crate::ui::timeline::{paint_diff_stats, show_todo_items};
 use crate::ui::widgets::{
-    FxHasher, IconButton, Tone, menu_row_height, menu_separator, paint_cached_text, paint_hover,
-    paint_icon, paint_meter, paint_meter_mark, paint_truncated_text, pointer_in, row_galley_top, tooltip,
+    FxHasher, IconButton, Tone, cached_no_wrap_galley, menu_row_height, menu_separator,
+    open_question, paint_cached_text, paint_hover, paint_icon, paint_meter, paint_meter_mark,
+    paint_truncated_text, row_galley_top, tooltip, truncated_galley,
 };
 use crate::win2k;
 use egui::{Align2, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2, WidgetInfo};
@@ -150,19 +151,28 @@ pub fn show_overview(ui: &mut Ui, state: &mut AppState, view: Rect) {
         }
         let shadow = if floating {
             ui.visuals().popup_shadow
+        } else if ui.visuals().window_shadow == egui::Shadow::NONE {
+            egui::Shadow::NONE
         } else {
             egui::Shadow {
                 offset: [0, 4],
                 blur: 18,
                 spread: 0,
-                color: egui::Color32::from_black_alpha(if p.dark { 70 } else { 18 }),
+                color: ui.visuals().window_shadow.color.gamma_multiply(0.55),
             }
+        };
+        let corner_radius = if p.macos9 || p.win2k || p.nextstep {
+            CornerRadius::ZERO
+        } else if p.winxp {
+            CornerRadius::same(4)
+        } else {
+            CornerRadius::same(12)
         };
         let frame = egui::Frame::new()
             .fill(p.surface1)
             .stroke(ui.visuals().window_stroke)
             // The arrow of a scroll bar would cross a rounder corner.
-            .corner_radius(if p.classic_controls() { CornerRadius::same(4) } else { CornerRadius::same(12) })
+            .corner_radius(corner_radius)
             .shadow(p.shadow(shadow))
             // A scroll bar is painted in the space on the right.
             .inner_margin(egui::Margin { right: 0, ..egui::Margin::same(6) })
@@ -179,18 +189,44 @@ pub fn show_overview(ui: &mut Ui, state: &mut AppState, view: Rect) {
                 let scrolls = scroll.content_size.y > scroll.inner_rect.height() + 0.5;
                 ui.data_mut(|d| d.insert_temp(id.with("scrolls"), scrolls));
             });
+        if let Some(g) = p.glass {
+            super::glass::paint_glass_overlay_chrome(
+                ui.painter(),
+                frame.response.rect,
+                f32::from(corner_radius.nw),
+                g,
+                0.90,
+            );
+        }
         let measured = frame.response.rect.height();
         if (measured - prev_height).abs() > 0.5 {
             ui.data_mut(|d| d.insert_temp(height_id, measured));
             ui.ctx().request_discard("overview card resized");
         }
     });
+    if floating
+        && !state.command_center.open
+        && state.switcher.is_none()
+        && !state.find.open
+        && open_question(ui.ctx()).is_none()
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.ctx().memory(|m| m.top_modal_layer().is_none())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        action = Some(Action::Close);
+    }
     if floating && matches!(action, Some(Action::Explorer(_) | Action::Browser | Action::Desktop | Action::Link(Link::Open(_)))) {
         // What it leads to would stay covered.
         state.overview_over = false;
     }
     match action {
-        Some(Action::Close) => set_open(state, false),
+        Some(Action::Close) => {
+            if floating {
+                state.overview_over = false;
+            } else {
+                set_open(state, false);
+            }
+        }
         Some(Action::ClearProgress) => state.clear_agent_progress(&agent_id),
         Some(Action::GoalCommand(cmd)) => {
             state.send_goal_command(&agent_id, cmd);
@@ -290,39 +326,35 @@ fn show_sections(
     if let Some(progress) = agent.and_then(AgentSnapshot::progress) {
         menu_separator(ui, p);
         let pct = format!("{}%", progress.percent);
-        let section_top = ui.cursor().top();
-        let hovered_row = pointer_in(
-            ui,
-            Rect::from_min_size(
-                Pos2::new(ui.cursor().left(), section_top),
-                Vec2::new(ui.available_width(), ui_row(26.0) + 10.0),
-            ),
+        let clear_id = ui.scope_id().with("clear_progress");
+        let size = Vec2::new(ui.available_width(), ui_row(26.0));
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let font = ui_font(Weight::Medium, 12.0);
+        let cy = rect.center().y;
+        let pct_galley = cached_no_wrap_galley(ui.painter(), &pct, font.clone(), p.foreground_extra_muted);
+        let pct_w = pct_galley.size().x;
+        let right_pct = Pos2::new(rect.right() - 26.0, cy);
+        ui.painter().galley(
+            Pos2::new(right_pct.x - pct_w, row_galley_top(ui.painter(), cy, &pct_galley)),
+            pct_galley,
+            p.foreground_extra_muted,
         );
-        let rect = heading(ui, p, "Progress", if hovered_row { "" } else { &pct });
-        if hovered_row {
-            let right_pct = Pos2::new(rect.right() - 26.0, rect.center().y);
-            paint_cached_text(
-                ui.painter(),
-                right_pct,
-                Align2::RIGHT_CENTER,
-                &pct,
-                ui_font(Weight::Medium, 12.0),
-                p.foreground_extra_muted,
-            );
-            let clear_at = Pos2::new(rect.right() - 12.0, rect.center().y);
-            if IconButton::new(Icon::X, "Clear progress")
-                .small()
-                .show_at(ui, p, clear_at, ui.scope_id().with("clear_progress"))
-                .clicked()
-            {
-                *action = Some(Action::ClearProgress);
-            }
+        let title_room = (right_pct.x - pct_w - 8.0 - (rect.left() + 8.0)).max(0.0);
+        paint_truncated_text(ui.painter(), rect.left() + 8.0, cy, title_room, "Progress", font, p.foreground_muted);
+        let clear_at = Pos2::new(rect.right() - 12.0, cy);
+        if IconButton::new(Icon::X, "Clear progress")
+            .small()
+            .show_at(ui, p, clear_at, clear_id)
+            .clicked()
+        {
+            *action = Some(Action::ClearProgress);
         }
-        let share = f32::from(progress.percent) / 100.0;
+        let share = (f32::from(progress.percent) / 100.0).clamp(0.0, 1.0);
         let color = if progress.percent >= 100 { p.status_success } else { p.meter() };
         let bar = meter(ui, p, share, color);
-        let mut hover_rect = rect.union(bar);
-        if let Some(status) = progress.status.as_deref() {
+        let header_tip_rect = Rect::from_min_max(rect.min, Pos2::new((rect.right() - 24.0).max(rect.left()), rect.bottom()));
+        let mut body_tip_rect = bar;
+        if let Some(status) = progress.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let status_resp = egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(8, 2))
                 .show(ui, |ui| {
@@ -336,19 +368,18 @@ fn show_sections(
                     );
                 })
                 .response;
-            hover_rect = hover_rect.union(status_resp.rect);
+            body_tip_rect = body_tip_rect.union(status_resp.rect);
         }
-        let tip = progress_tooltip(&progress, jiff::Timestamp::now().as_second());
-        let tip_rect = if hovered_row {
-            Rect::from_min_max(hover_rect.min, Pos2::new(rect.right() - 24.0, hover_rect.bottom()))
-        } else {
-            hover_rect
-        };
-        let resp = ui.interact(tip_rect, ui.scope_id().with("progress"), Sense::hover());
-        tooltip(resp, p, &tip, None);
+        let tip = progress_tooltip(&progress, state.frame_now_secs);
+        let header_resp = ui.interact(header_tip_rect, ui.scope_id().with("progress_header"), Sense::hover());
+        tooltip(header_resp, p, &tip, None);
+        let body_resp = ui.interact(body_tip_rect, ui.scope_id().with("progress"), Sense::hover());
+        tooltip(body_resp, p, &tip, None);
     }
 
-    if let Some(items) = latest_todos(state, agent_id) {
+    if let Some(items) = latest_todos(state, agent_id)
+        && !items.is_empty()
+    {
         menu_separator(ui, p);
         let done = items.iter().filter(|t| t.is_done()).count();
         heading(ui, p, "Tasks", &format!("{done}/{}", items.len()));
@@ -371,16 +402,24 @@ fn show_sections(
         heading(ui, p, "Subagents", &total_children.to_string());
         if let Some(swarm_title) = crate::subagents::swarm_title_of(provider_children) {
             let size = Vec2::new(ui.available_width(), ui_row(20.0));
-            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-            paint_truncated_text(
+            let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+            let swarm_heading = format!("Swarm: {swarm_title}");
+            let room = (rect.width() - 16.0).max(0.0);
+            let galley = truncated_galley(
                 ui.painter(),
-                rect.left() + 8.0,
-                rect.center().y,
-                (rect.width() - 16.0).max(0.0),
-                &format!("Swarm: {swarm_title}"),
+                &swarm_heading,
                 ui_font(Weight::Medium, 11.0),
                 p.foreground_muted,
+                room,
             );
+            let elided = galley.elided;
+            if room > 8.0 {
+                let top = row_galley_top(ui.painter(), rect.center().y, &galley);
+                ui.painter().galley(Pos2::new(rect.left() + 8.0, top), galley, p.foreground_muted);
+            }
+            if elided {
+                tooltip(resp, p, &swarm_heading, None);
+            }
         }
         let mut shown = 0;
         // The newest are at the end.
@@ -407,8 +446,11 @@ fn show_sections(
             if link_row(ui, p, Icon::Bot, &format!("{omitted} more in Explorer"), (0, 0)) {
                 *action = Some(Action::Explorer(ExplorerTab::Subagents));
             }
-        } else if link_row(ui, p, Icon::Bot, "Inspect all subagents", (0, 0)) {
-            *action = Some(Action::Explorer(ExplorerTab::Subagents));
+        } else {
+            let label = if total_children == 1 { "Inspect subagent" } else { "Inspect all subagents" };
+            if link_row(ui, p, Icon::Bot, label, (0, 0)) {
+                *action = Some(Action::Explorer(ExplorerTab::Subagents));
+            }
         }
         // Place last so its appearance doesn't move rows above.
         if state.has_finished_subagents(agent_id)
@@ -462,8 +504,10 @@ fn show_goal_section(ui: &mut Ui, p: &Palette, goal: &AgentGoal, action: &mut Op
     } else {
         p.surface1.blend(accent.gamma_multiply(if p.dark { 0.32 } else { 0.28 }))
     };
-    let radius = if p.macos9 || p.win2k {
+    let radius = if p.macos9 || p.win2k || p.nextstep {
         CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
     } else {
         CornerRadius::same(7)
     };
@@ -506,9 +550,9 @@ fn show_goal_section(ui: &mut Ui, p: &Palette, goal: &AgentGoal, action: &mut Op
                     );
 
                     // Action buttons on the right.
-                    let clear_at = Pos2::new(header.right() - 4.0, cy);
+                    let clear_at = Pos2::new(header.right() - 9.0, cy);
                     if has_toggle {
-                        let toggle_at = Pos2::new(header.right() - 26.0, cy);
+                        let toggle_at = Pos2::new(header.right() - 31.0, cy);
                         let (toggle_icon, toggle_tip, toggle_cmd) = match goal.phase {
                             GoalPhase::Active => (Icon::Pause, "Pause goal", GoalCommand::Pause),
                             GoalPhase::Paused | GoalPhase::Blocked { .. } => {
@@ -542,9 +586,10 @@ fn show_goal_section(ui: &mut Ui, p: &Palette, goal: &AgentGoal, action: &mut Op
                     );
 
                     let reason = as_sentence(goal.blocked_reason().unwrap_or_default());
+                    let objective_ink = p.status_text(p.foreground_muted, fill);
                     let lines = [
                         (reason.as_str(), status_ink),
-                        (goal.objective.trim(), p.foreground_muted),
+                        (goal.objective.trim(), objective_ink),
                     ];
                     for (text, color) in lines {
                         if text.is_empty() {
@@ -573,7 +618,7 @@ fn show_goal_section(ui: &mut Ui, p: &Palette, goal: &AgentGoal, action: &mut Op
 }
 
 fn progress_tooltip(progress: &AgentProgress, now_secs: i64) -> String {
-    let mut tip = match progress.status.as_deref() {
+    let mut tip = match progress.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(status) => format!("{status}: {}%", progress.percent),
         None => format!("{}% complete", progress.percent),
     };
@@ -598,10 +643,22 @@ fn heading(ui: &mut Ui, p: &Palette, title: &str, figure: &str) -> Rect {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let font = ui_font(Weight::Medium, 12.0);
     let painter = ui.painter();
-    let left = Pos2::new(rect.left() + 8.0, rect.center().y);
-    paint_cached_text(painter, left, Align2::LEFT_CENTER, title, font.clone(), p.foreground_muted);
-    let right = Pos2::new(rect.right() - 8.0, rect.center().y);
-    paint_cached_text(painter, right, Align2::RIGHT_CENTER, figure, font, p.foreground_extra_muted);
+    let cy = rect.center().y;
+    let inner = (rect.width() - 16.0).max(0.0);
+    let figure_w = if figure.is_empty() {
+        0.0
+    } else {
+        let title_nat = cached_no_wrap_galley(painter, title, font.clone(), p.foreground_muted).size().x;
+        let min_title = title_nat.min(inner * 0.45);
+        let figure_room = (inner - min_title - 8.0).max(0.0);
+        let fig = truncated_galley(painter, figure, font.clone(), p.foreground_extra_muted, figure_room);
+        let w = fig.size().x;
+        let pos = Pos2::new(rect.right() - 8.0 - w, row_galley_top(painter, cy, &fig));
+        painter.galley(pos, fig, p.foreground_extra_muted);
+        w + 8.0
+    };
+    let title_room = (inner - figure_w).max(0.0);
+    paint_truncated_text(painter, rect.left() + 8.0, cy, title_room, title, font, p.foreground_muted);
     rect
 }
 
@@ -640,8 +697,19 @@ fn link_row(ui: &mut Ui, p: &Palette, icon: Icon, label: &str, stats: (usize, us
     let strip_space = if has_changes { 10.0 } else { 0.0 };
     let size = Vec2::new(ui.available_width(), menu_row_height() + strip_space);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    crate::render_cache::record_widget(&resp);
     let hot = resp.hovered() || resp.has_focus();
-    paint_hover(ui, p, resp.id, rect, CornerRadius::same(5), hot);
+    let radius = if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(3)
+    } else {
+        CornerRadius::same(5)
+    };
+    paint_hover(ui, p, resp.id, rect, radius, hot);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.border_focus), egui::StrokeKind::Inside);
+    }
     let cy = rect.center().y - strip_space * 0.5;
     let color = if hot { p.foreground } else { p.foreground_muted };
     paint_icon(ui, icon, Pos2::new(rect.left() + 15.0, cy), 14.0, color);
@@ -649,7 +717,13 @@ fn link_row(ui: &mut Ui, p: &Palette, icon: Icon, label: &str, stats: (usize, us
     let taken = paint_diff_stats(ui, p, right, cy, stats);
     let left = rect.left() + 30.0;
     let font = ui_font(Weight::Regular, 13.0);
-    paint_truncated_text(ui.painter(), left, cy, right - taken - left, label, font, p.foreground);
+    let room = (right - taken - left).max(0.0);
+    let galley = truncated_galley(ui.painter(), label, font, p.foreground, room);
+    let elided = galley.elided;
+    if room > 8.0 {
+        let top = row_galley_top(ui.painter(), cy, &galley);
+        ui.painter().galley(Pos2::new(left, top), galley, p.foreground);
+    }
     if has_changes {
         let strip = Rect::from_min_max(
             Pos2::new(rect.left() + 8.0, rect.bottom() - 10.0),
@@ -663,27 +737,37 @@ fn link_row(ui: &mut Ui, p: &Palette, icon: Icon, label: &str, stats: (usize, us
         } else {
             label.to_owned()
         };
-        WidgetInfo::labeled(egui::Role::Button, true, label)
+        WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
     });
-    resp.clicked()
+    if elided {
+        tooltip(resp, p, label, None).clicked()
+    } else {
+        resp.clicked()
+    }
 }
 
 fn paint_change_strip(ui: &Ui, p: &Palette, rect: Rect, (added, removed): (usize, usize)) {
     let painter = ui.painter();
+    let radius = if p.macos9 || p.win2k || p.nextstep { 0 } else { 2 };
     if added == 0 || removed == 0 {
         let color = if removed == 0 { p.diff_add_text } else { p.diff_del_text };
-        painter.rect_filled(rect, 2, color);
+        painter.rect_filled(rect, radius, color);
         return;
     }
 
     let share = added as f32 / (added as f32 + removed as f32);
     let gap = 2.0;
     let width = rect.width() - gap;
+    if width <= 4.0 {
+        let color = if added >= removed { p.diff_add_text } else { p.diff_del_text };
+        painter.rect_filled(rect, radius, color);
+        return;
+    }
     let split = rect.left() + (width * share).clamp(2.0, width - 2.0);
     let additions = Rect::from_min_max(rect.min, Pos2::new(split, rect.bottom()));
     let deletions = Rect::from_min_max(Pos2::new(split + gap, rect.top()), rect.max);
-    painter.rect_filled(additions, 2, p.diff_add_text);
-    painter.rect_filled(deletions, 2, p.diff_del_text);
+    painter.rect_filled(additions, radius, p.diff_add_text);
+    painter.rect_filled(deletions, radius, p.diff_del_text);
 }
 
 #[cfg(test)]
@@ -907,6 +991,9 @@ mod tests {
 
         let bare = AgentProgress { percent: 100, status: None, updated_at: None };
         assert_eq!(progress_tooltip(&bare, now), "100% complete");
+
+        let blank = AgentProgress { percent: 40, status: Some("   ".into()), updated_at: None };
+        assert_eq!(progress_tooltip(&blank, now), "40% complete");
     }
 
     fn connect_test_client(state: &mut AppState) -> (

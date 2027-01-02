@@ -188,15 +188,31 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
         let _frame_guard = widgets::begin_frame_guard(&ctx);
         state.apply_next_look(&ctx);
         let p = state.palette;
-        if win2k {
-            vibe::render_vibe_mode(&mut win2k_window::show(ui, state), state);
+        let client_top = if win2k {
+            let mut client = win2k_window::show(ui, state);
+            let top = client.max_rect().top();
+            vibe::render_vibe_mode(&mut client, state);
+            top
         } else if winxp {
-            vibe::render_vibe_mode(&mut winxp_window::show(ui, state), state);
+            let mut client = winxp_window::show(ui, state);
+            let top = client.max_rect().top();
+            vibe::render_vibe_mode(&mut client, state);
+            top
         } else if titlebar::is_active(state) {
-            vibe::render_vibe_mode(&mut titlebar::show(ui, state), state);
+            if let Some(g) = state.palette.glass {
+                let window = ui.ctx().viewport_rect();
+                let shape = glass::shell_backdrop_shape(&ctx, window, g, input_snap.pointer_pos, motion::effect(motion::Effect::GlassLighting));
+                ui.painter().add(shape);
+            }
+            let mut client = titlebar::show(ui, state);
+            let top = client.max_rect().top();
+            vibe::render_vibe_mode(&mut client, state);
+            top
         } else {
+            let top = ui.max_rect().top();
             vibe::render_vibe_mode(ui, state);
-        }
+            top
+        };
         show_yolo_confirm_modal(&ctx, state);
         show_detach_confirm_modal(&ctx, state);
         show_goal_clear_confirm_modal(&ctx, state);
@@ -211,7 +227,7 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
             state.scrolling.stop();
         }
         // Below the controls and the YOLO badge.
-        let toast_anchor = ctx.content_rect().center_top() + Vec2::new(0.0, vibe::HUD_HEIGHT + 6.0);
+        let toast_anchor = egui::Pos2::new(ctx.content_rect().center().x, client_top + vibe::HUD_HEIGHT + 6.0);
         // Regular Vibe dictation polls inside `render_vibe_mode`; Manager dictation polls here.
         if state.manager.dictation.open && state.dictation.is_active() {
             state.poll_dictation(&ctx);
@@ -247,6 +263,14 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
         state.deliver_space_transcript(&ctx);
         let _frame_guard = widgets::begin_frame_guard(&ctx);
         state.apply_next_look(&ctx);
+        if !win2k
+            && !winxp
+            && let Some(g) = state.palette.glass
+        {
+            let window = ui.ctx().viewport_rect();
+            let shape = glass::shell_backdrop_shape(&ctx, window, g, input_snap.pointer_pos, motion::effect(motion::Effect::GlassLighting));
+            ui.painter().add(shape);
+        }
         let mut client;
         let ui = if win2k {
             client = win2k_window::show(ui, state);
@@ -255,11 +279,6 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
             client = winxp_window::show(ui, state);
             &mut client
         } else if titlebar::is_active(state) {
-            if let Some(g) = state.palette.glass {
-                let window = ui.ctx().viewport_rect();
-                let shape = glass::shell_backdrop_shape(&ctx, window, g, input_snap.pointer_pos, motion::effect(motion::Effect::GlassLighting));
-                ui.painter().add(shape);
-            }
             client = titlebar::show(ui, state);
             &mut client
         } else {
@@ -274,9 +293,18 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
             win2k::dress(&ctx);
         }
         high_contrast::dress(&ctx);
+        if state.palette.win2k != win2k
+            || state.palette.winxp != winxp
+            || state.palette.macos9 != macos9
+            || state.palette.high_contrast != high_contrast
+            || state.palette.nextstep != nextstep
+        {
+            ctx.request_discard("the theme draws its controls differently");
+        }
         if !ctx.will_discard() {
             sync_window_title(&ctx, state);
         }
+        state.frame_stats.record_pass(frame_start.elapsed(), ctx.current_pass_index() == 0);
         return;
     }
 
@@ -509,7 +537,7 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
                 let bar_id = ui.scope_id();
                 let sidebar_hidden = !state.show_left_sidebar || state.focus_mode || state.zen_panels.in_zen();
                 let retain_rail = !state.zen_panels.flying()
-                    && !motion::is_settling(egui::Id::unique("paseo_card"), panels)
+                    && !motion::is_settling(egui::Id::unique("hexu_card"), panels)
                     && !(state.yolo_mode && sidebar_hidden)
                     && !(state.vibe.shows_dock_orb() && sidebar_hidden)
                     && !egui::Popup::is_id_open(ui.ctx(), bar_id.with("new_tab_menu"));
@@ -537,8 +565,9 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
             card.max -= Vec2::splat(CARD_MARGIN);
             let left_visibility = if sidebar_available || left_tabs_available { chrome } else { 0.0 };
             card.min.x += (CARD_MARGIN * (1.0 - left_visibility)).round();
+            card.max = card.max.max(card.min);
             // Where the card is on its way after a panel at its side opened or closed.
-            let shown = motion::settle(egui::Id::unique("paseo_card"), panels, card);
+            let shown = motion::settle(egui::Id::unique("hexu_card"), panels, card);
             let window = ui.ctx().viewport_rect();
             let mut painter = ui.painter().clone();
             if shown != card {
@@ -557,7 +586,7 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
                 ActiveView::Conversation | ActiveView::NewWorkspace | ActiveView::AgentGraph
             );
             if !leaves_room {
-                page.max.y -= frame_stats::strip(state);
+                page.max.y = (page.max.y - frame_stats::strip(state)).max(page.min.y);
             }
             let mut content = ui.new_child(
                 egui::UiBuilder::new().max_rect(page).ui_stack_info(widgets::painted_fill(p.surface0)),
@@ -625,14 +654,25 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
         || visual_ask_modal
         || state.is_asking()
         || state.manager.resources.confirming()
+        || state.manager.dictation.open
+        || state.manager.rename_open
         || state.account_dialog.is_some()
+        || state.add_project.open
+        || state.switcher.is_some()
         || state.yolo_confirm_open
         || state.detach_confirm_agent.is_some()
         || state.goal_clear_confirm.is_some()
         || !state.drop_workspace_confirm.is_empty()
+        || state.lan.confirm_remove_host.is_some()
+        || state.keybinding_recorder.is_some()
         || state.command_center.open
         || state.daemon_control.has_modal()
-        || browser::is_dialog_open(state);
+        || browser::is_dialog_open(state)
+        || explorer::is_diff_open(state)
+        || super::turn_changes::preview(&ctx).is_some()
+        || crate::markdown::is_file_preview_open(&ctx)
+        || crate::plugin_aot::is_dialog_open(&ctx)
+        || stroll::is_open(&ctx);
     bug_reports::show_question(&ctx, state, is_covered);
     bug_reports::show_stop_question(&ctx, state, is_covered);
     show_remove_host_confirm_modal(&ctx, state);
@@ -680,7 +720,13 @@ pub fn render_app(ui: &mut Ui, state: &mut AppState) {
     manager_dictation::show(&ctx, state);
     manager_dictation::show_rename_dialog(&ctx, state);
     show_toast(&ctx, state, toast_anchor, Align2::CENTER_BOTTOM);
-    if !phone && !is_covered && !media::is_lightbox_open(&ctx) && !mermaid::is_fullscreen_open(&ctx) {
+    if !phone
+        && !is_covered
+        && !bug_reports::is_question_open(state)
+        && !crate::markdown::is_file_preview_open(&ctx)
+        && !media::is_lightbox_open(&ctx)
+        && !mermaid::is_fullscreen_open(&ctx)
+    {
         let sidebar = state.update_toast.sidebar.filter(|_| sidebar_open);
         super::update_toast::show(&ctx, state, sidebar, content, above_composer.y);
     }

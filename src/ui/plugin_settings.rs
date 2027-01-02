@@ -19,10 +19,10 @@ use crate::ui::settings::{
     section_heading, setting_row,
 };
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, IconButton, TextButton, Tone, busy_button, card, confirm_removal, copy_button, hairline, muted,
-    notice, paint_cached_text, paint_focus_ring, paint_hover, paint_icon, paint_truncated_text, pointer_in,
-    search_field, segmented_control, titled_block, toggle_switch, tool_chip, tooltip,
-    wrapped_galley,
+    ButtonKind, CONTROL_HEIGHT, IconButton, TextButton, Tone, busy_button, cached_no_wrap_galley, card,
+    confirm_removal, copy_button, hairline, loading_row, muted, notice, paint_cached_text, paint_focus_ring,
+    paint_hover, paint_icon, paint_truncated_text, pointer_in, search_field, segmented_control, titled_block,
+    toggle_switch, tool_chip, tooltip, wrapped_galley,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, Id, Layout, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, UiBuilder,
@@ -147,6 +147,15 @@ const BUILTIN_UIS: &[BuiltinUi] = &[
             (Place::Chat, "Approval of permission requests"),
         ],
         page: Some(ActiveView::Yolo),
+        standalone: true,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    BuiltinUi {
+        id: "hexu-ui-shared-board",
+        name: "Shared Board",
+        summary: "Host or join a private Tailcat board from the Board tab. Sharing requires consent.",
+        adds: &[(Place::Workspaces, "Shared Board in the Board tab")],
+        page: None,
         standalone: true,
     },
     BuiltinUi {
@@ -613,13 +622,13 @@ pub(super) fn show(
             } else {
                 "Connect to a daemon to browse plugins."
             };
-            ui.label(muted(p, why));
+            card(ui, p, |ui| ui.label(muted(p, why)));
         } else if gallery.listings.is_none() {
             if !gallery.busy() && gallery.error.is_none() && action.plugin_action.is_none() {
                 action.plugin_action = Some(PluginAction::Browse);
             }
             if gallery.error.is_none() {
-                ui.label(muted(p, "Loading the plugin directory"));
+                card(ui, p, |ui| loading_row(ui, p, "Loading the plugin directory"));
             }
         } else if !view.features.plugin_source_installation {
             notice(
@@ -634,22 +643,37 @@ pub(super) fn show(
     }
     if index.rows.is_empty() {
         if browse.filter != Filter::Discover || gallery.listings.is_some() {
-            let text = if browse.filter == Filter::Installed && browse.query.is_empty() {
-                if unknown { UNKNOWN } else { "This daemon has no plugins." }
-            } else if browse.filter == Filter::Updates && browse.query.is_empty() {
-                if gallery.checking || gallery.loading {
-                    "Checking for updates"
-                } else if !view.connected {
-                    "Connect to a daemon to check for updates."
-                } else if !check {
-                    "This daemon does not support plugin update checks."
-                } else {
-                    "No known updates. Check for updates to refresh the list."
-                }
+            if browse.filter == Filter::Updates && browse.query.is_empty() && (gallery.checking || gallery.loading) {
+                card(ui, p, |ui| loading_row(ui, p, "Checking for updates"));
             } else {
-                "No matching plugins."
-            };
-            card(ui, p, |ui| ui.label(muted(p, text)));
+                let has_query = !browse.query.trim().is_empty();
+                let text = if browse.filter == Filter::Installed && !has_query {
+                    if unknown { UNKNOWN } else { "This daemon has no plugins." }
+                } else if browse.filter == Filter::Updates && !has_query {
+                    if !view.connected {
+                        "Connect to a daemon to check for updates."
+                    } else if !check {
+                        "This daemon does not support plugin update checks."
+                    } else {
+                        "No known updates. Check for updates to refresh the list."
+                    }
+                } else {
+                    "No matching plugins."
+                };
+                card(ui, p, |ui| {
+                    ui.label(muted(p, text));
+                    if has_query {
+                        ui.add_space(8.0);
+                        if TextButton::new(ButtonKind::Secondary, "Clear search")
+                            .show(ui, p)
+                            .clicked()
+                        {
+                            browse.query.clear();
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
+            }
         }
     } else {
         let expanded = browse
@@ -689,15 +713,28 @@ pub(super) fn show(
             ui.ctx(),
             p,
             "install_plugin",
-            430.0,
+            ui_row(430.0),
             &format!("Install {}?", item.name),
             |ui| {
-                ui.label(&item.id);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&item.id)
+                            .font(ui_mono(12.5))
+                            .color(p.foreground),
+                    )
+                    .wrap(),
+                );
                 if let Some(repository) = &item.repository {
-                    ui.label(muted(p, &repository.url));
+                    ui.add(egui::Label::new(muted(p, &repository.url)).wrap());
                 }
                 ui.add_space(12.0);
-                ui.label("Plugins run code with the daemon’s permissions. Only install plugins you trust. Some plugin interfaces may be unavailable in hexu.");
+                notice(
+                    ui,
+                    p,
+                    Icon::TriangleAlert,
+                    Tone::Warning,
+                    "Plugins run code with the daemon’s permissions. Only install plugins you trust. Some plugin interfaces may be unavailable in hexu.",
+                );
             },
             TextButton::new(ButtonKind::Primary, "Trust and install"),
         )
@@ -779,6 +816,7 @@ fn show_row(
     };
     let (status, tint) = progress.map_or((status, tint), |text| (text, p.accent_text()));
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(90.0)), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     super::ping::mark(ui, &format!("settings.plugin.{}", entry.id), rect);
     if resp.clicked() {
         browse.open = Open {
@@ -788,7 +826,18 @@ fn show_row(
     }
     resp.widget_info(|| WidgetInfo::selected(Role::Button, true, expanded, format!("{} details", entry.title)));
     let hot = resp.hovered() || resp.has_focus();
-    let corners = CornerRadius::same(if p.win2k { 0 } else { 7 });
+    let corner = if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        3
+    } else {
+        7
+    };
+    let corners = if expanded {
+        CornerRadius { nw: corner, ne: corner, sw: 0, se: 0 }
+    } else {
+        CornerRadius::same(corner)
+    };
     if expanded {
         ui.painter().rect_filled(rect, corners, p.accent.gamma_multiply(0.08));
         ui.painter().rect_filled(
@@ -844,7 +893,7 @@ fn show_row(
         }
     }
     let cy = rect.center().y;
-    let status_at = Pos2::new(rect.right() - 32.0, cy + ui_row(19.0));
+    let status_at = Pos2::new(rect.right() - 32.0, cy + ui_row(21.0));
     let tint = p.status_text(tint, p.surface1);
     let label = paint_cached_text(
         ui.painter(),
@@ -866,7 +915,14 @@ fn show_row(
     info.widget_info(|| WidgetInfo::labeled(Role::Label, true, status));
     let size = if wide { 42.0 } else { 30.0 };
     let tile = Rect::from_center_size(Pos2::new(rect.left() + ROW_PAD + size * 0.5, cy), Vec2::splat(size));
-    ui.painter().rect_filled(tile, if p.win2k { 0 } else { 9 }, p.surface2);
+    let tile_radius = if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        9
+    };
+    ui.painter().rect_filled(tile, tile_radius, p.surface2);
     paint_icon(ui, preview::icon(entry.id), tile.center(), size * 0.55, p.accent_bright);
     let left = tile.right() + 12.0;
     let width = (right - left).max(0.0);
@@ -917,9 +973,7 @@ fn show_row(
     }
     if row.update {
         let font = ui_font(Weight::Medium, 12.0);
-        let badge_width = (ui
-            .painter()
-            .layout_no_wrap(row.version.clone(), font.clone(), p.accent_text())
+        let badge_width = (cached_no_wrap_galley(ui.painter(), &row.version, font.clone(), p.accent_text())
             .size()
             .x
             + 30.0)
@@ -928,7 +982,22 @@ fn show_row(
             Pos2::new(left + badge_width * 0.5, y),
             Vec2::new(badge_width, ui_row(19.0)),
         );
-        ui.painter().rect_filled(badge, 5, p.accent.gamma_multiply(0.10));
+        let badge_radius = if p.win2k || p.macos9 || p.nextstep {
+            0
+        } else if p.winxp {
+            3
+        } else {
+            5
+        };
+        ui.painter().rect_filled(badge, badge_radius, Tone::Accent.badge_fill(p));
+        if p.high_contrast || p.eink {
+            ui.painter().rect_stroke(
+                badge,
+                badge_radius,
+                Stroke::new(1.0, p.accent_text()),
+                StrokeKind::Inside,
+            );
+        }
         paint_icon(
             ui,
             Icon::CircleArrowUp,
@@ -996,6 +1065,7 @@ fn show_drawer(
     let listing = row.listing(view);
     let discover = matches!(row.item, Item::Discover(_));
     let shown = Shown::of(entry, config, view);
+    ui.spacing_mut().item_spacing.y = 4.0;
     let description = entry
         .plugin
         .and_then(|plugin| plugin.description.as_deref())
@@ -1010,20 +1080,21 @@ fn show_drawer(
             p.foreground,
             ui.available_width(),
         ));
-        ui.add_space(10.0);
+        ui.add_space(6.0);
     }
-    ui.label(muted(p, &row.source));
+    ui.add(egui::Label::new(muted(p, &row.source)).wrap());
     if !row.version.is_empty() {
         if row.update {
-            ui.add_space(8.0);
+            ui.add_space(4.0);
             notice(ui, p, Icon::CircleArrowUp, Tone::Info, &row.version);
-            ui.add_space(6.0);
+            ui.add_space(2.0);
             update_button(ui, p, view, entry, row, action);
         } else {
-            ui.label(muted(p, &row.version));
+            ui.add(egui::Label::new(muted(p, &row.version)).wrap());
         }
     }
     if let Some(error) = view.gallery.previews.get(entry.id).and_then(|v| v["error"].as_str()) {
+        ui.add_space(4.0);
         notice(ui, p, Icon::CircleAlert, Tone::Danger, error);
     }
     if discover && let Some(listing) = listing {
@@ -1032,7 +1103,7 @@ fn show_drawer(
             tags.insert(0, author.name.as_ref().unwrap_or(&author.github).clone());
         }
         if !tags.is_empty() {
-            ui.label(muted(p, tags.join(" · ")));
+            ui.add(egui::Label::new(muted(p, tags.join(" · "))).wrap());
         }
     }
     let metadata = [
@@ -1056,6 +1127,8 @@ fn show_drawer(
     ui.add_space(12.0);
     preview::show(ui, p, entry, view.gallery, &images, &mut open.preview);
     ui.add_space(14.0);
+    let mut showed_meta = false;
+    let mut showed_screens = false;
     for (key, label) in [(0, "Tools"), (1, "Providers"), (2, "Screens")] {
         let values = metadata.into_iter().flatten().find_map(|data| {
             let raw = match key {
@@ -1071,13 +1144,16 @@ fn show_drawer(
             (!names.is_empty()).then(|| names.join(", "))
         });
         if let Some(values) = values {
-            ui.label(muted(p, format!("{label} · {values}")));
+            ui.add(egui::Label::new(muted(p, format!("{label} · {values}"))).wrap());
+            showed_meta = true;
+            showed_screens |= key == 2;
         }
     }
     if discover {
         return;
     }
-    if let Some(output) = view.aot.output_for(entry.id)
+    if !showed_screens
+        && let Some(output) = view.aot.output_for(entry.id)
         && !output.screens.is_empty()
     {
         let screens = output
@@ -1085,7 +1161,11 @@ fn show_drawer(
             .iter()
             .map(|screen| screen.title.as_str())
             .collect::<Vec<_>>();
-        ui.label(muted(p, format!("Screens · {}", screens.join(", "))));
+        ui.add(egui::Label::new(muted(p, format!("Screens · {}", screens.join(", ")))).wrap());
+        showed_meta = true;
+    }
+    if showed_meta {
+        ui.add_space(10.0);
     }
     let error = entry.plugin.and_then(failure);
     if let Some(error) = &error {
@@ -1102,24 +1182,34 @@ fn show_drawer(
         ui.add_space(12.0);
     }
     if entry.plugin.is_some() && *view.aot.status(entry.id) == AotLoadStatus::Compiling {
-        ui.horizontal(|ui| progress_label(ui, p, "Compiling the plugin’s UI"));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            progress_label(ui, p, "Compiling the plugin’s UI");
+        });
         ui.add_space(10.0);
     } else if let Some(problem) = &shown.problem {
-        let tone = if problem.failed { Tone::Danger } else { Tone::Info };
-        notice(ui, p, Icon::Info, tone, &problem.text);
+        let (icon, tone) = if problem.failed {
+            (Icon::CircleAlert, Tone::Danger)
+        } else {
+            (Icon::Info, Tone::Info)
+        };
+        notice(ui, p, icon, tone, &problem.text);
         if problem.compile {
+            ui.add_space(8.0);
             if TextButton::new(ButtonKind::Secondary, "Compile").show(ui, p).clicked() {
                 action.plugin_action = Some(PluginAction::CompileAot(entry.id.to_owned()));
             }
-        } else if !config.experimental_aot_plugins
-            && TextButton::new(ButtonKind::Secondary, "Turn on").show(ui, p).clicked()
-        {
-            config.experimental_aot_plugins = true;
-            action.config_changed = true;
+        } else if !config.experimental_aot_plugins {
+            ui.add_space(8.0);
+            if TextButton::new(ButtonKind::Secondary, "Turn on").show(ui, p).clicked() {
+                config.experimental_aot_plugins = true;
+                action.config_changed = true;
+            }
         }
         ui.add_space(10.0);
     } else if shown.loaded.is_some() {
         ui.label(muted(p, "Compiled UI loaded"));
+        ui.add_space(8.0);
     }
     show_details(ui, config, p, entry, &shown, error.is_some(), open, action);
     if open.logs.as_deref() == Some(entry.id) {
@@ -1148,15 +1238,20 @@ fn show_row_controls(
             if toggle_switch(ui, p, &mut on, entry.title) {
                 let mode = if on { PluginUiMode::BuiltIn } else { PluginUiMode::Off };
                 config.set_plugin_ui_mode(entry.id, mode);
+                #[cfg(not(target_arch = "wasm32"))]
+                if entry.id == "hexu-ui-shared-board" && !on {
+                    super::explorer::shared_board::close(ui.ctx());
+                }
                 action.config_changed = true;
             }
         }
         // Required daemon plugins can't be disabled or removed.
         Some(plugin) if plugin.required == Some(true) => {
             let font = ui_font(Weight::Regular, 12.0);
-            let text = ui.painter().layout_no_wrap("Required".into(), font.clone(), p.foreground_muted);
+            let text = cached_no_wrap_galley(ui.painter(), "Required", font.clone(), p.foreground_muted);
             let size = Vec2::new(text.size().x + 18.0, ui_row(20.0));
             let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+            resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, "Required"));
             let at = Pos2::new(rect.left() + 6.0, rect.center().y);
             paint_icon(ui, Icon::Lock, at, 12.0, p.foreground_muted);
             let at = rect.right_center();
@@ -1177,10 +1272,22 @@ fn show_row_controls(
 /// What went wrong, with ways out of it.
 fn show_error(ui: &mut Ui, p: &Palette, text: &str, buttons: impl FnOnce(&mut Ui)) {
     let tint = Tone::Danger.fill(p);
+    let (fill, border) = if p.high_contrast {
+        (p.surface0, Tone::Danger.color(p))
+    } else {
+        (tint.gamma_multiply(0.08), tint.gamma_multiply(0.25))
+    };
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(6)
+    };
     egui::Frame::new()
-        .fill(tint.gamma_multiply(0.08))
-        .stroke(Stroke::new(1.0, tint.gamma_multiply(0.25)))
-        .corner_radius(CornerRadius::same(6))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(radius)
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1333,8 +1440,12 @@ fn show_additions(
         ui.painter().rect_filled(mark_at, CornerRadius::same(2), mark);
         let color = if lit { p.foreground } else { p.foreground_muted };
         let (left, font) = (rect.left() + 18.0, ui_font(Weight::Regular, 13.0));
-        let room = rect.right() - left;
-        paint_truncated_text(ui.painter(), left, rect.center().y, room, text, font, color);
+        let room = (rect.right() - left).max(0.0);
+        let used = paint_truncated_text(ui.painter(), left, rect.center().y, room, text, font, color);
+        if used >= room - 2.0 && pointer_in(ui, rect) {
+            let hover = ui.interact(rect, ui.make_persistent_id(("plugin_add", text)), Sense::hover());
+            tooltip(hover, p, text, None);
+        }
     }
     let hint = if mode == PluginUiMode::Off {
         if entry.plugin.is_some() {
@@ -1345,7 +1456,7 @@ fn show_additions(
     } else if shown.live || shown.problem.is_some() && !shown.adds.is_empty() {
         ""
     } else if entry.id == "nested-workspaces" && mode == PluginUiMode::Plugin {
-        "The plugin only rearranges the web page of Paseo. Once its interface is loaded, this app nests the projects in its own sidebar."
+        "This plugin only rearranges the Paseo web interface. Once its interface is loaded, hexu nests projects in its sidebar."
     } else if entry.id == "nested-workspaces" && mode == PluginUiMode::BuiltIn {
         "Turned off in Settings → Sidebar."
     } else if !entry.runs() {
@@ -1452,11 +1563,19 @@ fn fact(ui: &mut Ui, p: &Palette, label: &str, shown: &str, value: &str) {
     let at = rect.left_center();
     paint_cached_text(ui.painter(), at, Align2::LEFT_CENTER, label, font, p.foreground_muted);
     let left = rect.left() + ui_row(52.0);
-    let room = rect.right() - 32.0 - left;
+    let room = (rect.right() - 32.0 - left).max(0.0);
     let used = paint_truncated_text(ui.painter(), left, cy, room, shown, ui_mono(12.0), p.foreground);
-    let button = Rect::from_center_size(Pos2::new(left + used + 18.0, cy), Vec2::splat(24.0));
+    if used >= room - 2.0 && room > 0.0 {
+        let value_rect = Rect::from_min_size(Pos2::new(left, rect.top()), Vec2::new(room, rect.height()));
+        if pointer_in(ui, value_rect) {
+            let hover = ui.interact(value_rect, ui.make_persistent_id(("plugin_fact", label)), Sense::hover());
+            tooltip(hover, p, shown, None);
+        }
+    }
+    let btn_x = (left + used + 18.0).min(rect.right() - 12.0);
+    let button = Rect::from_center_size(Pos2::new(btn_x, cy), Vec2::splat(24.0));
     let mut slot = ui.new_child(UiBuilder::new().id_salt(label).max_rect(button));
-    copy_button(&mut slot, p, "Copy", value);
+    copy_button(&mut slot, p, &format!("Copy {label}"), value);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1473,9 +1592,9 @@ fn show_buttons(
 ) {
     if open.removing.as_deref() == Some(entry.id) && entry.plugin.is_some_and(|plugin| plugin.required != Some(true)) {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
             ui.set_min_height(ui_row(CONTROL_HEIGHT));
             ui.label(muted(p, format!("Remove {} from the daemon?", entry.title)));
-            ui.add_space(6.0);
             if let Some(remove) = confirm_removal(ui, p, "Remove") {
                 open.removing = None;
                 action.plugin_action = remove.then(|| PluginAction::Remove(entry.id.to_owned()));
@@ -1549,6 +1668,91 @@ fn show_buttons(
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct LogLayoutKey {
+    entries_hash: u64,
+    len: usize,
+    width_q: u32,
+    font_size_bits: u32,
+    ppp_bits: u32,
+    atlas_generation: u32,
+    ctx_uid: u64,
+}
+
+#[derive(Clone, Copy)]
+struct LogRowSpan {
+    y: f32,
+    height: f32,
+}
+
+struct LogLayout {
+    rows: Vec<LogRowSpan>,
+    total_height: f32,
+}
+
+const LOG_LAYOUT_CACHE_MAX: usize = 4;
+
+thread_local! {
+    static LOG_LAYOUT_CACHE: std::cell::RefCell<Vec<(LogLayoutKey, std::sync::Arc<LogLayout>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static LOG_LAYOUT_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static LOG_VISIBLE_ROWS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn log_layout(
+    ui: &Ui,
+    p: &Palette,
+    entries: &[PluginLogEntry],
+    width: f32,
+) -> std::sync::Arc<LogLayout> {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = crate::ui::widgets::FxHasher::default();
+    for entry in entries {
+        entry.stream.hash(&mut hasher);
+        entry.message.hash(&mut hasher);
+    }
+    let font = ui_mono(12.0);
+    let (ppp_bits, atlas_generation) = crate::ui::widgets::frame_render_metrics(ui.ctx());
+    let key = LogLayoutKey {
+        entries_hash: hasher.finish(),
+        len: entries.len(),
+        width_q: (width.max(0.0) * 2.0).round() as u32,
+        font_size_bits: font.size.to_bits(),
+        ppp_bits,
+        atlas_generation,
+        ctx_uid: crate::ui::widgets::frame_ctx_uid(),
+    };
+    if let Some(hit) = LOG_LAYOUT_CACHE.with_borrow(|cache| {
+        cache.iter().find(|(k, _)| *k == key).map(|(_, layout)| std::sync::Arc::clone(layout))
+    }) {
+        return hit;
+    }
+    #[cfg(test)]
+    LOG_LAYOUT_BUILDS.set(LOG_LAYOUT_BUILDS.get() + 1);
+
+    let mut rows = Vec::with_capacity(entries.len());
+    let mut y = 0.0_f32;
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 {
+            y += 2.0;
+        }
+        let text = entry.message.trim_end();
+        let height = wrapped_galley(ui, text, font.clone(), p.foreground_muted, width).size().y;
+        rows.push(LogRowSpan { y, height });
+        y += height;
+    }
+    let layout = std::sync::Arc::new(LogLayout { rows, total_height: y });
+    LOG_LAYOUT_CACHE.with_borrow_mut(|cache| {
+        if cache.len() >= LOG_LAYOUT_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push((key, std::sync::Arc::clone(&layout)));
+    });
+    layout
+}
+
 /// The last lines a plugin wrote. `entries` is `None` before they arrived.
 fn show_log(
     ui: &mut Ui,
@@ -1582,20 +1786,38 @@ fn show_log(
                 }
                 Some(entries) => entries,
                 None => {
-                    ui.label(muted(p, "Reading the log"));
+                    loading_row(ui, p, "Reading the log");
                     return;
                 }
             };
-            let area = egui::ScrollArea::vertical().max_height(200.0).stick_to_bottom(true);
-            area.show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                for entry in entries {
-                    let is_error = entry.stream == "stderr";
-                    let color = if is_error { Tone::Danger.color(p) } else { p.foreground_muted };
-                    let width = ui.available_width();
+            let area = egui::ScrollArea::vertical()
+                .id_salt("plugin_log")
+                .max_height(ui_row(200.0))
+                .stick_to_bottom(true);
+            area.show_viewport(ui, |ui, viewport| {
+                let width = ui.available_width();
+                let layout = log_layout(ui, p, entries, width);
+                let (canvas, _) = ui.allocate_exact_size(Vec2::new(width, layout.total_height), Sense::hover());
+                let first = layout.rows.partition_point(|r| r.y + r.height < viewport.min.y);
+                let error_color = p.status_text(Tone::Danger.color(p), p.block_fill());
+                let font = ui_mono(12.0);
+                #[cfg(test)]
+                let mut drawn = 0usize;
+                for (entry, span) in entries[first..].iter().zip(&layout.rows[first..]) {
+                    if span.y > viewport.max.y {
+                        break;
+                    }
+                    let color = if entry.stream == "stderr" { error_color } else { p.foreground_muted };
                     let text = entry.message.trim_end();
-                    ui.label(wrapped_galley(ui, text, ui_mono(12.0), color, width));
+                    let galley = wrapped_galley(ui, text, font.clone(), color, width);
+                    ui.painter().galley(Pos2::new(canvas.left(), canvas.top() + span.y), galley, color);
+                    #[cfg(test)]
+                    {
+                        drawn += 1;
+                    }
                 }
+                #[cfg(test)]
+                LOG_VISIBLE_ROWS_DRAWN.set(drawn);
             });
         });
     });
@@ -1684,7 +1906,7 @@ fn show_plugin_catalog(ui: &mut Ui, p: &Palette, catalog: &[PluginCatalogEntry],
         let align = Align2::RIGHT_CENTER;
         let taken =
             paint_cached_text(ui.painter(), at, align, figure, font.clone(), p.foreground_muted);
-        let room = rect.width() - taken.width() - 16.0;
+        let room = (rect.width() - taken.width() - 16.0).max(0.0);
         paint_truncated_text(ui.painter(), rect.left(), cy, room, &entry.id, font, p.foreground);
     });
 }
@@ -1721,6 +1943,8 @@ mod tests {
             "hive",
             "quick-terminal",
             "paseo-statistics",
+            #[cfg(not(target_arch = "wasm32"))]
+            "hexu-ui-shared-board",
             "hexu-ui-skills",
             "hexu-ui-schedules",
             "hexu-ui-agent-graph",
@@ -2388,5 +2612,36 @@ mod tests {
             section.click("Remove");
             assert!(section.right <= width + 0.5, "{} in {width}", section.right);
         }
+    }
+
+    #[test]
+    fn plugin_log_viewer_caches_layout_and_virtualizes_visible_lines() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(crate::theme::ThemeKind::Light);
+        let entries: Vec<PluginLogEntry> = (0..200)
+            .map(|i| PluginLogEntry {
+                stream: if i % 10 == 0 { "stderr" } else { "stdout" }.into(),
+                message: format!("Log line {i:03}: plugin event processed"),
+            })
+            .collect();
+        let mut open = Open { logs: Some("demo".into()), ..Default::default() };
+        let mut action = SettingsAction::default();
+        LOG_LAYOUT_BUILDS.set(0);
+        for _ in 0..2 {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(660.0, 400.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(600.0);
+                    show_log(ui, &p, "demo", Some(&entries), &mut open, &mut action);
+                },
+            );
+            output.drop_without_applying_deltas();
+        }
+        assert_eq!(LOG_LAYOUT_BUILDS.get(), 1, "unchanged log entries must hit cache");
+        let drawn = LOG_VISIBLE_ROWS_DRAWN.get();
+        assert!(drawn > 0 && drawn < 40, "expected bounded visible log lines, got {drawn}");
     }
 }

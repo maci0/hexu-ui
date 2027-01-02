@@ -220,3 +220,28 @@ fn a_held_recording_and_a_reviewed_one_do_not_end_by_themselves() {
     assert!(reviewed.state.manager.dictation.open, "it stays a draft");
     assert_ne!(reviewed.state.active_view, ActiveView::Settings);
 }
+
+#[test]
+fn hexu_addressed_spoken_command_runs_instantly() {
+    let mut f = Fixture::new();
+    let id = f.hear("Hey Hexu, open the settings");
+    assert_eq!(f.ready().as_deref(), Some("Settings"));
+    f.shortcut(2.6, false);
+    f.last(&id, "Hey Hexu, open the settings.");
+    assert_eq!(f.state.active_view, ActiveView::Settings);
+    assert_eq!(f.messages(), Vec::<String>::new());
+}
+
+#[test]
+fn spoken_terminal_theme_shows_readable_label_and_applies_setting() {
+    let mut f = Fixture::new();
+    let id = f.hear("set the terminal theme to Tokyo Night");
+    assert_eq!(f.ready().as_deref(), Some("Terminal theme: Tokyo Night"));
+    f.shortcut(2.6, false);
+    f.last(&id, "Set the terminal theme to Tokyo Night.");
+    assert_eq!(
+        f.state.local_setting("terminalTheme"),
+        Some(serde_json::json!("tokyoNight")),
+    );
+    assert_eq!(f.messages(), Vec::<String>::new());
+}

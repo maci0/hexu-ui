@@ -56,8 +56,12 @@ impl Editor {
     }
 
     fn remove(&mut self) {
+        if self.index >= self.rules.len() {
+            self.index = self.rules.len().saturating_sub(1);
+            return;
+        }
         self.rules.remove(self.index);
-        self.index = self.index.saturating_sub(1);
+        self.index = self.index.min(self.rules.len().saturating_sub(1));
         self.dirty = true;
     }
 
@@ -74,8 +78,11 @@ impl Editor {
         let style = SelectStyle {
             width: Some(ui.available_width()),
             tooltip: "Directory shadow",
+            inner_scroll: true,
             ..Default::default()
         };
+        let row_h = ui_row(crate::ui::widgets::MENU_ROW_HEIGHT);
+        let total = self.rules.len();
         select(
             ui,
             p,
@@ -83,17 +90,24 @@ impl Editor {
             &label(self.index, &self.rules[self.index]),
             style,
             |ui| {
-                for (i, rule) in self.rules.iter().enumerate() {
-                    let row = MenuRow {
-                        label: &label(i, rule),
-                        detail: rule.workspace_id.as_deref().unwrap_or("All workspaces"),
-                        selected: self.index == i,
-                        ..Default::default()
-                    };
-                    if menu_row(ui, p, row).clicked() {
-                        self.index = i;
-                    }
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("shadow_rule_scroll")
+                    .max_height(ui_row(320.0))
+                    .auto_shrink([false, true])
+                    .show_rows(ui, row_h, total, |ui, visible| {
+                        for i in visible {
+                            let rule = &self.rules[i];
+                            let row = MenuRow {
+                                label: &label(i, rule),
+                                detail: rule.workspace_id.as_deref().unwrap_or("All workspaces"),
+                                selected: self.index == i,
+                                ..Default::default()
+                            };
+                            if menu_row(ui, p, row).clicked() {
+                                self.index = i;
+                            }
+                        }
+                    });
             },
         );
     }
@@ -101,7 +115,7 @@ impl Editor {
 
 fn path_field(ui: &mut Ui, p: &Palette, title: &str, value: &mut String, hint: &str) -> bool {
     field_label(ui, p, title);
-    text_field(
+    let field = text_field(
         ui,
         p,
         title,
@@ -112,13 +126,16 @@ fn path_field(ui: &mut Ui, p: &Palette, title: &str, value: &mut String, hint: &
             mono: true,
             ..Default::default()
         },
-    )
-    .changed()
+    );
+    field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), title));
+    field.changed()
 }
 
 fn edit(ui: &mut Ui, p: &Palette, rule: &mut Rule, workspace: Option<&(String, String)>) -> bool {
     let mut changed = path_field(ui, p, "Directory to hide", &mut rule.target, "~/.agents/skills");
+    ui.add_space(10.0);
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
         if let Some(bind) = segmented_control(ui, p, &[(false, "Empty"), (true, "Bind")], rule.source.is_some()) {
             rule.source = bind.then(String::new);
             changed = true;
@@ -129,11 +146,14 @@ fn edit(ui: &mut Ui, p: &Palette, rule: &mut Rule, workspace: Option<&(String, S
         }
     });
     if let Some(source) = &mut rule.source {
+        ui.add_space(10.0);
         changed |= path_field(ui, p, "Host directory to show instead", source, "~/isolated-skills");
         if !rule.read_only {
+            ui.add_space(4.0);
             ui.label(muted(p, "Writes change files in the host directory."));
         }
     }
+    ui.add_space(10.0);
     field_label(ui, p, "Scope");
     if let Some(scoped) = segmented_control(
         ui,
@@ -145,6 +165,7 @@ fn edit(ui: &mut Ui, p: &Palette, rule: &mut Rule, workspace: Option<&(String, S
         changed = true;
     }
     if let Some(id) = &mut rule.workspace_id {
+        ui.add_space(8.0);
         if let Some((current, name)) = workspace {
             if id == current {
                 ui.label(muted(p, name));
@@ -155,9 +176,11 @@ fn edit(ui: &mut Ui, p: &Palette, rule: &mut Rule, workspace: Option<&(String, S
                 id.clone_from(current);
                 changed = true;
             }
+            ui.add_space(6.0);
         }
         changed |= path_field(ui, p, "Workspace ID", id, "wks_…");
-        ui.label(muted(p, "Requires a Hexu server with workspace shadow support. Overrides the same daemon target for new launches in this workspace."));
+        ui.add_space(4.0);
+        ui.label(muted(p, "Requires a hexu-server with workspace shadow support. Overrides the same daemon target for new launches in this workspace."));
     }
     changed
 }
@@ -171,6 +194,7 @@ pub(super) fn show(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState, set
     ui.label(muted(p, "Hide an existing directory behind empty tmpfs or another directory. Use absolute paths or ~/ paths without symlinks. Requires Bubblewrap."));
     let editor = &mut state.shadows;
     if !editor.dirty && editor.original != setting.value && editor.load(&setting.value).is_err() {
+        ui.add_space(8.0);
         notice(
             ui,
             p,
@@ -182,8 +206,10 @@ pub(super) fn show(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState, set
     }
     let mut save = false;
     let mut discard = false;
+    ui.add_space(10.0);
     ui.add_enabled_ui(!state.saving_config && !state.loading_config, |ui| {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             for (label, target) in [
                 ("+ .agents", "~/.agents"),
                 ("+ Skills", "~/.agents/skills"),
@@ -199,19 +225,27 @@ pub(super) fn show(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState, set
             }
         });
         if !editor.rules.is_empty() {
+            ui.add_space(10.0);
             editor.select_rule(ui, p);
+            ui.add_space(10.0);
             ui.push_id(("shadow", editor.index), |ui| {
                 editor.dirty |= edit(ui, p, &mut editor.rules[editor.index], state.shadow_workspace.as_ref());
             });
         }
         let stale = editor.original != setting.value && !state.saving_config;
         if stale {
-            ui.label(muted(
+            ui.add_space(8.0);
+            notice(
+                ui,
                 p,
+                Icon::TriangleAlert,
+                Tone::Warning,
                 "Directory shadows changed outside this editor. Discard to load them.",
-            ));
+            );
         }
+        ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             save = TextButton::new(ButtonKind::Primary, "Save shadows")
                 .enabled(editor.dirty && !stale)
                 .show(ui, p)
@@ -226,6 +260,9 @@ pub(super) fn show(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState, set
             }
         });
     });
+    if editor.rules.is_empty() {
+        editor.confirm_remove = false;
+    }
     if editor.confirm_remove
         && let Some(accepted) = confirm_dialog(
             ui.ctx(),
@@ -234,10 +271,13 @@ pub(super) fn show(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState, set
             420.0,
             "Remove this directory shadow?",
             |ui| {
-                ui.label(muted(
-                    p,
-                    "After saving and restarting, the underlying directory may be visible again.",
-                ));
+                ui.add(
+                    egui::Label::new(muted(
+                        p,
+                        "After saving and restarting, the underlying directory may be visible again.",
+                    ))
+                    .wrap(),
+                );
             },
             TextButton::new(ButtonKind::Danger, "Remove"),
         )
@@ -251,10 +291,21 @@ pub(super) fn show(ui: &mut Ui, p: &Palette, state: &mut DaemonControlState, set
         *editor = Editor::default();
         state.config_errors.remove(KEY);
     } else if save {
-        let value = (!editor.rules.is_empty()).then(|| serde_json::to_string(&editor.rules).unwrap());
-        state.apply_config(ui.ctx(), KEY.into(), value);
+        if editor.rules.is_empty() {
+            state.apply_config(ui.ctx(), KEY.into(), None);
+        } else {
+            match serde_json::to_string(&editor.rules) {
+                Ok(value) => state.apply_config(ui.ctx(), KEY.into(), Some(value)),
+                Err(err) => {
+                    state
+                        .config_errors
+                        .insert(KEY.into(), format!("Could not encode directory shadows: {err}"));
+                }
+            }
+        }
     }
     if let Some(err) = state.config_errors.get(KEY) {
+        ui.add_space(8.0);
         notice(ui, p, Icon::CircleAlert, Tone::Danger, err);
     }
 }

@@ -5,14 +5,16 @@ use crate::hexu_cli::UpdateCheck;
 use crate::icons::Icon;
 use crate::releases::{ReleaseStatus, is_newer};
 use crate::state::{ActiveView, AppState};
-use crate::theme::{Palette, ui_font};
+use crate::theme::{Palette, ui_row};
 use crate::toast::Kind;
 use crate::ui::notifications::{
-    MARK, TOAST_LEFT, TOAST_PAD, card_frame, paint_card_glass, paint_mark, problem_tone, toast_radius, toast_rect,
+    MARK, TOAST_LEFT, TOAST_PAD, cached_lines_galley, card_frame, paint_card_glass,
+    paint_card_interaction, paint_mark, problem_tone, toast_rect,
 };
 use crate::ui::settings::updates::HexuUpdatesState;
-use crate::ui::widgets::{IconButton, lines_galley, paint_focus_ring, paint_hover};
-use egui::{Align2, CursorIcon, Id, Pos2, Rect, Role, Sense, Ui, Vec2, WidgetInfo};
+use crate::ui::widgets::{IconButton, paint_focus_ring};
+use egui::accesskit::Live;
+use egui::{Align2, CursorIcon, Id, Key, Pos2, Rect, Role, Sense, Ui, Vec2, WidgetInfo};
 use fastframe_fonts::Weight;
 use std::hash::{Hash as _, Hasher as _};
 
@@ -70,7 +72,12 @@ pub struct UpdateToast {
 
 /// `hexu-ui-v1.4.0` and `hexu-v1.4.0` as `1.4.0`.
 pub(super) fn number(tag: &str) -> &str {
-    let tag = tag.strip_prefix("hexu-v").or_else(|| tag.strip_prefix("hexu-server-v")).unwrap_or(tag);
+    let tag = tag.trim();
+    let tag = tag
+        .strip_prefix("hexu-v")
+        .or_else(|| tag.strip_prefix("hexu-server-v"))
+        .or_else(|| tag.strip_prefix("hexu-packages-v"))
+        .unwrap_or(tag);
     crate::releases::version_from_tag(tag).unwrap_or(tag)
 }
 
@@ -106,18 +113,24 @@ fn notices(state: &AppState, failure: Option<&str>) -> Vec<Notice> {
         let detail = match &state.update_status {
             ReleaseStatus::Downloading(tag) => Some(format!("Downloading hexu {}", number(tag))),
             ReleaseStatus::Checking => Some("Checking the release".into()),
-            _ => updates.progress.clone(),
+            _ => updates.progress.clone().or_else(|| state.install_update_requested.then(|| "Starting update".into())),
         };
         if let Some(detail) = detail {
             all.push(Notice { id: String::new(), kind: Kind::Working, title: "Updating".into(), detail, act: Act::Nothing });
         }
     }
     if let Some(error) = failure {
+        let trimmed = error.trim().trim_end_matches('.');
+        let detail = if trimmed.is_empty() {
+            "Click for details.".into()
+        } else {
+            format!("{trimmed}. Click for details.")
+        };
         all.push(Notice {
             id: "failure".into(),
             kind: Kind::Failed,
             title: "Update failed".into(),
-            detail: format!("{}. Click for details.", error.trim_end_matches('.')),
+            detail,
             act: Act::Settings,
         });
     }
@@ -129,7 +142,11 @@ fn notices(state: &AppState, failure: Option<&str>) -> Vec<Notice> {
     ];
     for (name, skipped) in failed {
         let Some(skipped) = skipped.filter(|skipped| !skipped.is_by_hand()) else { continue };
-        let back = skipped.restored.as_deref().map_or("The earlier version", number);
+        let back = skipped
+            .restored
+            .as_deref()
+            .filter(|restored| !restored.trim().is_empty())
+            .map_or("The earlier version", number);
         all.push(Notice {
             id: format!("skipped:{name}:{}", skipped.tag),
             kind: Kind::Warning,
@@ -157,7 +174,9 @@ fn notices(state: &AppState, failure: Option<&str>) -> Vec<Notice> {
         ReleaseStatus::Available { latest } if state.updates_itself => Some(latest),
         _ => None,
     };
-    let own = own.filter(|tag| state.update_skipped.as_ref().is_none_or(|skipped| skipped.tag != **tag));
+    let own = own
+        .filter(|tag| state.update_skipped.as_ref().is_none_or(|skipped| skipped.tag != **tag))
+        .filter(|tag| !(state.update_ready && state.update_version.as_deref() == Some(tag.as_str())));
     // One that `hexu` installed is updated without a click when that is automatic.
     let with_ui = state.managed_by_hexu && !state.update_ready && !updates.installs_hexu_ui(state.config.updates_automatically());
     let tools = tools_available(updates, with_ui);
@@ -176,11 +195,16 @@ fn notices(state: &AppState, failure: Option<&str>) -> Vec<Notice> {
         });
     }
     if updates.daemon_needs_restart() && !updates.is_restarting_daemon() {
-        let tag = updates.installed_tag().unwrap_or_default();
+        let tag = updates.installed_tag().unwrap_or_default().trim();
+        let title = if tag.is_empty() {
+            "Daemon update is ready".into()
+        } else {
+            format!("Daemon {} is ready", number(tag))
+        };
         all.push(Notice {
             id: format!("daemon:{tag}"),
             kind: Kind::Note,
-            title: format!("Daemon {} is ready", number(tag)),
+            title,
             detail: "Click to reload the daemon.".into(),
             act: Act::ReloadDaemon,
         });
@@ -194,8 +218,13 @@ impl UpdateToast {
         state.update_ready.hash(&mut hash);
         state.update_version.hash(&mut hash);
         state.update_wanted.hash(&mut hash);
+        state.install_update_requested.hash(&mut hash);
         state.update_status.hash(&mut hash);
-        state.update_skipped.as_ref().map(|skipped| (&skipped.tag, &skipped.restored)).hash(&mut hash);
+        state
+            .update_skipped
+            .as_ref()
+            .map(|skipped| (&skipped.tag, &skipped.restored, skipped.is_by_hand()))
+            .hash(&mut hash);
         (state.updates_itself, state.managed_by_hexu, state.config.updates_automatically()).hash(&mut hash);
         state.restarts_by_itself().hash(&mut hash);
         state.hexu_updates.revision.hash(&mut hash);
@@ -272,8 +301,10 @@ fn place(sidebar: Option<Rect>, content: Rect, above_composer: f32) -> (Pos2, f3
     match sidebar.filter(|list| list.width() >= 180.0 && list.height() >= 160.0) {
         Some(list) => (list.left_bottom() + Vec2::new(8.0, -8.0), (list.width() - 16.0).min(WIDTH)),
         None => {
-            let left = content.left() + 20.0;
-            (Pos2::new(left, above_composer), WIDTH.min(content.right() - 20.0 - left))
+            let margin = 20.0_f32.min((content.width() * 0.1).max(8.0));
+            let left = content.left() + margin;
+            let max_width = (content.right() - margin - left).max(0.0);
+            (Pos2::new(left, above_composer), WIDTH.min(max_width).max(160.0_f32.min(max_width)))
         }
     }
 }
@@ -335,19 +366,30 @@ fn paint(ui: &mut Ui, p: &Palette, notice: &Notice, width: f32, anim_time: f64) 
     let pad = f32::from(TOAST_PAD);
     let text_left = f32::from(TOAST_LEFT) + MARK;
     let can_close = !notice.id.is_empty();
-    let text_width = width - text_left - if can_close { CLOSE + 11.0 } else { 14.0 };
-    let title = lines_galley(ui, &notice.title, ui_font(Weight::Medium, 13.0), p.foreground, text_width, 3);
-    let detail = lines_galley(ui, &notice.detail, ui_font(Weight::Regular, 12.5), p.foreground_muted, text_width, 4);
-    let height = (pad + title.size().y + 1.0 + detail.size().y + pad).ceil();
+    let text_width = (width - text_left - if can_close { CLOSE + 11.0 } else { 14.0 }).max(40.0);
+    let title = cached_lines_galley(ui, &notice.title, Weight::Medium, 13.0, p.foreground, text_width, 3);
+    let detail = (!notice.detail.is_empty())
+        .then(|| cached_lines_galley(ui, &notice.detail, Weight::Regular, 12.5, p.foreground_muted, text_width, 4));
+    let body_h = title.size().y + detail.as_ref().map_or(0.0, |d| 2.0 + d.size().y);
+    let height = (pad + body_h.max(22.0) + pad).ceil();
     let can_click = notice.act != Act::Nothing;
     let sense = if can_click { Sense::click() } else { Sense::hover() };
-    let (_, rect) = ui.allocate_space(Vec2::new(width.floor(), height));
+    let (_, rect) = ui.allocate_space(Vec2::new(width.floor().max(text_left + 40.0), height));
     let resp = ui.interact(rect, Id::unique(CARD), sense);
+    crate::render_cache::record_widget(&resp);
+    let first = rect.top() + pad + title.rows.first().map_or_else(|| ui_row(18.0), |row| row.height()) / 2.0;
+    let close_center = Pos2::new(rect.right() - 7.0 - CLOSE / 2.0, first);
+    let close_rect = Rect::from_center_size(close_center, Vec2::splat(CLOSE));
+    let over_close = can_close && ui.rect_contains_pointer(close_rect);
     // A frame paints its edge around the rect it is given.
     ui.painter().add(card_frame(ui, p, problem_tone(notice.kind)).paint(rect.shrink(1.0)));
+    if can_click {
+        let hot = (resp.contains_pointer() && !over_close) || resp.has_focus();
+        let pressed = resp.is_pointer_button_down_on() && resp.contains_pointer() && !over_close;
+        paint_card_interaction(ui, p, resp.id, rect.shrink(1.0), hot, pressed);
+    }
     paint_card_glass(ui, p, rect);
     if can_click {
-        paint_hover(ui, p, resp.id, rect.shrink(1.0), toast_radius(p), resp.contains_pointer());
         paint_focus_ring(ui, p, rect.shrink(3.0), &resp);
     }
     let icon = match (notice.kind, notice.act) {
@@ -356,20 +398,32 @@ fn paint(ui: &mut Ui, p: &Palette, notice: &Notice, width: f32, anim_time: f64) 
         (_, Act::ReloadDaemon) => Icon::RefreshCw,
         _ => Icon::CircleArrowUp,
     };
-    let first = rect.top() + pad + title.rows.first().map_or(18.0, |row| row.height()) / 2.0;
     paint_mark(ui, p, Pos2::new(rect.left() + f32::from(TOAST_LEFT) + 11.0, first), notice.kind, icon, anim_time);
-    let below = rect.min + Vec2::new(text_left, pad + title.size().y + 1.0);
+    let title_h = title.size().y;
     ui.painter().galley(rect.min + Vec2::new(text_left, pad), title, p.foreground);
-    ui.painter().galley(below, detail, p.foreground_muted);
-    let text = format!("{}. {}", notice.title, notice.detail);
-    let role = if can_click { Role::Button } else { Role::Label };
-    resp.widget_info(|| WidgetInfo::labeled(role, ui.is_enabled(), &text));
-    let resp = if can_click { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
-    let is_closed = can_close && {
-        let center = Pos2::new(rect.right() - 7.0 - CLOSE / 2.0, first);
-        IconButton::new(Icon::X, "Dismiss").small().show_at(ui, p, center, Id::unique(CLOSE_BUTTON)).clicked()
+    if let Some(detail) = detail {
+        let below = rect.min + Vec2::new(text_left, pad + title_h + 2.0);
+        ui.painter().galley(below, detail, p.foreground_muted);
+    }
+    let text = if notice.detail.is_empty() {
+        notice.title.clone()
+    } else {
+        format!("{}. {}", notice.title.trim_end_matches('.'), notice.detail)
     };
-    (resp.clicked(), is_closed)
+    let role = if can_click { Role::Button } else { Role::Status };
+    resp.widget_info(|| WidgetInfo::labeled(role, ui.is_enabled(), &text));
+    let is_problem = matches!(notice.kind, Kind::Warning | Kind::Failed);
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        node.set_live(if is_problem { Live::Assertive } else { Live::Polite });
+    });
+    let resp = if can_click && !over_close { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
+    let mut is_closed = can_close && {
+        IconButton::new(Icon::X, "Dismiss").small().show_at(ui, p, close_center, Id::unique(CLOSE_BUTTON)).clicked()
+    };
+    if can_close && resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+        is_closed = true;
+    }
+    (resp.clicked() && !over_close, is_closed)
 }
 
 fn act(ctx: &egui::Context, state: &mut AppState, notice: Notice) {
@@ -408,11 +462,15 @@ impl AppState {
 
     /// Hides a notice for good. One about another version comes up again.
     fn dismiss_update(&mut self, id: String) {
+        if id.is_empty() {
+            return;
+        }
         if id == "failure" {
             self.update_toast.failure = None;
             return;
         }
         let dismissed = &mut self.config.dismissed_updates;
+        dismissed.retain(|existing| existing != &id);
         dismissed.push(id);
         let extra = dismissed.len().saturating_sub(REMEMBERED);
         dismissed.drain(..extra);

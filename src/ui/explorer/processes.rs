@@ -13,7 +13,7 @@ use crate::pane::Pane;
 use crate::processes::{Owner, ProcessInfo};
 use crate::protocol::AgentStatus;
 use crate::state::{ActiveView, AppState};
-use crate::theme::{Palette, ui_font, ui_mono, ui_row};
+use crate::theme::{Palette, ui_font, ui_mono, ui_px, ui_row};
 use crate::toast::Toast;
 use crate::ui::processes::{
     PortPillAction, apply_port_pill_action, command_line, cpu_tone, format_cpu, format_memory,
@@ -21,16 +21,16 @@ use crate::ui::processes::{
     show_process_details_with_parent,
 };
 use crate::ui::widgets::{
-    ButtonKind, IconButton, MenuRow, SelectStyle, TextButton, Tone, cached_no_wrap_galley,
-    confirm_removal, context_menu, empty_state, hairline, has_open_menu, lines_tooltip,
-    menu_row, menu_separator, muted, neutral_fill, paint_cached_text, paint_disclosure, paint_hover, paint_icon,
-    paint_spinner, paint_status_indicator, paint_truncated_text, paint_vertical_rule, pointer_in,
-    search_field, select, selected_fill, tool_chip, truncated_galley,
+    ButtonKind, CONTROL_HEIGHT, IconButton, MenuRow, SelectStyle, TextButton, Tone,
+    cached_no_wrap_galley, confirm_removal, context_menu, empty_state, frame_ctx_uid,
+    frame_render_metrics, hairline, has_open_menu, lines_tooltip, menu_row, menu_separator,
+    neutral_fill, paint_cached_text, paint_disclosure, paint_focus_ring, paint_hover, paint_icon,
+    paint_status_indicator, paint_truncated_text, paint_vertical_rule, pointer_in, row_galley_top,
+    search_field, select, selected_fill, tool_chip, tooltip, truncated_galley,
 };
 use egui::emath::GuiRounding as _;
 use egui::{
-    Align, Align2, Color32, CornerRadius, Id, Key, Layout, Pos2, Rect, Sense, Stroke, Ui,
-    UiBuilder, Vec2,
+    Align, Align2, Color32, CornerRadius, Id, Key, Layout, Pos2, Rect, Sense, Ui, UiBuilder, Vec2,
 };
 use fastframe_fonts::Weight;
 use std::cell::RefCell;
@@ -46,6 +46,16 @@ const PROCESS_FIRST_X: f32 = 14.0;
 const MAX_CACHED_VIEWS: usize = 8;
 const CROWDED_PROCESS_THRESHOLD: usize = 12;
 const SINGLE_AGENT_EXPAND_LIMIT: usize = 8;
+
+fn corner_px(p: &Palette, modern: u8) -> u8 {
+    if p.macos9 || p.win2k || p.nextstep {
+        0
+    } else if p.winxp {
+        modern.min(4)
+    } else {
+        modern
+    }
+}
 
 const SHELLS: [&str; 9] = ["bash", "dash", "elvish", "fish", "ksh", "nu", "sh", "tcsh", "zsh"];
 const GENERIC_ENTRY_FILES: [&str; 10] = [
@@ -1625,10 +1635,11 @@ pub(crate) fn build_workspace_process_list(
 
 /// Returns the cached `BuiltProcessList` for `id`, rebuilding only when any input key changed.
 #[allow(clippy::too_many_arguments)]
-fn cached_workspace_process_list<R>(
+fn cached_workspace_process_list_hashed<R>(
     id: Id,
     state: &AppState,
     spawned: &[&ProcessInfo],
+    spawned_hash: u64,
     filter: &str,
     quick_filter: ProcessQuickFilter,
     sort: ProcessSort,
@@ -1641,7 +1652,6 @@ fn cached_workspace_process_list<R>(
     let ws_id = state.explorer_workspace_id();
     let ws_cwd = state.selected_directory();
     let selected_agent_id = state.selected_agent_id.as_deref();
-    let spawned_hash = hash_spawned_inputs(state, spawned);
     let norm_filter = filter.trim().to_lowercase();
 
     PROCESS_LIST_CACHE.with(|cell| {
@@ -1716,6 +1726,38 @@ fn cached_workspace_process_list<R>(
     })
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn cached_workspace_process_list<R>(
+    id: Id,
+    state: &AppState,
+    spawned: &[&ProcessInfo],
+    filter: &str,
+    quick_filter: ProcessQuickFilter,
+    sort: ProcessSort,
+    group_mode: ProcessGroupMode,
+    fold_mode: ProcessFoldMode,
+    toggled: &BTreeSet<String>,
+    toggled_version: u64,
+    f: impl FnOnce(&BuiltProcessList) -> R,
+) -> R {
+    let spawned_hash = hash_spawned_inputs(state, spawned);
+    cached_workspace_process_list_hashed(
+        id,
+        state,
+        spawned,
+        spawned_hash,
+        filter,
+        quick_filter,
+        sort,
+        group_mode,
+        fold_mode,
+        toggled,
+        toggled_version,
+        f,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Actions & UI rendering
 // ---------------------------------------------------------------------------
@@ -1764,10 +1806,22 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
     if !state.has_resources_view() {
         match state.no_resources_text() {
             Some(text) => {
-                if has_port_forwards(state)
-                    && let Some(port) = show_port_forwards_card(ui, state, &p, "explorer_port_forwards")
-                {
-                    apply_port_pill_action(ui, state, port);
+                if has_port_forwards(state) {
+                    ui.add_space(6.0);
+                    let mut port_action = None;
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(MARGIN as i8, 0))
+                        .show(ui, |ui| {
+                            port_action = show_port_forwards_card(
+                                ui,
+                                state,
+                                &p,
+                                "explorer_port_forwards",
+                            );
+                        });
+                    if let Some(port) = port_action {
+                        apply_port_pill_action(ui, state, port);
+                    }
                 }
                 empty_state(ui, &p, Icon::Cpu, "Processes not available", &text, None);
             }
@@ -1781,14 +1835,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
         state.remote_resources.received_any || !state.processes.snapshot.processes.is_empty()
     };
     if !has_sample {
-        ui.add_space((ui.available_height() * 0.46 - 20.0).max(24.0));
-        ui.vertical_centered(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-            let time = ui.input(|i| i.time);
-            paint_spinner(ui.painter(), rect.center(), 8.0, p.foreground_muted, time);
-            ui.add_space(8.0);
-            ui.label(muted(&p, "Loading processes"));
-        });
+        super::show_loading(ui, &p, "Loading processes");
         return;
     }
 
@@ -1796,10 +1843,12 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
     let cores = state.processes.snapshot.cores.max(1);
     let mut action: Option<ProcessRowAction> = None;
 
-    // Escape cancels any open inline termination confirmation.
+    // Escape cancels any open inline termination confirmation, or closes an inspected process drawer.
     let escape_pressed = ui.memory(|m| m.focused().is_none())
         && !egui::Popup::is_any_open(ui.ctx())
-        && with_explorer_state(view_id(), |view| view.process_confirming.is_some())
+        && with_explorer_state(view_id(), |view| {
+            view.process_confirming.is_some() || view.process_inspected.is_some()
+        })
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
 
     let spawned = state.workspace_spawned_processes();
@@ -1815,7 +1864,11 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
         is_filtered,
     ) = with_explorer_state(view_id(), |view| {
         if escape_pressed {
-            view.process_confirming = None;
+            if view.process_confirming.is_some() {
+                view.process_confirming = None;
+            } else {
+                view.process_inspected = None;
+            }
         }
         // Search bar.
         sub_bar(ui, &p, sub_bar_height(), |ui| {
@@ -1831,6 +1884,14 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
             if resp.changed() {
                 // Typing in search auto-expands matching branches cleanly.
                 view.set_process_fold_mode(ProcessFoldMode::Smart);
+            }
+            if resp.lost_focus()
+                && !view.process_filter.is_empty()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            {
+                view.process_filter.clear();
+                view.set_process_fold_mode(ProcessFoldMode::Smart);
+                resp.request_focus();
             }
         });
         let is_filtered = !view.process_filter.trim().is_empty()
@@ -1873,12 +1934,14 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
         return;
     }
 
-    // Build or retrieve cached rows (also yields summary counts and fold state for toolbar).
-    let (built_summary, has_expandable, any_open) = with_explorer_state(view_id(), |view| {
-        cached_workspace_process_list(
+    // Build or retrieve cached rows once (also yields summary counts and fold state for toolbar).
+    let spawned_hash = hash_spawned_inputs(state, &spawned);
+    let (mut built_summary, has_expandable, any_open) = with_explorer_state(view_id(), |view| {
+        cached_workspace_process_list_hashed(
             view_id(),
             state,
             &spawned,
+            spawned_hash,
             &filter_snapshot,
             quick_filter,
             sort,
@@ -1901,17 +1964,48 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
             },
         )
     });
-    let (total_spawned, matched_processes, total_cpu, total_memory, is_empty) = built_summary;
 
     // Compact toolbar strip: quick filter chips + sort + group toggle + collapse/expand all.
     let mut toolbar_mutated = false;
+    let mut is_filtered = is_filtered;
+    let mut active_quick_filter = quick_filter;
     with_explorer_state(view_id(), |view| {
         toolbar_mutated = show_controls_toolbar(ui, &p, view, has_expandable, any_open);
+        if toolbar_mutated {
+            active_quick_filter = view.process_quick_filter;
+            is_filtered = !view.process_filter.trim().is_empty()
+                || view.process_quick_filter != ProcessQuickFilter::All;
+            built_summary = cached_workspace_process_list_hashed(
+                view_id(),
+                state,
+                &spawned,
+                spawned_hash,
+                &view.process_filter,
+                view.process_quick_filter,
+                view.process_sort,
+                view.process_group_mode,
+                view.process_fold_mode,
+                &view.process_toggled,
+                view.process_toggled_version,
+                |built| {
+                    (
+                        built.total_spawned,
+                        built.matched_processes,
+                        built.total_cpu,
+                        built.total_memory,
+                        built.rows.is_empty(),
+                    )
+                },
+            );
+            ui.ctx().request_repaint();
+        }
     });
+    let (total_spawned, matched_processes, total_cpu, total_memory, is_empty) = built_summary;
 
     // Compact summary strip with shortcut to full Resources view.
     let strip_h = ui_row(26.0);
-    let (strip_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), strip_h), Sense::hover());
+    let (strip_rect, strip_resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), strip_h), Sense::hover());
     let cy = strip_rect.center().y;
     let count_text = if is_filtered {
         format!("{matched_processes} of {}", plural(total_spawned, "process"))
@@ -1924,15 +2018,30 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
         format_memory(total_memory),
     );
     let btn_center = Pos2::new(strip_rect.right() - MARGIN - 12.0, cy);
+    let summary_x = strip_rect.left() + MARGIN + 4.0;
+    let summary_room = (btn_center.x - 16.0 - summary_x).max(0.0);
+    let summary_font = ui_font(Weight::Regular, 11.5);
     paint_truncated_text(
         ui.painter(),
-        strip_rect.left() + MARGIN + 4.0,
+        summary_x,
         cy,
-        (btn_center.x - 16.0 - (strip_rect.left() + MARGIN + 4.0)).max(0.0),
+        summary_room,
         &summary,
-        ui_font(Weight::Regular, 11.5),
+        summary_font.clone(),
         p.foreground_muted,
     );
+    let summary_rect = Rect::from_min_max(
+        Pos2::new(summary_x, strip_rect.top()),
+        Pos2::new((btn_center.x - 14.0).max(summary_x), strip_rect.bottom()),
+    );
+    if pointer_in(ui, summary_rect) {
+        let full_w = cached_no_wrap_galley(ui.painter(), &summary, summary_font, Color32::PLACEHOLDER)
+            .size()
+            .x;
+        if full_w > summary_room + 1.0 {
+            tooltip(strip_resp, &p, &summary, None);
+        }
+    }
     if IconButton::new(Icon::ArrowRight, "Open Resources")
         .small()
         .show_at(ui, &p, btn_center, ui.scope_id().with("open_resources"))
@@ -1943,7 +2052,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
     hairline(ui, &p);
 
     if !state.port_forwards.forwards.is_empty()
-        || (quick_filter == ProcessQuickFilter::Ports && has_port_forwards(state))
+        || (active_quick_filter == ProcessQuickFilter::Ports && has_port_forwards(state))
     {
         ui.add_space(6.0);
         egui::Frame::new()
@@ -1965,7 +2074,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
             &p,
             Icon::Search,
             "No matching processes",
-            "Try a different filter or clear active chips.",
+            "Try a different filter or clear the active filters.",
             clear,
         ) {
             action = Some(ProcessRowAction::ClearFilters);
@@ -1992,10 +2101,11 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
             let mut confirm_target_seen = false;
             let mut inspected_seen = false;
 
-            cached_workspace_process_list(
+            cached_workspace_process_list_hashed(
                 view_id(),
                 state,
                 &spawned,
+                spawned_hash,
                 &cur_filter,
                 cur_quick,
                 cur_sort,
@@ -2004,21 +2114,96 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
                 &view.process_toggled,
                 cur_toggled_ver,
                 |built| {
+                    if let Some(ref c) = confirming {
+                        confirm_target_seen = built.rows.iter().any(|row| row_matches_confirm(row, c));
+                    }
+                    let inspected_idx = inspected_key.as_deref().and_then(|key| {
+                        built.rows.iter().position(|row| row.key == key)
+                    });
+                    inspected_seen = inspected_idx.is_some();
+
+                    let drawer_cache_id = Id::unique("explorer_process_drawer_h");
+                    let avail_w = ui.available_width();
+                    let (ppp_bits, atlas_generation) = frame_render_metrics(ui.ctx());
+                    let drawer_layout_key = (
+                        inspected_key.clone(),
+                        spawned_hash,
+                        avail_w.to_bits(),
+                        ui_px(13.0).to_bits(),
+                        ui_row(100.0).to_bits(),
+                        p.has_classic_font(),
+                        ppp_bits,
+                        atlas_generation,
+                        frame_ctx_uid(),
+                    );
+                    let cached_drawer_h = inspected_idx.map_or(0.0, |_| {
+                        ui.ctx()
+                            .data(|d| {
+                                d.get_temp::<((Option<String>, u64, u32, u32, u32, bool, u32, u32, u64), f32)>(
+                                    drawer_cache_id,
+                                )
+                                .filter(|(k, _)| *k == drawer_layout_key)
+                                .map(|(_, h)| h)
+                            })
+                            .unwrap_or_else(|| ui_row(120.0))
+                    });
+
+                    let top_pad = 4.0;
+                    let bottom_pad = 8.0;
+                    let agent_h = ui_row(AGENT_GROUP_ROW_HEIGHT);
+                    let proc_h = ui_row(PROCESS_ROW_HEIGHT);
+                    let mut tops = Vec::with_capacity(built.rows.len() + 1);
+                    let mut y = top_pad;
+                    for (i, row) in built.rows.iter().enumerate() {
+                        tops.push(y);
+                        let row_h = match row.kind {
+                            WorkspaceProcessRowKind::AgentGroup { .. } => agent_h,
+                            _ => proc_h,
+                        };
+                        y += row_h;
+                        if inspected_idx == Some(i)
+                            && matches!(row.kind, WorkspaceProcessRowKind::Process { .. })
+                        {
+                            y += cached_drawer_h;
+                        }
+                    }
+                    let total_h = y + bottom_pad;
+                    tops.push(total_h);
+
                     let area = egui::ScrollArea::vertical().auto_shrink([false, false]);
                     let scroll_key = format!("processes/{}", state.explorer.current_cwd);
                     tab_scroll(ui, &scroll_key, area, |ui, area| {
-                        area.show(ui, |ui| {
-                            ui.add_space(4.0);
-                            for (i, row) in built.rows.iter().enumerate() {
-                                if confirming.as_ref().is_some_and(|c| row_matches_confirm(row, c)) {
-                                    confirm_target_seen = true;
-                                }
-                                let inspected = inspected_key.as_deref() == Some(row.key.as_str());
-                                if inspected {
-                                    inspected_seen = true;
-                                }
+                        area.show_viewport(ui, |ui, viewport| {
+                            let (outer, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), total_h),
+                                Sense::hover(),
+                            );
+                            let first = tops
+                                .partition_point(|&top| top < viewport.min.y)
+                                .saturating_sub(1)
+                                .min(built.rows.len());
+                            let last = tops
+                                .partition_point(|&top| top <= viewport.max.y)
+                                .min(built.rows.len());
+                            for i in first..last {
+                                let row = &built.rows[i];
+                                let inspected = inspected_idx == Some(i);
+                                let slot_h = if inspected {
+                                    10_000.0
+                                } else {
+                                    (tops[i + 1] - tops[i]).max(1.0)
+                                };
+                                let slot = Rect::from_min_size(
+                                    Pos2::new(outer.left(), outer.top() + tops[i]),
+                                    Vec2::new(outer.width(), slot_h),
+                                );
+                                let mut child = ui.new_child(
+                                    UiBuilder::new()
+                                        .max_rect(slot)
+                                        .layout(Layout::top_down(Align::Min)),
+                                );
                                 if let Some(picked) = show_workspace_row(
-                                    ui,
+                                    &mut child,
                                     state,
                                     &p,
                                     row,
@@ -2033,10 +2218,20 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState) {
                                 if inspected
                                     && let WorkspaceProcessRowKind::Process { ref info, .. } = row.kind
                                 {
-                                    show_inspected_process(ui, state, &p, info);
+                                    let before_drawer = child.cursor().top();
+                                    show_inspected_process(&mut child, state, &p, info);
+                                    let measured = (child.cursor().top() - before_drawer).ceil();
+                                    if measured > 0.0 && (measured - cached_drawer_h).abs() > 1.0 {
+                                        child.ctx().data_mut(|d| {
+                                            d.insert_temp(
+                                                drawer_cache_id,
+                                                (drawer_layout_key.clone(), measured),
+                                            );
+                                        });
+                                        child.ctx().request_repaint();
+                                    }
                                 }
                             }
-                            ui.add_space(8.0);
                         })
                     });
                 },
@@ -2174,13 +2369,13 @@ fn show_controls_toolbar(
     any_open: bool,
 ) -> bool {
     let mut changed = false;
-    let bar_h = ui_row(30.0);
+    let bar_h = ui_row(CONTROL_HEIGHT) + 8.0;
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), Sense::hover());
     let inner = Rect::from_min_max(
         Pos2::new(bar_rect.left() + MARGIN, bar_rect.top()),
         Pos2::new(bar_rect.right() - MARGIN, bar_rect.bottom()),
     );
-    let show_group_text = inner.width() >= 340.0;
+    let show_group_text = inner.width() >= ui_row(360.0);
 
     let mut row_ui = ui.new_child(
         UiBuilder::new()
@@ -2254,10 +2449,11 @@ fn show_controls_toolbar(
             changed = true;
         }
 
+        let sort_max_w = (ui.available_width() - 32.0).clamp(ui_row(28.0), ui_row(58.0));
         let style = SelectStyle {
             tooltip: "Sort processes",
-            max_text_width: 58.0,
-            menu_width: 140.0,
+            max_text_width: sort_max_w,
+            menu_width: ui_row(140.0),
             ..Default::default()
         };
         let mut picked_sort: Option<ProcessSort> = None;
@@ -2340,13 +2536,16 @@ fn show_workspace_row(
 
     let rect = slot.shrink2(Vec2::new(MARGIN, 0.0));
     let id = ui.scope_id().with(&row.key);
-    let resp = ui.interact(rect, id, Sense::click());
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = resp.has_focus() || pointer_in(ui, rect);
     let menu_open = has_open_menu(ui, &resp);
     let is_agent_group = matches!(row.kind, WorkspaceProcessRowKind::AgentGroup { .. });
 
-    let bottom = if inspected { 0 } else { 6 };
-    let radius = CornerRadius { nw: 6, ne: 6, sw: bottom, se: bottom };
+    let r = corner_px(p, 6);
+    let bottom = if inspected { 0 } else { r };
+    let radius = CornerRadius { nw: r, ne: r, sw: bottom, se: bottom };
     if inspected {
         ui.painter().rect_filled(rect, radius, selected_fill(p));
     } else if is_agent_group {
@@ -2357,14 +2556,7 @@ fn show_workspace_row(
         );
     }
     paint_hover(ui, p, resp.id, rect, radius, (hovered || menu_open) && !inspected);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0, p.border_focus),
-            egui::StrokeKind::Inside,
-        );
-    }
+    paint_focus_ring(ui, p, rect, &resp);
     flow::opens(&resp);
     let (on_page, p) = (p, &p.in_row(inspected));
 
@@ -2389,7 +2581,9 @@ fn show_workspace_row(
     let mut action = None;
     if let Some(open) = row.open {
         let chevron_rect = Rect::from_center_size(Pos2::new(chevron_x, cy), Vec2::splat(20.0));
-        let chev_resp = ui.interact(chevron_rect, id.with("chev"), Sense::click());
+        let chev_resp = ui
+            .interact(chevron_rect, id.with("chev"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let tint = if hovered || chev_resp.hovered() {
             p.foreground
         } else {
@@ -2442,7 +2636,7 @@ fn show_workspace_row(
     } else if can_end && hovered {
         let (tip, confirm_target) = end_trigger_for_row(row);
         let center = Pos2::new(rect.right() - 16.0, cy);
-        let btn = IconButton::new(Icon::X, &tip).small().danger();
+        let btn = IconButton::new(Icon::X, &tip).small().danger().tooltip_palette(on_page);
         if btn.show_at(ui, p, center, id.with("end")).clicked() {
             action = Some(ProcessRowAction::AskConfirm(confirm_target));
         }
@@ -2463,10 +2657,14 @@ fn show_workspace_row(
             let column = cached_no_wrap_galley(ui.painter(), widest, font.clone(), color)
                 .size()
                 .x;
-            if right - column - 6.0 > left + 64.0 {
+            let text_w = cached_no_wrap_galley(ui.painter(), &text, font.clone(), color)
+                .size()
+                .x;
+            let used_w = text_w.max(column);
+            if right - used_w - 6.0 > left + 64.0 {
                 let at = Pos2::new(right, cy);
                 paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, text, font.clone(), color);
-                right -= column.ceil() + 8.0;
+                right -= used_w.ceil() + 8.0;
             }
         };
         figure("888 MB", format_memory(shown_mem), p.foreground_muted);
@@ -2523,7 +2721,7 @@ fn show_workspace_row(
                 paint_status_indicator(ui.painter(), icon_at, status, p, state.anim_time());
                 Some(agent_status_text(status))
             } else {
-                paint_icon(ui, Icon::Archive, icon_at, 13.0, p.foreground_muted);
+                paint_icon(ui, Icon::Archive, icon_at, 14.0, p.foreground_muted);
                 None
             };
             let badge_text = process_count.to_string();
@@ -2829,11 +3027,16 @@ fn paint_count_pill(ui: &Ui, p: &Palette, left: f32, cy: f32, text: &str, emphas
     };
     let galley = cached_no_wrap_galley(ui.painter(), text, ui_font(Weight::Medium, 10.5), color);
     let width = (galley.size().x + 10.0).ceil();
-    let top = (cy - 8.0).round_to_pixels(ui.pixels_per_point());
-    let pill = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, 16.0));
-    ui.painter().rect_filled(pill, CornerRadius::same(4), fill);
+    let pill_h = ui_row(16.0);
+    let top = (cy - pill_h * 0.5).round_to_pixels(ui.pixels_per_point());
+    let pill = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, pill_h));
     ui.painter()
-        .galley(pill.center() - galley.size() * 0.5, galley, color);
+        .rect_filled(pill, CornerRadius::same(corner_px(p, 4)), fill);
+    let at = Pos2::new(
+        (pill.center().x - galley.size().x * 0.5).round(),
+        row_galley_top(ui.painter(), pill.center().y, &galley),
+    );
+    ui.painter().galley(at, galley, color);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2855,18 +3058,23 @@ fn paint_row_ports(
     if summarize_many && ports.len() >= 3 {
         let text = plural(ports.len(), "port");
         let fill = Tone::Info.badge_fill(p);
-        let color = p.status_text(Tone::Info.color(p), p.surface1.blend(fill));
+        let color = p.status_text(Tone::Info.color(p), p.surface_sidebar.blend(fill));
         let galley = truncated_galley(ui.painter(), &text, ui_mono(10.5), color, 88.0);
         let width = (galley.size().x + 10.0).ceil();
         let left = room.end() - width;
         if left - 8.0 <= *room.start() {
             return (0.0, false);
         }
-        let top = (cy - 8.0).round_to_pixels(ui.pixels_per_point());
-        let pill = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, 16.0));
-        ui.painter().rect_filled(pill, CornerRadius::same(4), fill);
+        let pill_h = ui_row(16.0);
+        let top = (cy - pill_h * 0.5).round_to_pixels(ui.pixels_per_point());
+        let pill = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, pill_h));
         ui.painter()
-            .galley(pill.center() - galley.size() * 0.5, galley, color);
+            .rect_filled(pill, CornerRadius::same(corner_px(p, 4)), fill);
+        let at = Pos2::new(
+            (pill.center().x - galley.size().x * 0.5).round(),
+            row_galley_top(ui.painter(), pill.center().y, &galley),
+        );
+        ui.painter().galley(at, galley, color);
         return (width + 8.0, false);
     }
     paint_interactive_ports(ui, p, state, id_salt, ports, process_label, room, cy, action)
@@ -3282,7 +3490,8 @@ fn show_inspected_process(
     let slot = ui.available_rect_before_wrap();
     let room = slot.shrink2(Vec2::new(MARGIN, 0.0));
     let inset = PROCESS_FIRST_X + 12.0;
-    let radius = CornerRadius { nw: 0, ne: 0, sw: 6, se: 6 };
+    let r = corner_px(p, 6);
+    let radius = CornerRadius { nw: 0, ne: 0, sw: r, se: r };
     let agent = process_agent_label(state, &info.owner);
     let mut column = ui.new_child(UiBuilder::new().id_salt("details").max_rect(room));
     let rect = show_process_details_with_parent(&mut column, p, info, agent, inset, radius);
@@ -4087,6 +4296,162 @@ mod tests {
         assert_eq!(
             state.processes.snapshot.processes.iter().filter(|p| p.name == "opencode").count(),
             2
+        );
+    }
+
+    #[test]
+    fn processes_tab_virtualizes_large_list_to_visible_rows() {
+        let ctx = egui::Context::default();
+        let mut state = test_state();
+        state
+            .agents
+            .insert("a1".into(), test_agent("a1", Some("ws-1"), "/repo", "ScaleWorker"));
+        state.selected_agent_id = Some("a1".into());
+        state.show_right_explorer = true;
+        state.right_explorer_width = 400.0;
+        state.explorer.active_tab = ExplorerTab::Processes;
+
+        let o1 = Owner::Agent {
+            id: "a1".into(),
+            cwd: Some("/repo".into()),
+            workspace: Some("ws-1".into()),
+        };
+        let mut procs = vec![
+            test_proc(10, 1, "paseo-bun", "daemon", Owner::Paseo, 0.0, 10_000_000, vec![]),
+            test_proc(20, 10, "claude", "", o1.clone(), 0.0, 10_000_000, vec![]),
+        ];
+        for i in 0..300u32 {
+            procs.push(test_proc(
+                1000 + i,
+                20,
+                &format!("worker_{i:03}"),
+                "--run",
+                o1.clone(),
+                0.5,
+                20_000_000,
+                vec![],
+            ));
+        }
+        state.processes.snapshot.processes = procs;
+
+        with_explorer_state(view_id(), |view| {
+            view.process_filter.clear();
+            view.process_quick_filter = ProcessQuickFilter::All;
+            view.process_group_mode = ProcessGroupMode::Tree;
+            view.process_sort = ProcessSort::Name;
+            view.set_process_fold_mode(ProcessFoldMode::AllExpanded);
+            view.process_confirming = None;
+            view.process_inspected = None;
+        });
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 480.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| show_right_explorer(ui, &mut state),
+        );
+        out.textures_delta.clear();
+        let painted = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().starts_with("worker_")))
+            .count();
+        assert!(
+            painted > 0 && painted < 30,
+            "expected viewport culling to paint only visible process rows, got {painted}"
+        );
+    }
+
+    #[test]
+    fn clicking_quick_filter_updates_summary_and_empty_state_immediately() {
+        let ctx = egui::Context::default();
+        let mut state = test_state();
+        state
+            .agents
+            .insert("a1".into(), test_agent("a1", Some("ws-1"), "/repo", "Worker"));
+        state.selected_agent_id = Some("a1".into());
+        state.show_right_explorer = true;
+        state.right_explorer_width = 400.0;
+        state.explorer.active_tab = ExplorerTab::Processes;
+        let o1 = Owner::Agent {
+            id: "a1".into(),
+            cwd: Some("/repo".into()),
+            workspace: Some("ws-1".into()),
+        };
+        state.processes.snapshot.processes = vec![
+            test_proc(10, 1, "paseo-bun", "daemon", Owner::Paseo, 0.0, 10_000_000, vec![]),
+            test_proc(20, 10, "claude", "", o1.clone(), 0.0, 10_000_000, vec![]),
+            test_proc(30, 20, "cargo", "build", o1, 5.0, 100_000_000, vec![]),
+        ];
+        with_explorer_state(view_id(), |view| {
+            view.process_filter.clear();
+            view.process_quick_filter = ProcessQuickFilter::All;
+            view.process_group_mode = ProcessGroupMode::ByAgent;
+            view.process_sort = ProcessSort::Cpu;
+            view.set_process_fold_mode(ProcessFoldMode::Smart);
+        });
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 480.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| show_right_explorer(ui, &mut state),
+        );
+        let ports_pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Ports" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("Ports quick filter chip");
+        out.textures_delta.clear();
+
+        // Click "Ports" (no process listens on a port): the release frame itself must show
+        // "0 of 1 process" and "No matching processes" with zero 1-frame stale flicker.
+        let mut release_texts = Vec::new();
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(ports_pos),
+                        egui::Event::PointerButton {
+                            pos: ports_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| show_right_explorer(ui, &mut state),
+            );
+            if !pressed {
+                release_texts = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            out.textures_delta.clear();
+        }
+        assert!(
+            release_texts.iter().any(|t| t.starts_with("0 of 1 process")),
+            "expected immediate summary update on click frame, got {release_texts:?}"
+        );
+        assert!(
+            release_texts.iter().any(|t| t == "No matching processes"),
+            "expected immediate empty state on click frame, got {release_texts:?}"
         );
     }
 }

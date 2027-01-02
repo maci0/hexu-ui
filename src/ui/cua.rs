@@ -12,11 +12,11 @@ use crate::tabs_layout::PaneContent;
 use crate::theme::{Palette, ui_font, ui_mono, ui_row};
 use crate::ui::explorer::{MARGIN, show_waiting, tab_scroll};
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, FieldStyle, IconButton, TextButton, Tone, badge, card,
+    ButtonKind, CONTROL_HEIGHT, FieldStyle, IconButton, TextButton, Tone, badge, busy_button, card,
     centered_galley, checkbox, command_box, confirm_removal, copy_button, empty_state, fold_row,
-    hairline, middle_elided_galley, muted, notice, page_column, page_header, paint_cached_text,
-    paint_hover, paint_icon, paint_meter, paint_truncated_text, segmented_control, text_field,
-    tooltip, wrapped_galley,
+    hairline, loading_mark, middle_elided_galley, muted, notice, page_column, page_header,
+    paint_cached_text, paint_hover, paint_icon, paint_meter, paint_spinner, paint_truncated_text,
+    segmented_control, text_field, tooltip, wrapped_galley,
 };
 use crate::ui::workspace_tab::{Action as RailAction, Rail, Tab as RailTab};
 use egui::{
@@ -49,6 +49,45 @@ pub(crate) fn cua_pane_title(state: &AppState) -> String {
 }
 
 const TAB_ID: &str = "workspace_cua_desktop_tab";
+
+fn surface_radius(p: &Palette, modern: u8) -> CornerRadius {
+    if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(modern.min(4))
+    } else {
+        CornerRadius::same(modern)
+    }
+}
+
+fn paint_canvas_placeholder(ui: &Ui, p: &Palette, area: Rect, note: &str, loading: bool) {
+    let text = wrapped_galley(
+        ui,
+        note,
+        ui_font(Weight::Regular, 13.0),
+        p.foreground_muted,
+        (area.width() - 24.0).max(40.0),
+    );
+    if loading {
+        let total_h = 20.0 + 10.0 + text.size().y;
+        let top = (area.center().y - total_h * 0.5).max(area.top() + 8.0);
+        paint_spinner(
+            ui.painter(),
+            Pos2::new(area.center().x, top + 10.0),
+            9.0,
+            p.foreground_muted,
+            ui.input(|i| i.time),
+        );
+        if crate::motion::effect(crate::motion::Effect::StatusMotion) {
+            crate::ui::widgets::keep_animated();
+        }
+        let corner = Pos2::new(area.center().x - text.size().x * 0.5, top + 30.0);
+        ui.painter().galley(corner.round(), text, p.foreground_muted);
+    } else {
+        let corner = area.center() - text.size() * 0.5;
+        ui.painter().galley(corner.round(), text, p.foreground_muted);
+    }
+}
 
 fn cua_rail_tooltip(state: &AppState) -> String {
     match state.cua_remote_host_label() {
@@ -205,7 +244,7 @@ pub fn show_tab(ui: &mut Ui, state: &mut AppState) {
 
     if let Some(url) = open_external_tailremote {
         if let Err(err) = crate::browser::open_external_url(&url) {
-            state.show_toast(crate::toast::Toast::failed("Could not open browser").detail(err));
+            state.show_toast(crate::toast::Toast::failed("Could not open the browser").detail(err));
         }
     }
     if open_in_split && state.cua_available() {
@@ -228,14 +267,22 @@ pub fn show_tab(ui: &mut Ui, state: &mut AppState) {
     }
     if let Some(reason) = state.cua.error.clone() {
         state.cua.tailremote_viewport_focus = None;
-        if empty_state(
-            ui,
-            &p,
-            Icon::CircleAlert,
-            "Computer Use is unavailable",
-            &reason,
-            Some(TextButton::new(ButtonKind::Secondary, "Retry")),
-        ) {
+        let mut retry_clicked = false;
+        ScrollArea::vertical()
+            .id_salt("cua_tab_error_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                retry_clicked = empty_state(
+                    ui,
+                    &p,
+                    Icon::CircleAlert,
+                    "Computer Use is unavailable",
+                    &reason,
+                    Some(TextButton::new(ButtonKind::Secondary, "Retry")),
+                );
+                ui.add_space(16.0);
+            });
+        if retry_clicked {
             ask_again(ui, state, Some(u64::MAX));
         }
         flush_tab_commands(state, commands);
@@ -246,17 +293,42 @@ pub fn show_tab(ui: &mut Ui, state: &mut AppState) {
         let wait = state.cua.patience(Instant::now());
         if !wait.is_zero() {
             ui.ctx().request_repaint_after(wait);
-            empty_state(ui, &p, Icon::Monitor, "Loading desktop", "", None);
+            ScrollArea::vertical()
+                .id_salt("cua_tab_loading_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    empty_state(ui, &p, Icon::Monitor, "Loading desktop", "", None);
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(12.0);
+                        loading_mark(ui, &p);
+                    });
+                    ui.add_space(16.0);
+                });
             flush_tab_commands(state, commands);
             return;
         }
-        let retry = Some(TextButton::new(ButtonKind::Secondary, "Retry"));
         let detail = if let Some(host) = state.cua_remote_host_label() {
             format!("The Computer Use plugin on {host} has not answered.")
         } else {
             "The Computer Use plugin has not answered.".to_owned()
         };
-        if empty_state(ui, &p, Icon::CircleAlert, "This takes longer than usual", &detail, retry) {
+        let mut retry_clicked = false;
+        ScrollArea::vertical()
+            .id_salt("cua_tab_timeout_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let retry = Some(TextButton::new(ButtonKind::Secondary, "Retry"));
+                retry_clicked = empty_state(
+                    ui,
+                    &p,
+                    Icon::CircleAlert,
+                    "This takes longer than usual",
+                    &detail,
+                    retry,
+                );
+                ui.add_space(16.0);
+            });
+        if retry_clicked {
             ask_again(ui, state, Some(u64::MAX));
         }
         flush_tab_commands(state, commands);
@@ -277,7 +349,7 @@ pub fn show_tab(ui: &mut Ui, state: &mut AppState) {
                 .max_rect(column)
                 .layout(Layout::top_down(Align::Min)),
         );
-        show_in_pane(&mut child, state, &p, Some(u64::MAX));
+        show_in_pane_inner(&mut child, state, &p, Some(u64::MAX), true);
         flush_tab_commands(state, commands);
         return;
     }
@@ -313,12 +385,6 @@ fn show_tab_toolbar(
     open_in_split: &mut bool,
 ) {
     let control_h = ui_row(CONTROL_HEIGHT);
-    let bar_h = control_h + 12.0;
-    let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), Sense::hover());
-    let inner = Rect::from_min_size(
-        Pos2::new(bar.left() + MARGIN, (bar.center().y - control_h * 0.5).round()),
-        Vec2::new((bar.width() - 2.0 * MARGIN).max(0.0), control_h),
-    );
     let is_remote = state.cua_is_remote_host();
     let status = state.cua.status.clone();
     let busy = state.cua.pending_call.is_some();
@@ -333,80 +399,83 @@ fn show_tab_toolbar(
     let tr_can_start = is_remote
         && tr_status.is_some_and(|tr| tr.installed && !tr.running)
         && state.cua_available();
+    let has_status = state.cua_available() && status.is_some();
+    let single_row_min = if has_status {
+        ui_row(if is_remote { 860.0 } else { 580.0 })
+    } else {
+        ui_row(320.0)
+    };
+    let stacked = ui.available_width() < single_row_min;
 
-    let mut row = ui.new_child(
-        UiBuilder::new()
-            .max_rect(inner)
-            .layout(Layout::left_to_right(Align::Center)),
-    );
-    row.spacing_mut().item_spacing.x = 8.0;
-
-    if state.cua_available() && status.is_some() {
-        let host_screen_label = if is_remote {
-            "Remote screen"
-        } else {
-            "This computer"
-        };
-        if let Some(next_screen) = segmented_control(
-            &mut row,
-            p,
-            &[
-                (Screen::OwnDesktop, "Own desktop"),
-                (Screen::ThisComputer, host_screen_label),
-            ],
-            screen,
-        ) {
-            state.cua.tab_screen = next_screen;
-            state.invalidate_cua_panes(false);
-        }
-
-        if is_remote {
-            if let Some(next_pref) = segmented_control(
-                &mut row,
+    let mut render_left = |row: &mut Ui, state: &mut AppState, check_room: bool| {
+        if has_status {
+            let host_screen_label = if is_remote {
+                "Remote screen"
+            } else {
+                "This computer"
+            };
+            if let Some(next_screen) = segmented_control(
+                row,
                 p,
                 &[
-                    (CuaTransportPreference::Auto, "Auto"),
-                    (CuaTransportPreference::TailRemote, "TailRemote"),
-                    (CuaTransportPreference::Vnc, "VNC"),
+                    (Screen::OwnDesktop, "Own desktop"),
+                    (Screen::ThisComputer, host_screen_label),
                 ],
-                state.cua.transport_pref,
+                screen,
             ) {
-                state.cua.transport_pref = next_pref;
-                if next_pref == CuaTransportPreference::Vnc {
-                    state.close_cua_tailremote_tab();
-                }
+                state.cua.tab_screen = next_screen;
                 state.invalidate_cua_panes(false);
             }
-        }
 
-        let transport_tone = match transport {
-            CuaActiveTransport::Shm | CuaActiveTransport::TailRemote => Tone::Success,
-            CuaActiveTransport::Vnc => Tone::Info,
-            CuaActiveTransport::Preview => Tone::Neutral,
-        };
-        badge(&mut row, p, transport_tone, transport.badge_label());
-        if is_remote {
-            let remote_badge = if transport == CuaActiveTransport::TailRemote {
-                tr_status.and_then(|tr| tr.mode_label()).unwrap_or("Remote")
-            } else {
-                "Remote"
+            if is_remote {
+                if let Some(next_pref) = segmented_control(
+                    row,
+                    p,
+                    &[
+                        (CuaTransportPreference::Auto, "Auto"),
+                        (CuaTransportPreference::TailRemote, "TailRemote"),
+                        (CuaTransportPreference::Vnc, "VNC"),
+                    ],
+                    state.cua.transport_pref,
+                ) {
+                    state.cua.transport_pref = next_pref;
+                    if next_pref == CuaTransportPreference::Vnc {
+                        state.close_cua_tailremote_tab();
+                    }
+                    state.invalidate_cua_panes(false);
+                }
+            }
+
+            let transport_tone = match transport {
+                CuaActiveTransport::Shm | CuaActiveTransport::TailRemote => Tone::Success,
+                CuaActiveTransport::Vnc => Tone::Info,
+                CuaActiveTransport::Preview => Tone::Neutral,
             };
-            badge(&mut row, p, Tone::Neutral, remote_badge);
+            badge(row, p, transport_tone, transport.badge_label());
+            if is_remote {
+                let remote_badge = if transport == CuaActiveTransport::TailRemote {
+                    tr_status.and_then(|tr| tr.mode_label()).unwrap_or("Remote")
+                } else {
+                    "Remote"
+                };
+                badge(row, p, Tone::Neutral, remote_badge);
+            }
+            if let Some([w, h]) = resolution
+                && transport != CuaActiveTransport::TailRemote
+                && (!check_room || row.available_width() > ui_row(340.0))
+            {
+                badge(row, p, Tone::Neutral, &format!("{w}x{h}"));
+            }
+        } else if let Some(host) = state.cua_remote_host_label() {
+            badge(row, p, Tone::Neutral, &format!("Remote · {host}"));
         }
-        if let Some([w, h]) = resolution
-            && transport != CuaActiveTransport::TailRemote
-        {
-            badge(&mut row, p, Tone::Neutral, &format!("{w}x{h}"));
-        }
-    } else if let Some(host) = state.cua_remote_host_label() {
-        badge(&mut row, p, Tone::Neutral, &format!("Remote · {host}"));
-    }
+    };
 
-    row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let mut render_right = |ui: &mut Ui, state: &mut AppState| {
         ui.spacing_mut().item_spacing.x = 6.0;
         if state.cua_available()
             && !(state.is_split_visible() && state.is_split_showing_cua())
-            && IconButton::new(Icon::Columns2, "Open Desktop in split pane")
+            && IconButton::new(Icon::Columns2, "Open desktop in split pane")
                 .show(ui, p)
                 .clicked()
         {
@@ -426,7 +495,7 @@ fn show_tab_toolbar(
             state.invalidate_cua_panes(false);
             ui.ctx().request_repaint();
         }
-        if state.cua_available() && status.is_some() {
+        if has_status {
             let tip = if state.cua.tab_settings_open {
                 "Back to desktop view"
             } else {
@@ -441,7 +510,7 @@ fn show_tab_toolbar(
                 state.invalidate_cua_panes(false);
             }
         }
-        if let Some(url) = tr_ready_url {
+        if let Some(url) = tr_ready_url.as_ref() {
             if tooltip(
                 TextButton::new(ButtonKind::Secondary, "Open in browser")
                     .icon(Icon::ExternalLink)
@@ -452,7 +521,7 @@ fn show_tab_toolbar(
             )
             .clicked()
             {
-                *open_external_tailremote = Some(url);
+                *open_external_tailremote = Some(url.clone());
             }
         }
         if tr_can_start {
@@ -474,7 +543,7 @@ fn show_tab_toolbar(
         if transport != CuaActiveTransport::TailRemote
             && let Some(status) = status.as_ref()
         {
-            if status.controls_desktop() {
+            if status.takeover.paused {
                 ui.add_enabled_ui(!busy, |ui| {
                     if TextButton::new(ButtonKind::Primary, "Hand back")
                         .icon(Icon::Play)
@@ -484,10 +553,7 @@ fn show_tab_toolbar(
                         commands.push(state.cua.control("release_control"));
                     }
                 });
-            } else if !status.takeover.paused
-                && screen == Screen::OwnDesktop
-                && status.has_picture(Screen::OwnDesktop)
-            {
+            } else if screen == Screen::OwnDesktop && status.has_picture(Screen::OwnDesktop) {
                 ui.add_enabled_ui(!busy, |ui| {
                     let btn = TextButton::new(ButtonKind::Primary, "Take control")
                         .icon(Icon::Pause)
@@ -500,12 +566,45 @@ fn show_tab_toolbar(
                     )
                     .clicked()
                     {
+                        state.cua.tab_settings_open = false;
                         commands.push(state.cua.control("take_control"));
                     }
                 });
             }
         }
-    });
+    };
+
+    if stacked {
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(MARGIN as i8, 6))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    render_left(ui, state, false);
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    render_right(ui, state);
+                });
+            });
+    } else {
+        let bar_h = control_h + 12.0;
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), Sense::hover());
+        let inner = Rect::from_min_size(
+            Pos2::new(bar.left() + MARGIN, (bar.center().y - control_h * 0.5).round()),
+            Vec2::new((bar.width() - 2.0 * MARGIN).max(0.0), control_h),
+        );
+        let mut row = ui.new_child(
+            UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        row.spacing_mut().item_spacing.x = 8.0;
+        render_left(&mut row, state, true);
+        row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            render_right(ui, state);
+        });
+    }
     hairline(ui, p);
 }
 
@@ -530,25 +629,56 @@ fn show_tailremote_surface(
         .fill(p.surface1)
         .inner_margin(egui::Margin::symmetric(MARGIN as i8, 6))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(muted(
-                    p,
-                    format!("TailRemote (WebRTC) on {host}: {safe_display_url}"),
-                ));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if TextButton::new(ButtonKind::Ghost, "Switch to VNC")
-                        .show(ui, p)
-                        .clicked()
-                    {
-                        state.cua.transport_pref = CuaTransportPreference::Vnc;
-                        state.close_cua_tailremote_tab();
-                        state.invalidate_cua_panes(false);
-                    }
-                });
-            });
+            let strip_text = format!("TailRemote (WebRTC) on {host}: {safe_display_url}");
+            let row_h = ui_row(CONTROL_HEIGHT);
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+            let mut right = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            if TextButton::new(ButtonKind::Ghost, "Switch to VNC")
+                .show(&mut right, p)
+                .clicked()
+            {
+                state.cua.transport_pref = CuaTransportPreference::Vnc;
+                state.close_cua_tailremote_tab();
+                state.invalidate_cua_panes(false);
+            }
+            let room = (right.min_rect().left() - 8.0 - rect.left()).max(0.0);
+            paint_truncated_text(
+                ui.painter(),
+                rect.left(),
+                rect.center().y,
+                room,
+                &strip_text,
+                ui_font(Weight::Regular, 12.0),
+                p.foreground_muted,
+            );
+            let text_rect = Rect::from_min_size(rect.min, Vec2::new(room, rect.height()));
+            let resp = ui.interact(
+                text_rect,
+                ui.make_persistent_id("cua_tailremote_strip_url"),
+                Sense::hover(),
+            );
+            tooltip(resp, p, &strip_text, None);
         });
     hairline(ui, p);
+
+    if let Some(err) = state.cua.action_error.clone() {
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(MARGIN as i8, 6))
+            .show(ui, |ui| {
+                notice(ui, p, Icon::CircleAlert, Tone::Danger, &err);
+            });
+    } else if let Some(msg) = state.cua.notice.clone() {
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(MARGIN as i8, 6))
+            .show(ui, |ui| {
+                notice(ui, p, Icon::Info, Tone::Info, &msg);
+            });
+    }
 
     if state.cua_embedded_browser_available() {
         state.sync_cua_tailremote_browser(&raw_url);
@@ -557,14 +687,24 @@ fn show_tailremote_surface(
                 super::browser::show_embedded_viewport(ui, state, p, &tab_id);
         } else {
             state.cua.tailremote_viewport_focus = None;
-            empty_state(
-                ui,
-                p,
-                Icon::Monitor,
-                "Connecting TailRemote viewer",
-                "Opening the WebRTC desktop stream inside Hexu.",
-                None,
-            );
+            ScrollArea::vertical()
+                .id_salt("cua_tailremote_connecting_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    empty_state(
+                        ui,
+                        p,
+                        Icon::Monitor,
+                        "Connecting TailRemote viewer",
+                        "Opening the WebRTC desktop stream inside Hexu.",
+                        None,
+                    );
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(12.0);
+                        loading_mark(ui, p);
+                    });
+                    ui.add_space(16.0);
+                });
         }
         return;
     }
@@ -576,29 +716,41 @@ fn show_tailremote_surface(
         ),
         None => "Embedded browser is unavailable in this session. Open TailRemote in your system browser or switch back to VNC.".to_owned(),
     };
-    if empty_state(
-        ui,
-        p,
-        Icon::Monitor,
-        "TailRemote viewer needs a browser",
-        &detail,
-        Some(TextButton::new(ButtonKind::Primary, "Open in browser").icon(Icon::ExternalLink)),
-    ) {
+    let mut open_ext = false;
+    let mut switch_vnc = false;
+    ScrollArea::vertical()
+        .id_salt("cua_tailremote_fallback_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            open_ext = empty_state(
+                ui,
+                p,
+                Icon::Monitor,
+                "TailRemote viewer needs a browser",
+                &detail,
+                Some(TextButton::new(ButtonKind::Primary, "Open in browser").icon(Icon::ExternalLink)),
+            );
+            ui.vertical_centered(|ui| {
+                ui.add_space(8.0);
+                if TextButton::new(ButtonKind::Secondary, "Switch to VNC")
+                    .show(ui, p)
+                    .clicked()
+                {
+                    switch_vnc = true;
+                }
+            });
+            ui.add_space(16.0);
+        });
+    if open_ext {
         if let Err(err) = crate::browser::open_external_url(&raw_url) {
-            state.show_toast(crate::toast::Toast::failed("Could not open browser").detail(err));
+            state.show_toast(crate::toast::Toast::failed("Could not open the browser").detail(err));
         }
     }
-    ui.vertical_centered(|ui| {
-        ui.add_space(8.0);
-        if TextButton::new(ButtonKind::Secondary, "Switch to VNC")
-            .show(ui, p)
-            .clicked()
-        {
-            state.cua.transport_pref = CuaTransportPreference::Vnc;
-            state.close_cua_tailremote_tab();
-            state.invalidate_cua_panes(false);
-        }
-    });
+    if switch_vnc {
+        state.cua.transport_pref = CuaTransportPreference::Vnc;
+        state.close_cua_tailremote_tab();
+        state.invalidate_cua_panes(false);
+    }
 }
 
 fn show_tab_desktop_surface(
@@ -654,21 +806,25 @@ fn show_tab_desktop_surface(
                 .fill(p.surface1)
                 .inner_margin(egui::Margin::symmetric(MARGIN as i8, 6))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(muted(
-                            p,
-                            format!(
-                                "Streaming via VNC. Optional: install TailRemote on {host} for 120fps WebRTC over Tailscale or LAN."
-                            ),
-                        ));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if IconButton::new(Icon::X, "Dismiss TailRemote hint")
-                                .small()
-                                .show(ui, p)
-                                .clicked()
-                            {
-                                state.cua.tailremote_hint_dismissed = true;
-                            }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if IconButton::new(Icon::X, "Dismiss TailRemote hint")
+                            .small()
+                            .show(ui, p)
+                            .clicked()
+                        {
+                            state.cua.tailremote_hint_dismissed = true;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(muted(
+                                    p,
+                                    format!(
+                                        "Streaming via VNC. Optional: install TailRemote on {host} for 120fps WebRTC over Tailscale or LAN."
+                                    ),
+                                ))
+                                .wrap(),
+                            );
                         });
                     });
                 });
@@ -695,10 +851,13 @@ fn show_tab_desktop_surface(
                 .as_deref()
                 .map(|who| format!(" by {who}"))
                 .unwrap_or_default();
-            ui.label(muted(
-                p,
-                format!("You have control (paused{by}). Click the desktop to send mouse and keyboard input."),
-            ));
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    format!("You have control (paused{by}). Click the desktop to send mouse and keyboard input."),
+                ))
+                .wrap(),
+            );
         }
 
         let avail = ui.available_size().max(Vec2::splat(80.0)).floor();
@@ -709,19 +868,18 @@ fn show_tab_desktop_surface(
             Sense::hover()
         };
         let (area, resp) = ui.allocate_exact_size(avail, sense);
-        ui.painter().rect_filled(area, CornerRadius::same(6), p.surface2);
-        match fit_screen(ui, &mut state.cua, screen, area) {
+        ui.painter().rect(
+            area,
+            surface_radius(p, 6),
+            p.surface2,
+            Stroke::new(1.0, p.border),
+            StrokeKind::Inside,
+        );
+        match fit_screen(ui, &mut state.cua, screen, p, area) {
             Err(note) => {
                 state.cua.control.canvas = None;
-                let text = wrapped_galley(
-                    ui,
-                    &note,
-                    ui_font(Weight::Regular, 13.0),
-                    p.foreground_muted,
-                    (area.width() - 24.0).max(40.0),
-                );
-                let corner = area.center() - text.size() * 0.5;
-                ui.painter().galley(corner.round(), text, p.foreground_muted);
+                let loading = state.cua.preview(screen).error.is_none();
+                paint_canvas_placeholder(ui, p, area, &note, loading);
             }
             Ok((rect, full)) => {
                 if interactive {
@@ -732,8 +890,12 @@ fn show_tab_desktop_surface(
                     } else {
                         Stroke::new(1.0, p.border)
                     };
-                    ui.painter()
-                        .rect_stroke(rect, CornerRadius::same(4), stroke, StrokeKind::Outside);
+                    ui.painter().rect_stroke(
+                        rect,
+                        surface_radius(p, 4),
+                        stroke,
+                        StrokeKind::Outside,
+                    );
                 } else {
                     state.cua.control.canvas = None;
                 }
@@ -802,30 +964,41 @@ fn show_tab_screen_not_running(
             } else {
                 None
             };
-            if let Some((button, action)) = primary {
-                if !busy && empty_state(ui, p, Icon::Monitor, &title, detail, Some(button)) {
-                    commands.push(state.cua.control(action));
-                }
-            } else if empty_state(
-                ui,
-                p,
-                Icon::Monitor,
-                &title,
-                detail,
-                Some(TextButton::new(ButtonKind::Secondary, "Open desktop settings")),
-            ) {
-                state.cua.tab_settings_open = true;
-            }
-            if desktop.state == PrivateDesktopState::Stopped || desktop.state == PrivateDesktopState::ImageMissing {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(8.0);
-                    if TextButton::new(ButtonKind::Ghost, "Desktop settings")
-                        .show(ui, p)
-                        .clicked()
-                    {
-                        state.cua.tab_settings_open = true;
+            let mut open_settings = false;
+            let mut primary_clicked = false;
+            ScrollArea::vertical()
+                .id_salt("cua_tab_own_not_running_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if let Some((button, _)) = primary {
+                        let button = busy_button(button, busy);
+                        primary_clicked = empty_state(ui, p, Icon::Monitor, &title, detail, Some(button));
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(8.0);
+                            if TextButton::new(ButtonKind::Ghost, "Desktop settings")
+                                .show(ui, p)
+                                .clicked()
+                            {
+                                open_settings = true;
+                            }
+                        });
+                    } else if empty_state(
+                        ui,
+                        p,
+                        Icon::Monitor,
+                        &title,
+                        detail,
+                        Some(TextButton::new(ButtonKind::Secondary, "Open desktop settings")),
+                    ) {
+                        open_settings = true;
                     }
+                    ui.add_space(16.0);
                 });
+            if primary_clicked && !busy && let Some((_, action)) = primary {
+                commands.push(state.cua.control(action));
+            }
+            if open_settings {
+                state.cua.tab_settings_open = true;
             }
         }
         Screen::ThisComputer => {
@@ -833,84 +1006,89 @@ fn show_tab_screen_not_running(
                 Some(h) => format!("Host screen on {h} is not active"),
                 None => "Host screen control is not active".to_owned(),
             };
-            if !status.config.local_control_enabled {
-                let detail = match host.as_deref() {
-                    Some(h) => format!("Enable host screen control in cua-driver on {h} to stream its display."),
-                    None => "Enable local control to capture and use this computer's display.".to_owned(),
-                };
-                if !busy
-                    && empty_state(
-                        ui,
-                        p,
-                        Icon::Monitor,
-                        &title,
-                        &detail,
-                        Some(TextButton::new(ButtonKind::Primary, "Enable host screen control")),
-                    )
-                {
-                    commands.push(state.cua.set_config(json!({ "localControlEnabled": true })));
-                }
-            } else if status.local.available && !status.local.using_custom_socket {
-                let detail = "The cua-driver service is stopped. Start it to stream the host screen.";
-                if !busy
-                    && empty_state(
-                        ui,
-                        p,
-                        Icon::Monitor,
-                        &title,
-                        detail,
-                        Some(TextButton::new(ButtonKind::Primary, "Start driver").icon(Icon::CirclePlay)),
-                    )
-                {
-                    commands.push(state.cua.control("start_local"));
-                }
-            } else {
-                let detail = match host.as_deref() {
-                    Some(h) => format!("Install cua-driver on {h} or configure a custom socket in desktop settings."),
-                    None => "Install cua-driver or configure a custom socket in desktop settings.".to_owned(),
-                };
-                if empty_state(
-                    ui,
-                    p,
-                    Icon::Monitor,
-                    &title,
-                    &detail,
-                    Some(TextButton::new(ButtonKind::Secondary, "Open desktop settings")),
-                ) {
-                    state.cua.tab_settings_open = true;
-                }
-            }
+            ScrollArea::vertical()
+                .id_salt("cua_tab_host_not_running_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if !status.config.local_control_enabled {
+                        let detail = match host.as_deref() {
+                            Some(h) => format!("Enable host screen control in cua-driver on {h} to stream its display."),
+                            None => "Enable local control to capture and use this computer's display.".to_owned(),
+                        };
+                        let btn = busy_button(
+                            TextButton::new(ButtonKind::Primary, "Enable host screen control"),
+                            busy,
+                        );
+                        if empty_state(ui, p, Icon::Monitor, &title, &detail, Some(btn)) && !busy {
+                            commands.push(state.cua.set_config(json!({ "localControlEnabled": true })));
+                        }
+                    } else if status.local.available && !status.local.using_custom_socket {
+                        let detail = "The cua-driver service is stopped. Start it to stream the host screen.";
+                        let btn = busy_button(
+                            TextButton::new(ButtonKind::Primary, "Start driver").icon(Icon::CirclePlay),
+                            busy,
+                        );
+                        if empty_state(ui, p, Icon::Monitor, &title, detail, Some(btn)) && !busy {
+                            commands.push(state.cua.control("start_local"));
+                        }
+                    } else {
+                        let detail = match host.as_deref() {
+                            Some(h) => format!("Install cua-driver on {h} or configure a custom socket in desktop settings."),
+                            None => "Install cua-driver or configure a custom socket in desktop settings.".to_owned(),
+                        };
+                        if empty_state(
+                            ui,
+                            p,
+                            Icon::Monitor,
+                            &title,
+                            &detail,
+                            Some(TextButton::new(ButtonKind::Secondary, "Open desktop settings")),
+                        ) {
+                            state.cua.tab_settings_open = true;
+                        }
+                    }
+                    ui.add_space(16.0);
+                });
         }
     }
 }
 
 fn show_missing_plugin(ui: &mut Ui, state: &mut AppState, p: &Palette) {
-    if let Some(host) = state.cua_remote_host_label() {
-        let title = format!("Computer Use is not enabled on {host}");
-        let detail = format!(
-            "Install and enable the cua-driver plugin on {host} (enable cua-driver in the remote daemon's plugin settings and restart the daemon on {host}), then click Refresh."
-        );
-        if empty_state(
-            ui,
-            p,
-            Icon::Monitor,
-            &title,
-            &detail,
-            Some(TextButton::new(ButtonKind::Secondary, "Refresh").icon(Icon::RefreshCw)),
-        ) {
-            state.cua.refresh = true;
-            state.send_cmd(crate::client::UiCommand::RefreshAll);
-            ui.ctx().request_repaint();
-        }
-    } else {
-        empty_state(
-            ui,
-            p,
-            Icon::Monitor,
-            "The Computer Use plugin is missing",
-            "Install and enable the cua-driver plugin on the connected daemon.",
-            None,
-        );
+    let remote_host = state.cua_remote_host_label();
+    let mut refresh = false;
+    ScrollArea::vertical()
+        .id_salt("cua_missing_plugin_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if let Some(host) = remote_host.as_deref() {
+                let title = format!("Computer Use is not enabled on {host}");
+                let detail = format!(
+                    "Install and enable the cua-driver plugin on {host} (enable cua-driver in the remote daemon's plugin settings and restart the daemon on {host}), then click Refresh."
+                );
+                refresh = empty_state(
+                    ui,
+                    p,
+                    Icon::Monitor,
+                    &title,
+                    &detail,
+                    Some(TextButton::new(ButtonKind::Secondary, "Refresh").icon(Icon::RefreshCw)),
+                );
+            } else {
+                empty_state(
+                    ui,
+                    p,
+                    Icon::Monitor,
+                    "The Computer Use plugin is missing",
+                    "Install and enable the cua-driver plugin on the connected daemon.",
+                    None,
+                );
+            }
+            ui.add_space(16.0);
+        });
+    if refresh {
+        state.cua.refresh = true;
+        state.send_cmd(crate::client::UiCommand::RefreshAll);
+        ui.ctx().request_repaint();
     }
 }
 
@@ -932,6 +1110,16 @@ pub fn show_page(ui: &mut Ui, state: &mut AppState) {
 }
 
 pub fn show_in_pane(ui: &mut Ui, state: &mut AppState, p: &Palette, pane_id: Option<u64>) {
+    show_in_pane_inner(ui, state, p, pane_id, false);
+}
+
+fn show_in_pane_inner(
+    ui: &mut Ui,
+    state: &mut AppState,
+    p: &Palette,
+    pane_id: Option<u64>,
+    force_settings: bool,
+) {
     if !matches!(state.connection, ConnectionState::Connected(_)) {
         show_waiting(ui, p, &state.connection, "Loading Computer Use");
         return;
@@ -960,6 +1148,10 @@ pub fn show_in_pane(ui: &mut Ui, state: &mut AppState, p: &Palette, pane_id: Opt
         if !wait.is_zero() {
             ui.ctx().request_repaint_after(wait);
             empty_state(ui, p, Icon::Monitor, "Loading", "", None);
+            ui.vertical_centered(|ui| {
+                ui.add_space(12.0);
+                loading_mark(ui, p);
+            });
             return;
         }
         let retry = Some(TextButton::new(ButtonKind::Secondary, "Retry"));
@@ -988,7 +1180,7 @@ pub fn show_in_pane(ui: &mut Ui, state: &mut AppState, p: &Palette, pane_id: Opt
         ),
     };
 
-    let in_control = status.controls_desktop();
+    let in_control = !force_settings && status.controls_desktop();
     let mut render_body = |ui: &mut Ui| {
         egui::Frame::new()
             .inner_margin(MARGIN as i8)
@@ -1106,18 +1298,29 @@ fn option_row(ui: &mut Ui, p: &Palette, label: &str, control: impl FnOnce(&mut U
     let text = paint_cached_text(
         ui.painter(), rect.left_center(), Align2::LEFT_CENTER, label, font, p.foreground_muted,
     );
-    let area = rect.with_min_x(text.right() + 8.0);
+    let area = rect.with_min_x((text.right() + 8.0).min(rect.right()));
     let mut slot = ui.new_child(
         UiBuilder::new().max_rect(area).layout(Layout::right_to_left(Align::Center)),
     );
     control(&mut slot);
 }
 
+/// Like [`option_row`], stacking the label above the control when the card is narrow so segmented
+/// controls never overlap their label.
+fn responsive_option_row(ui: &mut Ui, p: &Palette, label: &str, control: impl FnOnce(&mut Ui)) {
+    if ui.available_width() < ui_row(300.0) {
+        ui.add(egui::Label::new(muted(p, label)).wrap());
+        ui.horizontal(|ui| control(ui));
+    } else {
+        option_row(ui, p, label, control);
+    }
+}
+
 /// Shows a hint of the daemon, with a button that copies the command which it ends with.
 fn show_hint(ui: &mut Ui, p: &Palette, hint: &str) {
     match command_at_end(hint) {
         Some((text, command)) => {
-            ui.label(muted(p, text));
+            ui.add(egui::Label::new(muted(p, text)).wrap());
             command_box(ui, p, command);
         }
         None => show_note(ui, p, hint),
@@ -1144,7 +1347,7 @@ fn show_note(ui: &mut Ui, p: &Palette, text: &str) {
 fn path_row(ui: &mut Ui, p: &Palette, label: &str, copy: &str, path: &str) {
     option_row(ui, p, label, |ui| {
         copy_button(ui, p, copy, path);
-        let room = ui.available_width();
+        let room = ui.available_width().max(0.0);
         let text = middle_elided_galley(ui.painter(), path, ui_mono(11.5), p.foreground, room);
         let shown = ui.add(egui::Label::new(text).selectable(true));
         tooltip(shown, p, path, None);
@@ -1167,7 +1370,7 @@ fn show_takeover_banner(
             Some(who) => format!("Paused by {who}. Agent screen actions are blocked until you hand control back."),
             None => "Agent screen actions are paused until you hand control back.".to_owned(),
         };
-        ui.label(muted(p, detail));
+        ui.add(egui::Label::new(muted(p, detail)).wrap());
         ui.add_enabled_ui(!busy, |ui| {
             if TextButton::new(ButtonKind::Primary, "Hand back")
                 .icon(Icon::Play)
@@ -1263,7 +1466,7 @@ fn show_target_card(
         }
 
         if scope == TargetScope::Agent && status.resolution.agent_override.is_some() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(muted(p, "Agent override is active."));
                 ui.add_enabled_ui(!busy, |ui| {
                     if TextButton::new(ButtonKind::Ghost, "Use workspace default")
@@ -1317,7 +1520,7 @@ fn target_grid(
     commands: &mut Vec<crate::client::UiCommand>,
 ) -> Option<CuaTarget> {
     const GAP: f32 = 8.0;
-    let width = ((ui.available_width() - GAP) * 0.5).floor();
+    let width = ((ui.available_width() - GAP) * 0.5).floor().max(1.0);
     let label = ui_row(30.0);
     // As wide as a usual screen, but in a wide pane both rows stay in view.
     let view = (width * 0.625).min(280.0).round();
@@ -1326,6 +1529,9 @@ fn target_grid(
     let stream_ok = state.cua_stream_supported();
     let prefer_shm = state.cua_prefer_shm();
     let cua = &mut state.cua;
+    let card_radius = surface_radius(p, 8);
+    let bar_radius = CornerRadius { nw: 0, ne: 0, sw: card_radius.sw, se: card_radius.se };
+    let selected_accent = p.status_text(p.accent_text(), p.surface1);
     let mut chosen = None;
     for (index, (target, icon, screen)) in TARGETS.into_iter().enumerate() {
         let cell = Vec2::new((index % 2) as f32, (index / 2) as f32);
@@ -1334,10 +1540,10 @@ fn target_grid(
         let sense = if busy { Sense::hover() } else { Sense::click() };
         let resp = ui.interact(rect, ui.scope_id().with(("target", index)), sense);
         let shown = Rect::from_min_size(rect.min, Vec2::new(width, view));
-        ui.painter().rect_filled(rect, CornerRadius::same(8), p.surface2);
+        ui.painter().rect_filled(rect, card_radius, p.surface2);
         let live = screen.filter(|screen| status.has_picture(*screen));
         let note = match (target, live) {
-            (_, Some(screen)) => paint_screen(ui, cua, screen, stream_ok, prefer_shm, shown.shrink(1.0), commands).err(),
+            (_, Some(screen)) => paint_screen(ui, cua, screen, p, stream_ok, prefer_shm, shown.shrink(1.0), commands).err(),
             (CuaTarget::Off, _) => Some("No screen, mouse or keyboard".to_owned()),
             (CuaTarget::Auto, _) => Some("Its desktop, else this computer".to_owned()),
             (CuaTarget::ThisComputer, _) if !status.config.local_control_enabled => {
@@ -1347,33 +1553,51 @@ fn target_grid(
             _ => Some(status.private_desktop.state.label().to_owned()),
         };
         if let Some(note) = &note {
-            let text = centered_galley(ui, note, ui_font(Weight::Regular, 12.0), p.foreground_muted, width - 16.0);
-            let top = shown.center().y - (24.0 + 8.0 + text.size().y) * 0.5;
-            paint_icon(ui, icon, Pos2::new(shown.center().x, top + 12.0), 24.0, p.foreground_muted);
+            let text = centered_galley(ui, note, ui_font(Weight::Regular, 12.0), p.foreground_muted, (width - 16.0).max(24.0));
+            let top = (shown.center().y - (24.0 + 8.0 + text.size().y) * 0.5).max(shown.top() + 4.0);
+            let is_loading = live.is_some_and(|s| cua.preview(s).error.is_none());
+            if is_loading {
+                paint_spinner(
+                    ui.painter(),
+                    Pos2::new(shown.center().x, top + 12.0),
+                    9.0,
+                    p.foreground_muted,
+                    ui.input(|i| i.time),
+                );
+                if crate::motion::effect(crate::motion::Effect::StatusMotion) {
+                    crate::ui::widgets::keep_animated();
+                }
+            } else {
+                paint_icon(ui, icon, Pos2::new(shown.center().x, top + 12.0), 24.0, p.foreground_muted);
+            }
             let clip = ui.painter().with_clip_rect(shown);
             clip.galley(Pos2::new(shown.center().x, top + 32.0).round(), text, p.foreground_muted);
         }
 
         let hot = resp.hovered() || resp.has_focus();
+        if resp.hovered() && !busy && !selected {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         let bar = rect.with_min_y(shown.bottom());
-        let radius = CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 };
-        ui.painter().rect_filled(bar, radius, p.surface1);
-        paint_hover(ui, p, resp.id, bar, radius, hot);
+        ui.painter().rect_filled(bar, bar_radius, p.surface1);
+        paint_hover(ui, p, resp.id, bar, bar_radius, hot);
         let cy = bar.center().y;
         let font = ui_font(Weight::Medium, 13.0);
-        let room = width - if selected { 34.0 } else { 20.0 };
+        let room = (width - if selected { 34.0 } else { 20.0 }).max(0.0);
         paint_truncated_text(ui.painter(), bar.left() + 10.0, cy, room, target.label(), font, p.foreground);
         if selected {
-            paint_icon(ui, Icon::Check, Pos2::new(bar.right() - 15.0, cy), 14.0, p.accent_bright);
+            paint_icon(ui, Icon::Check, Pos2::new(bar.right() - 15.0, cy), 14.0, selected_accent);
         }
         let stroke = if resp.has_focus() {
             Stroke::new(2.0, p.border_focus)
         } else if selected {
-            Stroke::new(2.0, p.accent_bright)
+            Stroke::new(2.0, p.accent_text())
+        } else if resp.hovered() && !busy {
+            Stroke::new(1.0, p.border_accent)
         } else {
             Stroke::new(1.0, p.border)
         };
-        ui.painter().rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, card_radius, stroke, StrokeKind::Inside);
 
         let name = match &note {
             Some(note) => format!("{}: {note}", target.label()),
@@ -1389,10 +1613,12 @@ fn target_grid(
 
 /// Paints the live picture of `screen` as large as it fits in `area`, and keeps it current. Returns where
 /// it is and how large the screen is, or what to say in its place.
+#[allow(clippy::too_many_arguments)]
 fn paint_screen(
     ui: &Ui,
     cua: &mut CuaState,
     screen: Screen,
+    p: &Palette,
     stream_ok: bool,
     prefer_shm: bool,
     area: Rect,
@@ -1402,7 +1628,7 @@ fn paint_screen(
     if ui.is_rect_visible(area) {
         poll_screen(ui, cua, screen, false, stream_ok, prefer_shm, commands);
     }
-    fit_screen(ui, cua, screen, area)
+    fit_screen(ui, cua, screen, p, area)
 }
 
 fn poll_screen(
@@ -1427,7 +1653,7 @@ fn poll_screen(
     }
 }
 
-fn fit_screen(ui: &Ui, cua: &mut CuaState, screen: Screen, area: Rect) -> Result<(Rect, Vec2), String> {
+fn fit_screen(ui: &Ui, cua: &mut CuaState, screen: Screen, p: &Palette, area: Rect) -> Result<(Rect, Vec2), String> {
     let preview = cua.preview(screen);
     if let Some(error) = &preview.error {
         return Err(error.clone());
@@ -1441,7 +1667,9 @@ fn fit_screen(ui: &Ui, cua: &mut CuaState, screen: Screen, area: Rect) -> Result
     let scale = (area.width() / full.x).min(area.height() / full.y);
     let rect = Rect::from_center_size(area.center(), (full * scale).floor());
     let rect = Rect::from_min_size(rect.min.round(), rect.size());
-    egui::Image::new((tex_id, rect.size())).corner_radius(CornerRadius::same(4)).paint_at(ui, rect);
+    egui::Image::new((tex_id, rect.size()))
+        .corner_radius(surface_radius(p, 4))
+        .paint_at(ui, rect);
     Ok((rect, full))
 }
 
@@ -1480,7 +1708,13 @@ fn show_control(
         }
         let who = status.takeover.paused_by.as_deref();
         let by = who.map(|who| format!(" by {who}")).unwrap_or_default();
-        ui.label(muted(p, format!("The agent is paused{by}. Click the screen to use its mouse and keyboard.")));
+        ui.add(
+            egui::Label::new(muted(
+                p,
+                format!("The agent is paused{by}. Click the screen to use its mouse and keyboard."),
+            ))
+            .wrap(),
+        );
 
         let area = Rect::from_min_size(ui.cursor().min, ui.available_size().max(Vec2::splat(80.0)).floor());
         let stream_ok = state.cua_stream_supported();
@@ -1493,15 +1727,21 @@ fn show_control(
             .display_texture(ui.ctx())
             .map_or(area.height(), |(_, size)| {
                 (area.width() * size.y / size.x.max(1.0)).min(area.height()).floor()
-            });
+            })
+            .max(1.0);
         let (area, resp) = ui.allocate_exact_size(Vec2::new(area.width(), height), Sense::click_and_drag());
-        match fit_screen(ui, &mut state.cua, Screen::OwnDesktop, area) {
+        match fit_screen(ui, &mut state.cua, Screen::OwnDesktop, p, area) {
             Err(note) => {
                 state.cua.control.canvas = None;
-                ui.painter().rect_filled(area, CornerRadius::same(8), p.surface2);
-                let text = wrapped_galley(ui, &note, ui_font(Weight::Regular, 13.0), p.foreground_muted, area.width() - 16.0);
-                let corner = area.center() - text.size() * 0.5;
-                ui.painter().galley(corner.round(), text, p.foreground_muted);
+                ui.painter().rect(
+                    area,
+                    surface_radius(p, 8),
+                    p.surface2,
+                    Stroke::new(1.0, p.border),
+                    StrokeKind::Inside,
+                );
+                let loading = state.cua.preview(Screen::OwnDesktop).error.is_none();
+                paint_canvas_placeholder(ui, p, area, &note, loading);
             }
             Ok((rect, full)) => {
                 state.cua.control.canvas = Some(ActiveCanvas { rect, full });
@@ -1511,7 +1751,8 @@ fn show_control(
                 } else {
                     Stroke::new(1.0, p.border)
                 };
-                ui.painter().rect_stroke(rect, CornerRadius::same(4), stroke, StrokeKind::Outside);
+                ui.painter()
+                    .rect_stroke(rect, surface_radius(p, 4), stroke, StrokeKind::Outside);
             }
         }
         resp.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, "Desktop of the agent"));
@@ -1816,9 +2057,17 @@ fn show_setup_card(
             return;
         }
         for target in [EffectiveTarget::ThisComputer, EffectiveTarget::PrivateDesktop] {
+            let mut items = status
+                .prerequisites
+                .iter()
+                .filter(|item| item.target == target)
+                .peekable();
+            if items.peek().is_none() {
+                continue;
+            }
             hairline(ui, p);
             ui.label(RichText::new(target.label()).font(ui_font(Weight::Medium, 12.0)).color(p.foreground_muted));
-            for item in status.prerequisites.iter().filter(|item| item.target == target) {
+            for item in items {
                 show_prerequisite(ui, state, p, status, item, busy, commands);
             }
         }
@@ -1843,7 +2092,7 @@ fn show_prerequisite(
     let (icon, tone, label) = state_look(item.state);
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        heading_in(ui, p, icon, tone.color(p), &item.label, |ui| {
+        heading_in(ui, p, icon, p.status_text(tone.color(p), p.surface1), &item.label, |ui| {
             badge(ui, p, tone, label);
         });
         // Below the name, not below the icon.
@@ -1863,12 +2112,12 @@ fn show_prerequisite_detail(
     commands: &mut Vec<crate::client::UiCommand>,
 ) {
     if !item.detail.is_empty() {
-        ui.label(muted(p, &item.detail));
+        ui.add(egui::Label::new(muted(p, &item.detail)).wrap());
     }
     if let Some(command) = &item.command {
         option_row(ui, p, "Command", |ui| {
             copy_button(ui, p, "Copy command", command);
-            let room = ui.available_width();
+            let room = ui.available_width().max(0.0);
             let text = middle_elided_galley(ui.painter(), command, ui_mono(11.5), p.foreground, room);
             let shown = ui.add(egui::Label::new(text).selectable(true));
             tooltip(shown, p, command, None);
@@ -1884,13 +2133,15 @@ fn show_prerequisite_detail(
         } else {
             "Downloading".to_owned()
         };
-        ui.label(muted(p, text));
+        ui.add(egui::Label::new(muted(p, text)).wrap());
         if pull.total > 0 {
             let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
             paint_meter(ui, p, bar, pull.done as f32 / pull.total as f32, p.meter());
         }
-        let line = wrapped_galley(ui, &pull.line, ui_mono(11.5), p.foreground_muted, ui.available_width());
-        ui.label(line);
+        if !pull.line.trim().is_empty() {
+            let line = wrapped_galley(ui, &pull.line, ui_mono(11.5), p.foreground_muted, ui.available_width());
+            ui.label(line);
+        }
         return;
     }
     if let Some(error) = pull.and_then(|pull| pull.error.as_deref()) {
@@ -1927,7 +2178,7 @@ fn show_local_card(
             Some(ver) => format!("cua-driver {ver}"),
             None => "cua-driver not detected".to_owned(),
         };
-        ui.label(muted(p, version_line));
+        ui.add(egui::Label::new(muted(p, version_line)).wrap());
 
         let mut local_enabled = status.config.local_control_enabled;
         ui.add_enabled_ui(!busy, |ui| {
@@ -1944,14 +2195,20 @@ fn show_local_card(
         if permissions.accessibility == "denied" || permissions.screen_recording == "denied" {
             notice(ui, p, Icon::TriangleAlert, Tone::Warning, &text);
         } else if !text.is_empty() {
-            ui.label(muted(p, text));
+            ui.add(egui::Label::new(muted(p, text)).wrap());
         }
 
+        if !status.local.running || status.local.using_custom_socket {
+            state.cua.confirm_stop_local = false;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(6.0);
             if status.local.running && !status.local.using_custom_socket {
                 if state.cua.confirm_stop_local {
-                    if let Some(yes) = confirm_removal(ui, p, "Stop driver") {
+                    let answer = ui
+                        .add_enabled_ui(!busy, |ui| confirm_removal(ui, p, "Stop driver"))
+                        .inner;
+                    if let Some(yes) = answer {
                         state.cua.confirm_stop_local = false;
                         if yes {
                             commands.push(state.cua.control("stop_local"));
@@ -1959,26 +2216,40 @@ fn show_local_card(
                     }
                 } else {
                     ui.add_enabled_ui(!busy, |ui| {
-                        if TextButton::new(ButtonKind::Secondary, "Stop driver")
+                        let btn = TextButton::new(ButtonKind::Secondary, "Stop driver")
                             .icon(Icon::CircleStop)
-                            .show(ui, p)
-                            .clicked()
-                        {
+                            .show(ui, p);
+                        if tooltip(btn, p, "Stop the local cua-driver background service", None).clicked() {
                             state.cua.confirm_stop_local = true;
+                            state.cua.confirm_stop_private = false;
+                            state.cua.confirm_reset_private = false;
                         }
                     });
                 }
             } else if !status.local.using_custom_socket {
                 let can_start = !busy && status.config.local_control_enabled && status.local.available;
-                ui.add_enabled_ui(can_start, |ui| {
-                    if TextButton::new(ButtonKind::Secondary, "Start driver")
-                        .icon(Icon::CirclePlay)
-                        .show(ui, p)
-                        .clicked()
-                    {
-                        commands.push(state.cua.control("start_local"));
-                    }
-                });
+                let disabled_tip = if !status.local.available {
+                    Some("Install cua-driver to start local control")
+                } else if !status.config.local_control_enabled {
+                    Some("Enable local control above first")
+                } else {
+                    None
+                };
+                let resp = ui
+                    .add_enabled_ui(can_start, |ui| {
+                        TextButton::new(ButtonKind::Secondary, "Start driver")
+                            .icon(Icon::CirclePlay)
+                            .show(ui, p)
+                    })
+                    .inner;
+                let resp = if let Some(tip) = disabled_tip {
+                    resp.on_disabled_hover_text(tip)
+                } else {
+                    resp
+                };
+                if resp.clicked() {
+                    commands.push(state.cua.control("start_local"));
+                }
             }
         });
 
@@ -1993,7 +2264,7 @@ fn show_local_card(
         }
 
         if overlay {
-            option_row(ui, p, "Cursor motion", |ui| {
+            responsive_option_row(ui, p, "Cursor motion", |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     if let Some(motion) = segmented_control(
                         ui,
@@ -2044,10 +2315,13 @@ fn show_private_desktop_card(
             .runtime
             .as_deref()
             .unwrap_or("No container runtime");
-        ui.label(muted(
-            p,
-            format!("{runtime} · {}", status.private_desktop.container_name),
-        ));
+        ui.add(
+            egui::Label::new(muted(
+                p,
+                format!("{runtime} · {}", status.private_desktop.container_name),
+            ))
+            .wrap(),
+        );
 
         if let Some(hint) = &status.private_desktop.setup_hint
             && status.private_desktop.state != PrivateDesktopState::Running
@@ -2059,7 +2333,7 @@ fn show_private_desktop_card(
             notice(ui, p, Icon::CircleAlert, Tone::Danger, err);
         }
 
-        option_row(ui, p, "Isolation", |ui| {
+        responsive_option_row(ui, p, "Isolation", |ui| {
             ui.add_enabled_ui(!busy, |ui| {
                 if let Some(iso) = segmented_control(
                     ui,
@@ -2079,7 +2353,7 @@ fn show_private_desktop_card(
             });
         });
 
-        option_row(ui, p, "Workspace", |ui| {
+        responsive_option_row(ui, p, "Workspace", |ui| {
             ui.add_enabled_ui(!busy, |ui| {
                 if let Some(share) = segmented_control(
                     ui,
@@ -2100,11 +2374,20 @@ fn show_private_desktop_card(
             });
         });
 
+        if status.private_desktop.state != PrivateDesktopState::Running {
+            state.cua.confirm_stop_private = false;
+        }
+        if !status.private_desktop.runtime_ready {
+            state.cua.confirm_reset_private = false;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(6.0);
             if status.private_desktop.state == PrivateDesktopState::Running {
                 if state.cua.confirm_stop_private {
-                    if let Some(yes) = confirm_removal(ui, p, "Stop desktop") {
+                    let answer = ui
+                        .add_enabled_ui(!busy, |ui| confirm_removal(ui, p, "Stop desktop"))
+                        .inner;
+                    if let Some(yes) = answer {
                         state.cua.confirm_stop_private = false;
                         if yes {
                             commands.push(state.cua.control("stop_private"));
@@ -2112,12 +2395,13 @@ fn show_private_desktop_card(
                     }
                 } else {
                     ui.add_enabled_ui(!busy, |ui| {
-                        if TextButton::new(ButtonKind::Secondary, "Stop desktop")
+                        let btn = TextButton::new(ButtonKind::Secondary, "Stop desktop")
                             .icon(Icon::CircleStop)
-                            .show(ui, p)
-                            .clicked()
-                        {
+                            .show(ui, p);
+                        if tooltip(btn, p, "Stop the running private desktop container", None).clicked() {
                             state.cua.confirm_stop_private = true;
+                            state.cua.confirm_stop_local = false;
+                            state.cua.confirm_reset_private = false;
                         }
                     });
                 }
@@ -2125,34 +2409,64 @@ fn show_private_desktop_card(
                 let can_start = !busy
                     && status.private_desktop.runtime_ready
                     && status.private_desktop.image_ready;
-                ui.add_enabled_ui(can_start, |ui| {
-                    if TextButton::new(ButtonKind::Secondary, "Start desktop")
-                        .icon(Icon::CirclePlay)
-                        .show(ui, p)
-                        .clicked()
-                    {
-                        commands.push(state.cua.control("start_private"));
-                    }
-                });
+                let disabled_tip = if !status.private_desktop.runtime_ready {
+                    Some("Start Docker or Podman first")
+                } else if !status.private_desktop.image_ready {
+                    Some("Pull the desktop image in Setup first")
+                } else {
+                    None
+                };
+                let resp = ui
+                    .add_enabled_ui(can_start, |ui| {
+                        TextButton::new(ButtonKind::Secondary, "Start desktop")
+                            .icon(Icon::CirclePlay)
+                            .show(ui, p)
+                    })
+                    .inner;
+                let resp = if let Some(tip) = disabled_tip {
+                    resp.on_disabled_hover_text(tip)
+                } else {
+                    resp
+                };
+                if resp.clicked() {
+                    commands.push(state.cua.control("start_private"));
+                }
             }
 
             if state.cua.confirm_reset_private {
-                if let Some(yes) = confirm_removal(ui, p, "Reset desktop") {
+                let answer = ui
+                    .add_enabled_ui(!busy, |ui| confirm_removal(ui, p, "Reset desktop"))
+                    .inner;
+                if let Some(yes) = answer {
                     state.cua.confirm_reset_private = false;
                     if yes {
                         commands.push(state.cua.control("reset_private"));
                     }
                 }
             } else {
-                ui.add_enabled_ui(!busy && status.private_desktop.runtime_ready, |ui| {
-                    if TextButton::new(ButtonKind::Danger, "Reset desktop")
-                        .icon(Icon::RotateCcw)
-                        .show(ui, p)
-                        .clicked()
-                    {
-                        state.cua.confirm_reset_private = true;
-                    }
-                });
+                let can_reset = !busy && status.private_desktop.runtime_ready;
+                let resp = ui
+                    .add_enabled_ui(can_reset, |ui| {
+                        TextButton::new(ButtonKind::Danger, "Reset desktop")
+                            .icon(Icon::RotateCcw)
+                            .show(ui, p)
+                    })
+                    .inner;
+                let resp = if !status.private_desktop.runtime_ready {
+                    resp.on_disabled_hover_text("Start Docker or Podman first")
+                } else {
+                    tooltip(
+                        resp,
+                        p,
+                        "Stop and recreate the desktop container from scratch",
+                        None,
+                    )
+                };
+                if resp.clicked() {
+                    state.cua.confirm_reset_private = true;
+                    state.cua.confirm_stop_private = false;
+                    state.cua.confirm_stop_local = false;
+                }
             }
         });
     });
@@ -2204,11 +2518,11 @@ fn show_diagnostics_card(
             } else {
                 enabled.join(", ")
             };
-            ui.label(muted(p, format!("Features: {list}")));
+            ui.add(egui::Label::new(muted(p, format!("Features: {list}"))).wrap());
         }
 
         for probe in &status.local.probes {
-            ui.horizontal_wrapped(|ui| {
+            let row = ui.horizontal_wrapped(|ui| {
                 let (tone, label) = match probe.status.as_str() {
                     "ok" => (Tone::Success, "OK"),
                     "warn" => (Tone::Warning, "Warning"),
@@ -2221,8 +2535,11 @@ fn show_diagnostics_card(
                         .font(ui_font(Weight::Medium, 13.0))
                         .color(p.foreground),
                 );
-                ui.label(muted(p, &probe.message));
+                ui.add(egui::Label::new(muted(p, &probe.message)).wrap());
             });
+            if let Some(detail) = probe.detail.as_deref().filter(|d| !d.trim().is_empty()) {
+                tooltip(row.response, p, detail, None);
+            }
         }
 
         if !status.hints.is_empty() {
@@ -2233,7 +2550,7 @@ fn show_diagnostics_card(
         }
 
         hairline(ui, p);
-        ui.label(muted(p, "Custom cua-driver socket override (optional)"));
+        ui.add(egui::Label::new(muted(p, "Custom cua-driver socket override (optional)")).wrap());
         let field = text_field(
             ui,
             p,
@@ -2241,24 +2558,24 @@ fn show_diagnostics_card(
             &mut state.cua.custom_socket_draft,
             "Such as /tmp/remote-cua.sock",
             ui.available_width(),
-            FieldStyle::default(),
+            FieldStyle {
+                mono: true,
+                ..Default::default()
+            },
         );
         if field.changed() {
             state.cua.custom_socket_dirty = true;
         }
-        ui.horizontal(|ui| {
+        let socket_submitted = !busy && field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut apply_socket = socket_submitted;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
             ui.add_enabled_ui(!busy, |ui| {
                 if TextButton::new(ButtonKind::Secondary, "Apply socket")
                     .show(ui, p)
                     .clicked()
                 {
-                    let val = state.cua.custom_socket_draft.trim();
-                    let next = if val.is_empty() {
-                        serde_json::Value::Null
-                    } else {
-                        json!(val)
-                    };
-                    commands.push(state.cua.set_config(json!({ "customSocketPath": next })));
+                    apply_socket = true;
                 }
                 if status.config.custom_socket_path.is_some()
                     && TextButton::new(ButtonKind::Ghost, "Clear")
@@ -2278,6 +2595,16 @@ fn show_diagnostics_card(
                 }
             });
         });
+        if apply_socket {
+            state.cua.custom_socket_dirty = false;
+            let val = state.cua.custom_socket_draft.trim();
+            let next = if val.is_empty() {
+                serde_json::Value::Null
+            } else {
+                json!(val)
+            };
+            commands.push(state.cua.set_config(json!({ "customSocketPath": next })));
+        }
     });
 }
 
@@ -3080,5 +3407,86 @@ mod tests {
         state.close_cua_tab();
         assert!(!state.has_cua_tab());
         assert_eq!(state.active_view, ActiveView::Conversation);
+    }
+
+    #[test]
+    fn stopped_desktop_without_runtime_shows_single_settings_action() {
+        let (ctx, mut state, _sent) = connected();
+        state.open_cua_tab();
+        receive(
+            &mut state,
+            json!({
+                "resolution": { "requested": "private-desktop", "effective": "unavailable" },
+                "privateDesktop": {
+                    "state": "stopped",
+                    "runtimeReady": false,
+                    "imageReady": false
+                },
+                "takeover": { "paused": false }
+            }),
+        );
+        let texts = render_tab_texts(&ctx, &mut state);
+        assert!(texts.iter().any(|t| t == "Open desktop settings"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t == "Desktop settings"),
+            "must not render a duplicate Desktop settings button when primary action already opens settings: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn desktop_tab_settings_opens_while_in_control_and_narrow_toolbar_stacks_without_overlap() {
+        let (ctx, mut state, _sent) = connected();
+        state.daemon_url = "wss://studio.example.com:6767/ws".into();
+        let mut info = crate::protocol::ServerInfo::default();
+        info.hostname = "studio".into();
+        state.connection = ConnectionState::Connected(info);
+        state.open_cua_tab();
+        receive(
+            &mut state,
+            json!({
+                "resolution": { "requested": "private-desktop", "effective": "private-desktop" },
+                "privateDesktop": { "state": "running", "runtimeReady": true, "imageReady": true },
+                "takeover": { "paused": true, "pausedBy": "maci" },
+                "tailremote": { "supported": true, "installed": true, "running": false }
+            }),
+        );
+
+        // 1. Narrow toolbar stacks onto two rows so left controls and right actions never overlap.
+        let narrow = texts_of(&ctx, Vec2::new(540.0, 640.0), Vec::new(), |ui| {
+            crate::flow::begin_pass(false);
+            show_tab(ui, &mut state);
+        });
+        let own_rect = narrow.iter().find(|(t, _)| t == "Own desktop").expect("Own desktop").1;
+        let hand_back_rect = narrow.iter().find(|(t, _)| t == "Hand back").expect("Hand back").1;
+        assert!(
+            hand_back_rect.top() >= own_rect.bottom(),
+            "narrow toolbar should stack actions below selectors instead of overlapping: own={own_rect:?}, hand_back={hand_back_rect:?}"
+        );
+
+        // 2. Opening desktop settings while in control renders the settings cards (not show_control).
+        state.cua.tab_settings_open = true;
+        let texts = render_tab_texts(&ctx, &mut state);
+        assert!(
+            texts.iter().any(|t| t == "Where this agent works"),
+            "desktop settings should stay accessible while user has control: {texts:?}"
+        );
+
+        // 3. Paused takeover on ThisComputer still shows Hand back in the toolbar.
+        state.cua.tab_settings_open = false;
+        receive(
+            &mut state,
+            json!({
+                "config": { "localControlEnabled": true },
+                "resolution": { "requested": "this-computer", "effective": "this-computer" },
+                "local": { "available": true, "running": true },
+                "privateDesktop": { "state": "stopped" },
+                "takeover": { "paused": true, "pausedBy": "maci" }
+            }),
+        );
+        let texts = render_tab_texts(&ctx, &mut state);
+        assert!(
+            texts.iter().any(|t| t == "Hand back"),
+            "paused local session must offer Hand back in the toolbar: {texts:?}"
+        );
     }
 }

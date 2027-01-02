@@ -142,8 +142,60 @@ fn text_has_a_contrast_of_seven_in_settings_and_the_command_center() {
         }
         let page = state.palette.surface0;
         found.extend(faint(&shown(&ctx, &mut state, Vec::new()), page, &mut rows).into_iter().map(|line| format!("{kind:?} commands {line}")));
+        state.command_center.open_with_scope(crate::state::CommandScope::Themes);
+        for key in [Key::ArrowDown, Key::ArrowDown] {
+            shown(&ctx, &mut state, key_press(key));
+        }
+        let page = state.palette.surface0;
+        found.extend(faint(&shown(&ctx, &mut state, Vec::new()), page, &mut rows).into_iter().map(|line| format!("{kind:?} theme-palette {line}")));
     }
     println!("measured {rows} rows of text");
     assert!(rows > 1000, "only {rows}");
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn text_has_a_contrast_of_seven_in_the_theme_picker_menu() {
+    let (mut found, mut rows) = (BTreeSet::new(), 0);
+    for kind in KINDS {
+        let (ctx, mut state) = test_ctx_and_state();
+        state.config.animate_interface = false;
+        state.config.experimental_aot_plugins = true;
+        state.aot_plugins.show_output("extra-themes", serde_json::json!({
+            "themes": [{ "id": "hc-plugin", "name": "HC Plugin", "appearance": if kind.is_dark() { "dark" } else { "light" } }],
+        }));
+        state.set_theme(&ctx, kind);
+        state.active_view = ActiveView::Settings;
+        for _ in 0..3 {
+            shown(&ctx, &mut state, Vec::new());
+        }
+        let p = state.palette;
+        let run = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(raw_input(events), |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_width(244.0);
+                    ui.set_max_height(360.0);
+                    let find = |query: &str| crate::ui::command_center::matching_themes(state.plugin_themes(), query, |_| true);
+                    crate::ui::theme_rows::theme_menu(
+                        ui,
+                        &p,
+                        find,
+                        |theme| state.uses_theme(theme),
+                        || state.auto_palettes(),
+                    );
+                });
+                crate::high_contrast::dress(ui.ctx());
+            });
+            out.textures_delta.clear();
+            std::mem::take(&mut out.shapes)
+        };
+        for _ in 0..2 {
+            run(Vec::new());
+        }
+        run(key_press(Key::ArrowDown));
+        let shapes = run(key_press(Key::ArrowDown));
+        found.extend(faint(&shapes, p.surface1, &mut rows).into_iter().map(|line| format!("{kind:?} theme-menu {line}")));
+    }
+    assert!(rows > 20, "only {rows}");
     assert!(found.is_empty(), "{found:#?}");
 }

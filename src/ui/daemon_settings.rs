@@ -7,11 +7,12 @@ use crate::icons::Icon;
 use crate::protocol::{
     DaemonConfig, ProviderConfigField, ProviderSnapshotEntry, WorkspaceSandboxSettings, browser_tools_patch,
 };
-use crate::theme::Palette;
+use crate::theme::{Palette, ui_row};
 use crate::ui::settings::{field_label, row_rule, section_gap, section_heading, setting_row, setting_row_with};
 use crate::ui::widgets::{
-    ButtonKind, FieldStyle, MenuRow, SelectStyle, TextButton, Tone, busy_button, card, confirm_dialog, growing_field,
-    menu_row, muted, notice, paint_provider, select, text_field, toggle_switch,
+    ButtonKind, FieldStyle, MenuRow, SelectStyle, TextButton, Tone, badge, busy_button,
+    cached_no_wrap_galley, card, confirm_dialog, growing_field, loading_row, menu_row, muted,
+    notice, paint_provider, pointer_in, select, text_field, toggle_switch, tooltip,
 };
 use egui::Ui;
 use serde_json::{Value, json};
@@ -76,7 +77,8 @@ impl Rows<'_> {
     fn below(&mut self, title: &str, hint: &str, control: impl FnOnce(&mut Ui)) {
         self.ui.add_space(8.0);
         let row = self.ui.available_rect_before_wrap();
-        let beside_icon = egui::UiBuilder::new().max_rect(row.with_min_x(row.left() + ICON_COLUMN));
+        let min_x = (row.left() + ICON_COLUMN).min(row.right());
+        let beside_icon = egui::UiBuilder::new().max_rect(row.with_min_x(min_x));
         self.ui.scope_builder(beside_icon, |ui| setting_row(ui, self.p, title, hint, control));
     }
 
@@ -112,6 +114,7 @@ fn prompt_field(
     saved: &mut String,
     draft: &mut Option<String>,
     (hint, default): (&str, &str),
+    saving: bool,
 ) -> Option<String> {
     let mut text = draft.clone().unwrap_or_else(|| saved.clone());
     let width = ui.available_width();
@@ -123,7 +126,10 @@ fn prompt_field(
     let (save, discard) = ui
         .horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let save = TextButton::new(ButtonKind::Primary, "Save").show(ui, p).clicked();
+            let save = busy_button(TextButton::new(ButtonKind::Primary, "Save"), saving)
+                .enabled(!saving)
+                .show(ui, p)
+                .clicked();
             let discard = TextButton::new(ButtonKind::Secondary, "Discard").show(ui, p).clicked();
             (save, discard)
         })
@@ -165,6 +171,7 @@ fn show_agent_shell_row(
     inherited: Option<&str>,
     available: &[String],
     draft: &mut Option<String>,
+    saving: bool,
 ) {
     rows.separate();
     let is_custom = saved.as_deref().is_some_and(|path| !available.iter().any(|item| item == path));
@@ -177,7 +184,7 @@ fn show_agent_shell_row(
     let mut selected_patch: Option<Option<String>> = None;
     let mut open_custom = false;
     setting_row(rows.ui, rows.p, "Shell", &hint, |ui| {
-        let style = SelectStyle { width: Some(210.0), ..Default::default() };
+        let style = SelectStyle { width: Some(ui.available_width().min(ui_row(210.0))), ..Default::default() };
         select(ui, rows.p, "agent_shell_select", &button_label, style, |ui| {
             let default_detail = inherited.unwrap_or("");
             if menu_row(
@@ -255,13 +262,16 @@ fn show_agent_shell_row(
             width,
             FieldStyle { mono: true, ..Default::default() },
         );
-        let enter = resp.lost_focus() && rows.ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let enter = !saving && resp.lost_focus() && rows.ui.input(|i| i.key_pressed(egui::Key::Enter));
         rows.ui.add_space(8.0);
         let (save, cancel) = rows
             .ui
             .horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let save = TextButton::new(ButtonKind::Primary, "Save").show(ui, rows.p).clicked();
+                let save = busy_button(TextButton::new(ButtonKind::Primary, "Save"), saving)
+                    .enabled(!saving)
+                    .show(ui, rows.p)
+                    .clicked();
                 let cancel = TextButton::new(ButtonKind::Secondary, "Cancel").show(ui, rows.p).clicked();
                 (save, cancel)
             })
@@ -283,7 +293,7 @@ fn show_agent_shell_row(
 /// Tells why the daemon's settings are missing.
 pub(super) fn show_missing(ui: &mut Ui, p: &Palette, connected: bool) {
     if connected {
-        ui.label(muted(p, "Loading daemon settings"));
+        loading_row(ui, p, "Loading daemon settings");
     } else {
         notice(ui, p, Icon::Info, Tone::Info, "Connect in Settings → Connection to manage daemon settings.");
     }
@@ -313,7 +323,6 @@ fn show_workspace_sandbox_section(
     draft: &mut Option<WorkspaceSandboxLimitsDraft>,
     saving: bool,
 ) -> Option<Value> {
-    section_gap(ui);
     let about = "Archiving a workspace stops its grouped agents, terminals and scripts.";
     crate::ui::settings::section_heading(ui, p, "Workspace limits", about);
     rows(ui, p, |rows| {
@@ -328,7 +337,7 @@ fn show_workspace_sandbox_section(
         let current_label = workspace_sandbox_mode_label(&ws.mode).to_owned();
         let mut selected_mode: Option<String> = None;
         setting_row(rows.ui, rows.p, "Workspace sandbox", &active_hint, |ui| {
-            let style = SelectStyle { width: Some(210.0), ..Default::default() };
+            let style = SelectStyle { width: Some(ui.available_width().min(ui_row(210.0))), ..Default::default() };
             select(ui, rows.p, "workspace_sandbox_mode", &current_label, style, |ui| {
                 for (id, label, detail) in WORKSPACE_SANDBOX_MODES {
                     if menu_row(
@@ -372,19 +381,60 @@ fn show_workspace_sandbox_section(
         }
         let mut current = draft.clone().unwrap_or_else(|| saved.clone());
         let mut edited = false;
-        let width = ((rows.ui.available_width() - 12.0) / 2.0).max(120.0);
+        let avail = rows.ui.available_width();
+        let stacked = avail < ui_row(520.0);
+        let col_width = if stacked { avail } else { ((avail - 12.0) / 2.0).max(120.0) };
+        let label_font = crate::theme::ui_font(fastframe_fonts::Weight::Medium, 13.0);
         let mut pair = |ui: &mut Ui, fields: [(&str, &str, &str, &mut String); 2]| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                for (id, label, example, value) in fields {
-                    ui.vertical(|ui| {
-                        field_label(ui, rows.p, label);
-                        let hint = format!("No limit, or {example}");
-                        let style = FieldStyle { mono: true, ..Default::default() };
-                        edited |= text_field(ui, rows.p, id, value, &hint, width, style).changed();
-                    });
+            if stacked {
+                for (idx, (id, label, example, value)) in fields.into_iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(12.0);
+                    }
+                    field_label(ui, rows.p, label);
+                    let hint = format!("No limit, or {example}");
+                    let style = FieldStyle { mono: true, ..Default::default() };
+                    edited |= text_field(ui, rows.p, id, value, &hint, col_width, style).changed();
                 }
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    for (id, label, example, value) in fields {
+                        ui.allocate_ui_with_layout(
+                            egui::Vec2::new(col_width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(col_width);
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(label)
+                                            .font(label_font.clone())
+                                            .color(rows.p.foreground),
+                                    )
+                                    .truncate(),
+                                );
+                                if pointer_in(ui, resp.rect) {
+                                    let full_w = cached_no_wrap_galley(
+                                        ui.painter(),
+                                        label,
+                                        label_font.clone(),
+                                        rows.p.foreground,
+                                    )
+                                    .size()
+                                    .x;
+                                    if full_w > col_width + 1.0 {
+                                        tooltip(resp, rows.p, label, None);
+                                    }
+                                }
+                                ui.add_space(6.0);
+                                let hint = format!("No limit, or {example}");
+                                let style = FieldStyle { mono: true, ..Default::default() };
+                                edited |= text_field(ui, rows.p, id, value, &hint, col_width, style).changed();
+                            },
+                        );
+                    }
+                });
+            }
         };
         pair(rows.ui, [
             ("ws_sandbox_memory", "Memory (at least 16M)", "4G, 25%", &mut current.memory),
@@ -416,7 +466,10 @@ fn show_workspace_sandbox_section(
                 .ui
                 .horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let save = TextButton::new(ButtonKind::Primary, "Save").enabled(!saving).show(ui, rows.p).clicked();
+                    let save = busy_button(TextButton::new(ButtonKind::Primary, "Save"), saving)
+                        .enabled(!saving)
+                        .show(ui, rows.p)
+                        .clicked();
                     let discard = TextButton::new(ButtonKind::Secondary, "Discard").show(ui, rows.p).clicked();
                     (save, discard)
                 })
@@ -536,14 +589,20 @@ pub(super) fn git_limits(
         ui.push_id(key, |ui| {
             let saved = saved.to_string();
             let mut text = draft.clone().unwrap_or_else(|| saved.clone());
+            let mut entered = false;
             setting_row(ui, p, title, hint, |ui| {
-                if text_field(ui, p, key, &mut text, title, 112.0, FieldStyle::default()).changed() {
+                let field_w = ui.available_width().min(ui_row(112.0));
+                let resp = text_field(ui, p, key, &mut text, "Limit", field_w, FieldStyle { mono: true, ..Default::default() });
+                if resp.changed() {
                     *draft = Some(text.clone());
                 }
+                entered = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             });
             let limit = text.trim().parse::<u64>().ok().filter(|n| (1..=9_007_199_254_740_991).contains(n));
             let error = limit.is_none().then_some("Enter a whole number between 1 and 9,007,199,254,740,991.");
-            if save_draft(ui, p, draft, &saved, error, saving).is_some() && let Some(limit) = limit {
+            let submitted = save_draft(ui, p, draft, &saved, error, saving).is_some()
+                || (entered && !saving && error.is_none() && draft.as_deref().is_some_and(|v| v != saved));
+            if submitted && let Some(limit) = limit {
                 *draft = Some(limit.to_string());
                 patch = Some(json!({ "git": { key: limit } }));
             }
@@ -567,15 +626,31 @@ fn terminal_hooks(rows: &mut Rows<'_>, on: &mut bool, pending: &mut Option<bool>
         *pending = None;
         return;
     }
-    let (question, detail, button) = if next {
-        ("Install terminal agent hooks?", "The daemon will edit agent configuration files on its computer to report terminal activity.", "Install hooks")
+    let (question, detail, button, kind) = if next {
+        (
+            "Install terminal agent hooks?",
+            "The daemon will edit agent configuration files on its computer to report terminal activity.",
+            "Install hooks",
+            ButtonKind::Primary,
+        )
     } else {
-        ("Remove terminal agent hooks?", "The daemon will remove its hooks from agent configuration files on its computer.", "Remove hooks")
+        (
+            "Remove terminal agent hooks?",
+            "The daemon will remove its hooks from agent configuration files on its computer.",
+            "Remove hooks",
+            ButtonKind::Danger,
+        )
     };
     if let Some(accepted) = confirm_dialog(
-        rows.ui.ctx(), rows.p, "terminal_hooks", 420.0, question,
-        |ui| { ui.label(muted(rows.p, detail)); },
-        TextButton::new(ButtonKind::Primary, button),
+        rows.ui.ctx(),
+        rows.p,
+        "terminal_hooks",
+        ui_row(420.0),
+        question,
+        |ui| {
+            ui.add(egui::Label::new(muted(rows.p, detail)).wrap());
+        },
+        TextButton::new(kind, button),
     ) {
         *pending = None;
         if accepted {
@@ -605,12 +680,14 @@ pub fn show(ui: &mut Ui, p: &Palette, daemon: DaemonView<'_>, level: crate::conf
         || config.auto_archive_after_merge.is_some();
     let has_prompt = config.default_system_prompt.is_some() || config.append_system_prompt.is_some();
     if !supports_profiles && !has_agents && providers.is_empty() && !expert {
+        crate::ui::settings::group_heading(ui, p, Icon::Bot, "Running agents", "Manage agent startup, cleanup and providers.");
         notice(ui, p, Icon::Info, Tone::Neutral, "No standard agent settings are available on this daemon.");
         return None;
     }
     let empty = !supports_profiles && !has_agents && !has_prompt && config.tools.is_none()
         && config.workspace_sandbox.is_none() && metadata.is_none();
     if empty {
+        crate::ui::settings::group_heading(ui, p, Icon::Bot, "Running agents", "Manage agent startup, cleanup and providers.");
         let why = "This daemon has no settings for running agents. Update the daemon to set them up here.";
         notice(ui, p, Icon::Info, Tone::Info, why);
     }
@@ -641,7 +718,7 @@ pub fn show(ui: &mut Ui, p: &Palette, daemon: DaemonView<'_>, level: crate::conf
             {
                 let inherited = config.default_agent_shell.as_deref();
                 let available = config.available_agent_shells.as_deref().unwrap_or(&[]);
-                show_agent_shell_row(rows, saved, inherited, available, &mut drafts.agent_shell);
+                show_agent_shell_row(rows, saved, inherited, available, &mut drafts.agent_shell, saving);
             }
             rows.switch(
                 &mut config.resume_on_startup,
@@ -656,7 +733,7 @@ pub fn show(ui: &mut Ui, p: &Palette, daemon: DaemonView<'_>, level: crate::conf
                 field_label(rows.ui, p, "Resume prompt");
                 let prompts = (RESUME_PROMPT, RESUME_PROMPT);
                 let draft = &mut drafts.resume_prompt;
-                if let Some(text) = prompt_field(rows.ui, p, "resume_prompt", saved, draft, prompts) {
+                if let Some(text) = prompt_field(rows.ui, p, "resume_prompt", saved, draft, prompts, saving) {
                     rows.patch = Some(json!({ "resumePrompt": text }));
                 }
             }
@@ -694,19 +771,23 @@ pub fn show(ui: &mut Ui, p: &Palette, daemon: DaemonView<'_>, level: crate::conf
             for entry in providers {
                 rows.separate();
                 let (note, tone) = provider_note(entry);
-                let color = tone.map_or(p.foreground_muted, |tone| tone.color(p));
+                let color = tone.map_or(p.foreground_muted, |tone| p.status_text(tone.color(p), p.surface1));
                 let name = provider_entry_name(&entry.provider, entry.label.as_deref());
                 let mut on = entry.enabled.unwrap_or(true);
                 let mut toggled = false;
                 let row = rows.ui.available_rect_before_wrap();
-                let beside_icon = egui::UiBuilder::new().max_rect(row.with_min_x(row.left() + ICON_COLUMN));
-                rows.ui.scope_builder(beside_icon, |ui| {
-                    let text = setting_row_with(ui, p, (&name, &note, color), |ui| {
-                        toggled = toggle_switch(ui, p, &mut on, &name);
-                    });
-                    let center = egui::Pos2::new(row.left() + 9.0, text.center().y);
-                    paint_provider(ui, p, &entry.provider, center, 18.0);
-                });
+                let min_x = (row.left() + ICON_COLUMN).min(row.right());
+                let beside_icon = egui::UiBuilder::new().max_rect(row.with_min_x(min_x));
+                let text = rows.ui.push_id(&entry.provider, |ui| {
+                    ui.scope_builder(beside_icon, |ui| {
+                        setting_row_with(ui, p, (&name, &note, color), |ui| {
+                            toggled = toggle_switch(ui, p, &mut on, &name);
+                        })
+                    })
+                    .inner
+                }).inner;
+                let center = egui::Pos2::new(row.left() + 9.0, text.center().y);
+                paint_provider(rows.ui, p, &entry.provider, center, 18.0);
                 if toggled {
                     entry.enabled = Some(on);
                     rows.patch = Some(json!({ "providers": { entry.provider.as_str(): { "enabled": on } } }));
@@ -715,8 +796,7 @@ pub fn show(ui: &mut Ui, p: &Palette, daemon: DaemonView<'_>, level: crate::conf
                     && let Some(settings) = entry.instance_settings.as_mut()
                 {
                     let mut updated: Option<(String, Value)> = None;
-                    let fields = settings.fields.clone();
-                    for field in &fields {
+                    for field in &settings.fields {
                         match field {
                             ProviderConfigField::Select {
                                 key,
@@ -746,7 +826,10 @@ pub fn show(ui: &mut Ui, p: &Palette, daemon: DaemonView<'_>, level: crate::conf
                                 let mut picked: Option<String> = None;
                                 rows.below(label, hint, |ui| {
                                     let id = format!("provider_setting_{}_{}", entry.provider, key);
-                                    let style = SelectStyle { width: Some(210.0), ..Default::default() };
+                                    let style = SelectStyle {
+                                        width: Some(ui.available_width().min(ui_row(210.0))),
+                                        ..Default::default()
+                                    };
                                     select(ui, p, &id, &current_label, style, |ui| {
                                         for opt in options {
                                             let row = MenuRow {
@@ -786,7 +869,9 @@ pub fn show(ui: &mut Ui, p: &Palette, daemon: DaemonView<'_>, level: crate::conf
                                 let hint = description.as_deref().unwrap_or("");
                                 let mut changed = false;
                                 rows.below(label, hint, |ui| {
-                                    changed = toggle_switch(ui, p, &mut checked, label);
+                                    ui.push_id((&entry.provider, key), |ui| {
+                                        changed = toggle_switch(ui, p, &mut checked, label);
+                                    });
                                 });
                                 if changed {
                                     updated = Some((key.clone(), Value::Bool(checked)));
@@ -797,11 +882,11 @@ pub fn show(ui: &mut Ui, p: &Palette, daemon: DaemonView<'_>, level: crate::conf
                                     continue;
                                 }
                                 let is_set = settings.secret_status.get(key) == Some(&true);
-                                rows.below(label, "Can only be entered in the Paseo app.", |ui| {
+                                rows.below(label, "Managed on the daemon host. Cannot be edited here.", |ui| {
                                     let state = if is_set { "Set" } else { "Missing" };
-                                    let color = if is_set { p.foreground_muted } else { Tone::Warning.color(p) };
+                                    let tone = if is_set { Tone::Neutral } else { Tone::Warning };
                                     let name = format!("{label}: {state}");
-                                    ui.label(muted(p, state).color(color)).widget_info(|| {
+                                    badge(ui, p, tone, state).widget_info(|| {
                                         egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &name)
                                     });
                                 });
@@ -841,7 +926,7 @@ pub fn show(ui: &mut Ui, p: &Palette, daemon: DaemonView<'_>, level: crate::conf
                 *draft = Some(text);
             }
             ui.add_space(6.0);
-            ui.label(muted(p, "Leave blank to use the default instructions."));
+            ui.add(egui::Label::new(muted(p, "Leave blank to use the default instructions.")).wrap());
             if let Some(value) = save_draft(ui, p, draft, saved, None, saving) {
                 *draft = Some(value.clone());
                 patch = Some(json!({ "metadataGeneration": { "instructions": value } }));
@@ -864,7 +949,7 @@ pub fn show(ui: &mut Ui, p: &Palette, daemon: DaemonView<'_>, level: crate::conf
                 field_label(rows.ui, p, "Your instructions");
                 let prompts = ("Always keep replies concise.", "");
                 let draft = &mut drafts.system_prompt;
-                if let Some(text) = prompt_field(rows.ui, p, "system_prompt", saved, draft, prompts) {
+                if let Some(text) = prompt_field(rows.ui, p, "system_prompt", saved, draft, prompts, saving) {
                     rows.patch = Some(json!({ "appendSystemPrompt": text }));
                 }
             }
@@ -921,6 +1006,7 @@ pub fn show(ui: &mut Ui, p: &Palette, daemon: DaemonView<'_>, level: crate::conf
     }
 
     if let Some(ws) = &config.workspace_sandbox {
+        gap(ui);
         let changed = show_workspace_sandbox_section(
             ui,
             p,

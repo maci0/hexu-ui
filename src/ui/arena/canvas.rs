@@ -49,47 +49,69 @@ const CELL: usize = 10;
 /// The height of a capital.
 pub const LETTER_HEIGHT: f32 = 7.0;
 
-fn glyph(c: char) -> &'static [u8; ROWS] {
+/// Precomputed `(left_col, width)` for every glyph in [`GLYPHS`].
+const GLYPH_EXTENTS: [(usize, usize); 96] = {
+    let mut table = [(0, 2); 96];
+    let mut i = 0;
+    while i < 96 {
+        let rows = GLYPHS[i];
+        let used = rows[0] | rows[1] | rows[2] | rows[3] | rows[4] | rows[5] | rows[6] | rows[7] | rows[8];
+        if used != 0 {
+            let left = used.leading_zeros() as usize - 3;
+            table[i] = (left, 5 - used.trailing_zeros() as usize - left);
+        }
+        i += 1;
+    }
+    table
+};
+
+fn glyph_index(c: char) -> usize {
     // Model names come with typographic hyphens and dots.
     let c = match c {
         '\u{2010}'..='\u{2015}' => '-',
         '·' | '•' => '.',
-        '…' => return &GLYPHS[GLYPHS.len() - 1],
+        '…' => return GLYPHS.len() - 1,
         '\u{2018}' | '\u{2019}' => '\'',
         '\u{a0}' => ' ',
         ' '..='~' => c,
         _ => '?',
     };
-    &GLYPHS[c as usize - ' ' as usize]
-}
-
-/// The leftmost used column of a letter and how many it uses.
-fn extent(rows: &[u8; ROWS]) -> (usize, usize) {
-    let used = rows.iter().fold(0, |used, row| used | row);
-    if used == 0 {
-        return (0, 2);
-    }
-    let left = used.leading_zeros() as usize - 3;
-    (left, 5 - used.trailing_zeros() as usize - left)
+    c as usize - ' ' as usize
 }
 
 pub fn text_width(text: &str) -> f32 {
-    let width: usize = text.chars().map(|c| extent(glyph(c)).1 + 1).sum();
+    let width: usize = text.chars().map(|c| GLYPH_EXTENTS[glyph_index(c)].1 + 1).sum();
     width.saturating_sub(1) as f32
 }
 
 /// `text`, cut with an ellipsis where it is wider than `width` art pixels.
 pub fn fitted(text: &str, width: f32) -> String {
-    let mut fit = text.to_owned();
-    while text_width(&fit) > width {
-        let kept = fit.trim_end_matches('…').char_indices().next_back().map_or(0, |(at, _)| at);
-        fit.truncate(kept);
-        fit.truncate(fit.trim_end().len());
-        if fit.is_empty() {
+    if text_width(text) <= width {
+        return text.to_owned();
+    }
+    let ellipsis = GLYPH_EXTENTS[GLYPHS.len() - 1].1;
+    if (ellipsis as f32) > width {
+        return String::new();
+    }
+    let mut used = 0usize;
+    let mut cut_at = 0usize;
+    for (byte_idx, c) in text.char_indices() {
+        let w = GLYPH_EXTENTS[glyph_index(c)].1;
+        let next = if used == 0 { w } else { used + 1 + w };
+        if !c.is_whitespace() && (next + 1 + ellipsis) as f32 <= width {
+            cut_at = byte_idx + c.len_utf8();
+        }
+        used = next;
+        if (used + 1 + ellipsis) as f32 > width {
             break;
         }
-        fit.push('…');
     }
+    if cut_at == 0 {
+        return String::new();
+    }
+    let mut fit = String::with_capacity(cut_at + '…'.len_utf8());
+    fit.push_str(text[..cut_at].trim_end());
+    fit.push('…');
     fit
 }
 
@@ -125,6 +147,9 @@ pub struct Canvas {
 /// Runs of neighbouring source pixels when `len` pixels are drawn `scale` times as wide, as
 /// (first target pixel, first source pixel, length). Every target pixel is a whole source pixel.
 fn runs(len: usize, scale: f32) -> Vec<(usize, usize, usize)> {
+    if len == 0 || scale <= 0.0 {
+        return Vec::new();
+    }
     let mut runs: Vec<(usize, usize, usize)> = Vec::new();
     for to in 0..(len as f32 * scale).round() as usize {
         let from = (((to as f32 + 0.5) / scale) as usize).min(len - 1);
@@ -292,10 +317,9 @@ impl Canvas {
         let size = font.resolution_vec2();
         let mut x = x.round();
         for c in text.chars() {
-            let rows = glyph(c);
-            let (left, width) = extent(rows);
+            let index = glyph_index(c);
+            let (left, width) = GLYPH_EXTENTS[index];
             if c != ' ' {
-                let index = GLYPHS.iter().position(|known| std::ptr::eq(known, rows)).unwrap_or(0);
                 let cell = vec2((index % FONT_COLS * CELL + left) as f32, (index / FONT_COLS * CELL) as f32);
                 let ink = vec2(width as f32, ROWS as f32);
                 let uv = Rect::from_min_size((cell / size).to_pos2(), ink / size);
@@ -338,6 +362,9 @@ impl Canvas {
     }
 
     pub fn bar(&mut self, x: f32, y: f32, w: f32, share: f32, light: Color32, dark: Color32) {
+        if w <= 0.0 {
+            return;
+        }
         self.fill(x - 1.0, y - 1.0, w + 2.0, 5.0, Color32::from_rgb(16, 14, 32));
         self.fill(x, y, w, 3.0, Color32::from_rgb(56, 48, 72));
         let full = (w * share.clamp(0.0, 1.0)).round();

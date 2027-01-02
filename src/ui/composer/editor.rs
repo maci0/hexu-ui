@@ -41,7 +41,7 @@ pub fn show_alias_preview(ui: &mut Ui, p: &Palette, preview: &Result<String, Str
         ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(28.0)), Sense::hover());
     let (icon, tint, text) = match preview {
         Ok(text) => (Icon::SquareSlash, p.foreground_muted, text),
-        Err(error) => (Icon::CircleAlert, p.status_danger, error),
+        Err(error) => (Icon::CircleAlert, p.status_text(p.status_danger, p.surface0), error),
     };
     let cy = rect.center().y - 2.0;
     paint_icon(ui, icon, Pos2::new(rect.left() + 22.0, cy), 14.0, tint);
@@ -52,11 +52,12 @@ pub fn show_alias_preview(ui: &mut Ui, p: &Palette, preview: &Result<String, Str
         ui.painter(),
         rect.left() + 36.0,
         cy,
-        rect.width() - 52.0,
+        (rect.width() - 52.0).max(0.0),
         &line,
         ui_font(Weight::Regular, 12.0),
         tint,
     );
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, false, &line));
     text_tooltip(resp, p, text, ui_font(Weight::Regular, 12.0));
 }
 

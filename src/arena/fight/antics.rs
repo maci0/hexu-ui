@@ -242,6 +242,13 @@ fn lines(theme: Theme) -> ([[&'static str; 3]; 2], &'static str) {
             ],
             "Purrrrr.",
         ),
+        Theme::Atlantis => (
+            [
+                ["Easy on the fins!", "Catch the current!", "Which way is up?"],
+                ["Watch the ink!", "Eight arms, two beats!", "Too much pressure."],
+            ],
+            "Bloop bloop!",
+        ),
         Theme::Pirates => (
             [
                 ["Avast! Hands off!", "Shake a leg!", "Why is the rum gone?"],

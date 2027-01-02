@@ -61,7 +61,11 @@ pub fn read_auto_theme<'de, const DARK: bool, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<ThemeChoice, D::Error> {
     let saved = serde_json::Value::deserialize(deserializer)?;
-    if let Some(id) = saved.as_str().and_then(|text| text.strip_prefix(PLUGIN_PREFIX)) {
+    if let Some(id) = saved
+        .as_str()
+        .and_then(|text| text.strip_prefix(PLUGIN_PREFIX))
+        .filter(|id| !id.is_empty())
+    {
         return Ok(ThemeChoice::Plugin(id.to_owned()));
     }
     let kind = ThemeKind::deserialize(saved).ok().filter(|kind| ThemeRef::Builtin(*kind).suits(DARK));
@@ -144,7 +148,9 @@ impl<'a> ThemeRef<'a> {
     pub fn suits(self, system_dark: bool) -> bool {
         match self {
             Self::Builtin(kind) => kind != ThemeKind::Auto && kind.is_dark() == system_dark,
-            Self::Plugin(theme) => theme.appearance.eq_ignore_ascii_case(if system_dark { "dark" } else { "light" }),
+            Self::Plugin(theme) => {
+                theme.appearance.trim().eq_ignore_ascii_case(if system_dark { "dark" } else { "light" })
+            }
         }
     }
 
@@ -248,7 +254,7 @@ mod tests {
     #[test]
     fn a_broken_or_unfit_theme_for_auto_gives_the_default_and_keeps_the_other_settings() {
         let read = |text: &str| serde_json::from_str::<AppConfig>(text).expect(text);
-        for bad in [r#""no such theme""#, r#""""#, "null", "7", "{}", r#"["light"]"#, r#""auto""#] {
+        for bad in [r#""no such theme""#, r#""""#, r#""plugin:""#, "null", "7", "{}", r#"["light"]"#, r#""auto""#] {
             let text = format!(r#"{{"autoLightTheme":{bad},"autoDarkTheme":{bad},"theme":"zinc"}}"#);
             assert_eq!(read(&text), read(r#"{"theme":"zinc"}"#), "{bad}");
         }
@@ -260,7 +266,7 @@ mod tests {
         let config: AppConfig = serde_json::from_str(r#"{"autoDarkTheme":"plugin:night"}"#).unwrap();
         assert_eq!(config.auto_dark_theme, ThemeChoice::Plugin("night".into()));
         assert_eq!(serde_json::to_value(&config).unwrap()["autoDarkTheme"], "plugin:night");
-        let night = plugin("night", "dark");
+        let night = plugin("night", " dark ");
         assert_eq!(config.auto_theme(true, |id| (id == "night").then_some(&night)), ThemeRef::Plugin(&night));
         for other in [None, Some(plugin("night", "light")), Some(plugin("night", ""))] {
             assert_eq!(config.auto_theme(true, |_| other.as_ref()), ThemeRef::Builtin(ThemeKind::PaseoDark));

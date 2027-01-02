@@ -52,7 +52,7 @@ impl Cat {
 
     fn advance(&mut self, stage: &Stage, t: f32, dt: f32) {
         if self.mood == Mood::Walks {
-            let step = CAT_PACE * dt / stage.view.width();
+            let step = CAT_PACE * dt / stage.view.width().max(1.0);
             let left = self.goal - self.x;
             self.dir = left.signum();
             self.x += left.clamp(-step, step);
@@ -266,7 +266,7 @@ impl Flock {
         }
         self.moves += 1;
         // At the other side of the promenade it is quiet.
-        let away = if (from.x - stage.view.left()) / stage.view.width() < 0.5 { 0.56 } else { 0.1 };
+        let away = if (from.x - stage.view.left()) / stage.view.width().max(1.0) < 0.5 { 0.56 } else { 0.1 };
         self.spot = away + 0.32 * chance(self.moves * 37);
         for i in 0..self.birds.len() {
             if self.birds[i].flight.is_some() {
@@ -288,6 +288,11 @@ impl Flock {
                 self.birds.push(Bird { at: self.place(stage, i), flight: None, dir, seed: i * 19 + 1 });
             }
         }
+        let (left, right) = (stage.view.left() + 12.0, stage.view.right() - 12.0);
+        let (prom_top, prom_bottom) = (
+            stage.view.top() + stage.view.height() * 0.765,
+            stage.view.top() + stage.view.height() * 0.84,
+        );
         for bird in &mut self.birds {
             if let Some((from, to, since, time)) = bird.flight {
                 let k = ((t - since) / time).clamp(0.0, 1.0);
@@ -297,15 +302,17 @@ impl Flock {
                 if k >= 1.0 {
                     (bird.at, bird.flight) = (to, None);
                 }
-            } else if bird.steps(t) {
-                bird.at.x += bird.dir * 13.0 * dt;
-                let (left, right) = (stage.view.left() + 12.0, stage.view.right() - 12.0);
-                if bird.at.x < left || bird.at.x > right {
+            } else {
+                if bird.steps(t) {
+                    bird.at.x += bird.dir * 13.0 * dt;
+                    if bird.at.x < left || bird.at.x > right {
+                        bird.dir = -bird.dir;
+                    }
+                } else if chance(bird.seed ^ (t * 0.7) as u32) < 0.12 && (t * 0.7).fract() < dt * 0.7 {
                     bird.dir = -bird.dir;
-                    bird.at.x = bird.at.x.clamp(left, right);
                 }
-            } else if chance(bird.seed ^ (t * 0.7) as u32) < 0.12 && (t * 0.7).fract() < dt * 0.7 {
-                bird.dir = -bird.dir;
+                bird.at.x = bird.at.x.clamp(left, right.max(left));
+                bird.at.y = bird.at.y.clamp(prom_top, prom_bottom.max(prom_top));
             }
         }
     }
@@ -536,5 +543,19 @@ mod tests {
         cat.pet(600.0);
         assert_eq!(cat.mood, Mood::Sits);
         assert!(cat.is_purring(601.0) && !cat.is_purring(604.0));
+    }
+
+    #[test]
+    fn resizing_stage_keeps_perched_pigeons_within_promenade() {
+        let large = stage();
+        let mut flock = Flock::default();
+        flock.advance(&large, 0.0, 0.02);
+        let small = Stage::new(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 360.0)), 0.0);
+        flock.advance(&small, 0.02, 0.02);
+        let (min_y, max_y) = (360.0 * 0.765, 360.0 * 0.84);
+        for bird in flock.birds() {
+            assert!(small.view.contains(bird.at), "{:?} outside {:?}", bird.at, small.view);
+            assert!((min_y..=max_y).contains(&bird.at.y), "y={} not in {min_y}..={max_y}", bird.at.y);
+        }
     }
 }

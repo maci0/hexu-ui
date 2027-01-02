@@ -823,3 +823,95 @@ fn crash_rows_and_details_show_each_component() {
         }
     }
 }
+
+#[test]
+fn only_visible_case_rows_are_built() {
+    let cases: Vec<Case> = (0..500)
+        .map(|n| {
+            let mut c = case(Step::Cause, Stage::Done);
+            c.id = format!("hexu-ui-{n:016x}");
+            c.title = format!("Case title {n:04}");
+            c.updated -= n as i64;
+            c
+        })
+        .collect();
+    let mut screen = Screen::new(cases);
+    screen.size = Vec2::new(900.0, 820.0);
+    screen.page(Vec::new());
+    let rows = screen
+        .nodes
+        .iter()
+        .filter(|(role, label, _, _)| *role == egui::accesskit::Role::Button && label.starts_with("Case title "))
+        .count();
+    assert!((1..=20).contains(&rows), "expected only visible rows to be built, got {rows}");
+}
+
+#[test]
+fn crash_log_lines_cache_hits_and_invalidates() {
+    CRASH_LOG_LINES_CACHE.with_borrow_mut(|cache| cache.clear());
+    let mut log = CrashLog {
+        message: "panic one".into(),
+        count: 1,
+        times: vec![1_700_000_000],
+        ..CrashLog::default()
+    };
+    let first = crash_log_lines("hexu-ui-a", &log);
+    let second = crash_log_lines("hexu-ui-a", &log);
+    assert!(Arc::ptr_eq(&first, &second), "unchanged log must hit cache");
+
+    log.count = 2;
+    let updated = crash_log_lines("hexu-ui-a", &log);
+    assert!(!Arc::ptr_eq(&first, &updated), "changed log must invalidate cache");
+
+    for i in 0..(CRASH_LOG_CACHE_CAP + 4) {
+        let entry = CrashLog { message: format!("m-{i}"), ..CrashLog::default() };
+        let _ = crash_log_lines(&format!("hexu-ui-{i}"), &entry);
+    }
+    let len = CRASH_LOG_LINES_CACHE.with_borrow(|cache| cache.len());
+    assert!(len <= CRASH_LOG_CACHE_CAP, "cache exceeded bound: {len}");
+}
+
+#[test]
+fn crash_chart_cache_hits_and_invalidates() {
+    CRASH_CHART_CACHE.with_borrow_mut(|slot| *slot = None);
+    let zone = jiff::tz::TimeZone::UTC;
+    let now = 1_700_000_000_i64;
+    let today = jiff::Timestamp::from_second(now).unwrap().to_zoned_datetime(zone.clone()).date();
+    let log = CrashLog { message: "boom".into(), count: 1, times: vec![now], ..CrashLog::default() };
+    let reports = BugReports::with(vec![case(Step::Cause, Stage::New)], vec![(ID.into(), log)], Vec::new());
+
+    let first = crash_chart_counts(&reports, today, &zone);
+    assert_eq!(first[DAYS - 1], 1);
+    let cached_ptr = CRASH_CHART_CACHE.with_borrow(|slot| slot.as_ref().unwrap().times.as_ptr());
+
+    let second = crash_chart_counts(&reports, today, &zone);
+    assert_eq!(second, first);
+    let after_hit_ptr = CRASH_CHART_CACHE.with_borrow(|slot| slot.as_ref().unwrap().times.as_ptr());
+    assert_eq!(cached_ptr, after_hit_ptr, "unchanged inputs must reuse cached chart counts");
+
+    let tomorrow = today.tomorrow().unwrap();
+    let next_day = crash_chart_counts(&reports, tomorrow, &zone);
+    assert_eq!(next_day[DAYS - 2], 1);
+    assert_eq!(next_day[DAYS - 1], 0);
+
+    // Changing timezone must invalidate the cache even for the same `today` and `times`.
+    let late_utc = jiff::civil::date(2025, 3, 15).at(23, 30, 0, 0).to_zoned(jiff::tz::TimeZone::UTC).unwrap().timestamp().as_second();
+    let late_today = jiff::civil::date(2025, 3, 15);
+    let late_log = CrashLog { message: "late".into(), count: 1, times: vec![late_utc], ..CrashLog::default() };
+    let late_reports = BugReports::with(vec![case(Step::Cause, Stage::New)], vec![(ID.into(), late_log)], Vec::new());
+    let utc_counts = crash_chart_counts(&late_reports, late_today, &jiff::tz::TimeZone::UTC);
+    assert_eq!(utc_counts[DAYS - 1], 1);
+    let plus_two = jiff::tz::TimeZone::fixed(jiff::tz::offset(2));
+    let shifted_counts = crash_chart_counts(&late_reports, late_today, &plus_two);
+    assert_eq!(shifted_counts[DAYS - 1], 0, "timezone change must invalidate crash chart cache");
+}
+
+#[test]
+fn linking_a_pull_request_focuses_the_reference_field() {
+    let mut screen = open(filed(true, false));
+    screen.click("Link a pull request", Screen::page);
+    screen.page(Vec::new());
+    screen.page(vec![Event::Text("#42".into())]);
+    screen.click("Link", Screen::page);
+    assert_eq!(screen.actions(), [Action::LinkPull { id: ID.into(), reference: "#42".into() }]);
+}

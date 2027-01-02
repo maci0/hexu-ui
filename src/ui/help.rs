@@ -10,14 +10,16 @@ use crate::ui::widgets::{
     IconButton, MenuRow, has_open_menu, lines_tooltip, menu_row, menu_separator, muted, neutral_fill,
     wrapped_galley,
 };
-use egui::{Align, Color32, Layout, Pos2, Rect, Response, RichText, Sense, Ui, Vec2};
+use egui::{Align, Color32, Layout, Pos2, Rect, Response, RichText, Sense, Stroke, Ui, Vec2};
 use fastframe_fonts::Weight;
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const PANEL_WIDTH: f32 = 268.0;
+const PANEL_WIDTH: f32 = 276.0;
 /// Room for the value at the right of a trace, so that the bars stay put as it changes.
-const VALUE_WIDTH: f32 = 68.0;
+const VALUE_WIDTH: f32 = 72.0;
 /// Bars in a trace, the newest at the right.
 const TRACE_BARS: usize = RTT_HISTORY;
 const BAR_STEP: f32 = 3.0;
@@ -26,6 +28,8 @@ const TRACE_SIZE: Vec2 = Vec2::new(TRACE_BARS as f32 * BAR_STEP - 1.0, 12.0);
 const LATENCY_LIMIT_MS: f32 = 100.0;
 /// The layout time that fills a bar: all of a frame at 60 Hz.
 const LAYOUT_LIMIT_US: f32 = 1e6 / 60.0;
+const MAX_RELEASE_CACHE_ENTRIES: usize = 4;
+const RELEASE_CACHE_TTL_SECS: i64 = 5;
 
 /// Recent measurements as shares of their limit, oldest first.
 struct Trace {
@@ -108,7 +112,41 @@ fn local_hexu_release(state: &AppState, version: &str) -> Option<String> {
         return tag.filter(|_| !state.hexu_updates.daemon_needs_restart()).map(str::to_owned);
     }
     // Tests must not depend on what their computer has installed.
-    if cfg!(test) { None } else { installed_release(&crate::hexu_cli::releases_folder(), version) }
+    if cfg!(test) {
+        None
+    } else {
+        installed_release_cached(
+            &crate::hexu_cli::releases_folder(),
+            version,
+            state.frame_now_secs.div_euclid(RELEASE_CACHE_TTL_SECS),
+        )
+    }
+}
+
+thread_local! {
+    static INSTALLED_RELEASE_CACHE: RefCell<VecDeque<((PathBuf, String, i64), Option<String>)>> =
+        const { RefCell::new(VecDeque::new()) };
+    #[cfg(test)]
+    static INSTALLED_RELEASE_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn installed_release_cached(opt: &Path, version: &str, bucket: i64) -> Option<String> {
+    INSTALLED_RELEASE_CACHE.with_borrow_mut(|cache| {
+        if let Some((_, cached)) = cache
+            .iter()
+            .find(|((p, v, b), _)| p == opt && v == version && *b == bucket)
+        {
+            #[cfg(test)]
+            INSTALLED_RELEASE_CACHE_HITS.set(INSTALLED_RELEASE_CACHE_HITS.get() + 1);
+            return cached.clone();
+        }
+        let value = installed_release(opt, version);
+        if cache.len() >= MAX_RELEASE_CACHE_ENTRIES {
+            cache.pop_front();
+        }
+        cache.push_back(((opt.to_path_buf(), version.to_owned(), bucket), value.clone()));
+        value
+    })
 }
 
 /// The release that `opt/hexu` records, unless its backend is not the `version` that runs.
@@ -179,7 +217,7 @@ pub fn show_button(ui: &Ui, state: &mut AppState, p: &Palette, center: Pos2) -> 
         .active(egui::Popup::is_id_open(ui.ctx(), popup_id))
         .show_at(ui, p, center, id);
     button.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, true, "Help and diagnostics")
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Help and diagnostics")
     });
     crate::render_cache::record_tooltip_rect(button.interact_rect);
 
@@ -189,38 +227,42 @@ pub fn show_button(ui: &Ui, state: &mut AppState, p: &Palette, center: Pos2) -> 
         .gap(2.0)
         .show(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            show_summary(ui, state, p);
-            menu_separator(ui, p);
-            let timing = MenuRow {
-                icon: Some(Icon::Gauge),
-                label: "Frame timing overlay",
-                selected: state.config.show_fps_hud,
-                ..Default::default()
-            };
-            if menu_row(ui, p, timing).clicked() {
-                state.config.show_fps_hud = !state.config.show_fps_hud;
-                state.frame_stats.show_hud = state.config.show_fps_hud;
-                state.config.save();
-            }
-            let copy = MenuRow { icon: Some(Icon::Copy), label: "Copy diagnostics", ..Default::default() };
-            if menu_row(ui, p, copy).clicked() {
-                crate::clipboard::write_clipboard_text(ui.ctx(), &diagnostics(state));
-                state.show_toast(Toast::done("Copied diagnostics"));
-            }
-            let tour = MenuRow { icon: Some(Icon::Sparkles), label: "Feature tour", ..Default::default() };
-            if menu_row(ui, p, tour).clicked() {
-                super::setup::open_tour(state);
-                ui.ctx().request_repaint();
-            }
-            for (icon, label, url) in [
-                (Icon::Bug, "Report a hexu issue", "https://github.com/hexuai/hexu/issues"),
-                (Icon::BookOpen, "Documentation", "https://paseo.sh/docs"),
-            ] {
-                let row = MenuRow { icon: Some(icon), label, ..Default::default() };
-                if menu_row(ui, p, row).clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            let max_h = (ui.ctx().viewport_rect().height() - 48.0).max(160.0);
+            egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                show_summary(ui, state, p);
+                menu_separator(ui, p);
+                let timing = MenuRow {
+                    icon: Some(Icon::Gauge),
+                    label: "Frame timing overlay",
+                    selected: state.config.show_fps_hud,
+                    ..Default::default()
+                };
+                if menu_row(ui, p, timing).clicked() {
+                    state.config.show_fps_hud = !state.config.show_fps_hud;
+                    state.frame_stats.show_hud = state.config.show_fps_hud;
+                    state.config.save();
                 }
-            }
+                let copy = MenuRow { icon: Some(Icon::Copy), label: "Copy diagnostics", ..Default::default() };
+                if menu_row(ui, p, copy).clicked() {
+                    crate::clipboard::write_clipboard_text(ui.ctx(), &diagnostics(state));
+                    state.show_toast(Toast::done("Copied diagnostics"));
+                }
+                let tour = MenuRow { icon: Some(Icon::Sparkles), label: "Feature tour", ..Default::default() };
+                if menu_row(ui, p, tour).clicked() {
+                    super::setup::open_tour(state);
+                    ui.ctx().request_repaint();
+                }
+                for (icon, label, url) in [
+                    (Icon::Bug, "Report a hexu issue", "https://github.com/hexuai/hexu/issues"),
+                    (Icon::BookOpen, "Documentation", "https://paseo.sh/docs"),
+                ] {
+                    let row = MenuRow { icon: Some(icon), label, ..Default::default() };
+                    if menu_row(ui, p, row).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
+            });
         });
     if popup.is_none() && !has_open_menu(ui, &button) && button.contains_pointer() {
         button.clone().on_hover_ui(|ui| show_summary(ui, state, p));
@@ -239,33 +281,39 @@ pub fn version_info() -> String {
 }
 
 fn show_summary(ui: &mut Ui, state: &AppState, p: &Palette) {
+    let p = &p.on_own_surface();
+    let panel_w = ui_row(PANEL_WIDTH).min((ui.ctx().viewport_rect().width() - 32.0).max(180.0));
     egui::Frame::new().inner_margin(8).show(ui, |ui| {
-        ui.set_width(ui_row(PANEL_WIDTH));
+        ui.set_width(panel_w);
         ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let (dot, title, detail) = match &state.connection {
+        let (title, detail) = match &state.connection {
             ConnectionState::Connected(info) if info.hostname.is_empty() => {
-                (p.dot_success, "Connected".to_owned(), "")
+                ("Connected".to_owned(), "")
             }
             ConnectionState::Connected(info) => {
-                (p.dot_success, format!("Connected to {}", info.hostname), "")
+                (format!("Connected to {}", info.hostname), "")
             }
-            ConnectionState::Connecting(url) => (p.dot_warning, "Connecting".to_owned(), url.as_str()),
-            ConnectionState::Disconnected(reason) => {
-                (p.dot_danger, "Offline".to_owned(), reason.as_str())
-            }
+            ConnectionState::Connecting(url) => ("Connecting".to_owned(), url.as_str()),
+            ConnectionState::Disconnected(reason) => ("Offline".to_owned(), reason.as_str()),
         };
         ui.horizontal(|ui| {
-            let (mark, _) = ui.allocate_exact_size(Vec2::new(14.0, ui_row(20.0)), Sense::hover());
-            ui.painter().circle_filled(Pos2::new(mark.left() + 3.0, mark.center().y), 3.0, dot);
+            let (mark, _) = ui.allocate_exact_size(Vec2::new(16.0, ui_row(20.0)), Sense::hover());
+            paint_connection_mark(
+                ui.painter(),
+                Pos2::new(mark.left() + 5.0, mark.center().y),
+                &state.connection,
+                p,
+            );
             let title = RichText::new(title)
                 .font(ui_font(Weight::SemiBold, 13.0))
                 .color(p.foreground);
             ui.add(egui::Label::new(title).truncate());
         });
         if !detail.is_empty() {
+            ui.add_space(2.0);
             // A menu justifies its text, which pulls the words of a wrapped line apart.
             let font = ui_font(Weight::Regular, 13.0);
-            let galley = wrapped_galley(ui, detail, font, p.foreground_muted, ui_row(PANEL_WIDTH));
+            let galley = wrapped_galley(ui, detail, font, p.foreground_muted, panel_w);
             ui.label(galley);
         }
         ui.add_space(6.0);
@@ -275,27 +323,73 @@ fn show_summary(ui: &mut Ui, state: &AppState, p: &Palette) {
     });
 }
 
+/// Paints the connection status indicator, adding distinct shapes on E-ink, Calm, and High Contrast themes.
+fn paint_connection_mark(
+    painter: &egui::Painter,
+    center: Pos2,
+    connection: &ConnectionState,
+    p: &Palette,
+) {
+    let is_gray = p.has_shaped_states();
+    let has_shapes = is_gray || p.high_contrast;
+    match connection {
+        ConnectionState::Connected(_) => {
+            painter.circle_filled(center, 3.0, if is_gray { p.foreground } else { p.dot_success });
+        }
+        ConnectionState::Connecting(_) if has_shapes => {
+            let ink = if is_gray { p.foreground } else { p.dot_warning };
+            painter.circle_filled(center, 2.25, ink);
+            painter.circle_stroke(center, 4.5, Stroke::new(1.0, p.dimmed(ink, 0.75)));
+        }
+        ConnectionState::Connecting(_) => {
+            painter.circle_filled(center, 3.0, p.dot_warning);
+        }
+        ConnectionState::Disconnected(_) if has_shapes => {
+            let ink = if is_gray { p.foreground } else { p.dot_danger };
+            let stroke = Stroke::new(1.75, ink);
+            for reach in [Vec2::splat(3.0), Vec2::new(3.0, -3.0)] {
+                painter.line_segment([center - reach, center + reach], stroke);
+            }
+        }
+        ConnectionState::Disconnected(_) => {
+            painter.circle_filled(center, 3.0, p.dot_danger);
+        }
+    }
+}
+
 fn show_fact(ui: &mut Ui, p: &Palette, fact: &Fact) {
     let size = Vec2::new(ui.available_width(), ui_row(22.0));
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let columns = Layout::left_to_right(Align::Center);
     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(columns));
-    row.label(muted(p, fact.label));
+    let label_right = row.label(muted(p, fact.label)).rect.right();
+    row.add_space(8.0);
     row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if fact.trace.is_some() {
+            ui.set_max_width((ui_row(VALUE_WIDTH) - 4.0).max(32.0));
+        }
         let value = RichText::new(&fact.value).font(ui_font(Weight::Regular, 13.0));
         ui.add(egui::Label::new(value.color(p.foreground)).truncate());
     });
     let Some(trace) = &fact.trace else { return };
-    let left = rect.right() - ui_row(VALUE_WIDTH) - TRACE_SIZE.x;
-    let top = rect.center().y - TRACE_SIZE.y / 2.0;
-    let area = Rect::from_min_size(Pos2::new(left, top), TRACE_SIZE);
-    paint_trace(ui, p, area, &trace.shares);
+    let trace_right = rect.right() - ui_row(VALUE_WIDTH);
+    let avail = (trace_right - (label_right + 8.0)).min(TRACE_SIZE.x);
+    let bars = ((avail + 1.0) / BAR_STEP).floor().max(0.0) as usize;
+    if bars == 0 {
+        return;
+    }
+    let width = bars as f32 * BAR_STEP - 1.0;
+    let trace_h = ui_row(TRACE_SIZE.y);
+    let top = rect.center().y - trace_h / 2.0;
+    let area = Rect::from_min_size(Pos2::new(trace_right - width, top), Vec2::new(width, trace_h));
+    paint_trace(ui, p, area, &trace.shares, bars);
     let hover = ui.interact(area, ui.scope_id().with(fact.label), Sense::hover());
     lines_tooltip(hover, p, &[(trace.explanation.to_owned(), false)]);
 }
 
 /// Paints `shares` of a limit as bars that end at the right edge, on marks for what is yet to come.
-fn paint_trace(ui: &Ui, p: &Palette, area: Rect, shares: &[f32]) {
+fn paint_trace(ui: &Ui, p: &Palette, area: Rect, shares: &[f32], max_bars: usize) {
+    let bars = max_bars.min(TRACE_BARS);
     let bar = |from_right: usize, height: f32, color: Color32| {
         let left = area.right() - from_right as f32 * BAR_STEP - 2.0;
         let rect = Rect::from_min_max(
@@ -304,16 +398,17 @@ fn paint_trace(ui: &Ui, p: &Palette, area: Rect, shares: &[f32]) {
         );
         ui.painter().rect_filled(rect, 0.0, color);
     };
-    for from_right in shares.len()..TRACE_BARS {
+    for from_right in shares.len()..bars {
         bar(from_right, 1.0, neutral_fill(p));
     }
-    for (from_right, share) in shares.iter().rev().take(TRACE_BARS).enumerate() {
-        let color = match (*share >= 1.0, from_right) {
+    for (from_right, share) in shares.iter().rev().take(bars).enumerate() {
+        let share = if share.is_finite() { *share } else { 0.0 };
+        let color = match (share >= 1.0, from_right) {
             (true, _) => p.status_warning,
             (false, 0) => p.foreground,
             (false, _) => p.foreground_extra_muted,
         };
-        bar(from_right, (share.min(1.0) * area.height()).max(2.0), color);
+        bar(from_right, (share.clamp(0.0, 1.0) * area.height()).max(2.0), color);
     }
 }
 
@@ -547,5 +642,67 @@ mod tests {
             "1.0.0 (510f7c4-dirty)"
         );
         assert_eq!(format_ui_version(None, "1.0.0", ""), "1.0.0");
+    }
+
+    #[test]
+    fn offline_mark_draws_cross_in_high_contrast_and_eink() {
+        use crate::theme::ThemeKind;
+        let ctx = egui::Context::default();
+        let offline = ConnectionState::Disconnected("timeout".into());
+        for kind in [ThemeKind::HighContrastDark, ThemeKind::HighContrastLight, ThemeKind::EInk] {
+            let p = Palette::for_theme(kind);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_connection_mark(ui.painter(), Pos2::new(12.0, 12.0), &offline, &p);
+            });
+            let lines = out
+                .shapes
+                .iter()
+                .filter(|s| matches!(s.shape, egui::Shape::LineSegment { .. }))
+                .count();
+            out.textures_delta.clear();
+            assert_eq!(lines, 2, "{kind:?} should draw a cross for Offline state");
+        }
+    }
+
+    #[test]
+    fn installed_release_cache_hits_and_revalidates_across_buckets() {
+        let opt = std::env::temp_dir().join(format!(
+            "hexu-ui-release-cache-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&opt).unwrap();
+        std::fs::write(opt.join("current"), "paseo-0.23.2-linux\n").unwrap();
+        std::fs::write(opt.join("release"), "hexu-server-v1.0.0\n").unwrap();
+
+        INSTALLED_RELEASE_CACHE.with_borrow_mut(|c| c.clear());
+        INSTALLED_RELEASE_CACHE_HITS.set(0);
+
+        assert_eq!(
+            installed_release_cached(&opt, "0.23.2", 10).as_deref(),
+            Some("hexu-server-v1.0.0")
+        );
+        assert_eq!(INSTALLED_RELEASE_CACHE_HITS.get(), 0);
+
+        // Same bucket hits cache without re-reading disk.
+        std::fs::write(opt.join("release"), "hexu-server-v1.0.1\n").unwrap();
+        assert_eq!(
+            installed_release_cached(&opt, "0.23.2", 10).as_deref(),
+            Some("hexu-server-v1.0.0")
+        );
+        assert_eq!(INSTALLED_RELEASE_CACHE_HITS.get(), 1);
+
+        // Next bucket re-reads updated disk state.
+        assert_eq!(
+            installed_release_cached(&opt, "0.23.2", 11).as_deref(),
+            Some("hexu-server-v1.0.1")
+        );
+        assert_eq!(INSTALLED_RELEASE_CACHE_HITS.get(), 1);
+
+        // Bound check.
+        for b in 20..(20 + MAX_RELEASE_CACHE_ENTRIES as i64 + 4) {
+            let _ = installed_release_cached(&opt, "0.23.2", b);
+        }
+        INSTALLED_RELEASE_CACHE.with_borrow(|c| assert!(c.len() <= MAX_RELEASE_CACHE_ENTRIES));
+        let _ = std::fs::remove_dir_all(&opt);
     }
 }

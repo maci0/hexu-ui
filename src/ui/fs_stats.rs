@@ -10,13 +10,14 @@ use crate::fs_stats::{
 };
 use crate::icons::Icon;
 use crate::state::AppState;
-use crate::theme::{Palette, ui_font, ui_mono, ui_row};
+use crate::theme::{Palette, ui_font, ui_mono, ui_px, ui_row};
 use crate::ui::plugins::list_card;
 use crate::ui::processes::{Action, format_memory, format_rate};
 use crate::ui::widgets::{
-    ButtonKind, IconButton, TextButton, Tone, badge, cached_no_wrap_galley, confirm_removal, copy_icon, empty_state,
-    hairline, hover_fill, mark_copied, name_button, neutral_fill, paint_cached_text, paint_focus_ring, paint_icon, paint_meter,
-    paint_spinner, paint_truncated_text, text_tooltip, tooltip,
+    ButtonKind, IconButton, TextButton, Tone, badge, badge_width, cached_no_wrap_galley,
+    confirm_removal, copy_icon, empty_state, hairline, hover_fill, mark_copied, name_button,
+    neutral_fill, paint_cached_text, paint_focus_ring, paint_icon, paint_meter, paint_spinner,
+    paint_truncated_text, row_galley_top, text_tooltip, tooltip,
 };
 use egui::emath::GuiRounding as _;
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Pos2, Rect, Role, Sense, Stroke, Ui, Vec2, WidgetInfo};
@@ -80,6 +81,7 @@ impl GraphWindow {
 struct CachedKernelGraphs {
     revision: u64,
     window: GraphWindow,
+    used_15m: bool,
     read_vals: Vec<f32>,
     write_vals: Vec<f32>,
     psi_some: Vec<f32>,
@@ -93,6 +95,8 @@ struct CachedKernelGraphs {
     peak_rx: u64,
     peak_tx: u64,
     stall_count: usize,
+    #[cfg(test)]
+    rebuilds: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -128,6 +132,21 @@ impl WorktreeSlice {
 }
 
 #[derive(Clone, Debug, Default)]
+struct CachedWorktreeView {
+    revision: Option<u64>,
+    repos_len: usize,
+    query: String,
+    origin_filter: Option<String>,
+    wt_slice: WorktreeSlice,
+    sort_by: WorktreeSort,
+    stale_bucket: i64,
+    /// Indices into `WorktreeSummary::repos` paired with matching indices into `RepoWorktrees::worktrees`.
+    repos: Vec<(usize, Vec<usize>)>,
+    #[cfg(test)]
+    rebuilds: u64,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct FsPage {
     internals_open: HashSet<String>,
     devices_open: bool,
@@ -142,6 +161,7 @@ pub struct FsPage {
     /// so retained frame replay invalidates deterministically in O(1).
     ui_rev: u64,
     cached_graphs: CachedKernelGraphs,
+    cached_worktrees: CachedWorktreeView,
 }
 
 impl FsPage {
@@ -162,9 +182,15 @@ impl FsPage {
         self.ui_rev = self.ui_rev.wrapping_add(1);
     }
 
-    fn ensure_kernel_graphs(&mut self, revision: u64, history: &std::collections::VecDeque<FsPerfSample>) {
+    fn ensure_kernel_graphs(
+        &mut self,
+        revision: u64,
+        used_15m: bool,
+        history: &std::collections::VecDeque<FsPerfSample>,
+    ) {
         if self.cached_graphs.revision == revision
             && self.cached_graphs.window == self.window
+            && self.cached_graphs.used_15m == used_15m
             && self.cached_graphs.read_vals.len() == history.len()
         {
             return;
@@ -172,6 +198,7 @@ impl FsPage {
         let g = &mut self.cached_graphs;
         g.revision = revision;
         g.window = self.window;
+        g.used_15m = used_15m;
         g.read_vals.clear();
         g.write_vals.clear();
         g.psi_some.clear();
@@ -185,6 +212,10 @@ impl FsPage {
         g.peak_rx = 0;
         g.peak_tx = 0;
         g.stall_count = 0;
+        #[cfg(test)]
+        {
+            g.rebuilds += 1;
+        }
         for s in history {
             g.read_vals.push(s.read_bps as f32);
             g.write_vals.push(s.write_bps as f32);
@@ -202,6 +233,97 @@ impl FsPage {
             g.peak_psi = g.peak_psi.max(s.psi_some10).max(s.psi_full10);
             g.peak_rx = g.peak_rx.max(s.rx_bps);
             g.peak_tx = g.peak_tx.max(s.tx_bps);
+        }
+    }
+
+    fn ensure_worktree_view(
+        &mut self,
+        revision: u64,
+        wt: &WorktreeSummary,
+        query: &str,
+        now_secs: i64,
+    ) {
+        let stale_bucket = if self.wt_slice == WorktreeSlice::Stale {
+            now_secs / 60
+        } else {
+            0
+        };
+        if self.cached_worktrees.revision == Some(revision)
+            && self.cached_worktrees.repos_len == wt.repos.len()
+            && self.cached_worktrees.query == query
+            && self.cached_worktrees.origin_filter == self.origin_filter
+            && self.cached_worktrees.wt_slice == self.wt_slice
+            && self.cached_worktrees.sort_by == self.sort_by
+            && self.cached_worktrees.stale_bucket == stale_bucket
+        {
+            return;
+        }
+        let origin_filter = self.origin_filter.as_deref();
+        let wt_slice = self.wt_slice;
+        let wt_passes = |w: &WorktreeEntry| {
+            (query.is_empty() || worktree_matches(w, query))
+                && origin_filter.is_none_or(|orig| w.origin == orig)
+                && wt_slice.matches(w, now_secs)
+        };
+        let has_wt_filter = origin_filter.is_some() || wt_slice != WorktreeSlice::All;
+        let mut repos: Vec<(usize, Vec<usize>)> = wt
+            .repos
+            .iter()
+            .enumerate()
+            .filter_map(|(ri, r)| {
+                let matching: Vec<usize> = r
+                    .worktrees
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(wi, w)| wt_passes(w).then_some(wi))
+                    .collect();
+                let include = if has_wt_filter {
+                    !matching.is_empty()
+                } else {
+                    query.is_empty()
+                        || contains_ci(&r.name, query)
+                        || contains_ci(&r.path, query)
+                        || !matching.is_empty()
+                };
+                include.then_some((ri, matching))
+            })
+            .collect();
+        match self.sort_by {
+            WorktreeSort::Count => repos.sort_by(|(ai, _), (bi, _)| {
+                let (a, b) = (&wt.repos[*ai], &wt.repos[*bi]);
+                (b.live + b.ghost)
+                    .cmp(&(a.live + a.ghost))
+                    .then_with(|| b.tracked_files.cmp(&a.tracked_files))
+                    .then_with(|| a.name.cmp(&b.name))
+            }),
+            WorktreeSort::Files => repos.sort_by(|(ai, _), (bi, _)| {
+                let (a, b) = (&wt.repos[*ai], &wt.repos[*bi]);
+                b.tracked_files
+                    .cmp(&a.tracked_files)
+                    .then_with(|| b.live.cmp(&a.live))
+                    .then_with(|| a.name.cmp(&b.name))
+            }),
+            WorktreeSort::Loose => repos.sort_by(|(ai, _), (bi, _)| {
+                let (a, b) = (&wt.repos[*ai], &wt.repos[*bi]);
+                b.loose_objects
+                    .cmp(&a.loose_objects)
+                    .then_with(|| b.tracked_files.cmp(&a.tracked_files))
+                    .then_with(|| a.name.cmp(&b.name))
+            }),
+        }
+        let cache = &mut self.cached_worktrees;
+        cache.revision = Some(revision);
+        cache.repos_len = wt.repos.len();
+        cache.query.clear();
+        cache.query.push_str(query);
+        cache.origin_filter.clone_from(&self.origin_filter);
+        cache.wt_slice = self.wt_slice;
+        cache.sort_by = self.sort_by;
+        cache.stale_bucket = stale_bucket;
+        cache.repos = repos;
+        #[cfg(test)]
+        {
+            cache.rebuilds += 1;
         }
     }
 }
@@ -272,6 +394,24 @@ fn origin_title(origin: &str) -> &str {
     }
 }
 
+fn card_bottom_radius(p: &Palette, open: bool) -> u8 {
+    if open || p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        3
+    } else {
+        7
+    }
+}
+
+fn pill_radius(p: &Palette, radius: u8) -> CornerRadius {
+    if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same(radius)
+    }
+}
+
 pub fn show_filesystem(
     ui: &mut Ui,
     state: &mut AppState,
@@ -280,10 +420,24 @@ pub fn show_filesystem(
     filter: &str,
 ) -> Option<Action> {
     if state.fs_stats.snapshot.sampled_secs == 0 {
-        ui.add_space(80.0);
-        let size = Vec2::new(ui.available_width(), 20.0);
+        ui.add_space(72.0);
+        let size = Vec2::new(ui.available_width(), ui_row(44.0));
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        paint_spinner(ui.painter(), rect.center(), 8.0, p.foreground_muted, state.anim_time());
+        paint_spinner(
+            ui.painter(),
+            Pos2::new(rect.center().x, rect.top() + 12.0),
+            8.0,
+            p.foreground_muted,
+            state.anim_time(),
+        );
+        paint_cached_text(
+            ui.painter(),
+            Pos2::new(rect.center().x, rect.top() + ui_row(34.0)),
+            Align2::CENTER_CENTER,
+            "Reading filesystem and worktree telemetry",
+            ui_font(Weight::Regular, 12.0),
+            p.foreground_muted,
+        );
         ui.ctx().request_repaint();
         return None;
     }
@@ -297,16 +451,17 @@ pub fn show_filesystem(
     {
         let fs_rev = state.fs_stats.revision;
         let snap = &state.fs_stats.snapshot;
-        let history = match page.window {
-            GraphWindow::TwoMin => &state.fs_stats.history,
+        let (used_15m, history) = match page.window {
+            GraphWindow::TwoMin => (false, &state.fs_stats.history),
             GraphWindow::FifteenMin if !state.fs_stats.history_15m.is_empty() => {
-                &state.fs_stats.history_15m
+                (true, &state.fs_stats.history_15m)
             }
-            GraphWindow::FifteenMin => &state.fs_stats.history,
+            GraphWindow::FifteenMin => (false, &state.fs_stats.history),
         };
         let pruning = state.fs_stats.is_pruning();
         let gc_repo = state.fs_stats.gc_running_repo();
         let now_secs = state.frame_now_secs;
+        let anim_time = state.anim_time();
         let tracked_inotify = (
             state.processes.snapshot.inotify_instances,
             state.processes.snapshot.inotify_watches,
@@ -315,7 +470,7 @@ pub fn show_filesystem(
         let has_linux_kernel =
             if state.is_remote_resources() { snap.kernel.is_linux() } else { cfg!(target_os = "linux") };
         if has_linux_kernel || snap.sampled_secs != 0 {
-            page.ensure_kernel_graphs(fs_rev, history);
+            page.ensure_kernel_graphs(fs_rev, used_15m, history);
             show_kernel_card(
                 ui,
                 p,
@@ -336,10 +491,10 @@ pub fn show_filesystem(
             .iter()
             .filter(|fs| {
                 query.is_empty()
-                    || fs.mount_point.to_lowercase().contains(&query)
-                    || fs.fstype.to_lowercase().contains(&query)
-                    || fs.source.to_lowercase().contains(&query)
-                    || fs.extra_mounts.iter().any(|m| m.to_lowercase().contains(&query))
+                    || contains_ci(&fs.mount_point, &query)
+                    || contains_ci(&fs.fstype, &query)
+                    || contains_ci(&fs.source, &query)
+                    || fs.extra_mounts.iter().any(|m| contains_ci(m, &query))
             })
             .collect();
 
@@ -351,9 +506,12 @@ pub fn show_filesystem(
                 p,
                 Icon::Server,
                 "No matching filesystems",
-                "Try a mount point, filesystem type or device name.",
+                "Try a mount point, filesystem type, or device name.",
                 None,
             );
+            if snap.worktrees.is_some() {
+                ui.add_space(10.0);
+            }
         } else {
             let title = if rich.is_empty() { "Mounts" } else { "Other mounts" };
             for fs in rich {
@@ -375,12 +533,14 @@ pub fn show_filesystem(
             action = show_worktrees_card(
                 ui,
                 p,
+                fs_rev,
                 wt,
                 page,
                 &query,
                 pruning,
                 gc_repo,
                 now_secs,
+                anim_time,
                 &mut want_prune,
                 &mut want_gc,
             );
@@ -426,26 +586,6 @@ fn show_kernel_card(
             ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(38.0)), Sense::hover());
         let cy = rect.center().y;
         let x = rect.left() + 16.0;
-        let title_w = paint_truncated_text(
-            ui.painter(),
-            x,
-            cy,
-            rect.width() - 220.0,
-            if has_linux_kernel { "Kernel I/O & VFS" } else { "Host I/O & Network" },
-            ui_font(Weight::SemiBold, 13.0),
-            p.foreground,
-        );
-        if !overall.reason.is_empty() {
-            paint_truncated_text(
-                ui.painter(),
-                x + title_w + 8.0,
-                cy,
-                (rect.width() - title_w - 230.0).max(0.0),
-                &overall.reason,
-                ui_font(Weight::Regular, 12.0),
-                p.foreground_extra_muted,
-            );
-        }
         let refresh_center = Pos2::new(rect.right() - 20.0, cy);
         if IconButton::new(Icon::RefreshCw, "Refresh filesystem and worktree telemetry")
             .small()
@@ -455,8 +595,34 @@ fn show_kernel_card(
             *want_refresh = true;
         }
         let badge_right = rect.right() - 38.0;
+        let badge_w = badge_width(ui, &overall.label) + 4.0;
+        let title_room = (badge_right - badge_w - x - 12.0).max(0.0);
+        let title_w = paint_truncated_text(
+            ui.painter(),
+            x,
+            cy,
+            title_room,
+            if has_linux_kernel { "Kernel I/O & VFS" } else { "Host I/O & Network" },
+            ui_font(Weight::SemiBold, 13.0),
+            p.foreground,
+        );
+        let badge_left = (badge_right - badge_w).max(x + title_w + 8.0).min(badge_right);
+        if !overall.reason.is_empty() {
+            let reason_room = (badge_left - (x + title_w + 8.0) - 8.0).max(0.0);
+            if reason_room >= 24.0 {
+                paint_truncated_text(
+                    ui.painter(),
+                    x + title_w + 8.0,
+                    cy,
+                    reason_room,
+                    &overall.reason,
+                    ui_font(Weight::Regular, 12.0),
+                    p.foreground_extra_muted,
+                );
+            }
+        }
         let badge_rect = Rect::from_min_max(
-            Pos2::new((badge_right - 130.0).max(x + title_w + 8.0), rect.top() + 6.0),
+            Pos2::new(badge_left, rect.top() + 6.0),
             Pos2::new(badge_right, rect.bottom() - 6.0),
         );
         {
@@ -487,25 +653,41 @@ fn show_kernel_card(
             p.foreground
         };
         let swap_tip = if has_linux_kernel && !kernel.is_partial() {
-            format!(
-                "Swap: {} / {} ({:.0}%)\nRate: in {} · out {}\nZRAM: {} orig -> {} compr ({} RAM)\nOOM kills since boot: {}",
-                format_memory(swap.swap_used_bytes),
-                format_memory(swap.swap_total_bytes),
-                swap.swap_used_pct(),
-                format_rate(swap.swap_in_bps),
-                format_rate(swap.swap_out_bps),
-                format_memory(swap.zram_orig_bytes),
-                format_memory(swap.zram_compr_bytes),
-                format_memory(swap.zram_mem_used_bytes),
-                swap.oom_kills,
-            )
-        } else {
+            let mut lines = Vec::with_capacity(4);
+            if swap.swap_total_bytes > 0 {
+                lines.push(format!(
+                    "Swap: {} / {} ({:.0}%)",
+                    format_memory(swap.swap_used_bytes),
+                    format_memory(swap.swap_total_bytes),
+                    swap.swap_used_pct(),
+                ));
+                lines.push(format!(
+                    "Rate: in {} · out {}",
+                    format_rate(swap.swap_in_bps),
+                    format_rate(swap.swap_out_bps),
+                ));
+            } else {
+                lines.push("Swap: off".to_owned());
+            }
+            if swap.zram_orig_bytes > 0 {
+                lines.push(format!(
+                    "ZRAM: {} orig → {} compr ({} RAM)",
+                    format_memory(swap.zram_orig_bytes),
+                    format_memory(swap.zram_compr_bytes),
+                    format_memory(swap.zram_mem_used_bytes),
+                ));
+            }
+            lines.push(format!("OOM kills since boot: {}", swap.oom_kills));
+            lines.join("\n")
+        } else if swap.swap_total_bytes > 0 {
             format!(
                 "Swap: {} / {} ({:.0}%)",
                 format_memory(swap.swap_used_bytes),
                 format_memory(swap.swap_total_bytes),
                 swap.swap_used_pct(),
             )
+        } else {
+            "Swap: off".to_owned()
         };
 
         let net_val = format!(
@@ -561,7 +743,7 @@ fn show_kernel_card(
             });
 
             let dirty_wb = format!(
-                "{} · {}",
+                "{} / {}",
                 format_memory(kernel.mem.dirty_bytes),
                 format_memory(kernel.mem.writeback_bytes)
             );
@@ -620,7 +802,7 @@ fn show_kernel_card(
                         label: "Slab freeable / fixed",
                         value: &slab_val,
                         color: caches_color,
-                        tip: Some("Memory of kernel objects that the kernel can free, and that it cannot"),
+                        tip: Some("Kernel object memory that can be freed, and memory that cannot"),
                     },
                 ],
             );
@@ -778,23 +960,26 @@ fn show_kernel_card(
                 Vec2::new(ui.available_width(), ui_row(30.0)),
                 Sense::click(),
             );
+            let slot = slot.on_hover_cursor(egui::CursorIcon::PointingHand);
             crate::pane::zone(rect);
-            name_button(ui, p, &slot, "Disks");
-            if rect.contains(ui.input(|i| i.pointer.hover_pos()).unwrap_or(Pos2::new(-1.0, -1.0))) {
-                let bottom = if page.devices_open { 0 } else { 7 };
+            if slot.hovered() {
+                let bottom = card_bottom_radius(p, page.devices_open);
                 ui.painter().rect_filled(
                     rect,
                     CornerRadius { nw: 0, ne: 0, sw: bottom, se: bottom },
                     hover_fill(p),
                 );
             }
+            paint_focus_ring(ui, p, rect, &slot);
+            slot.widget_info(|| WidgetInfo::selected(Role::DisclosureTriangle, true, page.devices_open, "Disks"));
             if slot.clicked() {
                 page.devices_open = !page.devices_open;
                 page.bump();
             }
             let cy = rect.center().y;
             let mut x = rect.left() + 16.0;
-            for dev in &kernel.devices {
+            let max_dots = ((rect.width() * 0.25) / 11.0).floor().clamp(1.0, 12.0) as usize;
+            for dev in kernel.devices.iter().take(max_dots) {
                 let busy = dev.busy_pct.unwrap_or(0.0);
                 let dot_color = if busy >= 80.0 {
                     Tone::Danger.fill(p)
@@ -864,7 +1049,7 @@ fn show_nvme_ribbon(ui: &mut Ui, p: &Palette, drives: &[crate::fs_stats::NvmeHea
     x += lbl_w + 10.0;
     let right_limit = rect.right() - 16.0;
 
-    for drive in drives {
+    for (idx, drive) in drives.iter().enumerate() {
         let tone = if drive.is_crit() {
             Tone::Danger
         } else if drive.is_warn() {
@@ -872,25 +1057,61 @@ fn show_nvme_ribbon(ui: &mut Ui, p: &Palette, drives: &[crate::fs_stats::NvmeHea
         } else {
             Tone::Success
         };
-        let temp_str = drive.temp_c.map_or_else(|| "—".to_owned(), |t| format!("{t}°C"));
+        let temp_str = drive.temp_c.map_or_else(|| "-".to_owned(), |t| format!("{t}°C"));
         let link = drive.link_label();
         let pill_txt = if link.is_empty() {
             format!("{} {temp_str}", drive.ctrl)
         } else {
             format!("{} {temp_str} · {link}", drive.ctrl)
         };
-        let galley = crate::ui::widgets::truncated_galley(
+        let pill_h = ui_row(19.0);
+        let max_pill_text = ui_px(210.0);
+        let pre_galley = crate::ui::widgets::truncated_galley(
             ui.painter(),
             &pill_txt,
             ui_mono(10.5),
-            p.foreground,
-            210.0,
+            Color32::PLACEHOLDER,
+            max_pill_text,
         );
-        let pw = (galley.size().x + 22.0).ceil();
+        let pw = (pre_galley.size().x + 22.0).ceil();
         if x + pw > right_limit {
+            let remaining = drives.len() - idx;
+            let more_text = format!("+{remaining}");
+            let more_w = cached_no_wrap_galley(ui.painter(), &more_text, ui_mono(10.5), p.foreground_muted)
+                .size()
+                .x
+                .ceil();
+            if x + more_w <= right_limit {
+                let mrect = Rect::from_min_size(
+                    Pos2::new(x, (cy - pill_h * 0.5).round_to_pixels(ui.pixels_per_point())),
+                    Vec2::new(more_w + 4.0, pill_h),
+                );
+                paint_cached_text(
+                    ui.painter(),
+                    mrect.center(),
+                    Align2::CENTER_CENTER,
+                    &more_text,
+                    ui_mono(10.5),
+                    p.foreground_muted,
+                );
+                let more_tip = drives[idx..]
+                    .iter()
+                    .map(|d| {
+                        let t = d.temp_c.map_or_else(|| "-".to_owned(), |t| format!("{t}°C"));
+                        let l = d.link_label();
+                        if l.is_empty() { format!("{} {t}", d.ctrl) } else { format!("{} {t} · {l}", d.ctrl) }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mresp = ui.interact(mrect, slot.id.with("nvme_more"), Sense::hover());
+                text_tooltip(mresp, p, &more_tip, ui_mono(11.0));
+            }
             break;
         }
-        let prect = Rect::from_min_size(Pos2::new(x, (cy - 9.5).round_to_pixels(ui.pixels_per_point())), Vec2::new(pw, 19.0));
+        let prect = Rect::from_min_size(
+            Pos2::new(x, (cy - pill_h * 0.5).round_to_pixels(ui.pixels_per_point())),
+            Vec2::new(pw, pill_h),
+        );
         let resp = ui.interact(prect, slot.id.with(("nvme", &drive.ctrl)), Sense::hover());
         let bg = if drive.is_crit() || drive.is_warn() {
             tone.fill(p).gamma_multiply(if resp.hovered() { 0.24 } else { 0.14 })
@@ -901,7 +1122,7 @@ fn show_nvme_ribbon(ui: &mut Ui, p: &Palette, drives: &[crate::fs_stats::NvmeHea
         };
         ui.painter().rect(
             prect,
-            CornerRadius::same(5),
+            pill_radius(p, 5),
             bg,
             Stroke::new(
                 1.0,
@@ -914,15 +1135,15 @@ fn show_nvme_ribbon(ui: &mut Ui, p: &Palette, drives: &[crate::fs_stats::NvmeHea
             egui::StrokeKind::Inside,
         );
         ui.painter()
-            .circle_filled(Pos2::new(prect.left() + 9.0, cy), 3.0, tone.fill(p));
+            .circle_filled(Pos2::new(prect.left() + 9.0, prect.center().y), 3.0, tone.fill(p));
         let txt_col = if drive.is_crit() || drive.is_warn() {
-            tone.color(p)
+            p.status_text(tone.color(p), p.surface1.blend(bg))
         } else {
             p.foreground
         };
         ui.painter().galley(
-            Pos2::new(prect.left() + 16.0, prect.center().y - galley.size().y * 0.5),
-            galley,
+            Pos2::new(prect.left() + 16.0, row_galley_top(ui.painter(), prect.center().y, &pre_galley)),
+            pre_galley,
             txt_col,
         );
         let mut tip_lines = vec![if drive.model.is_empty() {
@@ -947,20 +1168,24 @@ fn show_device_rows(ui: &mut Ui, p: &Palette, devices: &[DeviceRate]) {
     for dev in devices {
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(26.0)), Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            continue;
+        }
         let cy = rect.center().y;
         let left = rect.left() + 16.0;
         let right = rect.right() - 16.0;
+        let name_col = ui_px(74.0);
         paint_truncated_text(
             ui.painter(),
             left,
             cy,
-            74.0,
+            name_col,
             &dev.short_name,
             ui_mono(11.5),
             p.foreground,
         );
-        let bar_x = left + 80.0;
-        let bar_w = 56.0;
+        let bar_x = left + name_col + 6.0;
+        let bar_w = ui_px(56.0);
         let busy = dev.busy_pct.unwrap_or(0.0);
         paint_meter(
             ui,
@@ -971,12 +1196,19 @@ fn show_device_rows(ui: &mut Ui, p: &Palette, devices: &[DeviceRate]) {
         );
         let pct_str = match dev.busy_pct {
             Some(v) => format!("{v:.0}%"),
-            None => "—".to_owned(),
+            None => "-".to_owned(),
         };
-        let pct_color = if busy >= 70.0 { Tone::Warning.color(p) } else { p.foreground_muted };
+        let pct_color = if busy >= 90.0 {
+            Tone::Danger.color(p)
+        } else if busy >= 75.0 {
+            Tone::Warning.color(p)
+        } else {
+            p.foreground_muted
+        };
+        let pct_right = bar_x + bar_w + ui_px(38.0);
         paint_cached_text(
             ui.painter(),
-            Pos2::new(bar_x + bar_w + 36.0, cy),
+            Pos2::new(pct_right, cy),
             Align2::RIGHT_CENTER,
             pct_str,
             ui_mono(11.0),
@@ -1014,16 +1246,19 @@ fn show_device_rows(ui: &mut Ui, p: &Palette, devices: &[DeviceRate]) {
             } else {
                 p.foreground_muted
             };
-            let t_w = paint_cached_text(
-                ui.painter(),
-                Pos2::new(right_edge, cy),
-                Align2::RIGHT_CENTER,
-                format!("{temp}°C"),
-                ui_mono(11.0),
-                t_col,
-            )
-            .width();
-            right_edge -= t_w + 10.0;
+            let t_str = format!("{temp}°C");
+            let t_w = cached_no_wrap_galley(ui.painter(), &t_str, ui_mono(11.0), t_col).size().x;
+            if right_edge - t_w > pct_right + 8.0 {
+                paint_cached_text(
+                    ui.painter(),
+                    Pos2::new(right_edge, cy),
+                    Align2::RIGHT_CENTER,
+                    t_str,
+                    ui_mono(11.0),
+                    t_col,
+                );
+                right_edge -= t_w + 10.0;
+            }
         }
         if !dev.link_label.is_empty() && rect.width() >= ui_row(560.0) {
             let l_w = paint_cached_text(
@@ -1037,15 +1272,19 @@ fn show_device_rows(ui: &mut Ui, p: &Palette, devices: &[DeviceRate]) {
             .width();
             right_edge -= l_w + 10.0;
         }
-        paint_truncated_text(
-            ui.painter(),
-            bar_x + bar_w + 52.0,
-            cy,
-            (right_edge - (bar_x + bar_w + 52.0) - 6.0).max(0.0),
-            &rw,
-            ui_mono(11.0),
-            p.foreground_muted,
-        );
+        let rw_x = pct_right + 14.0;
+        let rw_room = (right_edge - rw_x - 6.0).max(0.0);
+        if rw_room >= 24.0 {
+            paint_truncated_text(
+                ui.painter(),
+                rw_x,
+                cy,
+                rw_room,
+                &rw,
+                ui_mono(11.0),
+                p.foreground_muted,
+            );
+        }
     }
 }
 
@@ -1064,62 +1303,86 @@ fn show_rich_fs_card(ui: &mut Ui, p: &Palette, fs: &MountedFs, page: &mut FsPage
         );
         ui.painter().rect_filled(
             accent_bar,
-            CornerRadius::same(2),
+            pill_radius(p, 2),
             health_tone(fs.health.level).fill(p),
         );
         let cy = rect.center().y;
         let x = rect.left() + 16.0;
-        let title_w = paint_truncated_text(
-            ui.painter(),
-            x,
-            cy,
-            240.0,
-            &fs.mount_point,
-            ui_font(Weight::SemiBold, 13.5),
-            p.foreground,
-        );
-        let mut type_x = x + title_w + 8.0;
-        if ui.rect_contains_pointer(rect) {
-            let cp_id = slot.id.with(("cp_mnt", &fs.id));
+        let health_w = badge_width(ui, &fs.health.label) + 4.0;
+        let health_right = rect.right() - 16.0;
+        let health_left = (health_right - health_w).max(x + 80.0);
+        let cp_id = slot.id.with(("cp_mnt", &fs.id));
+        let cp_btn_id = cp_id.with("btn");
+        let show_copy = ui.rect_contains_pointer(rect) || ui.ctx().memory(|m| m.has_focus(cp_btn_id));
+        let right_content_edge = if show_copy {
             let copy = copy_icon(ui, cp_id, "Copy mount point").small();
             if copy
-                .show_at(ui, p, Pos2::new(type_x + 7.0, cy), cp_id.with("btn"))
+                .show_at(ui, p, Pos2::new(health_left - 16.0, cy), cp_btn_id)
                 .clicked()
             {
                 write_clipboard_text(ui.ctx(), &fs.mount_point);
                 mark_copied(ui, cp_id);
             }
-            type_x += 22.0;
-        }
+            health_left - 32.0
+        } else {
+            health_left - 8.0
+        };
+        let fs_type_label = fs.fstype.to_uppercase();
+        let type_w = badge_width(ui, &fs_type_label) + 4.0;
+        let title_room = (right_content_edge - type_w - 12.0 - x).clamp(0.0, ui_px(240.0));
+        let title_w = paint_truncated_text(
+            ui.painter(),
+            x,
+            cy,
+            title_room,
+            &fs.mount_point,
+            ui_font(Weight::SemiBold, 13.5),
+            p.foreground,
+        );
+        let title_rect = Rect::from_min_max(
+            Pos2::new(x, rect.top() + 4.0),
+            Pos2::new((x + title_w).min(right_content_edge).max(x), rect.bottom() - 4.0),
+        );
+        let title_resp = ui.interact(title_rect, slot.id.with(("mnt_tip", &fs.id)), Sense::hover());
+        let mount_tip = if fs.source.is_empty() {
+            format!("{} ({})", fs.mount_point, fs.fstype)
+        } else {
+            format!("{} ({})\n{}", fs.mount_point, fs.fstype, fs.source)
+        };
+        text_tooltip(title_resp, p, &mount_tip, ui_mono(11.0));
+        let type_x = x + title_w + 8.0;
         let type_rect = Rect::from_min_max(
             Pos2::new(type_x, rect.top() + 6.0),
-            Pos2::new((type_x + 90.0).min(rect.right() - 120.0), rect.bottom() - 6.0),
+            Pos2::new((type_x + type_w).min(right_content_edge), rect.bottom() - 6.0),
         );
-        let after_badge_x;
-        {
+        let after_badge_x = if type_rect.width() >= 20.0 {
             let place = egui::UiBuilder::new().max_rect(type_rect).layout(egui::Layout::left_to_right(egui::Align::Center));
             let ui = &mut ui.new_child(place);
-            let r = badge(ui, p, Tone::Neutral, &fs.fstype.to_uppercase());
-            after_badge_x = r.rect.right() + 8.0;
-        }
+            let r = badge(ui, p, Tone::Neutral, &fs_type_label);
+            r.rect.right() + 8.0
+        } else {
+            type_x
+        };
 
         let subtitle = fs_header_subtitle(fs);
         if !subtitle.is_empty() {
-            let max_sub = (rect.right() - 130.0 - after_badge_x).max(0.0);
-            paint_truncated_text(
-                ui.painter(),
-                after_badge_x,
-                cy,
-                max_sub,
-                &subtitle,
-                ui_mono(11.0),
-                p.foreground_muted,
-            );
+            let max_sub = (right_content_edge - after_badge_x).max(0.0);
+            if max_sub >= 24.0 {
+                paint_truncated_text(
+                    ui.painter(),
+                    after_badge_x,
+                    cy,
+                    max_sub,
+                    &subtitle,
+                    ui_mono(11.0),
+                    p.foreground_muted,
+                );
+            }
         }
 
         let badge_rect = Rect::from_min_max(
-            Pos2::new((rect.right() - 130.0).max(after_badge_x), rect.top() + 6.0),
-            Pos2::new(rect.right() - 16.0, rect.bottom() - 6.0),
+            Pos2::new(health_left.max(after_badge_x).min(health_right), rect.top() + 6.0),
+            Pos2::new(health_right, rect.bottom() - 6.0),
         );
         {
             let place = egui::UiBuilder::new().max_rect(badge_rect).layout(egui::Layout::right_to_left(egui::Align::Center));
@@ -1316,15 +1579,18 @@ fn show_btrfs_body(ui: &mut Ui, p: &Palette, fs_id: &str, b: &BtrfsStats, page: 
     let open = page.internals_open.contains(fs_id);
     let (rect, slot) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(30.0)), Sense::click());
-    name_button(ui, p, &slot, "Btrfs details");
+    let slot = slot.on_hover_cursor(egui::CursorIcon::PointingHand);
+    crate::pane::zone(rect);
     if slot.hovered() {
-        let bottom = if open { 0 } else { 7 };
+        let bottom = card_bottom_radius(p, open);
         ui.painter().rect_filled(
             rect,
             CornerRadius { nw: 0, ne: 0, sw: bottom, se: bottom },
             hover_fill(p),
         );
     }
+    paint_focus_ring(ui, p, rect, &slot);
+    slot.widget_info(|| WidgetInfo::selected(Role::DisclosureTriangle, true, open, "Btrfs details"));
     if slot.clicked() {
         if !page.internals_open.remove(fs_id) {
             page.internals_open.insert(fs_id.to_owned());
@@ -1356,22 +1622,30 @@ fn show_btrfs_body(ui: &mut Ui, p: &Palette, fs_id: &str, b: &BtrfsStats, page: 
     paint_icon(ui, chev, Pos2::new(rect.right() - 20.0, cy), 14.0, p.foreground_muted);
 
     if open {
-        hairline(ui, p);
-        if !b.device_rates.is_empty() {
-            show_device_rows(ui, p, &b.device_rates);
-            hairline(ui, p);
-        }
         let sc = b.data_size_classes;
-        if sc.small + sc.medium + sc.large > 0 {
+        let has_size_classes = sc.small + sc.medium + sc.large > 0;
+        let has_features = !b.features.is_empty();
+        let has_devices = !b.device_rates.is_empty();
+        hairline(ui, p);
+        if has_devices {
+            show_device_rows(ui, p, &b.device_rates);
+            if has_size_classes || has_features {
+                hairline(ui, p);
+            }
+        }
+        if has_size_classes {
             let text = format!(
                 "data block groups   S {} · M {} · L {}",
                 sc.small, sc.medium, sc.large
             );
             paint_detail_line(ui, p, &text);
         }
-        if !b.features.is_empty() {
+        if has_features {
             let feats: Vec<&str> = b.features.iter().map(|f| compact_btrfs_feature(f)).collect();
             paint_detail_line(ui, p, &format!("features: {}", feats.join(" · ")));
+        }
+        if !has_devices && !has_size_classes && !has_features {
+            paint_detail_line(ui, p, "No additional Btrfs internals available.");
         }
     }
 }
@@ -1627,7 +1901,7 @@ fn nfs_latency(n: &NfsStats) -> String {
         .into_iter()
         .filter_map(|(call, ms)| ms.map(|ms| format!("{call} {ms:.*}", usize::from(ms < 10.0))))
         .collect();
-    if known.is_empty() { "—".to_owned() } else { format!("{} ms", known.join(" · ")) }
+    if known.is_empty() { "-".to_owned() } else { format!("{} ms", known.join(" · ")) }
 }
 
 fn show_nfs_body(ui: &mut Ui, p: &Palette, n: &NfsStats) {
@@ -1691,15 +1965,78 @@ fn show_compact_fs_card(ui: &mut Ui, p: &Palette, title: &str, mounts: &[&Mounte
                 Vec2::new(ui.available_width(), ui_row(34.0)),
                 Sense::hover(),
             );
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+            if ui.rect_contains_pointer(rect) {
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, hover_fill(p));
+            }
             let cy = rect.center().y;
             let left = rect.left() + 16.0;
             let right = rect.right() - 16.0;
 
+            let mut content_right = right;
+            if let Some(space) = fs.space {
+                let pct = space.used_pct();
+                let fig = format!(
+                    "{} / {} ({:.0}%)",
+                    format_memory(space.used_bytes),
+                    format_memory(space.total_bytes),
+                    pct,
+                );
+                let fig_rect = paint_cached_text(
+                    ui.painter(),
+                    Pos2::new(right, cy),
+                    Align2::RIGHT_CENTER,
+                    fig,
+                    ui_mono(11.0),
+                    p.foreground_muted,
+                );
+                content_right = fig_rect.left() - 10.0;
+                if rect.width() >= ui_row(480.0) {
+                    let bar_w = ui_px(72.0);
+                    let bar_left = (content_right - bar_w).min(right - ui_px(220.0));
+                    if bar_left > left + ui_px(140.0) {
+                        let bar = Rect::from_min_size(
+                            Pos2::new(bar_left, (cy - 2.0).round_to_pixels(ui.pixels_per_point())),
+                            Vec2::new(bar_w, 4.0),
+                        );
+                        paint_meter(ui, p, bar, pct / 100.0, bar_color(p, pct));
+                        content_right = bar_left - 12.0;
+                    }
+                }
+                let mut tip = format!(
+                    "{} ({})\n{} free",
+                    fs.mount_point,
+                    fs.fstype,
+                    format_memory(space.avail_bytes),
+                );
+                if !fs.source.is_empty() && fs.source != fs.fstype {
+                    tip.push_str(&format!("\nSource: {}", fs.source));
+                }
+                if let Some(ipct) = space.inode_pct() {
+                    tip.push_str(&format!(
+                        "\n{} of {} inodes used ({ipct:.0}%)",
+                        format_compact_count(space.used_inodes),
+                        format_compact_count(space.total_inodes),
+                    ));
+                }
+                text_tooltip(slot, p, &tip, ui_font(Weight::Regular, 11.5));
+            } else {
+                let tip = if fs.source.is_empty() || fs.source == fs.fstype {
+                    format!("{} ({})", fs.mount_point, fs.fstype)
+                } else {
+                    format!("{} ({})\nSource: {}", fs.mount_point, fs.fstype, fs.source)
+                };
+                text_tooltip(slot, p, &tip, ui_font(Weight::Regular, 11.5));
+            }
+
+            let name_max = (content_right - left).clamp(0.0, ui_px(200.0));
             let name_w = paint_truncated_text(
                 ui.painter(),
                 left,
                 cy,
-                200.0,
+                name_max,
                 &fs.mount_point,
                 ui_font(Weight::Medium, 12.5),
                 p.foreground,
@@ -1711,53 +2048,17 @@ fn show_compact_fs_card(ui: &mut Ui, p: &Palette, title: &str, mounts: &[&Mounte
                 format!("{} · {}", fs.fstype, fs.source)
             };
             let info_x = left + name_w + 8.0;
-            let bar_right = right - 150.0;
-            if bar_right > info_x + 40.0 {
+            let info_room = (content_right - info_x).max(0.0);
+            if info_room >= 28.0 {
                 paint_truncated_text(
                     ui.painter(),
                     info_x,
                     cy,
-                    (bar_right - info_x - 96.0).max(0.0),
+                    info_room,
                     &info,
                     ui_mono(11.0),
                     p.foreground_extra_muted,
                 );
-            }
-            if let Some(space) = fs.space {
-                let pct = space.used_pct();
-                if rect.width() >= ui_row(480.0) {
-                    let bar = Rect::from_min_size(
-                        Pos2::new(right - 220.0, (cy - 2.0).round_to_pixels(ui.pixels_per_point())),
-                        Vec2::new(72.0, 4.0),
-                    );
-                    paint_meter(ui, p, bar, pct / 100.0, bar_color(p, pct));
-                }
-                let fig = format!(
-                    "{} / {} ({:.0}%)",
-                    format_memory(space.used_bytes),
-                    format_memory(space.total_bytes),
-                    pct,
-                );
-                paint_cached_text(
-                    ui.painter(),
-                    Pos2::new(right, cy),
-                    Align2::RIGHT_CENTER,
-                    fig,
-                    ui_mono(11.0),
-                    p.foreground_muted,
-                );
-                if let Some(ipct) = space.inode_pct() {
-                    let tip = format!(
-                        "{} ({})\n{} free\n{} of {} inodes used ({:.0}%)",
-                        fs.mount_point,
-                        fs.fstype,
-                        format_memory(space.avail_bytes),
-                        format_compact_count(space.used_inodes),
-                        format_compact_count(space.total_inodes),
-                        ipct,
-                    );
-                    text_tooltip(slot, p, &tip, ui_font(Weight::Regular, 11.5));
-                }
             }
         }
     });
@@ -1773,19 +2074,21 @@ fn paint_filter_pill(ui: &Ui, p: &Palette, rect: Rect, active: bool, hovered: bo
     } else {
         (if hovered { hover_fill(p) } else { neutral_fill(p) }, p.border)
     };
-    ui.painter().rect(rect, CornerRadius::same(4), fill, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, pill_radius(p, 4), fill, Stroke::new(1.0, border), egui::StrokeKind::Inside);
 }
 
 #[expect(clippy::too_many_arguments)]
 fn show_worktrees_card(
     ui: &mut Ui,
     p: &Palette,
+    fs_rev: u64,
     wt: &WorktreeSummary,
     page: &mut FsPage,
     query: &str,
     pruning: bool,
     gc_repo: Option<&str>,
     now_secs: i64,
+    anim_time: f64,
     want_prune: &mut bool,
     want_gc: &mut Option<(String, String)>,
 ) -> Option<Action> {
@@ -1799,6 +2102,7 @@ fn show_worktrees_card(
         let mut end = ui.new_child(row);
         if pruning {
             TextButton::new(ButtonKind::Secondary, "Pruning").busy().enabled(false).show(&mut end, p);
+            ui.ctx().request_repaint();
         } else if wt.prunable > 0 && page.prune_armed {
             if let Some(prune) = confirm_removal(&mut end, p, "Prune") {
                 *want_prune = prune;
@@ -1816,11 +2120,12 @@ fn show_worktrees_card(
         }
         let cy = rect.center().y;
         let x = rect.left() + 16.0;
+        let title_room = (end.min_rect().left() - 12.0 - x).clamp(0.0, ui_px(200.0));
         let title_w = paint_truncated_text(
             ui.painter(),
             x,
             cy,
-            200.0,
+            title_room,
             "Git worktrees",
             ui_font(Weight::SemiBold, 13.0),
             p.foreground,
@@ -1913,7 +2218,7 @@ fn show_worktrees_card(
             let bar_rect =
                 Rect::from_min_size(Pos2::new(bar_x, rect.top() + 5.0), Vec2::new(bar_w, 7.0));
             ui.painter()
-                .rect_filled(bar_rect, CornerRadius::same(3), neutral_fill(p));
+                .rect_filled(bar_rect, pill_radius(p, 3), neutral_fill(p));
             let mut cur_x = bar_x;
             for (i, (name, count)) in wt.origins.iter().enumerate() {
                 let frac = *count as f32 / wt.live as f32;
@@ -1933,7 +2238,7 @@ fn show_worktrees_card(
                     .interact(seg, slot.id.with(("seg", name)), Sense::CLICK)
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 let col = origin_color(p, name).gamma_multiply(if dimmed { 0.3 } else { 1.0 });
-                ui.painter().rect_filled(seg, CornerRadius::same(2), col);
+                ui.painter().rect_filled(seg, pill_radius(p, 2), col);
                 if sresp.clicked() {
                     page.origin_filter = if active { None } else { Some(name.clone()) };
                     page.repos_open = true;
@@ -1944,20 +2249,23 @@ fn show_worktrees_card(
                 cur_x += seg_w;
             }
             let mut lx = bar_x;
-            let ly = bar_rect.bottom() + 15.0;
+            let ly = bar_rect.bottom() + ui_row(15.0);
+            let pill_font = ui_font(Weight::Medium, 10.5);
             for (name, count) in &wt.origins {
                 let label = format!("{} {count}", origin_title(name));
                 let color = origin_color(p, name);
                 let active = page.origin_filter.as_deref() == Some(name.as_str());
-                let g = ui
-                    .painter()
-                    .layout_no_wrap(label.clone(), ui_font(Weight::Medium, 10.5), p.foreground_muted);
+                let text_col = if active { p.foreground } else { p.foreground_muted };
+                let g = cached_no_wrap_galley(ui.painter(), &label, pill_font.clone(), Color32::PLACEHOLDER);
                 let pw = (g.size().x + 20.0).ceil();
                 if lx + pw > rect.right() - 16.0 {
                     break;
                 }
-                let prect =
-                    Rect::from_min_size(Pos2::new(lx, (ly - 9.0).round_to_pixels(ui.pixels_per_point())), Vec2::new(pw, 18.0));
+                let pill_h = ui_row(18.0);
+                let prect = Rect::from_min_size(
+                    Pos2::new(lx, (ly - pill_h * 0.5).round_to_pixels(ui.pixels_per_point())),
+                    Vec2::new(pw, pill_h),
+                );
                 let resp = ui
                     .interact(prect, slot.id.with(("orig_pill", name)), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1971,7 +2279,7 @@ fn show_worktrees_card(
                 if fill != Color32::TRANSPARENT || active {
                     ui.painter().rect(
                         prect,
-                        CornerRadius::same(4),
+                        pill_radius(p, 4),
                         fill,
                         Stroke::new(
                             1.0,
@@ -1981,11 +2289,11 @@ fn show_worktrees_card(
                     );
                 }
                 ui.painter()
-                    .circle_filled(Pos2::new(prect.left() + 7.0, ly), 3.0, color);
+                    .circle_filled(Pos2::new(prect.left() + 7.0, prect.center().y), 3.0, color);
                 ui.painter().galley(
-                    Pos2::new(prect.left() + 14.0, prect.center().y - g.size().y * 0.5),
+                    Pos2::new(prect.left() + 14.0, row_galley_top(ui.painter(), prect.center().y, &g)),
                     g,
-                    if active { p.foreground } else { p.foreground_muted },
+                    text_col,
                 );
                 paint_focus_ring(ui, p, prect, &resp);
                 resp.widget_info(|| WidgetInfo::selected(Role::Button, true, active, &label));
@@ -2008,7 +2316,9 @@ fn show_worktrees_card(
                 Vec2::new(ui.available_width(), ui_row(32.0)),
                 Sense::click(),
             );
+            let slot = slot.on_hover_cursor(egui::CursorIcon::PointingHand);
             let cy = rect.center().y;
+            let pill_h = ui_row(18.0);
             let sort_font = ui_font(Weight::Medium, 10.5);
             let sort_w = cached_no_wrap_galley(ui.painter(), page.sort_by.label(), sort_font.clone(), p.foreground_muted)
                 .size()
@@ -2016,8 +2326,8 @@ fn show_worktrees_card(
                 .ceil()
                 + 12.0;
             let sort_rect = Rect::from_min_max(
-                Pos2::new(rect.right() - 36.0 - sort_w, (cy - 9.0).round_to_pixels(ui.pixels_per_point())),
-                Pos2::new(rect.right() - 36.0, (cy + 9.0).round_to_pixels(ui.pixels_per_point())),
+                Pos2::new(rect.right() - 36.0 - sort_w, (cy - pill_h * 0.5).round_to_pixels(ui.pixels_per_point())),
+                Pos2::new(rect.right() - 36.0, (cy + pill_h * 0.5).round_to_pixels(ui.pixels_per_point())),
             );
             let sort_resp = open.then(|| {
                 ui.interact(sort_rect, slot.id.with("wt_sort"), Sense::click())
@@ -2025,25 +2335,35 @@ fn show_worktrees_card(
             });
             let sort_clicked = sort_resp.as_ref().is_some_and(|r| r.clicked());
 
+            let hover_bg = ui.painter().add(egui::Shape::Noop);
+            let title_x = rect.left() + 16.0;
+            let title_limit = if open {
+                (sort_rect.left() - 12.0 - title_x).max(0.0)
+            } else {
+                (rect.right() - 36.0 - title_x).max(0.0)
+            };
             let mut title_w = paint_truncated_text(
                 ui.painter(),
-                rect.left() + 16.0,
+                title_x,
                 cy,
-                160.0,
+                title_limit.min(ui_px(160.0)),
                 "Repositories",
                 ui_font(Weight::Medium, 12.0),
                 p.foreground_muted,
             );
             title_w += 6.0;
-            title_w += paint_truncated_text(
-                ui.painter(),
-                rect.left() + 16.0 + title_w,
-                cy,
-                60.0,
-                &wt.repos_count.to_string(),
-                ui_font(Weight::Regular, 12.0),
-                p.foreground_extra_muted,
-            );
+            let count_room = (title_limit - title_w).clamp(0.0, ui_px(60.0));
+            if count_room >= 8.0 {
+                title_w += paint_truncated_text(
+                    ui.painter(),
+                    title_x + title_w,
+                    cy,
+                    count_room,
+                    &wt.repos_count.to_string(),
+                    ui_font(Weight::Regular, 12.0),
+                    p.foreground_extra_muted,
+                );
+            }
             slot.widget_info(|| WidgetInfo::selected(Role::DisclosureTriangle, true, open, "Repositories"));
             paint_focus_ring(ui, p, rect, &slot);
 
@@ -2052,19 +2372,21 @@ fn show_worktrees_card(
             if open && rect.width() >= ui_row(480.0) {
                 let mut sx = rect.left() + 16.0 + title_w + 12.0;
                 let max_sx = sort_rect.left() - 10.0;
+                let slice_font = ui_font(Weight::Medium, 10.5);
                 for slice in WorktreeSlice::ALL {
-                    let g = ui.painter().layout_no_wrap(
-                        slice.label().to_owned(),
-                        ui_font(Weight::Medium, 10.5),
-                        p.foreground_muted,
+                    let g = cached_no_wrap_galley(
+                        ui.painter(),
+                        slice.label(),
+                        slice_font.clone(),
+                        Color32::PLACEHOLDER,
                     );
                     let sw = (g.size().x + 12.0).ceil();
                     if sx + sw > max_sx {
                         break;
                     }
                     let srect = Rect::from_min_size(
-                        Pos2::new(sx, (cy - 9.0).round_to_pixels(ui.pixels_per_point())),
-                        Vec2::new(sw, 18.0),
+                        Pos2::new(sx, (cy - pill_h * 0.5).round_to_pixels(ui.pixels_per_point())),
+                        Vec2::new(sw, pill_h),
                     );
                     let resp = ui
                         .interact(srect, slot.id.with(("slice", slice.label())), Sense::click())
@@ -2078,7 +2400,10 @@ fn show_worktrees_card(
                     }
                     paint_filter_pill(ui, p, srect, active, resp.hovered());
                     ui.painter().galley(
-                        srect.center() - g.size() * 0.5,
+                        Pos2::new(
+                            (srect.center().x - g.size().x * 0.5).round_to_pixels(ui.pixels_per_point()),
+                            row_galley_top(ui.painter(), srect.center().y, &g),
+                        ),
                         g,
                         if active { p.foreground } else { p.foreground_muted },
                     );
@@ -2089,11 +2414,14 @@ fn show_worktrees_card(
             }
 
             if slot.hovered() && !sort_resp.as_ref().is_some_and(|r| r.hovered()) && !slice_hovered {
-                let bottom = if open { 0 } else { 7 };
-                ui.painter().rect_filled(
-                    rect,
-                    CornerRadius { nw: 0, ne: 0, sw: bottom, se: bottom },
-                    hover_fill(p),
+                let bottom = card_bottom_radius(p, open);
+                ui.painter().set(
+                    hover_bg,
+                    egui::Shape::rect_filled(
+                        rect,
+                        CornerRadius { nw: 0, ne: 0, sw: bottom, se: bottom },
+                        hover_fill(p),
+                    ),
                 );
             }
             if sort_clicked {
@@ -2120,157 +2448,176 @@ fn show_worktrees_card(
             paint_icon(ui, chev, Pos2::new(rect.right() - 20.0, cy), 14.0, p.foreground_muted);
 
             if open {
-                let origin_filter = page.origin_filter.clone();
-                let wt_slice = page.wt_slice;
-                let wt_passes = |w: &WorktreeEntry| {
-                    (query.is_empty() || worktree_matches(w, query))
-                        && origin_filter
-                            .as_deref()
-                            .is_none_or(|orig| w.origin == orig)
-                        && wt_slice.matches(w, now_secs)
-                };
-                let mut repos: Vec<_> = wt
-                    .repos
-                    .iter()
-                    .filter(|r| {
-                        if page.origin_filter.is_some() || page.wt_slice != WorktreeSlice::All {
-                            r.worktrees.iter().any(wt_passes)
-                        } else {
-                            query.is_empty()
-                                || r.name.to_lowercase().contains(query)
-                                || r.path.to_lowercase().contains(query)
-                                || r.worktrees.iter().any(|w| worktree_matches(w, query))
-                        }
-                    })
-                    .collect();
-                match page.sort_by {
-                    WorktreeSort::Count => repos.sort_by(|a, b| {
-                        (b.live + b.ghost)
-                            .cmp(&(a.live + a.ghost))
-                            .then_with(|| b.tracked_files.cmp(&a.tracked_files))
-                            .then_with(|| a.name.cmp(&b.name))
-                    }),
-                    WorktreeSort::Files => repos.sort_by(|a, b| {
-                        b.tracked_files
-                            .cmp(&a.tracked_files)
-                            .then_with(|| b.live.cmp(&a.live))
-                            .then_with(|| a.name.cmp(&b.name))
-                    }),
-                    WorktreeSort::Loose => repos.sort_by(|a, b| {
-                        b.loose_objects
-                            .cmp(&a.loose_objects)
-                            .then_with(|| b.tracked_files.cmp(&a.tracked_files))
-                            .then_with(|| a.name.cmp(&b.name))
-                    }),
+                page.ensure_worktree_view(fs_rev, wt, query, now_secs);
+                let total_repos = page.cached_worktrees.repos.len();
+                if total_repos == 0 {
+                    hairline(ui, p);
+                    paint_detail_line(ui, p, "No matching worktrees");
                 }
-                for repo in repos.iter().take(MAX_VISIBLE_REPOS) {
+                let mut toggle_repo: Option<String> = None;
+                let shown_repos = total_repos.min(MAX_VISIBLE_REPOS);
+                for slot_idx in 0..shown_repos {
+                    let (repo_idx, matching_count) = {
+                        let (ri, m) = &page.cached_worktrees.repos[slot_idx];
+                        (*ri, m.len())
+                    };
+                    let repo = &wt.repos[repo_idx];
                     hairline(ui, p);
                     let repo_open = page.expanded_repos.contains(&repo.path) || has_active_filter;
                     let (rrect, rslot) = ui.allocate_exact_size(
                         Vec2::new(ui.available_width(), ui_row(30.0)),
                         Sense::click(),
                     );
-                    if rslot.hovered() {
-                        ui.painter().rect_filled(rrect, CornerRadius::ZERO, hover_fill(p));
-                    }
-                    paint_focus_ring(ui, p, rrect, &rslot);
-                    rslot.widget_info(|| WidgetInfo::selected(Role::DisclosureTriangle, true, repo_open, &repo.name));
-                    if rslot.clicked() {
-                        if !page.expanded_repos.remove(&repo.path) {
-                            page.expanded_repos.insert(repo.path.clone());
-                        }
-                        page.bump();
-                    }
-                    let rcy = rrect.center().y;
-                    let rchev = if repo_open { Icon::ChevronDown } else { Icon::ChevronRight };
-                    paint_icon(ui, rchev, Pos2::new(rrect.left() + 20.0, rcy), 13.0, p.foreground_muted);
-                    let mut rx = rrect.right() - 16.0;
-                    // One-click `git gc --auto` pill for repos with heavy loose objects (>= 5k).
-                    if repo.loose_objects >= 5_000 {
-                        let running_here = gc_repo == Some(repo.path.as_str());
-                        let gc_label = if running_here { "Packing" } else { "Pack" };
-                        let gc_font = ui_font(Weight::Medium, 11.0);
-                        let gc_w = cached_no_wrap_galley(ui.painter(), gc_label, gc_font.clone(), p.foreground).size().x.ceil() + 14.0;
-                        let gc_rect = Rect::from_min_max(
-                            Pos2::new(rx - gc_w, rrect.top() + 6.0),
-                            Pos2::new(rx, rrect.bottom() - 6.0),
-                        );
-                        let gc_resp = ui
-                            .interact(gc_rect, rslot.id.with(("gc", &repo.path)), Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        ui.painter().rect_filled(
-                            gc_rect,
-                            CornerRadius::same(4),
-                            if gc_resp.hovered() { hover_fill(p) } else { neutral_fill(p) },
-                        );
-                        paint_cached_text(
-                            ui.painter(),
-                            gc_rect.center(),
-                            Align2::CENTER_CENTER,
-                            gc_label,
-                            gc_font,
-                            p.foreground,
-                        );
-                        paint_focus_ring(ui, p, gc_rect, &gc_resp);
-                        gc_resp.widget_info(|| {
-                            WidgetInfo::labeled(Role::Button, gc_repo.is_none(), format!("{gc_label} {}", repo.name))
-                        });
-                        if gc_resp.clicked() && gc_repo.is_none() {
-                            *want_gc = Some((repo.name.clone(), repo.path.clone()));
-                        }
-                        tooltip(gc_resp, p, "Pack the loose objects with git gc --auto", None);
-                        rx -= gc_w + 8.0;
-                    }
-                    let loose_color = match repo.loose_objects {
-                        10_000.. => Tone::Danger.color(p),
-                        1_000.. => Tone::Warning.color(p),
-                        _ => p.foreground_muted,
-                    };
-                    let figures = [
-                        (repo.tracked_files, "files", p.foreground_muted),
-                        (if repo.loose_objects >= 1_000 { repo.loose_objects } else { 0 }, "loose objects", loose_color),
-                        (repo.ghost as u64, "missing", Tone::Warning.color(p)),
-                        (repo.live as u64, "live", p.foreground_muted),
-                    ];
-                    // Narrow rows keep the counts of worktrees and what needs a look.
-                    let skipped = usize::from(rrect.width() < ui_row(520.0));
-                    for (count, what, color) in figures.into_iter().skip(skipped).filter(|(count, ..)| *count > 0) {
-                        let text = format!("{} {what}", format_compact_count(count));
-                        let font = ui_font(Weight::Regular, 11.5);
-                        let at = Pos2::new(rx, rcy);
-                        rx -= paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, &text, font, color).width() + 12.0;
-                    }
-                    let name_x = rrect.left() + 34.0;
-                    let name_font = ui_font(Weight::Medium, 12.5);
-                    let room = (rx - name_x).max(0.0);
-                    paint_truncated_text(ui.painter(), name_x, rcy, room, &repo.name, name_font, p.foreground);
-
-                    if repo_open {
-                        for item in repo
-                            .worktrees
-                            .iter()
-                            .filter(|w| wt_passes(w))
-                            .take(MAX_VISIBLE_WORKTREES)
-                        {
-                            if let Some(a) = show_worktree_row(ui, p, item, now_secs, rslot.id) {
-                                action = Some(a);
-                            }
-                        }
-                        if repo.worktrees.len() > MAX_VISIBLE_WORKTREES {
-                            paint_detail_line(
-                                ui,
-                                p,
-                                &format!("+{} more worktrees", repo.worktrees.len() - MAX_VISIBLE_WORKTREES),
+                    if ui.is_rect_visible(rrect) {
+                        let rslot = rslot.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let rcy = rrect.center().y;
+                        let mut rx = rrect.right() - 16.0;
+                        let mut gc_clicked = false;
+                        let mut gc_hovered = false;
+                        let row_bg = ui.painter().add(egui::Shape::Noop);
+                        // One-click `git gc --auto` pill for repos with heavy loose objects (>= 5k).
+                        if repo.loose_objects >= 5_000 {
+                            let running_here = gc_repo == Some(repo.path.as_str());
+                            let can_gc = gc_repo.is_none();
+                            let gc_label = if running_here { "Packing" } else { "Pack" };
+                            let gc_font = ui_font(Weight::Medium, 11.0);
+                            let gc_w = cached_no_wrap_galley(ui.painter(), gc_label, gc_font.clone(), Color32::PLACEHOLDER)
+                                .size()
+                                .x
+                                .ceil()
+                                + if running_here { 26.0 } else { 14.0 };
+                            let gc_rect = Rect::from_min_max(
+                                Pos2::new(rx - gc_w, (rcy - pill_h * 0.5).round_to_pixels(ui.pixels_per_point())),
+                                Pos2::new(rx, (rcy + pill_h * 0.5).round_to_pixels(ui.pixels_per_point())),
                             );
+                            let mut gc_resp = ui.interact(
+                                gc_rect,
+                                rslot.id.with(("gc", &repo.path)),
+                                if can_gc { Sense::click() } else { Sense::hover() },
+                            );
+                            if can_gc {
+                                gc_resp = gc_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            }
+                            gc_hovered = gc_resp.hovered();
+                            paint_filter_pill(ui, p, gc_rect, running_here, can_gc && gc_resp.hovered());
+                            if running_here {
+                                paint_spinner(
+                                    ui.painter(),
+                                    Pos2::new(gc_rect.left() + 10.0, gc_rect.center().y),
+                                    4.0,
+                                    p.accent_bright,
+                                    anim_time,
+                                );
+                                ui.ctx().request_repaint();
+                                paint_cached_text(
+                                    ui.painter(),
+                                    Pos2::new(gc_rect.left() + 19.0, gc_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    gc_label,
+                                    gc_font,
+                                    p.foreground_muted,
+                                );
+                            } else {
+                                paint_cached_text(
+                                    ui.painter(),
+                                    gc_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    gc_label,
+                                    gc_font,
+                                    if can_gc { p.foreground } else { p.foreground_muted },
+                                );
+                            }
+                            paint_focus_ring(ui, p, gc_rect, &gc_resp);
+                            gc_resp.widget_info(|| {
+                                WidgetInfo::labeled(Role::Button, can_gc, format!("{gc_label} {}", repo.name))
+                            });
+                            if gc_resp.clicked() && can_gc {
+                                gc_clicked = true;
+                                *want_gc = Some((repo.name.clone(), repo.path.clone()));
+                            }
+                            let tip = if running_here {
+                                "Packing loose objects with git gc --auto"
+                            } else if can_gc {
+                                "Pack the loose objects with git gc --auto"
+                            } else {
+                                "Another repository is currently packing"
+                            };
+                            tooltip(gc_resp, p, tip, None);
+                            rx -= gc_w + 8.0;
+                        }
+                        if rslot.hovered() && !gc_hovered {
+                            ui.painter().set(row_bg, egui::Shape::rect_filled(rrect, CornerRadius::ZERO, hover_fill(p)));
+                        }
+                        paint_focus_ring(ui, p, rrect, &rslot);
+                        rslot.widget_info(|| WidgetInfo::selected(Role::DisclosureTriangle, true, repo_open, &repo.name));
+                        if rslot.clicked() && !gc_clicked {
+                            toggle_repo = Some(repo.path.clone());
+                        }
+                        let rchev = if repo_open { Icon::ChevronDown } else { Icon::ChevronRight };
+                        paint_icon(ui, rchev, Pos2::new(rrect.left() + 20.0, rcy), 13.0, p.foreground_muted);
+                        let loose_color = match repo.loose_objects {
+                            10_000.. => Tone::Danger.color(p),
+                            1_000.. => Tone::Warning.color(p),
+                            _ => p.foreground_muted,
+                        };
+                        let figures = [
+                            (repo.tracked_files, if repo.tracked_files == 1 { "file" } else { "files" }, p.foreground_muted),
+                            (if repo.loose_objects >= 1_000 { repo.loose_objects } else { 0 }, "loose objects", loose_color),
+                            (repo.ghost as u64, "missing", Tone::Warning.color(p)),
+                            (repo.live as u64, "live", p.foreground_muted),
+                        ];
+                        // Narrow rows keep the counts of worktrees and what needs a look.
+                        let skipped = usize::from(rrect.width() < ui_row(520.0));
+                        for (count, what, color) in figures.into_iter().skip(skipped).filter(|(count, ..)| *count > 0) {
+                            let text = format!("{} {what}", format_compact_count(count));
+                            let font = ui_font(Weight::Regular, 11.5);
+                            let at = Pos2::new(rx, rcy);
+                            rx -= paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, &text, font, color).width() + 12.0;
+                        }
+                        let name_x = rrect.left() + 34.0;
+                        let name_font = ui_font(Weight::Medium, 12.5);
+                        let room = (rx - name_x).max(0.0);
+                        paint_truncated_text(ui.painter(), name_x, rcy, room, &repo.name, name_font, p.foreground);
+                    }
+
+                    if repo_open && matching_count > 0 {
+                        let matching_indices = &page.cached_worktrees.repos[slot_idx].1;
+                        let row_h = ui_row(26.0);
+                        if matching_count > MAX_VISIBLE_WORKTREES {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("wt_repo_rows", &repo.path))
+                                .max_height(row_h * 12.0)
+                                .show_rows(ui, row_h, matching_count, |ui, range| {
+                                    for &wi in &matching_indices[range] {
+                                        if let Some(a) = show_worktree_row(ui, p, &repo.worktrees[wi], now_secs, rslot.id) {
+                                            action = Some(a);
+                                        }
+                                    }
+                                });
+                        } else {
+                            for &wi in matching_indices {
+                                if let Some(a) = show_worktree_row(ui, p, &repo.worktrees[wi], now_secs, rslot.id) {
+                                    action = Some(a);
+                                }
+                            }
                         }
                     }
                 }
-                if repos.len() > MAX_VISIBLE_REPOS {
+                if let Some(path) = toggle_repo {
+                    if !page.expanded_repos.remove(&path) {
+                        page.expanded_repos.insert(path);
+                    }
+                    page.bump();
+                }
+                if total_repos > MAX_VISIBLE_REPOS {
                     hairline(ui, p);
                     paint_detail_line(
                         ui,
                         p,
-                        &format!("+{} more repositories", repos.len() - MAX_VISIBLE_REPOS),
+                        &format!(
+                            "+{} (filter to narrow)",
+                            plural(total_repos - MAX_VISIBLE_REPOS, "more repository")
+                        ),
                     );
                 }
             }
@@ -2279,14 +2626,29 @@ fn show_worktrees_card(
     action
 }
 
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
 fn worktree_matches(w: &WorktreeEntry, query: &str) -> bool {
-    w.name.to_lowercase().contains(query)
-        || w.branch.to_lowercase().contains(query)
-        || w.path.to_lowercase().contains(query)
-        || w.origin.to_lowercase().contains(query)
+    contains_ci(&w.name, query)
+        || contains_ci(&w.branch, query)
+        || contains_ci(&w.path, query)
+        || contains_ci(&w.origin, query)
         || w.link
             .as_ref()
-            .is_some_and(|l| l.badge_label().to_lowercase().contains(query))
+            .is_some_and(|l| contains_ci(l.badge_label(), query))
 }
 
 fn show_worktree_row(
@@ -2298,6 +2660,9 @@ fn show_worktree_row(
 ) -> Option<Action> {
     let (rect, slot) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(26.0)), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return None;
+    }
     let id = parent_id.with(&wt.path).with(&wt.name);
     let open_action = wt.link.as_ref().and_then(|link| match link {
         WorktreeLink::Workspace { id, active: true, .. } => Some(Action::OpenWorkspace(id.clone())),
@@ -2308,18 +2673,28 @@ fn show_worktree_row(
         _ => None,
     });
     let sense = if open_action.is_some() { Sense::click() } else { Sense::hover() };
-    let resp = ui.interact(rect, id, sense);
-    let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+    let mut resp = ui.interact(rect, id, sense);
+    if open_action.is_some() {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    let copy_id = id.with("cp");
+    let hovered = resp.hovered()
+        || resp.has_focus()
+        || ui.ctx().memory(|m| m.has_focus(copy_id))
+        || ui.rect_contains_pointer(rect);
     if hovered {
         ui.painter().rect_filled(rect, CornerRadius::ZERO, hover_fill(p));
     }
+    paint_focus_ring(ui, p, rect, &resp);
     let cy = rect.center().y;
     let mut right = rect.right() - 16.0;
+    let mut copy_clicked = false;
     if hovered && !wt.path.is_empty() {
         let copy = copy_icon(ui, id, "Copy worktree path").small();
-        if copy.show_at(ui, p, Pos2::new(right - 8.0, cy), id.with("cp")).clicked() {
+        if copy.show_at(ui, p, Pos2::new(right - 8.0, cy), copy_id).clicked() {
             write_clipboard_text(ui.ctx(), &wt.path);
             mark_copied(ui, id);
+            copy_clicked = true;
         }
         right -= 24.0;
     }
@@ -2341,19 +2716,26 @@ fn show_worktree_row(
     } else {
         p.foreground_extra_muted
     };
-    let age_w = paint_cached_text(
-        ui.painter(),
-        Pos2::new(right, cy),
-        Align2::RIGHT_CENTER,
-        &age_text,
-        ui_font(Weight::Regular, 11.0),
-        age_color,
-    )
-    .width();
-    right -= age_w + 10.0;
+    let dot_x = rect.left() + 36.0;
+    if !age_text.is_empty() {
+        let age_w = paint_cached_text(
+            ui.painter(),
+            Pos2::new(right, cy),
+            Align2::RIGHT_CENTER,
+            &age_text,
+            ui_font(Weight::Regular, 11.0),
+            age_color,
+        )
+        .width();
+        right -= age_w + 10.0;
+    }
 
-    if wt.exists && wt.files > 0 {
-        let ftxt = format!("{} files", format_compact_count(wt.files));
+    if wt.exists && wt.files > 0 && right - (dot_x + 10.0) >= ui_px(130.0) {
+        let ftxt = if wt.files == 1 {
+            "1 file".to_owned()
+        } else {
+            format!("{} files", format_compact_count(wt.files))
+        };
         let fw = paint_cached_text(
             ui.painter(),
             Pos2::new(right, cy),
@@ -2389,33 +2771,36 @@ fn show_worktree_row(
             _ => Tone::Neutral,
         };
         let font = ui_font(Weight::Medium, 10.5);
-        let max_pill = 190.0f32.min((right - rect.left() - 180.0).max(0.0));
+        let max_pill = ui_px(190.0).min((right - rect.left() - ui_px(180.0)).max(0.0));
         if max_pill >= 48.0 {
+            let fill = tone.badge_fill(p);
+            let txt_col = p.status_text(tone.color(p), p.surface1.blend(fill));
             let galley = crate::ui::widgets::truncated_galley(
                 ui.painter(),
                 &pill_text,
                 font,
-                tone.color(p),
+                txt_col,
                 max_pill - 10.0,
             );
             let pw = (galley.size().x + 10.0).ceil();
+            let pill_h = ui_row(17.0);
             let prect = Rect::from_min_size(
-                Pos2::new(right - pw, (cy - 8.5).round_to_pixels(ui.pixels_per_point())),
-                Vec2::new(pw, 17.0),
+                Pos2::new(right - pw, (cy - pill_h * 0.5).round_to_pixels(ui.pixels_per_point())),
+                Vec2::new(pw, pill_h),
             );
-            let fill = if tone == Tone::Neutral {
-                neutral_fill(p)
-            } else {
-                tone.fill(p).gamma_multiply(0.14)
-            };
-            ui.painter().rect_filled(prect, CornerRadius::same(4), fill);
-            ui.painter()
-                .galley(prect.center() - galley.size() * 0.5, galley, tone.color(p));
+            ui.painter().rect_filled(prect, pill_radius(p, 4), fill);
+            ui.painter().galley(
+                Pos2::new(
+                    (prect.center().x - galley.size().x * 0.5).round_to_pixels(ui.pixels_per_point()),
+                    row_galley_top(ui.painter(), prect.center().y, &galley),
+                ),
+                galley,
+                txt_col,
+            );
             right -= pw + 10.0;
         }
     }
 
-    let dot_x = rect.left() + 36.0;
     let dot_col = if wt.exists { origin_color(p, &wt.origin) } else { Tone::Warning.fill(p) };
     ui.painter().circle_filled(Pos2::new(dot_x, cy), 3.0, dot_col);
     let label = if wt.branch.is_empty() { wt.name.as_str() } else { wt.branch.as_str() };
@@ -2440,9 +2825,11 @@ fn show_worktree_row(
     if is_archived {
         tip_lines.push("Its workspace or agent is archived".to_owned());
     }
+    let role = if open_action.is_some() { Role::Button } else { Role::Label };
+    resp.widget_info(|| WidgetInfo::labeled(role, ui.is_enabled(), label));
     text_tooltip(resp.union(slot), p, &tip_lines.join("\n"), ui_font(Weight::Regular, 11.5));
 
-    if resp.clicked() { open_action } else { None }
+    if !copy_clicked && resp.clicked() { open_action } else { None }
 }
 
 // ---------------------------------------------------------------------------
@@ -2469,14 +2856,14 @@ pub(super) fn paint_kpi_strip(ui: &mut Ui, p: &Palette, cells: &[KpiCell<'_>]) {
         let crect = Rect::from_min_size(Pos2::new(left, rect.top()), Vec2::new(col_w, rect.height()));
         if i > 0 {
             ui.painter().vline(
-                left,
+                left.round_to_pixels(ui.pixels_per_point()),
                 (rect.top() + 8.0)..=(rect.bottom() - 8.0),
                 Stroke::new(1.0, p.border),
             );
         }
         let x = crect.left() + 16.0;
         let max = (crect.width() - 28.0).max(0.0);
-        let color = if cell.value == "n/a" { p.foreground_muted } else { cell.color };
+        let color = if cell.value == "n/a" || cell.value == "-" { p.foreground_muted } else { cell.color };
         paint_truncated_text(
             ui.painter(),
             x,
@@ -2498,6 +2885,11 @@ pub(super) fn paint_kpi_strip(ui: &mut Ui, p: &Palette, cells: &[KpiCell<'_>]) {
         if let Some(tip) = cell.tip {
             let r = ui.interact(crect, slot.id.with(i), Sense::hover());
             text_tooltip(r, p, tip, ui_font(Weight::Regular, 11.5));
+        } else if ui.rect_contains_pointer(crect)
+            && cached_no_wrap_galley(ui.painter(), cell.value, ui_mono(12.5), color).size().x > max
+        {
+            let r = ui.interact(crect, slot.id.with(("trunc", i)), Sense::hover());
+            text_tooltip(r, p, cell.value, ui_mono(11.5));
         }
     }
 }
@@ -2522,26 +2914,6 @@ fn paint_segmented_bar_section(
     let right = rect.right() - 16.0;
     let y1 = rect.top() + ui_row(15.0);
 
-    let lw = paint_truncated_text(
-        ui.painter(),
-        x,
-        y1,
-        140.0,
-        label,
-        ui_font(Weight::SemiBold, 12.0),
-        p.foreground,
-    );
-    if !tier.is_empty() {
-        paint_truncated_text(
-            ui.painter(),
-            x + lw + 6.0,
-            y1,
-            160.0,
-            tier,
-            ui_mono(11.0),
-            p.foreground_extra_muted,
-        );
-    }
     let pct_str = format!("{pct:.0}%");
     let pct_w = paint_cached_text(
         ui.painter(),
@@ -2552,7 +2924,7 @@ fn paint_segmented_bar_section(
         figure_color(p, pct),
     )
     .width();
-    paint_cached_text(
+    let detail_rect = paint_cached_text(
         ui.painter(),
         Pos2::new(right - pct_w - 10.0, y1),
         Align2::RIGHT_CENTER,
@@ -2560,31 +2932,58 @@ fn paint_segmented_bar_section(
         ui_mono(11.5),
         p.foreground_muted,
     );
+    let left_limit = detail_rect.left() - 10.0;
+    let lw = paint_truncated_text(
+        ui.painter(),
+        x,
+        y1,
+        (left_limit - x).clamp(0.0, ui_px(140.0)),
+        label,
+        ui_font(Weight::SemiBold, 12.0),
+        p.foreground,
+    );
+    if !tier.is_empty() {
+        let tier_x = x + lw + 6.0;
+        let tier_room = (left_limit - tier_x).clamp(0.0, ui_px(160.0));
+        if tier_room >= 20.0 {
+            paint_truncated_text(
+                ui.painter(),
+                tier_x,
+                y1,
+                tier_room,
+                tier,
+                ui_mono(11.0),
+                p.foreground_extra_muted,
+            );
+        }
+    }
 
     // Multi-segment progress track
-    let bar_y = rect.top() + ui_row(28.0);
+    let bar_y = (rect.top() + ui_row(28.0)).round_to_pixels(ui.pixels_per_point());
     let bar_w = (right - x).max(1.0);
     let track = Rect::from_min_size(Pos2::new(x, bar_y), Vec2::new(bar_w, 6.0));
     let parts = if let &[(share, color)] = segments {
         paint_meter(ui, p, track, share, color);
         &[]
     } else {
-        ui.painter().rect_filled(track, CornerRadius::same(3), neutral_fill(p));
+        ui.painter().rect_filled(track, pill_radius(p, 3), neutral_fill(p));
         segments
     };
+    let ppp = ui.pixels_per_point();
     let mut cx = x;
     for &(frac, color) in parts {
         let f = frac.clamp(0.0, 1.0);
         if f <= 0.0 {
             continue;
         }
-        let w = (bar_w * f).max(2.0).min(track.right() - cx);
+        let next_x = (cx + (bar_w * f).max(2.0)).round_to_pixels(ppp).min(track.right());
+        let w = next_x - cx;
         if w <= 0.0 {
             break;
         }
         let seg = Rect::from_min_size(Pos2::new(cx, bar_y), Vec2::new(w, 6.0));
-        ui.painter().rect_filled(seg, CornerRadius::same(2), color);
-        cx += w;
+        ui.painter().rect_filled(seg, pill_radius(p, 2), color);
+        cx = next_x;
     }
 
     let y3 = rect.top() + ui_row(46.0);
@@ -2690,8 +3089,9 @@ fn paint_sparkline_section(
         hcolor,
     )
     .width();
+    let mut left_end = x + lw + hw + 8.0;
     if !rate.is_empty() {
-        paint_cached_text(
+        let rate_rect = paint_cached_text(
             ui.painter(),
             Pos2::new(x + lw + hw + 16.0, y1),
             Align2::LEFT_CENTER,
@@ -2699,15 +3099,26 @@ fn paint_sparkline_section(
             ui_mono(11.0),
             p.foreground_muted,
         );
+        left_end = rate_rect.right();
     }
-    paint_cached_text(
-        ui.painter(),
-        Pos2::new(right, y1),
-        Align2::RIGHT_CENTER,
-        right_stats,
-        ui_mono(11.0),
-        p.foreground_extra_muted,
-    );
+    let right_room = (right - left_end - 12.0).max(0.0);
+    if right_room >= 24.0 && !right_stats.is_empty() {
+        let galley = crate::ui::widgets::truncated_galley(
+            ui.painter(),
+            right_stats,
+            ui_mono(11.0),
+            p.foreground_extra_muted,
+            right_room,
+        );
+        ui.painter().galley(
+            Pos2::new(
+                right - galley.size().x,
+                row_galley_top(ui.painter(), y1, &galley),
+            ),
+            galley,
+            p.foreground_extra_muted,
+        );
+    }
 
     let spark_rect = Rect::from_min_max(
         Pos2::new(x, rect.top() + ui_row(26.0)),
@@ -2715,18 +3126,22 @@ fn paint_sparkline_section(
     );
     ui.painter().hline(
         spark_rect.x_range(),
-        spark_rect.center().y,
-        Stroke::new(1.0, p.border),
+        spark_rect.center().y.round_to_pixels(ui.pixels_per_point()),
+        Stroke::new(1.0, p.border.gamma_multiply(0.55)),
     );
     let bars = sparkline_bars(history, crate::fs_stats::SPARKLINE_COUNT);
     let gap = 2.0f32;
-    let bar_w = ((spark_rect.width() + gap) / bars.len() as f32 - gap).max(2.0);
+    let bar_w = ((spark_rect.width() + gap) / bars.len().max(1) as f32 - gap).max(1.0);
     for (i, bar) in bars.iter().enumerate() {
         let bx = spark_rect.left() + i as f32 * (bar_w + gap);
+        if bx >= spark_rect.right() {
+            break;
+        }
+        let bw = bar_w.min(spark_rect.right() - bx);
         let bh = (spark_rect.height() * bar.height).max(2.0);
         let brect = Rect::from_min_size(
             Pos2::new(bx, spark_rect.bottom() - bh),
-            Vec2::new(bar_w, bh),
+            Vec2::new(bw, bh),
         );
         let col = match bar.level {
             None => neutral_fill(p),
@@ -2735,10 +3150,14 @@ fn paint_sparkline_section(
                 if bar.latest { c } else { c.gamma_multiply(0.78) }
             }
         };
-        ui.painter().rect_filled(brect, CornerRadius::same(1), col);
+        ui.painter().rect_filled(brect, pill_radius(p, 1), col);
     }
     if let Some(last) = history.last() {
-        let tip = format!("{label} latency history ({} samples, latest {})", history.len(), format_duration_ms(*last));
+        let tip = format!(
+            "{label} latency history ({}, latest {})",
+            plural(history.len(), "sample"),
+            format_duration_ms(*last),
+        );
         tooltip(slot, p, &tip, None);
     }
 }
@@ -2918,7 +3337,7 @@ pub(crate) fn paint_area_graph_scrubbable(
             if !marked {
                 continue;
             }
-            let x = mx0 + i as f32 * step;
+            let x = (mx0 + i as f32 * step).round_to_pixels(painter.pixels_per_point());
             painter.vline(x, (rect.top() + pad_y)..=bottom, Stroke::new(1.0, tick_col));
             painter.circle_filled(Pos2::new(x, rect.top() + pad_y + 1.5), 1.8, pip_col);
         }
@@ -2937,7 +3356,9 @@ pub(crate) fn paint_area_graph_scrubbable(
 
     if let Some(idx) = scrub_idx {
         let x0 = rect.right() - (primary_len.saturating_sub(1)) as f32 * step;
-        let sx = (x0 + idx as f32 * step).clamp(rect.left(), rect.right());
+        let sx = (x0 + idx as f32 * step)
+            .clamp(rect.left(), rect.right())
+            .round_to_pixels(painter.pixels_per_point());
         painter.vline(
             sx,
             (rect.top() + pad_y)..=bottom,
@@ -2961,6 +3382,14 @@ pub(crate) fn paint_area_graph_scrubbable(
             let y = bottom - frac * plot_h;
             pts.push(Pos2::new(x, y));
         }
+
+        let scrub_pt = if let Some(sidx) = scrub_idx {
+            let ago = primary_len.saturating_sub(1).saturating_sub(sidx);
+            n.checked_sub(1 + ago).and_then(|local_i| pts.get(local_i).copied())
+        } else {
+            None
+        };
+        let last_pt = pts.last().copied();
 
         if pts.len() >= 2 {
             // Single-draw-call vertical alpha gradient mesh under the curve.
@@ -2991,17 +3420,14 @@ pub(crate) fn paint_area_graph_scrubbable(
                 }
                 painter.add(egui::Shape::mesh(mesh));
             }
-            painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.5, s.color)));
+            painter.add(egui::Shape::line(pts, Stroke::new(1.5, s.color)));
         }
 
-        if let Some(sidx) = scrub_idx {
-            let ago = primary_len.saturating_sub(1).saturating_sub(sidx);
-            if let Some(local_i) = n.checked_sub(1 + ago)
-                && let Some(&pt) = pts.get(local_i)
-            {
-                scrub_dots.push((pt, s.color));
-            }
-        } else if let Some(&last) = pts.last() {
+        if let Some(pt) = scrub_pt {
+            scrub_dots.push((pt, s.color));
+        } else if scrub_idx.is_none()
+            && let Some(last) = last_pt
+        {
             painter.circle_filled(last, 2.2, s.color);
         }
     }
@@ -3053,7 +3479,7 @@ fn show_kernel_perf_graphs(
     crate::render_cache::record_scrub_rect(rect);
     let col_w = rect.width() / cols as f32;
     for i in 1..cols {
-        let vx = rect.left() + i as f32 * col_w;
+        let vx = (rect.left() + i as f32 * col_w).round_to_pixels(ui.pixels_per_point());
         ui.painter().vline(
             vx,
             (rect.top() + 8.0)..=(rect.bottom() - 8.0),
@@ -3095,8 +3521,20 @@ fn show_kernel_perf_graphs(
             pointer,
         );
         let (figures, color) = if let Some(h) = hit {
-            let rv = g.read_vals.get(h.index).copied().unwrap_or(0.0) as u64;
-            let wv = g.write_vals.get(h.index).copied().unwrap_or(0.0) as u64;
+            let rv = g
+                .read_vals
+                .len()
+                .checked_sub(1 + h.samples_ago)
+                .and_then(|i| g.read_vals.get(i))
+                .copied()
+                .unwrap_or(0.0) as u64;
+            let wv = g
+                .write_vals
+                .len()
+                .checked_sub(1 + h.samples_ago)
+                .and_then(|i| g.write_vals.get(i))
+                .copied()
+                .unwrap_or(0.0) as u64;
             (
                 format!("R {} · W {}", format_rate(rv), format_rate(wv)),
                 if h.marked { Tone::Danger.color(p) } else { p.foreground },
@@ -3111,9 +3549,10 @@ fn show_kernel_perf_graphs(
         let resp = ui.interact(b, slot.id.with("io_graph"), Sense::hover());
         if resp.hovered() && hit.is_none() {
             let tip = format!(
-                "Block I/O ({}, {n} samples, {} stall markers)\nNow: {} read · {} written\nPeak: {} read · {} written\nBusiest disk: {:.0}%\nPoint at the graph to read earlier values",
+                "Block I/O ({}, {}, {})\nNow: {} read · {} written\nPeak: {} read · {} written\nBusiest disk: {:.0}%\nPoint at the graph to read earlier values",
                 g.window.label(),
-                g.stall_count,
+                plural(n, "sample"),
+                plural(g.stall_count, "stall marker"),
                 format_rate(last.read_bps),
                 format_rate(last.write_bps),
                 format_rate(peak_r),
@@ -3151,8 +3590,20 @@ fn show_kernel_perf_graphs(
             pointer,
         );
         let (figures, color) = if let Some(h) = hit {
-            let sv = g.psi_some.get(h.index).copied().unwrap_or(0.0);
-            let fv = g.psi_full.get(h.index).copied().unwrap_or(0.0);
+            let sv = g
+                .psi_some
+                .len()
+                .checked_sub(1 + h.samples_ago)
+                .and_then(|i| g.psi_some.get(i))
+                .copied()
+                .unwrap_or(0.0);
+            let fv = g
+                .psi_full
+                .len()
+                .checked_sub(1 + h.samples_ago)
+                .and_then(|i| g.psi_full.get(i))
+                .copied()
+                .unwrap_or(0.0);
             (
                 format!("some {sv:.1}% · full {fv:.1}%"),
                 if h.marked || fv >= 5.0 { Tone::Danger.color(p) } else { p.foreground },
@@ -3169,8 +3620,9 @@ fn show_kernel_perf_graphs(
         let resp = ui.interact(b, slot.id.with("psi_graph"), Sense::hover());
         if resp.hovered() && hit.is_none() {
             let tip = format!(
-                "Time spent waiting for I/O ({}, {n} samples)\nNow: some tasks {:.1}%, all {:.1}% · CPU {:.1}% · memory {:.1}%\nPeak: {peak_psi:.1}% · Stalls: {}\nUnwritten / writing: {} / {}\nPoint at the graph to read earlier values",
+                "Time spent waiting for I/O ({}, {})\nNow: some tasks {:.1}%, all {:.1}% · CPU {:.1}% · memory {:.1}%\nPeak: {peak_psi:.1}% · Stalls: {}\nUnwritten / writing: {} / {}\nPoint at the graph to read earlier values",
                 g.window.label(),
+                plural(n, "sample"),
                 last.psi_some10,
                 last.psi_full10,
                 last.psi_cpu10,
@@ -3207,8 +3659,20 @@ fn show_kernel_perf_graphs(
             pointer,
         );
         let (figures, color) = if let Some(h) = hit {
-            let rxv = g.rx_vals.get(h.index).copied().unwrap_or(0.0) as u64;
-            let txv = g.tx_vals.get(h.index).copied().unwrap_or(0.0) as u64;
+            let rxv = g
+                .rx_vals
+                .len()
+                .checked_sub(1 + h.samples_ago)
+                .and_then(|i| g.rx_vals.get(i))
+                .copied()
+                .unwrap_or(0.0) as u64;
+            let txv = g
+                .tx_vals
+                .len()
+                .checked_sub(1 + h.samples_ago)
+                .and_then(|i| g.tx_vals.get(i))
+                .copied()
+                .unwrap_or(0.0) as u64;
             (format!("↓{} · ↑{}", format_rate(rxv), format_rate(txv)), p.foreground)
         } else {
             (
@@ -3226,14 +3690,20 @@ fn show_kernel_perf_graphs(
                 .map(|i| format!("{}: ↓{} ↑{}", i.name, format_rate(i.rx_bps), format_rate(i.tx_bps)))
                 .collect::<Vec<_>>()
                 .join("\n");
-            let tip = format!(
-                "Network I/O ({}, {n} samples)\nNow: ↓{} · ↑{}\nPeak: ↓{} · ↑{}\n{iface_list}",
+            let mut tip = format!(
+                "Network I/O ({}, {})\nNow: ↓{} · ↑{}\nPeak: ↓{} · ↑{}",
                 g.window.label(),
+                plural(n, "sample"),
                 format_rate(last.rx_bps),
                 format_rate(last.tx_bps),
                 format_rate(g.peak_rx),
                 format_rate(g.peak_tx),
             );
+            if !iface_list.is_empty() {
+                tip.push('\n');
+                tip.push_str(&iface_list);
+            }
+            tip.push_str("\nPoint at the graph to read earlier values");
             text_tooltip(resp, p, &tip, ui_mono(11.0));
         }
     }
@@ -3255,7 +3725,7 @@ mod tests {
     #[test]
     fn network_drive_latency_names_only_the_calls_that_were_made() {
         let mut drive = NfsStats::default();
-        assert_eq!(nfs_latency(&drive), "—");
+        assert_eq!(nfs_latency(&drive), "-");
         drive.avg_read_rtt_ms = Some(2.44);
         drive.avg_commit_rtt_ms = Some(104.3);
         assert_eq!(nfs_latency(&drive), "R 2.4 · C 104 ms");
@@ -3269,7 +3739,7 @@ mod tests {
         let p = Palette::for_theme(crate::theme::ThemeKind::Light);
         let texts = |kernel: &KernelStorage| {
             let mut page = FsPage::default();
-            page.ensure_kernel_graphs(1, &[FsPerfSample::default(); 3].into());
+            page.ensure_kernel_graphs(1, false, &[FsPerfSample::default(); 3].into());
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 400.0))),
                 ..Default::default()
@@ -3350,7 +3820,7 @@ mod tests {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            show_worktrees_card(ui, &p, &worktrees, &mut page, "", false, None, 0, &mut false, &mut None);
+            show_worktrees_card(ui, &p, 1, &worktrees, &mut page, "", false, None, 0, 0.0, &mut false, &mut None);
         });
         let update = output.platform_output.accesskit_update.take().unwrap();
         let texts: Vec<String> = output
@@ -3396,7 +3866,7 @@ mod tests {
                 };
                 let output = ctx.run_ui(input, |ui| {
                     let (mut now, mut gc) = (false, None);
-                    show_worktrees_card(ui, &p, &worktrees, page, "", false, None, 0, &mut now, &mut gc);
+                    show_worktrees_card(ui, &p, 1, &worktrees, page, "", false, None, 0, 0.0, &mut now, &mut gc);
                     prune |= now;
                 });
                 output.drop_without_applying_deltas();
@@ -3407,5 +3877,126 @@ mod tests {
         assert!(!click(2, &mut page), "the second half of a double click pruned");
         assert!(page.prune_armed);
         assert!(click(1, &mut page));
+    }
+
+    #[test]
+    fn kernel_graph_cache_hits_on_unchanged_inputs_and_invalidates_on_change() {
+        let mut page = FsPage::default();
+        let mut history = std::collections::VecDeque::from([
+            FsPerfSample { read_bps: 100, write_bps: 50, ..Default::default() },
+            FsPerfSample { read_bps: 250, write_bps: 75, ..Default::default() },
+        ]);
+
+        page.ensure_kernel_graphs(1, false, &history);
+        assert_eq!(page.cached_graphs.rebuilds, 1);
+        assert_eq!(page.cached_graphs.peak_r, 250);
+
+        // Same revision, window, source, and length must hit the cache.
+        page.ensure_kernel_graphs(1, false, &history);
+        assert_eq!(page.cached_graphs.rebuilds, 1);
+
+        // New sample with updated revision invalidates and rebuilds.
+        history.push_back(FsPerfSample { read_bps: 500, write_bps: 20, ..Default::default() });
+        page.ensure_kernel_graphs(2, false, &history);
+        assert_eq!(page.cached_graphs.rebuilds, 2);
+        assert_eq!(page.cached_graphs.peak_r, 500);
+
+        // Window switch invalidates even at the same revision.
+        page.toggle_graph_window();
+        page.ensure_kernel_graphs(2, false, &history);
+        assert_eq!(page.cached_graphs.rebuilds, 3);
+
+        // Switching from fallback 2m buffer to populated 15m buffer invalidates at the same revision.
+        page.ensure_kernel_graphs(2, true, &history);
+        assert_eq!(page.cached_graphs.rebuilds, 4);
+    }
+
+    #[test]
+    fn worktree_view_cache_hits_and_invalidates_on_all_inputs() {
+        use crate::fs_stats::RepoWorktrees;
+        let now = 1_700_000_000i64;
+        let wt = WorktreeSummary {
+            repos_count: 2,
+            live: 2,
+            repos: vec![
+                RepoWorktrees {
+                    name: "alpha".into(),
+                    path: "/r/alpha".into(),
+                    live: 1,
+                    tracked_files: 100,
+                    loose_objects: 20,
+                    worktrees: vec![WorktreeEntry {
+                        name: "main".into(),
+                        path: "/r/alpha".into(),
+                        branch: "main".into(),
+                        origin: "paseo".into(),
+                        exists: true,
+                        locked: false,
+                        files: 100,
+                        index_bytes: 0,
+                        mtime_secs: now - 10,
+                        link: None,
+                    }],
+                    ..Default::default()
+                },
+                RepoWorktrees {
+                    name: "beta".into(),
+                    path: "/r/beta".into(),
+                    live: 1,
+                    tracked_files: 500,
+                    loose_objects: 50,
+                    worktrees: vec![WorktreeEntry {
+                        name: "old".into(),
+                        path: "/r/beta-old".into(),
+                        branch: "old".into(),
+                        origin: "codex".into(),
+                        exists: true,
+                        locked: false,
+                        files: 500,
+                        index_bytes: 0,
+                        mtime_secs: now - 10 * 86_400,
+                        link: None,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut page = FsPage::default();
+        page.ensure_worktree_view(1, &wt, "", now);
+        assert_eq!(page.cached_worktrees.rebuilds, 1);
+        assert_eq!(page.cached_worktrees.repos.len(), 2);
+
+        // Identical inputs hit the cache.
+        page.ensure_worktree_view(1, &wt, "", now + 5);
+        assert_eq!(page.cached_worktrees.rebuilds, 1);
+
+        // Query change invalidates.
+        page.ensure_worktree_view(1, &wt, "alpha", now + 5);
+        assert_eq!(page.cached_worktrees.rebuilds, 2);
+        assert_eq!(page.cached_worktrees.repos.len(), 1);
+
+        // Sort change invalidates.
+        page.sort_by = WorktreeSort::Loose;
+        page.ensure_worktree_view(1, &wt, "", now + 5);
+        assert_eq!(page.cached_worktrees.rebuilds, 3);
+        assert_eq!(page.cached_worktrees.repos[0].0, 1);
+
+        // Origin filter invalidates.
+        page.origin_filter = Some("codex".into());
+        page.ensure_worktree_view(1, &wt, "", now + 5);
+        assert_eq!(page.cached_worktrees.rebuilds, 4);
+        assert_eq!(page.cached_worktrees.repos.len(), 1);
+
+        // Stale slice keys on minute bucket so within-minute hits and next-minute invalidates.
+        page.origin_filter = None;
+        page.wt_slice = WorktreeSlice::Stale;
+        page.ensure_worktree_view(1, &wt, "", now);
+        assert_eq!(page.cached_worktrees.rebuilds, 5);
+        assert_eq!(page.cached_worktrees.repos.len(), 1);
+        page.ensure_worktree_view(1, &wt, "", now + 10);
+        assert_eq!(page.cached_worktrees.rebuilds, 5);
+        page.ensure_worktree_view(1, &wt, "", now + 120);
+        assert_eq!(page.cached_worktrees.rebuilds, 6);
     }
 }

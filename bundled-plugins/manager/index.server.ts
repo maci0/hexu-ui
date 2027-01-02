@@ -189,8 +189,8 @@ export default function contribute(
 
   server.handle(memoryForget, (input) => forgetMemory(store, bridge, input));
 
-  server.handle(updateUiState, async (input) => {
-    return bridge.updateUiState(input);
+  server.handle(updateUiState, async (input, { origin }) => {
+    return bridge.updateUiState(input, undefined, origin?.sessionId);
   });
 
   server.handle(queueUiAction, async (input) => {
@@ -203,8 +203,8 @@ export default function contribute(
     return { actions, status };
   });
 
-  server.handle(watchUiActions, async (input, { push, signal }) => {
-    const unsubscribe = bridge.subscribe({ push, signal, replies: input.replies });
+  server.handle(watchUiActions, async (input, { push, signal, origin }) => {
+    const unsubscribe = bridge.subscribe({ push, signal, replies: input.replies, sessionId: origin?.sessionId, transport: origin?.transport });
     const initialStatus = await buildManagerStatus(store, bridge);
     if (!signal.aborted) {
       await push({ type: "status", status: initialStatus });

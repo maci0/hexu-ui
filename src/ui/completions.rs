@@ -8,10 +8,11 @@ use crate::state::{AgentEntry, AppState};
 use crate::theme::{Palette, ui_font, ui_mono, ui_row};
 use crate::ui::composer::{cursor_char_index, take_key};
 use crate::ui::widgets::{
-    cached_no_wrap_galley, key_cap, key_cap_label, paint_file_icon, paint_hover, paint_icon,
-    paint_selection, paint_truncated_text, scroll_into_view, selected_fill, text_tooltip,
+    cached_no_wrap_galley, key_cap, key_cap_label, paint_file_icon, paint_focus_ring, paint_hover,
+    paint_icon, paint_path, paint_selection, paint_truncated_text, row_galley_top, scroll_into_view,
+    selected_fill, text_tooltip, truncated_galley,
 };
-use egui::{Align, Color32, CornerRadius, EventFilter, Id, Key, Layout, Modifiers, Pos2, Rect, Sense, Ui, Vec2};
+use egui::{Align, Color32, CornerRadius, EventFilter, FontId, Id, Key, Layout, Modifiers, Pos2, Rect, Sense, Ui, Vec2};
 use fastframe_fonts::Weight;
 use std::{cmp::Reverse, ops::Range};
 
@@ -305,7 +306,7 @@ impl Completions<'_> {
             return false;
         };
         // With a selection already stored, show() can refresh the list once after text input.
-        if token.mention && view.selected.is_some()
+        if view.selected.is_some()
             && !ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })))
         {
             return false;
@@ -417,6 +418,29 @@ fn add_command_usage(offer: &mut Offer, provider: &str, model: &str) {
     }
 }
 
+fn paint_text_checked(
+    painter: &egui::Painter,
+    left_x: f32,
+    center_y: f32,
+    max_width: f32,
+    text: &str,
+    font_id: FontId,
+    color: Color32,
+) -> (f32, bool) {
+    if text.is_empty() {
+        return (0.0, false);
+    }
+    if max_width <= 8.0 {
+        return (0.0, true);
+    }
+    let galley = truncated_galley(painter, text, font_id, Color32::PLACEHOLDER, max_width);
+    let width = galley.size().x;
+    let is_cut = galley.text() != text;
+    let top = row_galley_top(painter, center_y, &galley);
+    painter.galley(Pos2::new(left_x, top), galley, color);
+    (width, is_cut)
+}
+
 fn show_list(
     ui: &Ui,
     p: &Palette,
@@ -429,18 +453,28 @@ fn show_list(
 ) -> Option<usize> {
     const PAD: f32 = 10.0;
     const ICON_W: f32 = 25.0;
-    let width = anchor.width().min(MAX_WIDTH) - 10.0;
+    let p = &p.on_own_surface();
+    let frame_x = egui::Frame::menu(ui.style()).total_margin().sum().x;
+    let max_w = (ui.ctx().viewport_rect().width() - 16.0 - frame_x).max(140.0);
+    let min_w = ui_row(160.0).min(max_w);
+    let width = (anchor.width() - frame_x)
+        .min(ui_row(MAX_WIDTH) - frame_x)
+        .min(max_w)
+        .max(min_w);
     let compact = width < ui_row(450.0);
     let mentions = matches!(offers[selected].kind, OfferKind::Folder | OfferKind::File(_) | OfferKind::Session);
     let name_font = if mentions { ui_font(Weight::Medium, 13.0) } else { ui_mono(13.0) };
     let mark = Icon::for_provider(provider);
-    let names = offers
-        .iter()
-        .map(|o| cached_no_wrap_galley(ui.painter(), &o.label, name_font.clone(), Color32::PLACEHOLDER).size().x)
-        .fold(0.0, f32::max)
-        .min(width * 0.42)
-        .ceil();
     let small = ui_font(Weight::Regular, 12.0);
+    let row_radius_px = if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        3
+    } else {
+        7
+    };
+    let row_radius = CornerRadius::same(row_radius_px);
+    let glow = if p.classic_controls() || p.high_contrast { 0.0 } else { 0.09 };
     let mut picked = None;
     egui::Popup::new(view_id(), ui.ctx().clone(), anchor, ui.layer_id())
         .kind(egui::PopupKind::Menu)
@@ -458,69 +492,174 @@ fn show_list(
             let available = room - 28.0 - if footer { footer_h } else { 0.0 };
             let rows = (available / row_h).floor().clamp(1.0, if compact { 5.0 } else { 7.0 });
             let height = (offers.len() as f32).min(rows) * row_h;
-            egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
-                for (i, offer) in offers.iter().enumerate() {
-                    let size = Vec2::new(ui.available_width(), row_h);
-                    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                    if i == selected && scroll {
-                        scroll_into_view(ui, rect);
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .min_scrolled_height(height)
+                .show_rows(ui, row_h, offers.len(), |ui, shown| {
+                    if scroll {
+                        let content_top = ui.cursor().top() - shown.start as f32 * row_h;
+                        let target = Rect::from_min_size(
+                            Pos2::new(ui.cursor().left(), content_top + selected as f32 * row_h),
+                            Vec2::new(ui.available_width(), row_h),
+                        );
+                        scroll_into_view(ui, target);
                     }
-                    if !ui.is_rect_visible(rect) {
-                        continue;
-                    }
-                    let radius = CornerRadius::same(7);
-                    let glow = if p.win2k { 0.0 } else { 0.09 };
-                    let fill = selected_fill(p).blend(p.accent_bright.gamma_multiply(glow));
-                    let hot = i != selected && resp.hovered();
-                    if i == selected {
-                        paint_selection(ui.painter(), p, rect, 7, fill);
-                    }
-                    paint_hover(ui, p, resp.id, rect, radius, hot);
-                    let under = ui.stack().bg_color().blend(if hot { super::widgets::hover_fill(p) } else { fill });
-                    let p = &p.in_row_on(i == selected || hot, under);
-                    let (left, cy, right) = (rect.left() + PAD + ICON_W, rect.center().y, rect.right() - PAD);
-                    let icon_at = Pos2::new(rect.left() + PAD + 8.0, cy);
-                    let ink = if i == selected { p.accent_bright } else { p.foreground_muted };
-                    match offer.kind {
-                        OfferKind::Alias => paint_icon(ui, Icon::SquareSlash, icon_at, 16.0, ink),
-                        OfferKind::Plugin => paint_icon(ui, Icon::Puzzle, icon_at, 16.0, ink),
-                        OfferKind::Provider => paint_icon(ui, mark, icon_at, 16.0, ink),
-                        OfferKind::Folder => paint_icon(ui, Icon::Folder, icon_at, 16.0, ink),
-                        OfferKind::File(icon) => paint_file_icon(ui, icon, icon_at, 16.0),
-                        OfferKind::Session => paint_icon(ui, Icon::MessageSquare, icon_at, 16.0, ink),
-                    }
-                    let two_lines = compact && (!offer.detail.is_empty() || (mentions && !offer.after.is_empty()));
-                    let dy = if two_lines { ui_row(9.0) } else { 0.0 };
-                    let painter = ui.painter();
-                    let name_w = if compact { right - left } else { names + 1.0 };
-                    let used = paint_truncated_text(painter, left, cy - dy, name_w, &offer.label, name_font.clone(), p.foreground);
-                    let mut x = left + if compact { used } else { names } + 14.0;
-                    if !mentions && !offer.after.is_empty() {
-                        let room = if compact || offer.detail.is_empty() { right - x } else { (right - x) * 0.4 };
-                        x += paint_truncated_text(painter, x, cy - dy, room, &offer.after, small.clone(), p.foreground_muted) + 12.0;
-                    }
-                    let detail = if mentions { &offer.after } else { &offer.detail };
-                    if two_lines {
-                        x = left;
-                    }
-                    let shown = paint_truncated_text(painter, x, cy + dy, right - x, detail, small.clone(), p.foreground_muted);
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::selected(egui::Role::Button, true, i == selected, &offer.label)
-                    });
-                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.clicked() {
-                        picked = Some(i);
-                    }
-                    if resp.hovered() && (used >= name_w - 1.0 || (!detail.is_empty() && shown >= right - x - 10.0)) {
-                        let full = if mentions {
-                            offer.insert.trim().to_owned()
+                    let names = if compact {
+                        0.0
+                    } else {
+                        let measure_start = shown.start.saturating_sub(2);
+                        let measure_end = (shown.end + 2).min(offers.len());
+                        offers[measure_start..measure_end]
+                            .iter()
+                            .map(|o| {
+                                cached_no_wrap_galley(
+                                    ui.painter(),
+                                    &o.label,
+                                    name_font.clone(),
+                                    Color32::PLACEHOLDER,
+                                )
+                                .size()
+                                .x
+                            })
+                            .fold(0.0, f32::max)
+                            .min(width * 0.42)
+                            .ceil()
+                    };
+                    for i in shown {
+                        let offer = &offers[i];
+                        let size = Vec2::new(ui.available_width(), row_h);
+                        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                        let fill = selected_fill(p).blend(p.accent_bright.gamma_multiply(glow));
+                        let hot = i != selected && resp.hovered();
+                        if i == selected {
+                            paint_selection(ui.painter(), p, rect, row_radius_px, fill);
+                        }
+                        paint_hover(ui, p, resp.id, rect, row_radius, hot);
+                        paint_focus_ring(ui, p, rect, &resp);
+                        let under = ui
+                            .stack()
+                            .bg_color()
+                            .blend(if hot { super::widgets::hover_fill(p) } else { fill });
+                        let row_p = if p.classic_controls() && i == selected {
+                            p.on_selection()
                         } else {
-                            format!("{} {}\n{detail}", offer.label, offer.after)
+                            p.in_row_on(i == selected || hot, under)
                         };
-                        text_tooltip(resp, p, full.trim(), small.clone());
+                        let p = &row_p;
+                        let (left, cy, right) = (rect.left() + PAD + ICON_W, rect.center().y, rect.right() - PAD);
+                        let icon_at = Pos2::new(rect.left() + PAD + 8.0, cy);
+                        let ink = if i == selected && !p.classic_controls() {
+                            p.accent_bright
+                        } else if i == selected {
+                            p.foreground
+                        } else {
+                            p.foreground_muted
+                        };
+                        match offer.kind {
+                            OfferKind::Alias => paint_icon(ui, Icon::SquareSlash, icon_at, 16.0, ink),
+                            OfferKind::Plugin => paint_icon(ui, Icon::Puzzle, icon_at, 16.0, ink),
+                            OfferKind::Provider => paint_icon(ui, mark, icon_at, 16.0, ink),
+                            OfferKind::Folder => paint_icon(ui, Icon::Folder, icon_at, 16.0, ink),
+                            OfferKind::File(icon) => paint_file_icon(ui, icon, icon_at, 16.0),
+                            OfferKind::Session => paint_icon(ui, Icon::MessageSquare, icon_at, 16.0, ink),
+                        }
+                        let two_lines = compact && (!offer.detail.is_empty() || (mentions && !offer.after.is_empty()));
+                        let dy = if two_lines { ui_row(9.0) } else { 0.0 };
+                        let painter = ui.painter();
+                        let name_w = if compact {
+                            let full = (right - left).max(0.0);
+                            if !mentions && !offer.after.is_empty() {
+                                full * 0.65
+                            } else {
+                                full
+                            }
+                        } else {
+                            names + 1.0
+                        };
+                        let (used, name_cut) = paint_text_checked(
+                            painter,
+                            left,
+                            cy - dy,
+                            name_w,
+                            &offer.label,
+                            name_font.clone(),
+                            p.foreground,
+                        );
+                        let mut x = left + if compact { used } else { names } + 14.0;
+                        let mut after_cut = false;
+                        if !mentions && !offer.after.is_empty() {
+                            let room = if compact || offer.detail.is_empty() {
+                                (right - x).max(0.0)
+                            } else {
+                                ((right - x) * 0.4).max(0.0)
+                            };
+                            let (after_w, cut) = paint_text_checked(
+                                painter,
+                                x,
+                                cy - dy,
+                                room,
+                                &offer.after,
+                                small.clone(),
+                                p.foreground_muted,
+                            );
+                            after_cut = cut;
+                            x += after_w + 12.0;
+                        }
+                        let detail = if mentions { &offer.after } else { &offer.detail };
+                        if two_lines {
+                            x = left;
+                        }
+                        let detail_room = (right - x).max(0.0);
+                        let (_, detail_cut) = if matches!(offer.kind, OfferKind::File(_) | OfferKind::Folder) {
+                            paint_path(painter, x, cy + dy, detail_room, detail, small.clone(), p.foreground_muted)
+                        } else {
+                            paint_text_checked(painter, x, cy + dy, detail_room, detail, small.clone(), p.foreground_muted)
+                        };
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::Button,
+                                ui.is_enabled(),
+                                i == selected,
+                                &offer.label,
+                            )
+                        });
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            picked = Some(i);
+                        }
+                        if resp.hovered() && (name_cut || after_cut || detail_cut) {
+                            let full = match offer.kind {
+                                OfferKind::File(_) | OfferKind::Folder => {
+                                    if offer.after.is_empty() {
+                                        offer.label.clone()
+                                    } else {
+                                        format!("{}/{}", offer.after, offer.label)
+                                    }
+                                }
+                                OfferKind::Session => {
+                                    if offer.after.is_empty() {
+                                        offer.label.clone()
+                                    } else {
+                                        format!("{}\n{}", offer.label, offer.after)
+                                    }
+                                }
+                                OfferKind::Alias | OfferKind::Plugin | OfferKind::Provider => {
+                                    let head = if offer.after.is_empty() {
+                                        offer.label.clone()
+                                    } else {
+                                        format!("{} {}", offer.label, offer.after)
+                                    };
+                                    if detail.is_empty() {
+                                        head
+                                    } else {
+                                        format!("{head}\n{detail}")
+                                    }
+                                }
+                            };
+                            text_tooltip(resp, p, &full, small.clone());
+                        }
                     }
-                }
-            });
+                });
             if footer {
                 let source = match offers[selected].kind {
                     OfferKind::Alias => "Alias",
@@ -554,12 +693,18 @@ fn show_footer(ui: &mut Ui, p: &Palette, bar: Rect, status: &str) {
         key_cap(&mut hints, p, "Esc");
         hints.add_space(10.0);
     }
-    if bar.width() > ui_row(210.0) {
+    let has_hints = bar.width() > ui_row(210.0);
+    if has_hints {
         key_cap_label(&mut hints, "insert", p.foreground_muted);
         key_cap(&mut hints, p, "Tab");
     }
+    let status_w = if has_hints {
+        (hints.available_width() - 8.0).max(0.0)
+    } else {
+        hints.available_width()
+    };
     paint_truncated_text(
-        ui.painter(), bar.left(), bar.center().y, hints.available_width(),
+        ui.painter(), bar.left(), bar.center().y, status_w,
         status, ui_font(Weight::Regular, 12.0), p.foreground_muted,
     );
 }
@@ -733,5 +878,49 @@ mod tests {
         let hit = serde_json::from_value(serde_json::json!({"path": "src/main.rs", "kind": "file"})).unwrap();
         offers.insert(0, file_offer(&hit));
         assert_eq!(view.selected_index(&offers), 1);
+    }
+
+    #[test]
+    fn narrow_completion_popup_fits_viewport_without_overflow() {
+        let (ctx, state) = crate::ui::tests::test_ctx_and_state();
+        let offers = vec![
+            command_offer(
+                OfferKind::Alias,
+                "very-long-command-name-for-narrow-view",
+                "add | remove | list",
+                "A detailed description that should truncate cleanly on narrow windows",
+            ),
+            file_offer(
+                &serde_json::from_value(serde_json::json!({
+                    "path": "crates/deep/nested/folder/structure/component.rs",
+                    "kind": "file"
+                }))
+                .unwrap(),
+            ),
+        ];
+        for width in [220.0_f32, 360.0, 680.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 400.0));
+            let anchor = Rect::from_min_size(Pos2::new(8.0, 320.0), Vec2::new(width - 16.0, 44.0));
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    show_list(ui, &state.palette, &offers, 0, false, anchor, "claude", "Claude");
+                },
+            );
+            for clipped in &out.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(
+                        rect.right() <= width + 1.0,
+                        "text {:?} overflowed viewport {width}: {rect:?}",
+                        text.galley.text()
+                    );
+                }
+            }
+            out.drop_without_applying_deltas();
+        }
     }
 }

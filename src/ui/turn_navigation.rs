@@ -3,10 +3,14 @@ use crate::client::UiCommand;
 use crate::icons::Icon;
 use crate::protocol::ForkContext;
 use crate::state::{AgentTimeline, AppState, TimelineRowKind};
-use crate::theme::Palette;
+use crate::theme::{Palette, icon_px, ui_font, ui_row};
 use crate::toast::Toast;
-use crate::ui::widgets::{ButtonKind, IconButton, TextButton};
-use egui::Ui;
+use crate::ui::widgets::{
+    ButtonKind, CONTROL_HEIGHT, IconButton, TextButton, Tone, badge, badge_width, confirm_removal,
+    paint_icon, paint_truncated_text, tooltip,
+};
+use egui::{Align, Color32, CornerRadius, Layout, Margin, Pos2, Sense, Stroke, Ui, Vec2};
+use fastframe_fonts::Weight;
 use serde_json::Value;
 
 pub(crate) fn can_fork(state: &AppState, agent_id: &str) -> bool {
@@ -104,13 +108,19 @@ impl AppState {
         };
         if self.active_view != crate::state::ActiveView::Conversation
             || !self.shows_conversation(&agent_id)
-            || self.creating
+        {
+            self.show_toast(Toast::warning(
+                "Return to the source chat to fork this turn",
+            ));
+            return;
+        }
+        if self.creating
             || !self.new_workspace.prompt.trim().is_empty()
             || !self.new_workspace_images.is_empty()
             || self.new_workspace.fork_context.is_some()
         {
             self.show_toast(Toast::warning(
-                "Return to the source chat to fork this turn",
+                "Finish or clear the current new chat draft first",
             ));
             return;
         }
@@ -164,7 +174,8 @@ pub(super) fn resolve_previous_turn(
         result.row = timeline
             .last_user_index(index)
             .map(|index| timeline.rows[index].id);
-        result.fetch = result.row.is_none() && timeline.older_than().is_some();
+        result.fetch =
+            result.row.is_none() && timeline.older_than().is_some() && timeline.error.is_none();
         if result.fetch {
             return result;
         }
@@ -175,37 +186,186 @@ pub(super) fn resolve_previous_turn(
 
 pub(super) fn previous_button(ui: &mut Ui, palette: &Palette) -> bool {
     IconButton::new(Icon::ArrowUp, "Previous turn")
+        .small()
         .show(ui, palette)
         .clicked()
 }
 
 pub(super) fn fork_button(ui: &mut Ui, palette: &Palette) -> bool {
     IconButton::new(Icon::GitFork, "Fork from here")
+        .small()
         .show(ui, palette)
         .clicked()
 }
 
-pub(super) fn show_fork_context(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
-    if state.new_workspace.fork_context.is_some() {
-        ui.horizontal(|ui| {
-            ui.colored_label(palette.foreground_muted, "Forked chat history attached");
-            if !state.creating
-                && IconButton::new(Icon::X, "Remove forked history")
-                    .show(ui, palette)
-                    .clicked()
-            {
-                state.new_workspace.fork_context = None;
-            }
-        });
+fn panel_radius(palette: &Palette) -> CornerRadius {
+    if palette.win2k || palette.macos9 || palette.nextstep {
+        CornerRadius::ZERO
+    } else if palette.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(8)
     }
 }
 
+fn panel_fill(palette: &Palette) -> Color32 {
+    if let Some(g) = palette.glass {
+        Color32::from_rgba_unmultiplied(
+            palette.surface1.r(),
+            palette.surface1.g(),
+            palette.surface1.b(),
+            g.card_alpha,
+        )
+    } else {
+        palette.surface1
+    }
+}
+
+pub(super) fn show_fork_context(ui: &mut Ui, state: &mut AppState, palette: &Palette) {
+    let confirm_key = ui.make_persistent_id("confirm_remove_fork_context");
+    if state.new_workspace.fork_context.is_none() {
+        ui.data_mut(|data| data.remove::<bool>(confirm_key));
+        return;
+    }
+
+    let mut confirming = if state.creating {
+        ui.data_mut(|data| data.remove::<bool>(confirm_key));
+        false
+    } else {
+        ui.data(|data| data.get_temp::<bool>(confirm_key))
+            .unwrap_or(false)
+    };
+
+    let column = crate::ui::composer::composer_column(ui, state);
+    let radius = panel_radius(palette);
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(column)
+            .layout(Layout::top_down(Align::Min)),
+        |ui| {
+            ui.set_width(column.width());
+            let shown = egui::Frame::new()
+                .fill(panel_fill(palette))
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(radius)
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    let row_w = ui.available_width();
+                    let row_h = ui_row(CONTROL_HEIGHT);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(row_w, row_h),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if !state.creating {
+                                if confirming {
+                                    if let Some(remove) = confirm_removal(ui, palette, "Remove") {
+                                        if remove {
+                                            state.new_workspace.fork_context = None;
+                                        }
+                                        confirming = false;
+                                    }
+                                } else if IconButton::new(Icon::X, "Remove forked history")
+                                    .small()
+                                    .danger()
+                                    .show(ui, palette)
+                                    .clicked()
+                                {
+                                    confirming = true;
+                                }
+                            }
+
+                            let left_w = ui.available_width().max(0.0);
+                            let icon_size = icon_px(14.0);
+                            if left_w >= icon_size {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(left_w, row_h),
+                                    Sense::hover(),
+                                );
+                                let cy = rect.center().y;
+                                paint_icon(
+                                    ui,
+                                    Icon::GitFork,
+                                    Pos2::new(rect.left() + icon_size * 0.5, cy),
+                                    14.0,
+                                    palette.accent_text(),
+                                );
+                                let text_left = rect.left() + icon_size + 6.0;
+                                let text_room = (rect.right() - text_left).max(0.0);
+                                if text_room > 0.0 {
+                                    paint_truncated_text(
+                                        ui.painter(),
+                                        text_left,
+                                        cy,
+                                        text_room,
+                                        "Forked chat history attached",
+                                        ui_font(Weight::Regular, 12.0),
+                                        palette.status_text(
+                                            palette.foreground_muted,
+                                            palette.surface1,
+                                        ),
+                                    );
+                                }
+                                tooltip(
+                                    resp,
+                                    palette,
+                                    "The next message will start with the forked chat history",
+                                    None,
+                                );
+                            }
+                        },
+                    );
+                });
+            if let Some(g) = palette.glass {
+                super::glass::paint_glass_overlay_chrome(
+                    ui.painter(),
+                    shown.response.rect,
+                    f32::from(radius.nw),
+                    g,
+                    0.72,
+                );
+            }
+        },
+    );
+
+    ui.data_mut(|data| {
+        if confirming && state.new_workspace.fork_context.is_some() {
+            data.insert_temp(confirm_key, true);
+        } else {
+            data.remove::<bool>(confirm_key);
+        }
+    });
+}
+
 pub(super) fn compaction_label(status: &str) -> &'static str {
-    match status {
-        "loading" | "running" => "Compacting context",
-        "failed" | "error" => "Context compaction failed",
-        "canceled" | "cancelled" => "Context compaction canceled",
-        _ => "Context compacted",
+    let status = status.trim();
+    if status.eq_ignore_ascii_case("loading")
+        || status.eq_ignore_ascii_case("running")
+        || status.eq_ignore_ascii_case("in_progress")
+    {
+        "Compacting context"
+    } else if status.eq_ignore_ascii_case("failed") || status.eq_ignore_ascii_case("error") {
+        "Context compaction failed"
+    } else if status.eq_ignore_ascii_case("canceled") || status.eq_ignore_ascii_case("cancelled") {
+        "Context compaction canceled"
+    } else {
+        "Context compacted"
+    }
+}
+
+fn compaction_status_badge(status: &str) -> (Tone, &'static str) {
+    let status = status.trim();
+    if status.eq_ignore_ascii_case("loading")
+        || status.eq_ignore_ascii_case("running")
+        || status.eq_ignore_ascii_case("in_progress")
+    {
+        (Tone::Accent, "Running")
+    } else if status.eq_ignore_ascii_case("failed") || status.eq_ignore_ascii_case("error") {
+        (Tone::Danger, "Failed")
+    } else if status.eq_ignore_ascii_case("canceled") || status.eq_ignore_ascii_case("cancelled") {
+        (Tone::Warning, "Canceled")
+    } else {
+        (Tone::Success, "Completed")
     }
 }
 
@@ -220,34 +380,108 @@ pub(super) fn show_compaction(
 ) -> bool {
     let key = ui.make_persistent_id(("compaction", row_id));
     let mut open = ui.data(|data| data.get_temp::<bool>(key)).unwrap_or(false);
-    let label = if open {
-        format!("Hide checkpoint · {}", compaction_label(status))
+    let label = compaction_label(status);
+    let chevron = if open { Icon::ChevronDown } else { Icon::ChevronRight };
+    let tip = if open {
+        "Hide compaction checkpoint details"
     } else {
-        format!("Inspect checkpoint · {}", compaction_label(status))
+        "Inspect compaction checkpoint details"
     };
-    let clicked = TextButton::new(ButtonKind::Secondary, &label)
-        .show(ui, palette)
-        .clicked();
+    let resp = TextButton::new(ButtonKind::Secondary, label)
+        .icon(chevron)
+        .show(ui, palette);
+    let clicked = tooltip(resp, palette, tip, None).clicked();
     if clicked {
         open = !open;
-        ui.data_mut(|data| data.insert_temp(key, open));
+        ui.data_mut(|data| {
+            if open {
+                data.insert_temp(key, true);
+            } else {
+                data.remove::<bool>(key);
+            }
+        });
     }
     if open {
-        if !time.is_empty() {
-            ui.colored_label(palette.foreground_muted, time);
-        }
-        if let Some(trigger) = trigger {
-            let trigger = match trigger {
-                "auto" => "Automatic",
-                "manual" => "Manual",
-                other => other,
-            };
-            ui.colored_label(palette.foreground, format!("Trigger: {trigger}"));
-        }
-        if let Some(tokens) = pre_tokens {
-            ui.colored_label(
-                palette.foreground,
-                format!("{tokens} tokens before compaction"),
+        ui.add_space(6.0);
+        let radius = panel_radius(palette);
+        let muted_color = palette.status_text(palette.foreground_muted, palette.surface1);
+        let shown = egui::Frame::new()
+            .fill(panel_fill(palette))
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(radius)
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                let inner_w = ui.available_width().max(0.0);
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                let (tone, status_text) = compaction_status_badge(status);
+                let status_w = badge_width(ui, status_text);
+                let time_room = (inner_w - status_w - 8.0).max(0.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, ui_row(20.0)),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        badge(ui, palette, tone, status_text);
+                        if !time.is_empty() && time_room > 12.0 {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(time)
+                                            .font(ui_font(Weight::Regular, 12.0))
+                                            .color(muted_color),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            });
+                        }
+                    },
+                );
+
+                let mut has_details = false;
+                if let Some(trigger) = trigger.map(str::trim).filter(|s| !s.is_empty()) {
+                    has_details = true;
+                    let trigger = if trigger.eq_ignore_ascii_case("auto") {
+                        "Automatic"
+                    } else if trigger.eq_ignore_ascii_case("manual") {
+                        "Manual"
+                    } else {
+                        trigger
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("Trigger: {trigger}"))
+                            .font(ui_font(Weight::Regular, 12.5))
+                            .color(palette.foreground),
+                    );
+                }
+                if let Some(tokens) = pre_tokens {
+                    has_details = true;
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} tokens before compaction",
+                            crate::ui::timeline_tasks::format_tokens(tokens)
+                        ))
+                        .font(ui_font(Weight::Regular, 12.5))
+                        .color(palette.foreground),
+                    );
+                }
+                if !has_details {
+                    ui.label(
+                        egui::RichText::new("No additional checkpoint details recorded.")
+                            .font(ui_font(Weight::Regular, 12.0))
+                            .color(muted_color),
+                    );
+                }
+            });
+        if let Some(g) = palette.glass {
+            super::glass::paint_glass_overlay_chrome(
+                ui.painter(),
+                shown.response.rect,
+                f32::from(radius.nw),
+                g,
+                0.78,
             );
         }
     }
@@ -528,5 +762,261 @@ mod tests {
         } if status == "completed" && trigger == "auto")
         );
         assert_ne!(timeline.rows[0].id, timeline.rows[1].id);
+    }
+
+    #[test]
+    fn fork_context_removal_requires_inline_confirmation() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.new_workspace.fork_context = ForkContext::from_response(&json!({
+            "agentId": "agent-0",
+            "boundaryMessageId": "answer-3",
+            "attachment": {"type": "text", "mimeType": "text/plain", "text": "History"}
+        }));
+        let palette = state.palette;
+        let run = |state: &mut AppState, events| {
+            let mut output = ctx.run_ui(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 200.0))),
+                    ..Default::default()
+                },
+                |ui| show_fork_context(ui, state, &palette),
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let click = |state: &mut AppState, pos: Pos2| {
+            let _ = run(state, vec![Event::PointerMoved(pos)]);
+            let _ = run(
+                state,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            run(
+                state,
+                vec![Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            )
+        };
+        let find_text = |shapes: &[egui::epaint::ClippedShape], needle: &str| {
+            shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == needle => {
+                    Some(text.pos + Vec2::new(10.0, 6.0))
+                }
+                _ => None,
+            })
+        };
+
+        let shapes = run(&mut state, Vec::new());
+        // Click the X icon on the right side of the aligned banner.
+        let remove_icon = shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) => Some(mesh.calc_bounds().center()),
+                _ => None,
+            })
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .expect("remove icon");
+        let after_first = click(&mut state, remove_icon);
+        assert!(
+            state.new_workspace.fork_context.is_some(),
+            "first click must ask for confirmation before clearing fork context"
+        );
+        let keep_pos = find_text(&after_first, "Keep").expect("Keep button");
+        let _ = click(&mut state, keep_pos);
+        assert!(state.new_workspace.fork_context.is_some());
+
+        // Ask again and confirm removal.
+        let after_second = click(&mut state, remove_icon);
+        let remove_pos = find_text(&after_second, "Remove").expect("Remove button");
+        let _ = click(&mut state, remove_pos);
+        assert!(state.new_workspace.fork_context.is_none());
+    }
+
+    #[test]
+    fn compaction_inspector_shows_fallback_when_no_details_exist() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+        let (ctx, state) = crate::ui::tests::test_ctx_and_state();
+        let mut at = Pos2::ZERO;
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 300.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    at = ui.cursor().min + Vec2::new(24.0, 12.0);
+                    show_compaction(ui, &state.palette, 99, "completed", None, None, "");
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let _ = frame(Vec::new());
+        let _ = frame(vec![
+            Event::PointerMoved(at),
+            Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let _ = frame(vec![Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        let shapes = frame(Vec::new());
+        let texts: Vec<_> = shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("No additional checkpoint details recorded")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_previous_turn_stops_on_timeline_error() {
+        let mut timeline = AgentTimeline::new("agent");
+        timeline.push_item(
+            TimelineItem::UserMessage {
+                text: "Latest".into(),
+                images: Vec::new(),
+            },
+            "2026-01-01T00:00:00Z",
+            Some(2),
+        );
+        timeline.older = Some(TimelineCursor {
+            epoch: "epoch".into(),
+            seq: 2,
+        });
+        timeline.error = Some("network failed".into());
+        let source = timeline.rows[0].id;
+        let mut pending = Some(("agent".into(), source));
+        let resolved = resolve_previous_turn(&mut pending, "agent", &timeline, true);
+        assert!(!resolved.fetch);
+        assert!(resolved.row.is_none());
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn compaction_status_matching_handles_case_and_in_progress() {
+        assert_eq!(compaction_label("IN_PROGRESS"), "Compacting context");
+        assert_eq!(compaction_label("  Failed "), "Context compaction failed");
+        assert_eq!(compaction_label("CANCELLED"), "Context compaction canceled");
+        assert_eq!(compaction_status_badge("in_progress"), (Tone::Accent, "Running"));
+        assert_eq!(compaction_status_badge("ERROR"), (Tone::Danger, "Failed"));
+    }
+
+    #[test]
+    fn compaction_inspector_keeps_badge_visible_on_narrow_width() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+        let (ctx, state) = crate::ui::tests::test_ctx_and_state();
+        let mut at = Pos2::ZERO;
+        let width = 120.0;
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 300.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_max_width(width);
+                    at = ui.cursor().min + Vec2::new(24.0, 12.0);
+                    show_compaction(
+                        ui,
+                        &state.palette,
+                        101,
+                        "completed",
+                        Some("auto"),
+                        Some(42_000),
+                        "2027-01-02 12:34:56",
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let _ = frame(Vec::new());
+        let _ = frame(vec![
+            Event::PointerMoved(at),
+            Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let _ = frame(vec![Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        let shapes = frame(Vec::new());
+        let badge_pos = shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Completed" => Some(text.pos),
+                _ => None,
+            })
+            .expect("Completed badge must remain visible");
+        assert!(badge_pos.x >= 0.0 && badge_pos.x < width, "{badge_pos:?}");
+    }
+
+    #[test]
+    fn finish_turn_fork_warns_specifically_when_draft_exists_in_source_chat() {
+        let (_, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.active_view = ActiveView::Conversation;
+        state.selected_agent_id = Some("agent-0".into());
+        let workspace = "fork-workspace".to_owned();
+        state.workspaces.insert(
+            workspace.clone(),
+            crate::protocol::WorkspaceDescriptor {
+                id: workspace.clone(),
+                workspace_directory: Some("/repo".into()),
+                ..Default::default()
+            },
+        );
+        state
+            .agents
+            .get_mut("agent-0")
+            .unwrap()
+            .snapshot
+            .workspace_id = Some(workspace);
+        state.pending_turn_fork = Some(("agent-0".into(), "answer-1".into()));
+        state.new_workspace.prompt = "existing draft".into();
+
+        state.finish_turn_fork(
+            "agent-0".into(),
+            "answer-1".into(),
+            Ok(json!({
+                "agentId": "agent-0",
+                "boundaryMessageId": "answer-1",
+                "attachment": {"type": "text", "mimeType": "text/plain", "text": "History"}
+            })),
+        );
+        let msg = state.toasts.back().map(|t| t.message.as_str());
+        assert_eq!(msg, Some("Finish or clear the current new chat draft first"));
     }
 }

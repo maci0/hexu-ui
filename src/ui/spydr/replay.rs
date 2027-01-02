@@ -149,52 +149,76 @@ impl Playback {
                         } else {
                             ("Play", Icon::Play)
                         };
-                        if TextButton::new(ButtonKind::Secondary, text)
+                        let play_btn = TextButton::new(ButtonKind::Secondary, text)
                             .icon(icon)
                             .enabled(self.duration() > 0.0)
-                            .show(ui, p)
-                            .clicked()
-                        {
+                            .show(ui, p);
+                        if play_btn.clicked() {
                             self.toggle();
+                        } else if self.duration() <= 0.0 {
+                            play_btn.on_disabled_hover_ui(|ui| {
+                                crate::ui::widgets::tooltip_text(ui, p, "Nothing to play in this run", None);
+                            });
                         }
-                    } else if TextButton::new(ButtonKind::Secondary, "Step")
-                        .enabled(self.elapsed < self.duration())
-                        .show(ui, p)
-                        .clicked()
-                    {
-                        let next = self.history.next_change(self.timestamp());
-                        self.scrub(next.saturating_sub(self.history.start) as f64);
+                    } else {
+                        let can_step = self.elapsed < self.duration();
+                        let step_btn = TextButton::new(ButtonKind::Secondary, "Step")
+                            .enabled(can_step)
+                            .show(ui, p);
+                        if step_btn.clicked() {
+                            let next = self.history.next_change(self.timestamp());
+                            self.scrub(next.saturating_sub(self.history.start) as f64);
+                        } else if !can_step {
+                            step_btn.on_disabled_hover_ui(|ui| {
+                                crate::ui::widgets::tooltip_text(ui, p, "At the end of the replay", None);
+                            });
+                        }
                     }
 
-                    select(
-                        ui,
-                        p,
-                        "spydr_replay_speed",
-                        &format!("{} speed", self.speed.label()),
-                        SelectStyle {
-                            tooltip: "Playback speed",
-                            menu_width: 108.0,
-                            max_text_width: 80.0,
-                            ..Default::default()
-                        },
-                        |ui| {
-                            for speed in Speed::ALL {
-                                if menu_row(
-                                    ui,
-                                    p,
-                                    MenuRow {
-                                        label: speed.label(),
-                                        selected: self.speed == speed,
-                                        ..Default::default()
-                                    },
-                                )
-                                .clicked()
-                                {
-                                    self.speed = speed;
+                    let speed_label = if actions.width() < ui_row(380.0) {
+                        Cow::Borrowed(self.speed.label())
+                    } else {
+                        Cow::Owned(format!("{} speed", self.speed.label()))
+                    };
+                    let speed_area = ui.add_enabled_ui(moves, |ui| {
+                        select(
+                            ui,
+                            p,
+                            "spydr_replay_speed",
+                            &speed_label,
+                            SelectStyle {
+                                tooltip: "Playback speed",
+                                menu_width: 108.0,
+                                max_text_width: 80.0,
+                                ..Default::default()
+                            },
+                            |ui| {
+                                for speed in Speed::ALL {
+                                    if menu_row(
+                                        ui,
+                                        p,
+                                        MenuRow {
+                                            label: speed.label(),
+                                            selected: self.speed == speed,
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .clicked()
+                                    {
+                                        self.speed = speed;
+                                    }
                                 }
-                            }
-                        },
-                    );
+                            },
+                        );
+                    });
+                    if !moves {
+                        let resp = ui.interact(
+                            speed_area.response.rect,
+                            ui.scope_id().with("spydr_replay_speed_disabled"),
+                            Sense::hover(),
+                        );
+                        tooltip(resp, p, "Playback speed is disabled with reduced motion", None);
+                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let live = TextButton::new(ButtonKind::Secondary, "Live").show(ui, p);
@@ -202,11 +226,12 @@ impl Playback {
                         ui.add_space(4.0);
                         let elapsed = format_duration_secs(self.elapsed as i64);
                         let total = format_duration_secs(self.duration() as i64);
-                        ui.label(
-                            egui::RichText::new(format!("{elapsed} / {total}"))
-                                .font(ui_mono(11.0))
-                                .color(p.foreground_muted),
-                        );
+                        let time_text = format!("{elapsed} / {total}");
+                        let galley = cached_no_wrap_galley(ui.painter(), &time_text, ui_mono(11.0), p.foreground_muted);
+                        if ui.available_width() >= galley.size().x + 4.0 {
+                            let (at, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                            ui.painter().galley(at.min, galley, p.foreground_muted);
+                        }
                         exit
                     })
                     .inner
@@ -252,6 +277,14 @@ impl Playback {
                     ScrollKey::clear(ui.ctx());
                     self.scrub(if direction < 0.0 { 0.0 } else { duration });
                 }
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+                    if crate::motion::is_on() {
+                        self.toggle();
+                    } else if self.elapsed < duration {
+                        let next = self.history.next_change(self.timestamp());
+                        self.scrub(next.saturating_sub(self.history.start) as f64);
+                    }
+                }
                 let step = (duration / 100.0).max(1.0);
                 for (key, delta) in [(Key::ArrowLeft, -step), (Key::ArrowRight, step)] {
                     if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
@@ -261,19 +294,25 @@ impl Playback {
             }
         }
         response.widget_info(|| WidgetInfo::slider(duration > 0.0, self.elapsed, "Replay position (seconds)"));
-        let hot = response.hovered() || response.is_pointer_button_down_on();
+        let enabled = duration > 0.0;
+        let hot = enabled && (response.hovered() || response.is_pointer_button_down_on() || response.has_focus());
         let x = track.left() + length * (self.elapsed / duration.max(1.0)) as f32;
         let head = Pos2::new(x.round(), track.center().y.round());
         let y = head.y;
         let painter = ui.painter();
-        let line = |from, to, ink| painter.line_segment([Pos2::new(from, y), Pos2::new(to, y)], Stroke::new(2.0, ink));
-        line(track.left(), track.right(), p.border);
-        line(track.left(), head.x, look.playhead());
-        painter.circle_filled(head, if hot { 5.0 } else { 4.0 }, look.playhead());
-        if response.has_focus() {
-            painter.rect_stroke(rect, 4.0, Stroke::new(1.0, p.border_focus), StrokeKind::Inside);
+        let half_h = if hot { 2.0 } else { 1.5 };
+        let playhead = if enabled { look.playhead() } else { p.foreground_extra_muted };
+        let rail = Rect::from_min_max(Pos2::new(track.left(), y - half_h), Pos2::new(track.right(), y + half_h));
+        painter.rect_filled(rail, half_h, crate::ui::widgets::neutral_fill(p));
+        if head.x > track.left() {
+            let filled = Rect::from_min_max(Pos2::new(track.left(), y - half_h), Pos2::new(head.x, y + half_h));
+            painter.rect_filled(filled, half_h, playhead);
         }
-        response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        painter.circle_filled(head, if hot { 5.0 } else { 4.0 }, playhead);
+        crate::ui::widgets::paint_focus_ring(ui, p, rect, &response);
+        if enabled {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
     }
 }
 
@@ -350,5 +389,33 @@ mod tests {
         assert!(!play.tick(1, 2.0, false, true));
         assert!(!play.playing);
         assert_eq!(play.position(), 45.0);
+    }
+
+    #[test]
+    fn frame_cache_reuses_same_change_point_and_refreshes_on_new_change() {
+        let mut spydr = Spydr::default();
+        let root = spydr.submit(
+            &Draft { title: "Root".into(), ..Default::default() },
+            Place { workspace: "test".into(), cwd: "/repo".into() },
+        );
+        spydr.grow(root, &["Child"]);
+        spydr.retime_test_run(root);
+        let bounds = spydr.replay_bounds(root).unwrap();
+        let history = ReplayHistory::new(&spydr, root, bounds.1, bounds);
+        let mut play = Playback::new(history, timeline::Projection::for_run(&spydr, root), false);
+
+        let (at_a, frame_a) = play.frame();
+        let (at_b, frame_b) = play.frame();
+        assert_eq!(at_a, at_b);
+        assert!(Arc::ptr_eq(&frame_a, &frame_b));
+
+        let next = play.history.next_change(play.timestamp());
+        play.scrub(next.saturating_sub(play.history.start) as f64);
+        let (at_c, frame_c) = play.frame();
+        assert_ne!(at_a, at_c);
+        assert!(!Arc::ptr_eq(&frame_a, &frame_c));
+        let (at_d, frame_d) = play.frame();
+        assert_eq!(at_c, at_d);
+        assert!(Arc::ptr_eq(&frame_c, &frame_d));
     }
 }

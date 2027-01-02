@@ -64,6 +64,12 @@ const WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Wall-clock vs monotonic-clock divergence or tick pause threshold indicating system suspend.
 const SLEEP_WAKE_JUMP_MS: u64 = 4_000;
 const SLEEP_WAKE_TICK_GAP: Duration = Duration::from_secs(5);
+/// Delay after sign-in before sending the first keepalive/RTT probe so latency appears promptly.
+const INITIAL_KEEPALIVE_DELAY: Duration = Duration::from_secs(1);
+/// Coalesced heartbeat + RTT ping cadence while the window is focused.
+const FOCUSED_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Coalesced heartbeat + RTT ping cadence while the window is unfocused/idle (within NAT budgets).
+const IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Wait before the first retry. Each further failure doubles it.
 const FIRST_RETRY: Duration = Duration::from_millis(250);
@@ -92,28 +98,40 @@ enum Wake {
     WindowClosed,
 }
 
-/// Answers commands while it waits. Only those named in [`Wake`] end the wait early.
-async fn wait_to_retry(
-    wait: Duration,
+/// Answers commands while offline. Only those named in [`Wake`] end the wait early.
+///
+/// When `wait` is `None` (unrecoverable address error such as a missing relay key), no timer is
+/// armed at all so the task stays at 0 Hz wakeups until a reconnect command or window close.
+/// When `wait` is `Some(duration)`, only that single retry deadline is armed (no 1 Hz poll).
+async fn wait_offline(
+    wait: Option<Duration>,
     cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>,
     requests: &mut Requests,
     event_tx: &Sender<DaemonEvent>,
     egui_ctx: &egui::Context,
 ) -> Wake {
+    let Some(wait) = wait else {
+        loop {
+            match cmd_rx.recv().await {
+                None => return Wake::WindowClosed,
+                Some(UiCommand::Reconnect { url, password }) => {
+                    return Wake::Reconnect { url, password };
+                }
+                Some(cmd) => handle_offline_command(cmd, requests, event_tx, egui_ctx),
+            }
+        }
+    };
+    let (started_mono, started_wall_ms) = (Instant::now(), now_millis());
     let sleep = tokio::time::sleep(wait);
     tokio::pin!(sleep);
-    let mut clock = tokio::time::interval(Duration::from_secs(1));
-    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let (mut last_mono, mut last_wall_ms) = (Instant::now(), now_millis());
     loop {
         tokio::select! {
-            () = &mut sleep => return Wake::Retry,
-            _ = clock.tick() => {
+            () = &mut sleep => {
                 let (now_mono, now_wall_ms) = (Instant::now(), now_millis());
-                if detect_sleep_wake_jump(last_mono, now_mono, last_wall_ms, now_wall_ms) {
+                if detect_sleep_wake_jump_after(started_mono, now_mono, started_wall_ms, now_wall_ms, wait) {
                     return Wake::Resumed;
                 }
-                (last_mono, last_wall_ms) = (now_mono, now_wall_ms);
+                return Wake::Retry;
             }
             cmd = cmd_rx.recv() => match cmd {
                 None => return Wake::WindowClosed,
@@ -122,12 +140,27 @@ async fn wait_to_retry(
                     let was_focused = requests.presence.focused;
                     handle_offline_command(cmd, requests, event_tx, egui_ctx);
                     if requests.presence.focused && !was_focused {
+                        let (now_mono, now_wall_ms) = (Instant::now(), now_millis());
+                        if detect_wall_clock_jump(started_mono, now_mono, started_wall_ms, now_wall_ms) {
+                            return Wake::Resumed;
+                        }
                         return Wake::Retry;
                     }
                 }
             }
         }
     }
+}
+
+/// Answers commands while it waits. Only those named in [`Wake`] end the wait early.
+async fn wait_to_retry(
+    wait: Duration,
+    cmd_rx: &mut mpsc::UnboundedReceiver<UiCommand>,
+    requests: &mut Requests,
+    event_tx: &Sender<DaemonEvent>,
+    egui_ctx: &egui::Context,
+) -> Wake {
+    wait_offline(Some(wait), cmd_rx, requests, event_tx, egui_ctx).await
 }
 
 fn closed_reason(handshake_accepted: bool) -> &'static str {
@@ -138,6 +171,36 @@ fn closed_reason(handshake_accepted: bool) -> &'static str {
     }
 }
 
+/// Detects wall-clock advance relative to monotonic time (e.g. Linux `CLOCK_MONOTONIC` pausing
+/// during system suspend).
+fn detect_wall_clock_jump(
+    last_mono: Instant,
+    now_mono: Instant,
+    last_wall_ms: u64,
+    now_wall_ms: u64,
+) -> bool {
+    let mono_elapsed = now_mono.saturating_duration_since(last_mono);
+    let wall_elapsed_ms = now_wall_ms.saturating_sub(last_wall_ms);
+    let mono_ms = mono_elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
+    wall_elapsed_ms > mono_ms.saturating_add(SLEEP_WAKE_JUMP_MS)
+}
+
+/// Detects a system sleep/wake transition across an arbitrary expected sleep duration, checking
+/// both wall-vs-monotonic divergence and excessive monotonic overshoot beyond `expected_span`.
+fn detect_sleep_wake_jump_after(
+    last_mono: Instant,
+    now_mono: Instant,
+    last_wall_ms: u64,
+    now_wall_ms: u64,
+    expected_span: Duration,
+) -> bool {
+    let mono_elapsed = now_mono.saturating_duration_since(last_mono);
+    if mono_elapsed >= expected_span.saturating_add(SLEEP_WAKE_TICK_GAP) {
+        return true;
+    }
+    detect_wall_clock_jump(last_mono, now_mono, last_wall_ms, now_wall_ms)
+}
+
 /// Detects a system sleep/wake transition from either wall-clock advance relative to monotonic
 /// time (Linux `CLOCK_MONOTONIC` pauses during suspend) or a large monotonic gap between 1s ticks.
 fn detect_sleep_wake_jump(
@@ -146,13 +209,25 @@ fn detect_sleep_wake_jump(
     last_wall_ms: u64,
     now_wall_ms: u64,
 ) -> bool {
-    let mono_elapsed = now_mono.saturating_duration_since(last_mono);
-    if mono_elapsed >= SLEEP_WAKE_TICK_GAP {
-        return true;
+    detect_sleep_wake_jump_after(last_mono, now_mono, last_wall_ms, now_wall_ms, Duration::ZERO)
+}
+
+/// Adaptive keepalive interval based on window focus state.
+const fn adaptive_keepalive_interval(focused: bool) -> Duration {
+    if focused {
+        FOCUSED_KEEPALIVE_INTERVAL
+    } else {
+        IDLE_KEEPALIVE_INTERVAL
     }
-    let wall_elapsed_ms = now_wall_ms.saturating_sub(last_wall_ms);
-    let mono_ms = mono_elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
-    wall_elapsed_ms > mono_ms.saturating_add(SLEEP_WAKE_JUMP_MS)
+}
+
+// Under heavy load the local daemon can take over a minute to service a ping.
+// EOF and I/O errors still reconnect immediately, including after a daemon restart.
+const LOCAL_RESPONSE_GRACE: Duration = Duration::from_secs(120);
+
+fn local_stall(last_inbound: Instant, now: Instant) -> Option<&'static str> {
+    (now.saturating_duration_since(last_inbound) >= LOCAL_RESPONSE_GRACE)
+        .then_some("Local daemon stopped responding for two minutes")
 }
 
 /// Checks whether a previously responsive daemon socket has stalled (IP roam or sleep/wake).
@@ -177,6 +252,78 @@ fn detect_connection_stall(
     None
 }
 
+/// Checks stall conditions only when an active keepalive or wake probe awaits a daemon reply,
+/// so quiet idle intervals between adaptive keepalives do not trigger false disconnects.
+fn detect_probe_stall(
+    seen_pong: bool,
+    last_inbound_at: Instant,
+    probe_sent_at: Option<Instant>,
+    wake_probe: Option<(Instant, Instant)>,
+    now: Instant,
+) -> Option<&'static str> {
+    if !seen_pong {
+        return None;
+    }
+    if let Some((wake_at, deadline)) = wake_probe
+        && now >= deadline
+        && last_inbound_at < wake_at
+    {
+        return detect_connection_stall(seen_pong, last_inbound_at, wake_probe, now);
+    }
+    if let Some(sent_at) = probe_sent_at
+        && last_inbound_at < sent_at
+    {
+        return detect_connection_stall(seen_pong, sent_at, None, now);
+    }
+    None
+}
+
+struct ConnectionDeadlines {
+    handshake_accepted: bool,
+    handshake_deadline: Instant,
+    keepalive_at: Instant,
+    seen_pong: bool,
+    probe_sent_at: Option<Instant>,
+    wake_probe_deadline: Option<Instant>,
+    artifact_deadline: Option<Instant>,
+    request_timeout_deadline: Option<Instant>,
+}
+
+/// Computes the single earliest event-driven deadline for the connected session loop.
+fn next_connection_deadline(d: &ConnectionDeadlines) -> Instant {
+    if !d.handshake_accepted {
+        return match d.artifact_deadline {
+            Some(artifact) => d.handshake_deadline.min(artifact),
+            None => d.handshake_deadline,
+        };
+    }
+    let mut earliest = d.keepalive_at;
+    if d.seen_pong {
+        if let Some(sent_at) = d.probe_sent_at {
+            earliest = earliest.min(sent_at + STALE_PEER_TIMEOUT);
+        }
+        if let Some(wake_deadline) = d.wake_probe_deadline {
+            earliest = earliest.min(wake_deadline);
+        }
+    }
+    if let Some(artifact) = d.artifact_deadline {
+        earliest = earliest.min(artifact);
+    }
+    if let Some(req_timeout) = d.request_timeout_deadline {
+        earliest = earliest.min(req_timeout);
+    }
+    earliest
+}
+
+fn earliest_request_deadline(requests: &Requests) -> Option<Instant> {
+    requests
+        .detaches
+        .values()
+        .map(|(_, deadline)| deadline.into_std())
+        .chain(requests.archives.values().map(|(_, deadline)| deadline.into_std()))
+        .min()
+}
+
 /// Serves Paseo daemons until the window closes or moves to an address of another backend.
 pub(super) async fn run_connection(link: &mut Link) -> Exit {
     let mut url = std::mem::take(&mut link.url);
@@ -185,6 +332,7 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
     let egui_ctx = link.egui_ctx.clone();
     let client_id = format!("hexu-ui-{}", now_millis());
     let mut backoff = FIRST_RETRY;
+    let mut park_offline = false;
     let (browser_reply_tx, mut browser_reply_rx) = mpsc::unbounded_channel::<String>();
     let (cua_wire_tx, mut cua_wire_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (upload_ready_tx, mut upload_ready_rx) = mpsc::unbounded_channel::<PreparedUploadOutcome>();
@@ -193,16 +341,13 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
         browser_reply_tx: Some(browser_reply_tx),
         ..Requests::default()
     };
-    // As with a switch between two Paseo hosts, only the first host starts from its snapshot.
+    // Show cached rows while connecting. The disk directory contains full snapshots
+    // only, so it cannot serve as the baseline for a newer replay cursor.
     if !link.is_handover
-        && let Some((epoch, seq, agents, workspaces)) = load_sqlite_snapshot(&url)
+        && let Some((_, _, agents, workspaces)) = load_sqlite_snapshot(&url)
     {
-        requests.resume_epoch = Some(epoch);
-        requests.resume_seq = seq;
         if !agents.is_empty() || !workspaces.is_empty() {
             let directory = CachedDirectory { agents: agents.into(), workspaces: workspaces.into() };
-            requests.had_agents_snapshot = true;
-            requests.had_workspaces_snapshot = true;
             let hydrated_ws: Vec<WorkspaceDescriptor> =
                 directory.workspaces.iter().cloned().map(CachedWorkspaceRow::into_descriptor).collect();
             let hydrated_ag: Vec<(AgentSnapshot, Option<ProjectPlacement>)> = directory.agents
@@ -306,13 +451,6 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                     break 'attempt;
                 }
 
-                let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
-                ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                ping_interval.tick().await; // skip immediate first tick
-                let mut latency_interval = tokio::time::interval(Duration::from_secs(1));
-                latency_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                latency_interval.tick().await;
-
                 let mut reconnect_requested = false;
                 let mut attention_changed = false;
                 let mut disconnected_emitted = false;
@@ -326,12 +464,47 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                 let mut cmd_burst: Vec<UiCommand> = Vec::with_capacity(16);
                 let mut pending_ops: Vec<TpC2sOp> = Vec::with_capacity(16);
                 let mut last_inbound_at = Instant::now();
-                let handshake_deadline = last_inbound_at + Duration::from_secs(12);
-                let mut last_tick_mono = Instant::now();
+                let local_peer = crate::cua::shm::is_local_daemon_url(&url);
+                let handshake_deadline = last_inbound_at + if local_peer { LOCAL_RESPONSE_GRACE } else { Duration::from_secs(12) };
+                let mut handshake_armed = false;
+                let mut last_keepalive_at = last_inbound_at;
+                let mut next_keepalive_at = handshake_deadline;
+                let mut probe_sent_at: Option<Instant> = None;
+                let mut last_tick_mono = last_inbound_at;
                 let mut last_tick_wall_ms = now_millis();
                 let mut wake_probe: Option<(Instant, Instant)> = None;
+                let mut armed_deadline = handshake_deadline;
+                let mut timer_fired = false;
+                let deadline_timer = tokio::time::sleep_until(tokio::time::Instant::from_std(armed_deadline));
+                tokio::pin!(deadline_timer);
 
                 loop {
+                    if requests.handshake_accepted && !handshake_armed {
+                        handshake_armed = true;
+                        let now_mono = Instant::now();
+                        last_keepalive_at = now_mono;
+                        next_keepalive_at = now_mono + INITIAL_KEEPALIVE_DELAY;
+                        last_tick_mono = now_mono;
+                        last_tick_wall_ms = now_millis();
+                    }
+                    let desired_deadline = next_connection_deadline(&ConnectionDeadlines {
+                        handshake_accepted: requests.handshake_accepted,
+                        handshake_deadline,
+                        keepalive_at: next_keepalive_at,
+                        // Local silence is checked on keepalive ticks. Do not re-arm an expired remote probe.
+                        seen_pong: requests.seen_pong && !local_peer,
+                        probe_sent_at,
+                        wake_probe_deadline: wake_probe.map(|(_, deadline)| deadline),
+                        artifact_deadline: requests.artifact_download.as_ref().map(|d| d.deadline),
+                        request_timeout_deadline: earliest_request_deadline(&requests),
+                    });
+                    if timer_fired || desired_deadline != armed_deadline {
+                        armed_deadline = desired_deadline;
+                        deadline_timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::from_std(desired_deadline));
+                        timer_fired = false;
+                    }
                     tokio::select! {
                         biased;
                         maybe_cmd = link.cmd_rx.recv() => {
@@ -605,8 +778,43 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                                 UiCommand::PickBoardAvatar => crate::file_dialog::open_avatar(&event_tx, &egui_ctx),
                                 UiCommand::DismissAlert { agent_id } => alerts::dismiss(&agent_id),
                                 UiCommand::Presence(presence) => {
+                                    let was_focused = requests.presence.focused;
                                     requests.presence = presence;
                                     requests.active_at = now_millis();
+                                    if requests.handshake_accepted {
+                                        let now_mono = Instant::now();
+                                        let now_wall = requests.active_at;
+                                        if detect_wall_clock_jump(
+                                            last_tick_mono,
+                                            now_mono,
+                                            last_tick_wall_ms,
+                                            now_wall,
+                                        ) {
+                                            log::info!(target: super::LOG_TARGET, "detected system sleep/wake jump on focus; probing daemon connection");
+                                            wake_probe = Some((now_mono, now_mono + WAKE_PROBE_TIMEOUT));
+                                            next_keepalive_at = now_mono;
+                                        } else if requests.presence.focused && !was_focused {
+                                            if now_mono.saturating_duration_since(last_inbound_at)
+                                                >= STALE_PEER_TIMEOUT
+                                            {
+                                                next_keepalive_at = now_mono;
+                                            } else {
+                                                next_keepalive_at = next_keepalive_at.min(
+                                                    last_keepalive_at + adaptive_keepalive_interval(true),
+                                                );
+                                            }
+                                        } else if !requests.presence.focused
+                                            && was_focused
+                                            && probe_sent_at.is_none()
+                                            && requests.seen_pong
+                                        {
+                                            next_keepalive_at = next_keepalive_at.max(
+                                                last_keepalive_at + adaptive_keepalive_interval(false),
+                                            );
+                                        }
+                                        last_tick_mono = now_mono;
+                                        last_tick_wall_ms = now_wall;
+                                    }
                                     // Short form omits terminal field.
                                     if requests.presence.terminal_id.is_some() {
                                         pending_ops.push(TpC2sOp::RawJson(requests.heartbeat()));
@@ -1299,6 +1507,7 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                             ) {
                                 last_inbound_at = Instant::now();
                                 wake_probe = None;
+                                probe_sent_at = None;
                             }
                             match maybe_msg {
                                 Some(Ok(InboundMsg::ScratchText)) => {
@@ -1465,12 +1674,13 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                                 break;
                             }
                         }
-                        _ = latency_interval.tick() => {
-                            let now_mono = Instant::now();
+                        () = &mut deadline_timer => {
+                            timer_fired = true;
+                            let now_mono = Instant::now().max(armed_deadline);
+                            let now_wall = now_millis();
                             if requests.artifact_download.take_if(|download| now_mono >= download.deadline).is_some() {
                                 emit(&event_tx, &egui_ctx, DaemonEvent::ArtifactDownloaded(Err("Artifact download timed out".into())));
                             }
-                            let now_wall = now_millis();
                             if !requests.handshake_accepted {
                                 if now_mono >= handshake_deadline {
                                     requests.handshake_failure = Some("The daemon did not finish signing in. Check that the host is online and that the app and daemon are up to date.".into());
@@ -1480,44 +1690,10 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                                 last_tick_wall_ms = now_wall;
                                 continue;
                             }
-                            if detect_sleep_wake_jump(last_tick_mono, now_mono, last_tick_wall_ms, now_wall) {
-                                log::info!(target: super::LOG_TARGET, "detected system sleep/wake jump; probing daemon connection");
-                                wake_probe = Some((now_mono, now_mono + WAKE_PROBE_TIMEOUT));
-                            }
-                            last_tick_mono = now_mono;
-                            last_tick_wall_ms = now_wall;
-                            if let Some(reason) = detect_connection_stall(
-                                requests.seen_pong,
-                                last_inbound_at,
-                                wake_probe,
-                                now_mono,
-                            ) {
-                                log::warn!(target: super::LOG_TARGET, "daemon connection stalled: {reason}");
-                                disconnected_emitted = true;
-                                emit(&event_tx, &egui_ctx, DaemonEvent::Disconnected { reason: reason.into() });
-                                break;
-                            }
-                            let ping_req = next_req_id("ping");
-                            let sent_at = now_wall;
-                            requests.ping = Some((sent_at, now_mono));
-                            let sent = if let Some(tp) = socket.tp_mut() {
-                                let bytes = tp.encode_ping(&ping_req, sent_at);
-                                socket.send(Message::Binary(bytes.into())).await
-                            } else {
-                                socket.send_json(build_session_ping(&ping_req, sent_at)).await
-                            };
-                            if let Err(err) = sent {
-                                let reason = error_text(&err);
-                                log::warn!(target: super::LOG_TARGET, "daemon latency ping failed: {reason}");
-                                disconnected_emitted = true;
-                                emit(&event_tx, &egui_ctx, DaemonEvent::Disconnected { reason });
-                                break;
-                            }
-                        }
-                        _ = ping_interval.tick(), if requests.handshake_accepted => {
-                            let now = tokio::time::Instant::now();
+                            let now_tokio = tokio::time::Instant::now()
+                                .max(tokio::time::Instant::from_std(armed_deadline));
                             requests.detaches.retain(|_, (agent_id, deadline)| {
-                                if now < *deadline {
+                                if now_tokio < *deadline {
                                     return true;
                                 }
                                 emit(&event_tx, &egui_ctx, DaemonEvent::DetachAnswered {
@@ -1526,7 +1702,7 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                                 false
                             });
                             requests.archives.retain(|_, (target, deadline)| {
-                                if now < *deadline {
+                                if now_tokio < *deadline {
                                     return true;
                                 }
                                 emit(&event_tx, &egui_ctx, DaemonEvent::ArchiveAnswered {
@@ -1534,37 +1710,75 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                                 });
                                 false
                             });
-                            // A failure shows up at the ping; TP3/TP1 combines heartbeat + ping into 1 frame.
-                            let ping_req = next_req_id("ping");
-                            let sent_at = now_millis();
-                            requests.ping = Some((sent_at, Instant::now()));
-                            let ping_res = if requests.presence.terminal_id.is_none()
-                                && let Some(tp) = socket.tp_mut()
-                            {
-                                let (agent_id, focused, active_at) = requests.heartbeat_fields();
-                                let active_iso = (active_at != sent_at).then(|| {
-                                    jiff::Timestamp::from_millisecond(active_at as i64)
-                                        .unwrap_or_default()
-                                        .to_string()
-                                });
-                                let bytes = tp.encode_ping_heartbeat(
-                                    &ping_req,
-                                    sent_at,
-                                    agent_id,
-                                    focused,
-                                    active_iso.as_deref(),
-                                );
-                                socket.send(Message::Binary(bytes.into())).await
+                            let expected_span = armed_deadline.saturating_duration_since(last_tick_mono);
+                            let mut force_probe = false;
+                            if detect_sleep_wake_jump_after(
+                                last_tick_mono,
+                                now_mono,
+                                last_tick_wall_ms,
+                                now_wall,
+                                expected_span,
+                            ) {
+                                log::info!(target: super::LOG_TARGET, "detected system sleep/wake jump; probing daemon connection");
+                                wake_probe = Some((now_mono, now_mono + WAKE_PROBE_TIMEOUT));
+                                force_probe = true;
+                            }
+                            last_tick_mono = now_mono;
+                            last_tick_wall_ms = now_wall;
+                            let stalled = if local_peer {
+                                local_stall(last_inbound_at, now_mono)
                             } else {
-                                let _ = socket.send_json(requests.heartbeat()).await;
-                                socket.send_json(build_session_ping(&ping_req, sent_at)).await
+                                detect_probe_stall(
+                                    requests.seen_pong,
+                                    last_inbound_at,
+                                    probe_sent_at,
+                                    wake_probe,
+                                    now_mono,
+                                )
                             };
-                            if let Err(err) = ping_res {
-                                let reason = error_text(&err);
-                                log::warn!(target: super::LOG_TARGET, "daemon ws ping failed: {reason}");
+                            if let Some(reason) = stalled {
+                                log::warn!(target: super::LOG_TARGET, "daemon connection stalled: {reason}");
                                 disconnected_emitted = true;
-                                emit(&event_tx, &egui_ctx, DaemonEvent::Disconnected { reason });
+                                emit(&event_tx, &egui_ctx, DaemonEvent::Disconnected { reason: reason.into() });
                                 break;
+                            }
+                            if force_probe || now_mono >= next_keepalive_at {
+                                // Coalesced keepalive: TP3/TP1 combines heartbeat + ping into 1 frame.
+                                let ping_req = next_req_id("ping");
+                                let sent_at = now_wall;
+                                requests.ping = Some((sent_at, now_mono));
+                                probe_sent_at = Some(now_mono);
+                                last_keepalive_at = now_mono;
+                                next_keepalive_at =
+                                    now_mono + adaptive_keepalive_interval(requests.presence.focused);
+                                let ping_res = if requests.presence.terminal_id.is_none()
+                                    && let Some(tp) = socket.tp_mut()
+                                {
+                                    let (agent_id, focused, active_at) = requests.heartbeat_fields();
+                                    let active_iso = (active_at != sent_at).then(|| {
+                                        jiff::Timestamp::from_millisecond(active_at as i64)
+                                            .unwrap_or_default()
+                                            .to_string()
+                                    });
+                                    let bytes = tp.encode_ping_heartbeat(
+                                        &ping_req,
+                                        sent_at,
+                                        agent_id,
+                                        focused,
+                                        active_iso.as_deref(),
+                                    );
+                                    socket.send(Message::Binary(bytes.into())).await
+                                } else {
+                                    let _ = socket.send_json(requests.heartbeat()).await;
+                                    socket.send_json(build_session_ping(&ping_req, sent_at)).await
+                                };
+                                if let Err(err) = ping_res {
+                                    let reason = error_text(&err);
+                                    log::warn!(target: super::LOG_TARGET, "daemon ws ping failed: {reason}");
+                                    disconnected_emitted = true;
+                                    emit(&event_tx, &egui_ctx, DaemonEvent::Disconnected { reason });
+                                    break;
+                                }
                             }
                         }
                     }
@@ -1819,15 +2033,16 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
             }
             Err(error) => {
                 if error == MISSING_RELAY_KEY {
-                    // Only another address helps.
-                    backoff = Duration::from_secs(24 * 60 * 60);
+                    // Only another address helps; park with zero timers armed.
+                    park_offline = true;
                 }
                 emit(&event_tx, &egui_ctx, DaemonEvent::Disconnected { reason: error_text(&error) });
             }
         }
 
         let random = RandomState::new().build_hasher().finish();
-        match wait_to_retry(jittered(backoff, random), &mut link.cmd_rx, &mut requests, &event_tx, &egui_ctx).await {
+        let retry_wait = (!park_offline).then(|| jittered(backoff, random));
+        match wait_offline(retry_wait, &mut link.cmd_rx, &mut requests, &event_tx, &egui_ctx).await {
             Wake::Retry => backoff = next_retry(backoff, &url),
             Wake::Resumed => backoff = FIRST_RETRY,
             Wake::Reconnect { url: new_url, password: new_pw } => {
@@ -1835,6 +2050,7 @@ pub(super) async fn run_connection(link: &mut Link) -> Exit {
                 url = new_url;
                 password = new_pw;
                 backoff = FIRST_RETRY;
+                park_offline = false;
             }
             Wake::WindowClosed => return Exit::WindowClosed,
         }
@@ -1896,5 +2112,319 @@ fn handle_offline_command(
                 emit(event_tx, egui_ctx, answer);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::{
+        ConnectionDeadlines, FOCUSED_KEEPALIVE_INTERVAL, IDLE_KEEPALIVE_INTERVAL,
+        STALE_PEER_TIMEOUT, WAKE_PROBE_TIMEOUT, Wake, adaptive_keepalive_interval,
+        detect_probe_stall, detect_sleep_wake_jump_after, next_connection_deadline, wait_offline,
+        wait_to_retry,
+    };
+    use crate::client::backend::run_client_loop;
+    use crate::client::requests::Requests;
+    use crate::client::{DaemonEvent, Presence, UiCommand};
+    use crate::time::{Duration, Instant};
+    use crossbeam_channel::unbounded;
+    use serde_json::{Value, json};
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Wake as TaskWake, Waker};
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message;
+
+    struct CountingWaker(AtomicUsize);
+
+    impl TaskWake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_parked_and_backoff_waits_produce_zero_spurious_timer_wakeups() {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, _events) = unbounded();
+        let ctx = egui::Context::default();
+        let mut requests = Requests::default();
+
+        // 1. Parked offline (wait = None, e.g. MISSING_RELAY_KEY): 0 timers armed over >1s,
+        // focus changes stay parked, only Reconnect wakes it.
+        {
+            let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut cx = Context::from_waker(&waker);
+            let mut fut = Box::pin(wait_offline(None, &mut cmd_rx, &mut requests, &event_tx, &ctx));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+            tokio::time::sleep(Duration::from_millis(1_150)).await;
+            assert_eq!(
+                counter.0.load(Ordering::SeqCst),
+                0,
+                "parked offline wait must not arm a 1 Hz polling timer"
+            );
+
+            // Focus change while unrecoverably parked must not trigger a retry.
+            cmd_tx
+                .send(UiCommand::Presence(Presence { focused: true, ..Presence::default() }))
+                .unwrap();
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+            cmd_tx
+                .send(UiCommand::Reconnect { url: "ws://127.0.0.1:6767/ws".into(), password: None })
+                .unwrap();
+            assert!(matches!(
+                fut.as_mut().poll(&mut cx),
+                Poll::Ready(Wake::Reconnect { url, password: None }) if url == "ws://127.0.0.1:6767/ws"
+            ));
+            drop(fut);
+            assert!(requests.presence.focused);
+        }
+
+        // 2. Timed backoff wait (30s): 0 intermediate wakeups over >1s before the deadline.
+        {
+            requests.presence.focused = false;
+            let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            let mut cx = Context::from_waker(&waker);
+            let mut fut = Box::pin(wait_to_retry(
+                Duration::from_secs(30),
+                &mut cmd_rx,
+                &mut requests,
+                &event_tx,
+                &ctx,
+            ));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+            tokio::time::sleep(Duration::from_millis(1_150)).await;
+            assert_eq!(
+                counter.0.load(Ordering::SeqCst),
+                0,
+                "timed backoff wait must only arm its single deadline, never a 1 Hz poller"
+            );
+
+            // Returning focus cuts the backoff wait short immediately.
+            cmd_tx
+                .send(UiCommand::Presence(Presence { focused: true, ..Presence::default() }))
+                .unwrap();
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Wake::Retry)));
+        }
+    }
+
+    #[test]
+    fn adaptive_keepalive_deadlines_and_probe_stall_detection() {
+        assert_eq!(adaptive_keepalive_interval(true), FOCUSED_KEEPALIVE_INTERVAL);
+        assert_eq!(adaptive_keepalive_interval(false), IDLE_KEEPALIVE_INTERVAL);
+        assert!(IDLE_KEEPALIVE_INTERVAL > FOCUSED_KEEPALIVE_INTERVAL);
+
+        let t0 = Instant::now();
+        // Long normal wait (30s) must not falsely report a sleep/wake jump.
+        assert!(!detect_sleep_wake_jump_after(
+            t0,
+            t0 + Duration::from_secs(30),
+            10_000,
+            40_000,
+            Duration::from_secs(30),
+        ));
+        // Wall-clock advance ahead of monotonic clock (Linux suspend) is detected.
+        assert!(detect_sleep_wake_jump_after(
+            t0,
+            t0 + Duration::from_secs(30),
+            10_000,
+            50_000,
+            Duration::from_secs(30),
+        ));
+        // Large monotonic overshoot past expected wait (macOS/Windows suspend) is detected.
+        assert!(detect_sleep_wake_jump_after(
+            t0,
+            t0 + Duration::from_secs(36),
+            10_000,
+            46_000,
+            Duration::from_secs(30),
+        ));
+
+        // Before handshake completes, only handshake_deadline (or earlier artifact timeout) is armed.
+        let handshake_deadline = t0 + Duration::from_secs(12);
+        let keepalive_at = t0 + Duration::from_secs(30);
+        let mut deadlines = ConnectionDeadlines {
+            handshake_accepted: false,
+            handshake_deadline,
+            keepalive_at,
+            seen_pong: false,
+            probe_sent_at: Some(t0),
+            wake_probe_deadline: Some(t0 + WAKE_PROBE_TIMEOUT),
+            artifact_deadline: None,
+            request_timeout_deadline: Some(t0 + Duration::from_secs(2)),
+        };
+        assert_eq!(next_connection_deadline(&deadlines), handshake_deadline);
+
+        // Idle after handshake with no in-flight probe: next wakeup is solely keepalive_at (30s).
+        deadlines.handshake_accepted = true;
+        deadlines.seen_pong = true;
+        deadlines.probe_sent_at = None;
+        deadlines.wake_probe_deadline = None;
+        deadlines.request_timeout_deadline = None;
+        assert_eq!(next_connection_deadline(&deadlines), keepalive_at);
+
+        // With an in-flight probe, deadline tightens to sent_at + STALE_PEER_TIMEOUT (6s).
+        deadlines.probe_sent_at = Some(t0 + Duration::from_secs(1));
+        assert_eq!(
+            next_connection_deadline(&deadlines),
+            t0 + Duration::from_secs(1) + STALE_PEER_TIMEOUT
+        );
+
+        // Wake probe tightens further to wake_probe_deadline (3s).
+        deadlines.wake_probe_deadline = Some(t0 + Duration::from_secs(1) + WAKE_PROBE_TIMEOUT);
+        assert_eq!(
+            next_connection_deadline(&deadlines),
+            t0 + Duration::from_secs(1) + WAKE_PROBE_TIMEOUT
+        );
+
+        // Quiet idle periods without an in-flight probe never falsely trigger a stall disconnect.
+        assert_eq!(
+            detect_probe_stall(true, t0, None, None, t0 + Duration::from_secs(60)),
+            None
+        );
+        // Unanswered probe stalls at STALE_PEER_TIMEOUT (6s) after sent_at.
+        let sent_at = t0 + Duration::from_secs(30);
+        assert_eq!(
+            detect_probe_stall(true, t0, Some(sent_at), None, sent_at + Duration::from_secs(5)),
+            None
+        );
+        assert!(
+            detect_probe_stall(true, t0, Some(sent_at), None, sent_at + STALE_PEER_TIMEOUT)
+                .is_some()
+        );
+        // Answered probe clears stall.
+        assert_eq!(
+            detect_probe_stall(
+                true,
+                sent_at + Duration::from_millis(50),
+                Some(sent_at),
+                None,
+                sent_at + STALE_PEER_TIMEOUT
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn connected_idle_session_sends_initial_rtt_ping_without_one_hz_spam() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = unbounded();
+        let client = tokio::spawn(run_client_loop(
+            url,
+            None,
+            cmd_rx,
+            event_tx,
+            egui::Context::default(),
+            None,
+        ));
+
+        let test = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut daemon = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_: &Request, mut response: Response| {
+                    let headers = response.headers_mut();
+                    headers.insert("sec-websocket-protocol", HeaderValue::from_static("turbopaseo"));
+                    headers.insert("x-turbopaseo-protocol", HeaderValue::from_static("1"));
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+            assert!(daemon.next().await.unwrap().unwrap().is_text());
+            let info = json!({
+                "type": "session",
+                "message": {
+                    "type": "status",
+                    "payload": { "status": "server_info", "serverId": "power-test", "features": {} }
+                }
+            });
+            daemon.send(Message::Text(info.to_string().into())).await.unwrap();
+
+            // Wait for the initial ~1s RTT ping (draining bootstrap requests first).
+            let mut ping_sent_at = None;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while ping_sent_at.is_none() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let msg = tokio::time::timeout(remaining, daemon.next())
+                    .await
+                    .expect("initial ping within 5s")
+                    .unwrap()
+                    .unwrap();
+                if let Message::Text(text) = msg
+                    && let Ok(v) = serde_json::from_str::<Value>(&text)
+                    && v["message"]["type"] == "ping"
+                {
+                    let req_id = v["message"]["requestId"].as_str().unwrap().to_owned();
+                    let sent_at = v["message"]["clientSentAt"].as_u64().unwrap();
+                    ping_sent_at = Some(sent_at);
+                    let pong = json!({
+                        "type": "session",
+                        "message": {
+                            "type": "pong",
+                            "payload": { "requestId": req_id, "clientSentAt": sent_at }
+                        }
+                    });
+                    daemon.send(Message::Text(pong.to_string().into())).await.unwrap();
+                }
+            }
+
+            // Confirm RTT telemetry arrived.
+            let mut saw_rtt = false;
+            let rtt_deadline = Instant::now() + Duration::from_secs(2);
+            while !saw_rtt && Instant::now() < rtt_deadline {
+                while let Ok(ev) = event_rx.try_recv() {
+                    if matches!(ev, DaemonEvent::Rtt(_)) {
+                        saw_rtt = true;
+                    }
+                }
+                if !saw_rtt {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            assert!(saw_rtt, "initial RTT sample should still be emitted promptly");
+
+            // Over the next 2.2s while idle, zero additional 1 Hz pings must be sent.
+            let quiet_until = Instant::now() + Duration::from_millis(2_200);
+            let mut extra_pings = 0usize;
+            while Instant::now() < quiet_until {
+                let rem = quiet_until.saturating_duration_since(Instant::now());
+                match tokio::time::timeout(rem, daemon.next()).await {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&text)
+                            && v["message"]["type"] == "ping"
+                        {
+                            extra_pings += 1;
+                        }
+                    }
+                    Ok(Some(Ok(_))) => {}
+                    Ok(Some(Err(e))) => panic!("unexpected ws error while idle: {e}"),
+                    Ok(None) => panic!("client unexpectedly disconnected while idle"),
+                    Err(_) => break,
+                }
+            }
+            assert_eq!(extra_pings, 0, "idle connected client must not send 1 Hz pings");
+        };
+
+        tokio::time::timeout(Duration::from_secs(15), test)
+            .await
+            .expect("idle ping test finished");
+        client.abort();
     }
 }

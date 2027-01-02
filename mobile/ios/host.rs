@@ -1,4 +1,8 @@
-use crate::{AppConfig, HexuApp, StartupPreload, connection::Connection, state::AppState};
+use crate::{
+    AppConfig, HexuApp, StartupPreload,
+    connection::Connection,
+    state::{AppState, ConnectionState},
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     ffi::{CStr, c_char, c_void},
@@ -8,8 +12,100 @@ use std::{
     },
 };
 
+struct ConnectionStatusSnapshot {
+    /// 0 = idle, 1 = connecting, 2 = connected, 3 = reconnecting, 4 = disconnected/error
+    phase: i32,
+    raw: String,
+    detail: String,
+}
+
+impl ConnectionStatusSnapshot {
+    const fn idle() -> Self {
+        Self {
+            phase: 0,
+            raw: String::new(),
+            detail: String::new(),
+        }
+    }
+
+    fn update_raw(&mut self, phase: i32, raw: &str, sanitize_target: bool) {
+        if self.phase != phase || self.raw != raw {
+            self.phase = phase;
+            self.raw.clear();
+            self.raw.push_str(raw);
+            self.detail.clear();
+            if sanitize_target {
+                write_display_target(raw, &mut self.detail);
+            } else {
+                write_single_line_detail(raw, &mut self.detail);
+            }
+        }
+    }
+}
+
+fn write_single_line_detail(raw: &str, out: &mut String) {
+    let mut pending_space = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+}
+
+fn write_display_target(raw: &str, out: &mut String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(conn) = Connection::parse(trimmed)
+        && let Some(host) = conn.url.host_str()
+    {
+        out.push_str(host);
+        if let Some(port) = conn.url.port() {
+            use std::fmt::Write as _;
+            let _ = write!(out, ":{port}");
+        }
+        if conn.relay.is_some() {
+            out.push_str(" (relay)");
+        }
+        return;
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed)
+        && let Some(host) = parsed.host_str()
+    {
+        out.push_str(host);
+        if let Some(port) = parsed.port() {
+            use std::fmt::Write as _;
+            let _ = write!(out, ":{port}");
+        }
+        return;
+    }
+    let clean = trimmed.split(['?', '#']).next().unwrap_or(trimmed).trim();
+    let without_userinfo = match clean.split_once("://") {
+        Some((scheme, rest)) => match rest.rsplit_once('@') {
+            Some((_, host_part)) => {
+                out.push_str(scheme);
+                out.push_str("://");
+                host_part
+            }
+            None => clean,
+        },
+        None => clean,
+    };
+    out.push_str(without_userinfo);
+}
+
 static CONTEXT: OnceLock<egui::Context> = OnceLock::new();
 static CONNECTION: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
+static STATUS: Mutex<ConnectionStatusSnapshot> = Mutex::new(ConnectionStatusSnapshot::idle());
 static KEYBOARD_HEIGHT: AtomicU32 = AtomicU32::new(0);
 
 unsafe extern "C" {
@@ -43,7 +139,8 @@ pub fn run() -> eframe::Result {
     config.show_fps_hud = false;
     config.experimental_aot_plugins = false;
     let theme = config.theme;
-    let preload = StartupPreload::spawn(String::new(), config.ui_font_size);
+    let drawn = config.startup_theme(theme);
+    let preload = StartupPreload::spawn(String::new(), &config, drawn, 2.0);
     let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = eframe::wgpu::Backends::METAL;
     setup.device_descriptor = std::sync::Arc::new(|adapter| eframe::wgpu::DeviceDescriptor {
@@ -66,8 +163,18 @@ pub fn run() -> eframe::Result {
         },
         Box::new(move |cc| {
             let _ = CONTEXT.set(cc.egui_ctx.clone());
-            let mut app =
-                HexuApp::new(cc, String::new(), None, theme, config, None, preload, false);
+            let mut app = HexuApp::new(
+                cc,
+                String::new(),
+                None,
+                theme,
+                config,
+                None,
+                preload,
+                false,
+                None,
+            );
+            app.state.connection = ConnectionState::Disconnected(String::new());
             app.state.show_left_sidebar = true;
             app.state.show_right_explorer = false;
             if let Ok(handle) = cc.window_handle()
@@ -85,20 +192,63 @@ pub fn show_connection() {
 }
 
 pub fn poll(state: &mut AppState) {
-    if let Some((url, password)) = CONNECTION.lock().unwrap().take() {
+    if let Some((url, password)) = CONNECTION.lock().unwrap_or_else(|e| e.into_inner()).take() {
         state.connect_to(url, password);
         state.show_left_sidebar = true;
+        state.changes.everything();
+    }
+    let (phase, raw, sanitize_target): (i32, &str, bool) = match &state.connection {
+        ConnectionState::Connected(info) => {
+            let host = info.hostname.trim();
+            if host.is_empty() {
+                (2, state.daemon_url.as_str(), true)
+            } else {
+                (2, host, false)
+            }
+        }
+        ConnectionState::Connecting(_) if !state.daemon_url.is_empty() => {
+            (1, state.daemon_url.as_str(), true)
+        }
+        ConnectionState::Disconnected(_) if state.reconnecting => {
+            (3, state.daemon_url.as_str(), true)
+        }
+        ConnectionState::Disconnected(reason) if !state.daemon_url.is_empty() => {
+            (4, reason.as_str(), false)
+        }
+        ConnectionState::Connecting(_) | ConnectionState::Disconnected(_) => (0, "", false),
+    };
+    STATUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .update_raw(phase, raw, sanitize_target);
+}
+
+fn sanitize_inset(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
     }
 }
 
 pub fn update_insets(input: &mut egui::RawInput) {
     let mut insets = [0.0; 4];
     if unsafe { hexu_ui_ios_safe_area(insets.as_mut_ptr()) } {
-        let [top, left, bottom, right] = insets;
+        let [mut top, mut left, mut bottom, mut right] = insets.map(sanitize_inset);
+        let keyboard = sanitize_inset(f32::from_bits(KEYBOARD_HEIGHT.load(Ordering::Relaxed)));
+        bottom = bottom.max(keyboard);
+        if let Some(screen) = input.screen_rect {
+            let max_h = screen.height().max(0.0);
+            let max_w = screen.width().max(0.0);
+            top = top.min(max_h);
+            bottom = bottom.min((max_h - top).max(0.0));
+            left = left.min(max_w);
+            right = right.min((max_w - left).max(0.0));
+        }
         input.safe_area_insets = Some(egui::SafeAreaInsets(egui::epaint::MarginF32 {
             top,
             left,
-            bottom: bottom.max(f32::from_bits(KEYBOARD_HEIGHT.load(Ordering::Relaxed))),
+            bottom,
             right,
         }));
     }
@@ -106,14 +256,20 @@ pub fn update_insets(input: &mut egui::RawInput) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn hexu_ui_ios_keyboard_height(height: f32) {
-    KEYBOARD_HEIGHT.store(height.to_bits(), Ordering::Relaxed);
-    if let Some(ctx) = CONTEXT.get() {
+    let bits = sanitize_inset(height).to_bits();
+    let previous = KEYBOARD_HEIGHT.swap(bits, Ordering::Relaxed);
+    if previous != bits
+        && let Some(ctx) = CONTEXT.get()
+    {
         ctx.request_repaint();
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hexu_ui_ios_connection_kind(url: *const c_char) -> i32 {
+    if url.is_null() {
+        return 0;
+    }
     let Ok(input) = (unsafe { CStr::from_ptr(url) }).to_str() else {
         return 0;
     };
@@ -126,16 +282,44 @@ pub unsafe extern "C" fn hexu_ui_ios_connection_kind(url: *const c_char) -> i32 
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hexu_ui_ios_connect(url: *const c_char, password: *const c_char) {
+    if url.is_null() || password.is_null() {
+        return;
+    }
     let url = unsafe { CStr::from_ptr(url) }
         .to_string_lossy()
         .into_owned();
     let password = unsafe { CStr::from_ptr(password) }
         .to_string_lossy()
         .into_owned();
-    *CONNECTION.lock().unwrap() = Some((url, (!password.is_empty()).then_some(password)));
+    STATUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .update_raw(1, &url, true);
+    *CONNECTION.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((url, (!password.is_empty()).then_some(password)));
     if let Some(ctx) = CONTEXT.get() {
         ctx.request_repaint();
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hexu_ui_ios_connection_status(
+    detail_buf: *mut c_char,
+    detail_cap: usize,
+) -> i32 {
+    let snap = STATUS.lock().unwrap_or_else(|e| e.into_inner());
+    if !detail_buf.is_null() && detail_cap > 0 {
+        let bytes = snap.detail.as_bytes();
+        let mut len = bytes.len().min(detail_cap - 1);
+        while len > 0 && !snap.detail.is_char_boundary(len) {
+            len -= 1;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), detail_buf.cast::<u8>(), len);
+            *detail_buf.add(len) = 0;
+        }
+    }
+    snap.phase
 }
 
 pub fn pasteboard(image: bool) -> Option<Vec<u8>> {

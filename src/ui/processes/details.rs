@@ -1,10 +1,12 @@
 //! What is known about one process, shown under its row.
 
-use super::{disk_text, format_memory, format_rate, format_uptime, net_split};
+use super::{disk_text, format_cpu, format_memory, format_rate, format_uptime, net_split};
 use crate::display::home_relative;
 use crate::processes::ProcessInfo;
 use crate::theme::{Palette, ui_font, ui_mono, ui_row};
-use crate::ui::widgets::{copy_button_at, neutral_fill, paint_cached_text, row_galley_top};
+use crate::ui::widgets::{
+    cached_no_wrap_galley, copy_button_at, neutral_fill, paint_cached_text, row_galley_top,
+};
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, CornerRadius, Galley, Pos2, Rect, Sense, Ui, Vec2};
 use fastframe_fonts::Weight;
@@ -78,7 +80,7 @@ fn lines_of_with_parent(info: &ProcessInfo, started_by: Option<String>, show_par
         lines.push(Line::text("Network", net_split(info.net.rx, info.net.tx)));
     }
     if info.gpu >= 0.5 || info.vram > 0 {
-        let mut text = format!("{:.0}%", info.gpu);
+        let mut text = format_cpu(info.gpu);
         if info.vram > 0 {
             text.push_str(&format!(", {}", format_memory(info.vram)));
         }
@@ -162,22 +164,28 @@ fn show_process_details_inner(
     let mut lines = lines_of_with_parent(info, started_by, show_parent);
     let label_font = ui_font(Weight::Regular, 12.0);
     let label_width = |line: &Line| {
-        let galley = ui
-            .painter()
-            .layout_no_wrap(line.label.to_owned(), label_font.clone(), p.foreground_muted);
-        galley.size().x
+        if line.label.is_empty() {
+            return 0.0;
+        }
+        cached_no_wrap_galley(ui.painter(), line.label, label_font.clone(), p.foreground_muted)
+            .size()
+            .x
     };
     let labels = lines.iter().map(label_width).fold(0.0, f32::max).ceil() + 16.0;
     let width = ui.available_width();
-    let room = (width - inset - labels - 8.0).max(40.0);
-    let is_narrow = room < NARROW;
+    let room = (width - inset - labels - 8.0).max(0.0);
+    let is_narrow = room < ui_row(NARROW);
     if is_narrow {
         lines[0].label = "";
     }
     // The indent and the room of a value.
     let place = |i: usize, line: &Line| {
-        let (indent, room) = if i == 0 && is_narrow { (0.0, room + labels) } else { (labels, room) };
-        (indent, room - if line.copy.is_some() { COPY_SIZE } else { 0.0 })
+        let copy_w = if line.copy.is_some() { COPY_SIZE } else { 0.0 };
+        if i == 0 && is_narrow {
+            (0.0, (width - inset - 8.0 - copy_w).max(24.0))
+        } else {
+            (labels, (room - copy_w).max(24.0))
+        }
     };
     let values: Vec<Arc<Galley>> = lines
         .iter()
@@ -189,7 +197,7 @@ fn show_process_details_inner(
     let line_height = ui_row(LINE_HEIGHT);
     let height_of = |value: &Galley| {
         let first = value.rows.first().map_or(0.0, |row| row.height());
-        (line_height + value.size().y - first).ceil()
+        (line_height + value.size().y - first).ceil().max(line_height)
     };
     let height = values.iter().map(|value| height_of(value)).sum::<f32>() + 2.0 * PAD;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
@@ -203,16 +211,25 @@ fn show_process_details_inner(
         let cy = top + line_height * 0.5;
         top += height_of(&value);
         let at = Pos2::new(rect.left() + inset, cy);
-        let color = p.foreground_muted;
-        paint_cached_text(ui.painter(), at, Align2::LEFT_CENTER, line.label, label_font.clone(), color);
+        if !line.label.is_empty() {
+            paint_cached_text(
+                ui.painter(),
+                at,
+                Align2::LEFT_CENTER,
+                line.label,
+                label_font.clone(),
+                p.foreground_muted,
+            );
+        }
         let left = at.x + place(i, line).0;
         let right = left + value.size().x;
         let value_at = Pos2::new(left, row_galley_top(ui.painter(), cy, &value));
         ui.painter().galley(value_at, value, p.foreground);
         if let Some((name, text)) = &line.copy {
-            let center = Pos2::new(right.ceil() + 4.0 + COPY_SIZE * 0.5, cy);
+            let max_cx = (rect.right() - 4.0 - COPY_SIZE * 0.5).max(rect.left() + COPY_SIZE * 0.5);
+            let center = Pos2::new((right.ceil() + 4.0 + COPY_SIZE * 0.5).min(max_cx), cy);
             let button = Rect::from_center_size(center, Vec2::splat(COPY_SIZE));
-            copy_button_at(ui, p, button, resp.id.with((info.pid, i)), name, text);
+            copy_button_at(ui, p, button, resp.id.with((info.pid, info.started, i)), name, text);
         }
     }
     rect
@@ -306,5 +323,21 @@ mod tests {
         }
         let extra = heights[1] - heights[0];
         assert!(extra > 60.0 && extra < 120.0, "{heights:?}");
+    }
+
+    #[test]
+    fn narrow_details_keep_copy_buttons_inside_the_card() {
+        let (ctx, state) = crate::ui::tests::test_ctx_and_state();
+        let info = ProcessInfo {
+            args: "very-long-argument-without-spaces-for-narrow-drawer".into(),
+            ..process()
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_width(140.0);
+            let rect = show_process_details(ui, &state.palette, &info, None, 20.0, CornerRadius::ZERO);
+            assert!(rect.width() <= 140.5);
+            assert!(rect.height() >= ui_row(LINE_HEIGHT) * 3.0);
+        });
+        out.textures_delta.clear();
     }
 }

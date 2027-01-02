@@ -38,9 +38,10 @@ use crate::ui::suggestions::{PendingCleanupPrompt, show_cleanup_confirm_modal, s
 use crate::ui::timeline::show_unconnected;
 use crate::ui::units::show_units;
 use crate::ui::widgets::{
-    ButtonKind, IconButton, TextButton, Tone, card, clicked_alone, empty_state, fact_row, first_baseline, hairline, hover_fill,
+    ButtonKind, IconButton, TextButton, Tone, card, clicked_alone, empty_state, fact_row, first_baseline, hover_fill,
     notice, toggle_switch,
-    CONTROL_HEIGHT, cached_no_wrap_galley, muted, neutral_fill, page, page_header, paint_cached_text, paint_hover, paint_disclosure, paint_icon, paint_meter,
+    CONTROL_HEIGHT, FxHasher, cached_no_wrap_galley, muted, neutral_fill, page, page_header, paint_cached_text,
+    paint_focus_ring, paint_hairline, paint_hover, paint_disclosure, paint_icon, paint_meter,
     paint_project_icon, paint_spinner, paint_status_indicator, paint_truncated_text,
     paint_vertical_rule, paint_waiting_ring, pointer_in, row_galley_top, search_field, segmented_control, selected_fill, text_tooltip,
     tooltip, truncated_galley, MenuRow, context_menu, has_open_menu, menu_caption, menu_note, menu_row, menu_separator,
@@ -52,9 +53,9 @@ use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use fastframe_fonts::Weight;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
 use std::path::Path;
 use std::time::Duration;
 
@@ -82,6 +83,10 @@ const COMPACT_CPU_W: f32 = 52.0;
 const TIGHTER_BY: f32 = 14.0;
 /// What the spinner beside the tabs takes with the gap before it.
 const SPINNER_ROOM: f32 = 24.0;
+/// Placeholder shown when an optional metric has no sample or zero value.
+const NO_VALUE: &str = "-";
+/// Maximum cached workspace directory-hint entries retained across frames.
+const MAX_CACHE_DIR_HINTS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortColumn {
@@ -154,6 +159,104 @@ impl ResourceMode {
     }
 }
 
+/// Outer corner radius of cards/tiles, matching [`list_card`] across classic and modern themes.
+const fn card_radius(p: &Palette) -> u8 {
+    if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        8
+    }
+}
+
+/// Inner corner radius of edge-to-edge rows inside [`list_card`].
+const fn card_inner_radius(p: &Palette) -> u8 {
+    if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        3
+    } else {
+        7
+    }
+}
+
+/// Corner radius for inline pills, chips, bars, and charts across themes.
+const fn chip_radius(p: &Palette, modern: u8) -> u8 {
+    if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        if modern < 3 { modern } else { 3 }
+    } else {
+        modern
+    }
+}
+
+/// Keys every input read by [`ProcessPage::ensure_fresh`] so cached rows never go stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessCacheKey {
+    revision: u64,
+    nested_workspaces: bool,
+    agents_len: usize,
+    agents_hash: u64,
+    column: SortColumn,
+    reversed: bool,
+    agents_open: bool,
+    fold_depth: Option<u8>,
+    filter_hash: u64,
+    toggled_hash: u64,
+}
+
+impl ProcessCacheKey {
+    fn from(page: &ProcessPage, state: &AppState) -> Self {
+        let mut filter_hasher = FxHasher::default();
+        page.filter.trim().hash(&mut filter_hasher);
+        let mut toggled_xor = 0_u64;
+        let mut toggled_sum = 0_u64;
+        for entry in &page.toggled {
+            let mut entry_hasher = FxHasher::default();
+            entry.hash(&mut entry_hasher);
+            let value = entry_hasher.finish();
+            toggled_xor ^= value;
+            toggled_sum = toggled_sum.wrapping_add(value);
+        }
+        let mut toggled_hasher = FxHasher::default();
+        page.toggled.len().hash(&mut toggled_hasher);
+        toggled_xor.hash(&mut toggled_hasher);
+        toggled_sum.hash(&mut toggled_hasher);
+
+        let mut agents_xor = 0_u64;
+        let mut agents_sum = 0_u64;
+        for (id, entry) in &state.agents {
+            let mut item = FxHasher::default();
+            id.hash(&mut item);
+            entry.snapshot.display_title().hash(&mut item);
+            entry.project_label.hash(&mut item);
+            entry.snapshot.cwd.hash(&mut item);
+            entry.project.as_ref().and_then(|p| p.id.as_deref()).hash(&mut item);
+            let value = item.finish();
+            agents_xor ^= value;
+            agents_sum = agents_sum.wrapping_add(value);
+        }
+        let mut agents_hasher = FxHasher::default();
+        agents_xor.hash(&mut agents_hasher);
+        agents_sum.hash(&mut agents_hasher);
+
+        Self {
+            revision: state.processes.revision,
+            nested_workspaces: state.use_builtin_nested_workspaces(),
+            agents_len: state.agents.len(),
+            agents_hash: agents_hasher.finish(),
+            column: page.column,
+            reversed: page.reversed,
+            agents_open: page.agents_open,
+            fold_depth: page.fold_depth,
+            filter_hash: filter_hasher.finish(),
+            toggled_hash: toggled_hasher.finish(),
+        }
+    }
+}
+
 /// View state of the page, with the rows laid out for the last sample.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -181,7 +284,10 @@ pub struct ProcessPage {
     #[serde(skip)]
     max_depth: u8,
     #[serde(skip)]
-    built_from: Option<u64>,
+    built_from: Option<ProcessCacheKey>,
+    #[cfg(test)]
+    #[serde(skip)]
+    rebuilds: usize,
     #[serde(skip)]
     scratch: ScratchPage,
     #[serde(skip)]
@@ -265,6 +371,7 @@ impl ProcessPage {
         self.storage.revision().hash(&mut h);
         self.storage.is_busy().hash(&mut h);
         self.agent_data.kind().hash(&mut h);
+        (self.qos_filter as u8).hash(&mut h);
         h.finish()
     }
 }
@@ -313,7 +420,7 @@ struct Row {
     open: Option<bool>,
 }
 
-/// The use of one project, of Paseo or of the leftover agents, for the share bar.
+/// The use of one project, of the daemon, or of the leftover agents, for the share bar.
 #[derive(Clone, Debug)]
 struct ResourceShare {
     kind: RowKind,
@@ -722,9 +829,14 @@ impl ProcessPage {
     }
 
     fn ensure_fresh(&mut self, state: &AppState) {
-        if self.built_from != Some(state.processes.revision) {
+        let key = ProcessCacheKey::from(self, state);
+        if self.built_from != Some(key) {
             self.rebuild(state);
-            self.built_from = Some(state.processes.revision);
+            self.built_from = Some(key);
+            #[cfg(test)]
+            {
+                self.rebuilds += 1;
+            }
         }
     }
 
@@ -844,7 +956,7 @@ pub(crate) enum PortPillAction {
 }
 
 /// Applies a [`PortPillAction`] against `state`, routing local ports directly to the built-in
-/// browser and remote ports through the auto-reconnecting Paseo network tunnel.
+/// browser and remote ports through the auto-reconnecting hexu network tunnel.
 pub(crate) fn apply_port_pill_action(ui: &Ui, state: &mut AppState, action: PortPillAction) {
     match action {
         PortPillAction::OpenInBrowser { port, label } => {
@@ -1295,8 +1407,7 @@ fn show_decision(ui: &mut Ui, state: &AppState, event: &QosEvent, ruled: bool, z
         return;
     }
     if ruled {
-        let y = ui.painter().round_to_pixel_center(rect.top());
-        ui.painter().hline(rect.x_range(), y, Stroke::new(1.0, p.border));
+        paint_hairline(ui, p, rect);
     }
     let (icon, tone, label) = match event.kind {
         DecisionKind::Throttled => (Icon::Gauge, Some(Tone::Info), "Slowed"),
@@ -1317,7 +1428,7 @@ fn show_decision(ui: &mut Ui, state: &AppState, event: &QosEvent, ruled: bool, z
         .to_zoned_datetime(zone.clone()).strftime("%b %-d, %H:%M:%S").to_string();
     let spoken = [title.as_str(), &place, &time, &event.action, &reason, event.detail.as_deref().unwrap_or("")]
         .into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>();
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, spoken.join("\n")));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), spoken.join("\n")));
 
     let painter = ui.painter();
     let (left, right) = (rect.left() + 38.0, rect.right() - 14.0);
@@ -1326,17 +1437,24 @@ fn show_decision(ui: &mut Ui, state: &AppState, event: &QosEvent, ruled: bool, z
     let small = ui_font(Weight::Regular, 12.0);
     let time = paint_cached_text(painter, Pos2::new(right, y), Align2::RIGHT_CENTER, &time, small.clone(), p.foreground_muted);
     let end = time.left() - 12.0;
-    let x = left + 8.0 + paint_truncated_text(painter, left, y, end - left, &title, ui_font(Weight::Medium, 13.0), p.foreground);
-    if x < end {
-        paint_truncated_text(painter, x, y, end - x, &place, small.clone(), p.foreground_muted);
+    let title_galley = truncated_galley(painter, &title, ui_font(Weight::Medium, 13.0), p.foreground, (end - left).max(0.0));
+    let mut cut = title_galley.elided;
+    let x = left + 8.0 + title_galley.size().x;
+    painter.galley(Pos2::new(left, row_galley_top(painter, y, &title_galley)), title_galley, p.foreground);
+    if !place.is_empty() && x < end {
+        let place_galley = truncated_galley(painter, &place, small.clone(), p.foreground_muted, (end - x).max(0.0));
+        cut |= place_galley.elided;
+        painter.galley(Pos2::new(x, row_galley_top(painter, y, &place_galley)), place_galley, p.foreground_muted);
+    } else if !place.is_empty() {
+        cut = true;
     }
-    let mut cut = false;
+    let body_w = (right - left).max(0.0);
     for (text, color) in [(&event.action, p.foreground), (&reason, p.foreground_muted)]
         .into_iter()
         .chain(event.detail.as_ref().map(|detail| (detail, p.foreground_muted)))
     {
         y += line;
-        let galley = truncated_galley(painter, text, small.clone(), color, right - left);
+        let galley = truncated_galley(painter, text, small.clone(), color, body_w);
         cut |= galley.elided;
         painter.galley(Pos2::new(left, row_galley_top(painter, y, &galley)), galley, color);
     }
@@ -1400,7 +1518,7 @@ pub fn show_processes_screen(ui: &mut Ui, state: &mut AppState) {
                 remote_host.unwrap_or("remote host")
             )
         } else {
-            "Inspect agent processes and their CPU, memory and disk use.".to_owned()
+            "Inspect agent processes and their CPU, memory, and disk use.".to_owned()
         };
         page_header(ui, &p, "Resources", &subtitle, |ui| {
             if available || view.is_database_open() {
@@ -1459,10 +1577,11 @@ pub fn show_processes_screen(ui: &mut Ui, state: &mut AppState) {
         view.storage
             .poll(ui.ctx(), state, refresh, view.is_database_open());
         if !available {
-            if has_port_forwards(state)
-                && let Some(port) = show_port_forwards_card(ui, state, &p, "resources_port_forwards")
-            {
-                action = Some(Action::Port(port));
+            if has_port_forwards(state) {
+                if let Some(port) = show_port_forwards_card(ui, state, &p, "resources_port_forwards") {
+                    action = Some(Action::Port(port));
+                }
+                ui.add_space(8.0);
             }
             daemon_compact = show_database_summary_only(
                 ui,
@@ -1523,7 +1642,8 @@ pub fn show_processes_screen(ui: &mut Ui, state: &mut AppState) {
                 segmented_control(ui, &p, &views, view.view)
             });
             if let Some(picked) = picked.inner {
-                view.view = picked;
+                view.set_view(picked);
+                view.confirming = None;
                 if view.jump_filter.take().is_some_and(|filter| filter == view.filter) {
                     view.filter.clear();
                     view.fold_depth = None;
@@ -1559,12 +1679,16 @@ pub fn show_processes_screen(ui: &mut Ui, state: &mut AppState) {
             looking = busy.is_some();
             if let Some(busy) = busy {
                 ui.add_space(4.0);
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                let (rect, spin_resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                 let color = p.foreground_muted;
                 paint_spinner(ui.painter(), rect.center(), 5.0, color, state.anim_time());
-                ui.ctx().request_repaint();
-                if ui.available_width() >= 220.0 {
+                if motion::effect(motion::Effect::StatusMotion) {
+                    ui.ctx().request_repaint();
+                }
+                if ui.available_width() >= ui_row(220.0) {
                     ui.label(muted(&p, busy));
+                } else {
+                    tooltip(spin_resp, &p, &busy, None);
                 }
             }
         }));
@@ -1580,7 +1704,7 @@ pub fn show_processes_screen(ui: &mut Ui, state: &mut AppState) {
             return;
         }
         if !sampled {
-            ui.add_space(120.0);
+            ui.add_space((ui.available_height() * 0.36 - 20.0).max(48.0));
             let (rect, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
             paint_spinner(
@@ -1590,7 +1714,18 @@ pub fn show_processes_screen(ui: &mut Ui, state: &mut AppState) {
                 p.foreground_muted,
                 state.anim_time(),
             );
-            ui.ctx().request_repaint();
+            ui.add_space(8.0);
+            let loading = if remote {
+                format!("Reading live resources from {}…", remote_host.unwrap_or("remote host"))
+            } else {
+                "Sampling processes…".to_owned()
+            };
+            ui.vertical_centered(|ui| {
+                ui.label(muted(&p, loading));
+            });
+            if motion::effect(motion::Effect::StatusMotion) {
+                ui.ctx().request_repaint();
+            }
             return;
         }
         let hint = match view.view {
@@ -1651,7 +1786,8 @@ pub fn show_processes_screen(ui: &mut Ui, state: &mut AppState) {
             ProcessView::Running => {}
             ProcessView::AutoOptimize => unreachable!(),
             ProcessView::Folders => {
-                action = show_folders(ui, state, &p, &view.filter, &mut view.cache_dir_hints);
+                let ProcessPage { filter, cache_dir_hints, .. } = &mut view;
+                action = show_folders(ui, state, &p, filter, cache_dir_hints);
                 return;
             }
             ProcessView::Filesystem => {
@@ -1697,7 +1833,7 @@ pub fn show_processes_screen(ui: &mut Ui, state: &mut AppState) {
             let (title, detail) = if view.filter.trim().is_empty() {
                 ("Nothing is running", "Processes show up here once an agent starts one.")
             } else {
-                ("No matching processes", "Try a command, a workspace or a PID.")
+                ("No matching processes", "Try a command, a workspace, or a PID.")
             };
             let clear = (!view.filter.trim().is_empty())
                 .then(|| TextButton::new(ButtonKind::Secondary, "Clear filter"));
@@ -1708,6 +1844,10 @@ pub fn show_processes_screen(ui: &mut Ui, state: &mut AppState) {
                 ui.ctx().request_repaint();
             }
             return;
+        }
+        if view.confirming.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            view.confirming = None;
+            view.ui_rev = view.ui_rev.wrapping_add(1);
         }
         let largest = view.rows.iter().map(|row| row.cpu).fold(100.0, f32::max);
         let show_gpu = has_gpu_telemetry(state);
@@ -1728,26 +1868,65 @@ pub fn show_processes_screen(ui: &mut Ui, state: &mut AppState) {
         list_card(ui, &p, |ui| {
             let io_column = if process_io_label(state) == PROCESS_IO { "I/O" } else { "Disk" };
             show_column_titles(ui, &p, &mut view, show_gpu, show_net, io_column);
-            for (i, row) in view.rows.iter().enumerate() {
-                if row.depth == 0 {
-                    hairline(ui, &p);
+            let row_h = ui_row(ROW_HEIGHT);
+            let total = view.rows.len();
+            let inspected_idx = view.inspected.as_deref().and_then(|key| {
+                view.rows
+                    .iter()
+                    .position(|row| row.key == key && matches!(row.kind, RowKind::Process { .. }))
+            });
+            let mut paint_slice = |ui: &mut Ui, range: std::ops::Range<usize>| {
+                let count = range.len();
+                if count == 0 {
+                    return;
                 }
-                let inspected = view.inspected.as_deref() == Some(row.key.as_str());
-                let last = i + 1 == view.rows.len() && !inspected;
-                let lines = if p.win2k {
-                    let below = view.rows[i + 1..].iter().map(|row| row.depth.into());
-                    win2k::lines_below(row.depth.into(), below)
-                } else {
-                    0
-                };
-                if let Some(picked) = show_row(ui, &list, row, lines, last, inspected, &mut still_asking) {
-                    action = Some(picked);
+                let (all, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), row_h * count as f32),
+                    Sense::hover(),
+                );
+                let clip = ui.clip_rect();
+                let at_y = |y: f32| ((y - all.top()) / row_h).max(0.0) as usize;
+                let first = at_y(clip.top());
+                let end = count.min(at_y(clip.bottom()) + 1);
+                for offset in first..end {
+                    let i = range.start + offset;
+                    let row = &view.rows[i];
+                    let top = all.top() + row_h * offset as f32;
+                    let rect = Rect::from_min_size(
+                        Pos2::new(all.left(), top),
+                        Vec2::new(all.width(), row_h),
+                    );
+                    if row.depth == 0 {
+                        paint_hairline(ui, &p, rect);
+                    }
+                    let inspected = inspected_idx == Some(i);
+                    let last = i + 1 == total && !inspected;
+                    let lines = if p.win2k {
+                        let below = view.rows[i + 1..].iter().map(|r| r.depth.into());
+                        win2k::lines_below(row.depth.into(), below)
+                    } else {
+                        0
+                    };
+                    if let Some(picked) = show_row(ui, &list, rect, row, lines, last, inspected, &mut still_asking) {
+                        action = Some(picked);
+                    }
                 }
-                if inspected
-                    && let RowKind::Process { info, .. } = &row.kind
-                {
-                    show_inspected(ui, &p, info, row.depth, lines, i + 1 == view.rows.len());
+            };
+            match inspected_idx {
+                Some(at) => {
+                    paint_slice(ui, 0..at + 1);
+                    if let RowKind::Process { info, .. } = &view.rows[at].kind {
+                        let lines = if p.win2k {
+                            let below = view.rows[at + 1..].iter().map(|r| r.depth.into());
+                            win2k::lines_below(view.rows[at].depth.into(), below)
+                        } else {
+                            0
+                        };
+                        show_inspected(ui, &p, info, view.rows[at].depth, lines, at + 1 == total);
+                    }
+                    paint_slice(ui, at + 1..total);
                 }
+                None => paint_slice(ui, 0..total),
             }
         });
         if !still_asking {
@@ -1806,14 +1985,21 @@ pub fn show_processes_screen(ui: &mut Ui, state: &mut AppState) {
             state.active_view = crate::state::ActiveView::Settings;
         }
         Some(Action::SwitchView(target, filter)) => {
+            let clearing_same = target == view.view && filter.is_empty();
             view.view = target;
-            view.jump_filter = Some(filter.clone());
+            view.jump_filter = (!clearing_same).then(|| filter.clone());
             view.filter = filter;
             view.fold_depth = None;
             view.confirming = None;
+            view.inspected = None;
             view.built_from = None;
+            view.ui_rev = view.ui_rev.wrapping_add(1);
             view.scratch.invalidate();
-            view.agent_data = AgentDataPage::default();
+            if clearing_same {
+                view.agent_data.invalidate();
+            } else {
+                view.agent_data = AgentDataPage::default();
+            }
         }
         Some(Action::AskCleanup(offer)) => {
             view.confirming = None;
@@ -1841,6 +2027,9 @@ pub fn show_processes_screen(ui: &mut Ui, state: &mut AppState) {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Some(Action::SetPriority(..)) => {}
         None => {}
+    }
+    if refresh {
+        view.cache_dir_hints.clear();
     }
     state.process_page = view;
     if refresh {
@@ -1930,11 +2119,24 @@ fn folder_rows<'a>(state: &'a AppState, query: &str) -> Vec<FolderRow<'a>> {
     rows
 }
 
+fn cached_workspace_cache_dirs<'a>(
+    cache_hints: &'a mut HashMap<String, Vec<String>>,
+    folder: &str,
+) -> &'a [String] {
+    if !cache_hints.contains_key(folder) {
+        if cache_hints.len() >= MAX_CACHE_DIR_HINTS {
+            cache_hints.clear();
+        }
+        cache_hints.insert(folder.to_owned(), detect_workspace_cache_dirs(folder));
+    }
+    cache_hints.get(folder).map_or(&[], Vec::as_slice)
+}
+
 fn show_folders(
     ui: &mut Ui,
     state: &AppState,
     p: &Palette,
-    filter: &str,
+    filter: &mut String,
     cache_hints: &mut HashMap<String, Vec<String>>,
 ) -> Option<Action> {
     let query = filter.trim().to_lowercase();
@@ -1943,32 +2145,42 @@ fn show_folders(
         let (title, detail) = if query.is_empty() {
             ("No workspace folders", "Folders show up here once an agent works in one.")
         } else {
-            ("No matching folders", "Try a project or a part of its path.")
+            ("No matching folders", "Try a project or part of its path.")
         };
-        empty_state(ui, p, Icon::Folder, title, detail, None);
+        let clear = (!query.is_empty())
+            .then(|| TextButton::new(ButtonKind::Secondary, "Clear filter"));
+        if empty_state(ui, p, Icon::Folder, title, detail, clear) {
+            filter.clear();
+            ui.ctx().request_repaint();
+        }
         return None;
     };
-    if cache_hints.len() > 256 {
-        cache_hints.clear();
-    }
     let mut action = show_folder_footprint_bar(ui, &folders, p, cache_hints);
     list_card(ui, p, |ui| {
         let count = folders.len();
-        for (i, row) in folders.iter().enumerate() {
+        let row_h = ui_row(36.0);
+        let inner_r = card_inner_radius(p);
+        let (all, slot) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h * count as f32), Sense::hover());
+        let clip = ui.clip_rect();
+        let row_at = |y: f32| ((y - all.top()) / row_h).max(0.0) as usize;
+        for i in row_at(clip.top())..count.min(row_at(clip.bottom()) + 1) {
+            let row = &folders[i];
             let FolderRow { size, folder, path, agent } = row;
+            let top = all.top() + row_h * i as f32;
+            let rect = Rect::from_min_size(Pos2::new(all.left(), top), Vec2::new(all.width(), row_h));
             if i > 0 {
-                hairline(ui, p);
+                paint_hairline(ui, p, rect);
             }
-            let row_size = Vec2::new(ui.available_width(), ui_row(36.0));
-            let (rect, slot) = ui.allocate_exact_size(row_size, Sense::hover());
-            if !ui.is_rect_visible(rect) {
-                continue;
-            }
-            let resp = ui.interact(rect, slot.id.with(path), Sense::click());
-            let hovered = resp.hovered() || resp.has_focus();
-            let (top, bottom) = (if i == 0 { 7 } else { 0 }, if i + 1 == count { 7 } else { 0 });
-            let radius = CornerRadius { nw: top, ne: top, sw: bottom, se: bottom };
+            let resp = ui
+                .interact(rect, slot.id.with(path), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let hovered = resp.has_focus() || pointer_in(ui, rect);
+            let (top_r, bottom_r) = (if i == 0 { inner_r } else { 0 }, if i + 1 == count { inner_r } else { 0 });
+            let radius = CornerRadius { nw: top_r, ne: top_r, sw: bottom_r, se: bottom_r };
             paint_hover(ui, p, resp.id, rect, radius, hovered);
+            paint_focus_ring(ui, p, rect, &resp);
+            flow::opens(&resp);
             let cy = rect.center().y;
             let label = &agent.project_label;
             let icon_at = Pos2::new(rect.left() + 24.0, cy);
@@ -1993,7 +2205,7 @@ fn show_folders(
                 font,
                 color,
             );
-            let mut names_end = right - 84.0;
+            let mut names_end = right - ui_row(84.0);
             if rect.width() >= ui_row(480.0) {
                 const BAR_W: f32 = 120.0;
                 let left = names_end - BAR_W;
@@ -2004,9 +2216,7 @@ fn show_folders(
                 }
                 names_end = left - 16.0;
             }
-            let caches = cache_hints
-                .entry(folder.clone())
-                .or_insert_with(|| detect_workspace_cache_dirs(folder));
+            let caches = cached_workspace_cache_dirs(cache_hints, folder);
             let detail = if caches.is_empty() {
                 path.clone()
             } else {
@@ -2019,7 +2229,7 @@ fn show_folders(
                 }
             };
             let left = rect.left() + 40.0;
-            paint_name(ui, p, left, cy, names_end, (label, &detail), Weight::Medium);
+            paint_name(ui, p, left, cy, names_end.max(left), (label, &detail), Weight::Medium);
             let title = agent.snapshot.display_title();
             resp.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("{label}, {path}"))
@@ -2238,12 +2448,14 @@ fn show_database_summary_only(
     let height = ui_row(if tile.graph.is_some() { 110.0 } else { 84.0 });
     let width = ui.available_width().min(ui_row(300.0));
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let response = ui.interact(rect, ui.scope_id().with(("summary", tile.label)), Sense::click());
+    let response = ui
+        .interact(rect, ui.scope_id().with(("summary", tile.label)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.clicked() {
         *selection = (*selection != Some(tile.label)).then_some(tile.label);
     }
     let selected = *selection == Some(tile.label);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, tile.label));
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, tile.label));
     let border = if selected {
         Stroke::new(2.0, p.accent_text())
     } else if response.hovered() || response.has_focus() {
@@ -2251,8 +2463,9 @@ fn show_database_summary_only(
     } else {
         Stroke::new(1.0, p.border)
     };
-    let fill = tile_fill(p, selected, response.hovered());
+    let fill = tile_fill(p, selected, response.hovered() || response.has_focus());
     let scrubbing = paint_tile(ui, p, response.rect, &tile, fill, border);
+    paint_focus_ring(ui, p, response.rect, &response);
     paint_icon(
         ui,
         if selected { Icon::ChevronDown } else { Icon::ChevronRight },
@@ -2468,7 +2681,7 @@ fn show_summary(
         };
         let mut tip_lines = if has_graph {
             vec![
-                format!("GPU history ({n} samples)"),
+                format!("GPU history ({win_tag}, {n} samples)"),
                 format!(
                     "Current: {}\nPeak: {}",
                     format_cpu(util),
@@ -2521,7 +2734,7 @@ fn show_summary(
                 format_memory(vram_used)
             };
             vec![
-                format!("VRAM history ({n} samples)"),
+                format!("VRAM history ({win_tag}, {n} samples)"),
                 format!("Current: {cur}\nPeak: {}", format_memory(peak_vram)),
             ]
         } else {
@@ -2663,7 +2876,7 @@ fn show_summary(
         label: "Network",
         icon: Icon::Network,
         value: if !has_any_net {
-            "—".to_owned()
+            NO_VALUE.to_owned()
         } else {
             format_rate(net_rx_shown.saturating_add(net_tx_shown))
         },
@@ -2710,11 +2923,13 @@ fn show_summary(
             };
             let rect =
                 Rect::from_min_max(Pos2::new(left, row.top()), Pos2::new(right, row.bottom()));
-            let response = ui.interact(
-                rect,
-                ui.scope_id().with(("summary", tile.label)),
-                Sense::click(),
-            );
+            let response = ui
+                .interact(
+                    rect,
+                    ui.scope_id().with(("summary", tile.label)),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             if response.clicked() {
                 *selection = (*selection != Some(tile.label)).then_some(tile.label);
             }
@@ -2734,8 +2949,9 @@ fn show_summary(
         } else {
             Stroke::new(1.0, p.border)
         };
-        let fill = tile_fill(p, selected, response.hovered());
+        let fill = tile_fill(p, selected, response.hovered() || response.has_focus());
         let scrubbing = paint_tile(ui, p, response.rect, tile, fill, border);
+        paint_focus_ring(ui, p, response.rect, &response);
         let disclosure = if selected {
             Icon::ChevronDown
         } else {
@@ -2771,7 +2987,7 @@ fn show_summary(
             daemon_compact = outcome.daemon_compact;
             outcome.close
         } else {
-            show_summary_detail(ui, state, p, tile, history)
+            show_summary_detail(ui, state, p, tile, history, window)
         };
         if close {
             *selection = None;
@@ -2842,18 +3058,23 @@ fn disk_forecast(free: u64, growth: Option<(f64, f64)>) -> String {
 }
 
 fn summary_stat(ui: &mut Ui, p: &Palette, name: &str, value: impl Into<String>) {
-    ui.label(egui::RichText::new(name).color(p.foreground_muted));
-    ui.label(value.into());
+    let font = ui_font(Weight::Regular, 12.5);
+    ui.label(egui::RichText::new(name).font(font.clone()).color(p.foreground_muted));
+    ui.label(egui::RichText::new(value.into()).font(font).color(p.foreground));
     ui.end_row();
 }
 
 fn show_summary_history(ui: &mut Ui, p: &Palette, tile: &Tile) {
     let Some(graph) = &tile.graph else {
-        if tile.value != "—" {
-            ui.label(egui::RichText::new("Collecting history").color(p.foreground_muted));
+        if tile.value != NO_VALUE {
+            ui.label(muted(p, "Collecting history"));
         }
         return;
     };
+    let n = graph.primary.len();
+    if n == 0 {
+        return;
+    }
 
     let (primary, secondary, format): (_, _, fn(f32) -> String) = match tile.label {
         "CPU" => ("Tracked CPU", "", format_cpu),
@@ -2874,7 +3095,6 @@ fn show_summary_history(ui: &mut Ui, p: &Palette, tile: &Tile) {
         }),
     };
 
-    let n = graph.primary.len();
     let (_, chart_rect) = ui.allocate_space(Vec2::new(ui.available_width(), ui_row(138.0)));
     let plot = Rect::from_min_max(
         chart_rect.min + Vec2::new(12.0, ui_row(34.0)),
@@ -2883,7 +3103,7 @@ fn show_summary_history(ui: &mut Ui, p: &Palette, tile: &Tile) {
     let painter = ui.painter_at(chart_rect);
     painter.rect(
         chart_rect,
-        CornerRadius::same(6),
+        CornerRadius::same(chip_radius(p, 6)),
         p.surface0,
         Stroke::new(1.0, p.border),
         egui::StrokeKind::Inside,
@@ -2899,7 +3119,7 @@ fn show_summary_history(ui: &mut Ui, p: &Palette, tile: &Tile) {
         &[],
         ui.ctx().pointer_hover_pos(),
     );
-    let index = hit.map_or(n - 1, |hit| hit.index);
+    let index = hit.map_or(n - 1, |hit| hit.index.min(n - 1));
 
     let primary_value = if tile.label == "Disk used" {
         graph.primary[index] - graph.primary[0]
@@ -2912,7 +3132,7 @@ fn show_summary_history(ui: &mut Ui, p: &Palette, tile: &Tile) {
             graph
                 .secondary
                 .iter()
-                .map(|(values, color)| (secondary, values[index], *color)),
+                .map(|(values, color)| (secondary, values.get(index).copied().unwrap_or(0.0), *color)),
         )
     {
         let font = ui_font(Weight::Medium, 12.0);
@@ -2937,20 +3157,21 @@ fn show_summary_history(ui: &mut Ui, p: &Palette, tile: &Tile) {
     } else {
         format!("{} window · {n} samples", graph.window.label())
     };
-    paint_cached_text(
+    let foot_y = chart_rect.bottom() - ui_row(8.0);
+    let foot_font = ui_mono(11.0);
+    let now_rect = paint_cached_text(
         &painter,
-        Pos2::new(plot.left(), chart_rect.bottom() - ui_row(8.0)),
-        Align2::LEFT_BOTTOM,
-        &context,
-        ui_mono(11.0),
-        p.foreground_muted,
-    );
-    paint_cached_text(
-        &painter,
-        Pos2::new(plot.right(), chart_rect.bottom() - ui_row(8.0)),
+        Pos2::new(plot.right(), foot_y),
         Align2::RIGHT_BOTTOM,
         "Now",
-        ui_mono(11.0),
+        foot_font.clone(),
+        p.foreground_muted,
+    );
+    let max_ctx_w = (now_rect.left() - plot.left() - 8.0).max(0.0);
+    let ctx_galley = truncated_galley(&painter, &context, foot_font, p.foreground_muted, max_ctx_w);
+    painter.galley(
+        Pos2::new(plot.left(), foot_y - ctx_galley.size().y),
+        ctx_galley,
         p.foreground_muted,
     );
 }
@@ -2971,6 +3192,7 @@ fn show_summary_detail(
     p: &Palette,
     tile: &Tile,
     history: &std::collections::VecDeque<PerfSample>,
+    window: GraphWindow,
 ) -> bool {
     let label = tile.label;
     let snapshot = &state.processes.snapshot;
@@ -2979,13 +3201,7 @@ fn show_summary_detail(
     let peak = |get: fn(&PerfSample) -> u64| history.iter().map(get).max().unwrap_or(0);
 
     let mut close = false;
-    egui::Frame::new()
-        .fill(p.surface1)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(14)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+    card(ui, p, |ui| {
             ui.horizontal(|ui| {
                 ui.set_min_height(ui_row(24.0));
                 detail_heading(ui, p, tile.icon, &format!("{label} details"));
@@ -2999,10 +3215,12 @@ fn show_summary_detail(
             ui.add_space(8.0);
             show_summary_history(ui, p, tile);
             ui.add_space(10.0);
+            let max_col = (ui.available_width() * 0.48).max(1.0);
+            let min_col = ui_row(DETAIL_NAME_WIDTH).min(max_col);
             egui::Grid::new(("summary_details", label))
                 .num_columns(2)
-                .min_col_width(ui_row(DETAIL_NAME_WIDTH))
-                .max_col_width((ui.available_width() * 0.48).max(1.0))
+                .min_col_width(min_col)
+                .max_col_width(max_col)
                 .spacing([16.0, 5.0])
                 .show(ui, |ui| {
                     let stat = |ui: &mut Ui, name, value: String| summary_stat(ui, p, name, value);
@@ -3209,7 +3427,12 @@ fn show_summary_detail(
                             } else {
                                 rate(ui, "Host receive", net.rx_bps);
                                 rate(ui, "Host transmit", net.tx_bps);
-                                let network_history = &state.fs_stats.history;
+                                let network_history = match window {
+                                    GraphWindow::FifteenMin if state.fs_stats.history_15m.len() >= 2 => {
+                                        &state.fs_stats.history_15m
+                                    }
+                                    _ => &state.fs_stats.history,
+                                };
                                 rate(
                                     ui,
                                     "Peak host receive",
@@ -3252,9 +3475,9 @@ fn show_summary_detail(
                                     format!(
                                         "{} · {slot} · {} GPU · {} / {} VRAM",
                                         gpu.driver,
-                                        gpu.utilization.map_or("—".to_owned(), format_cpu),
-                                        gpu.vram_used.map_or("—".to_owned(), format_memory),
-                                        gpu.vram_total.map_or("—".to_owned(), format_memory),
+                                        gpu.utilization.map_or(NO_VALUE.to_owned(), format_cpu),
+                                        gpu.vram_used.map_or(NO_VALUE.to_owned(), format_memory),
+                                        gpu.vram_total.map_or(NO_VALUE.to_owned(), format_memory),
                                     ),
                                 );
                             }
@@ -3289,6 +3512,9 @@ fn show_summary_detail(
                 }),
                 "GPU" => Some(|p| (f64::from(p.gpu), format_cpu(p.gpu))),
                 "VRAM" => Some(|p| (p.vram as f64, format_memory(p.vram))),
+                "Network" if snapshot.has_net_io => {
+                    Some(|p| (p.net.total() as f64, net_split(p.net.rx, p.net.tx)))
+                }
                 _ => None,
             };
             if let Some(metric) = process_metric {
@@ -3304,12 +3530,19 @@ fn show_summary_detail(
                     b.1.total_cmp(&a.1).then_with(|| a.0.pid.cmp(&b.0.pid))
                 });
                 if !top.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new("Top tracked processes").font(ui_font(Weight::Medium, 13.0)));
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new("Top tracked processes")
+                            .font(ui_font(Weight::Medium, 13.0))
+                            .color(p.foreground),
+                    );
+                    ui.add_space(4.0);
+                    let max_col = (ui.available_width() * 0.48).max(1.0);
+                    let min_col = ui_row(DETAIL_NAME_WIDTH).min(max_col);
                     egui::Grid::new(("summary_processes", label))
                         .num_columns(2)
-                        .min_col_width(ui_row(DETAIL_NAME_WIDTH))
-                        .max_col_width((ui.available_width() * 0.48).max(1.0))
+                        .min_col_width(min_col)
+                        .max_col_width(max_col)
                         .spacing([16.0, 5.0])
                         .show(ui, |ui| {
                             for (process, _, text) in top.into_iter().take(5) {
@@ -3375,7 +3608,7 @@ fn paint_tile(
     let painter = ui.painter();
     painter.rect(
         rect,
-        CornerRadius::same(8),
+        CornerRadius::same(card_radius(p)),
         fill,
         border,
         egui::StrokeKind::Inside,
@@ -3392,8 +3625,8 @@ fn paint_tile(
     let mut past = None;
     if let Some(graph) = &tile.graph {
         let foot_top = match &tile.foot {
-            Foot::Meter(_, _) => (rect.bottom() - 22.0).round_to_pixels(ui.pixels_per_point()),
-            Foot::Text(_) => (rect.bottom() - 26.0).round_to_pixels(ui.pixels_per_point()),
+            Foot::Meter(_, _) => (rect.bottom() - ui_row(22.0)).round_to_pixels(ui.pixels_per_point()),
+            Foot::Text(_) => (rect.bottom() - ui_row(26.0)).round_to_pixels(ui.pixels_per_point()),
         };
         let graph_top = (rect.top() + ui_row(58.0)).round_to_pixels(ui.pixels_per_point());
         if foot_top - graph_top >= 12.0 {
@@ -3429,7 +3662,7 @@ fn paint_tile(
     let detail_x = x + value.size().x + TILE_DETAIL_GAP;
     let detail_max = rect.right() - TILE_PAD - detail_x;
     if !detail.is_empty() && detail_max > 0.0 {
-        let full = painter.layout_no_wrap(detail.clone(), regular.clone(), muted);
+        let full = cached_no_wrap_galley(painter, detail, regular.clone(), muted);
         let detail = if full.size().x <= detail_max {
             Some(full)
         } else if detail_max >= 72.0 {
@@ -3452,14 +3685,14 @@ fn paint_tile(
     match &tile.foot {
         Foot::Meter(share, color) => {
             let bar = Rect::from_min_size(
-                Pos2::new(x, (rect.bottom() - 18.0).round_to_pixels(ui.pixels_per_point())),
+                Pos2::new(x, (rect.bottom() - ui_row(18.0)).round_to_pixels(ui.pixels_per_point())),
                 Vec2::new(max, 4.0),
             );
             let share = share * past.as_ref().map_or(1.0, |past| past.part);
             paint_meter(ui, p, bar, share, *color);
         }
         Foot::Text(text) => {
-            let y = rect.bottom() - 16.0;
+            let y = rect.bottom() - ui_row(16.0);
             let text = past.as_ref().and_then(|past| past.foot.as_ref()).unwrap_or(text);
             paint_truncated_text(painter, x, y, max, text, regular, muted);
         }
@@ -3638,14 +3871,17 @@ fn show_listening_ports_bar(
 
         let right_limit = rect.right() - 16.0;
         let chip_font = ui_mono(11.0);
+        let chip_h = ui_row(20.0);
+        let chip_r = CornerRadius::same(chip_radius(p, 5));
         let mut shown = 0usize;
         for item in &items {
             let chip_label = format!(":{} · {}", item.port, item.process);
-            let galley = truncated_galley(ui.painter(), &chip_label, chip_font.clone(), p.foreground, 150.0);
-            let cw = (galley.size().x + 12.0).ceil();
+            let max_text_w = (right_limit - x - 12.0).clamp(16.0, ui_row(150.0));
+            let galley = truncated_galley(ui.painter(), &chip_label, chip_font.clone(), p.foreground, max_text_w);
+            let cw = (galley.size().x + 12.0).ceil().min((right_limit - x).max(24.0));
             if x + cw > right_limit - 36.0 && shown > 0 {
                 let rem = items.len() - shown;
-                paint_cached_text(
+                let text_rect = paint_cached_text(
                     ui.painter(),
                     Pos2::new(x, cy),
                     Align2::LEFT_CENTER,
@@ -3653,9 +3889,18 @@ fn show_listening_ports_bar(
                     ui_mono(10.5),
                     p.foreground_extra_muted,
                 );
+                let more_resp = ui.interact(text_rect.expand(4.0), slot.id.with("ports_more"), Sense::hover());
+                let hidden: Vec<String> = items[shown..]
+                    .iter()
+                    .map(|i| format!(":{} · {} ({})", i.port, i.process, i.owner_label))
+                    .collect();
+                text_tooltip(more_resp, p, &hidden.join("\n"), ui_font(Weight::Regular, 11.5));
                 break;
             }
-            let crect = Rect::from_min_size(Pos2::new(x, (cy - 10.0).round_to_pixels(ui.pixels_per_point())), Vec2::new(cw, 20.0));
+            let crect = Rect::from_min_size(
+                Pos2::new(x, (cy - chip_h * 0.5).round_to_pixels(ui.pixels_per_point())),
+                Vec2::new(cw, chip_h),
+            );
             let resp = ui
                 .interact(crect, slot.id.with(("port", item.port)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -3664,11 +3909,16 @@ fn show_listening_ports_bar(
                 .then(|| state.port_forwards.find_forward_for_remote_port(item.port))
                 .flatten();
             let active_filter = view.filter.trim() == format!(":{}", item.port);
+            let hot = resp.hovered() || resp.has_focus() || has_open_menu(ui, &resp);
             let fill = if active_fwd.is_some() {
-                Tone::Success.badge_fill(p)
+                if hot {
+                    Tone::Success.color(p).gamma_multiply(if p.dark { 0.30 } else { 0.22 })
+                } else {
+                    Tone::Success.badge_fill(p)
+                }
             } else if active_filter {
-                Tone::Info.fill(p).gamma_multiply(0.24)
-            } else if resp.hovered() {
+                Tone::Info.fill(p).gamma_multiply(if hot { 0.32 } else { 0.24 })
+            } else if hot {
                 hover_fill(p)
             } else {
                 neutral_fill(p)
@@ -3679,12 +3929,14 @@ fn show_listening_ports_bar(
                 Tone::Success.color(p)
             } else if active_filter {
                 Tone::Info.fill(p)
+            } else if hot {
+                p.border_accent
             } else {
                 p.border
             };
             ui.painter().rect(
                 crect,
-                CornerRadius::same(5),
+                chip_r,
                 fill,
                 Stroke::new(1.0, border),
                 egui::StrokeKind::Inside,
@@ -3692,12 +3944,15 @@ fn show_listening_ports_bar(
             let text_col = if active_fwd.is_some() {
                 p.status_text(Tone::Success.color(p), p.surface1.blend(fill))
             } else if active_filter {
-                Tone::Info.color(p)
+                p.status_text(Tone::Info.color(p), p.surface1.blend(fill))
             } else {
                 p.foreground
             };
-            ui.painter()
-                .galley(crect.center() - galley.size() * 0.5, galley, text_col);
+            let text_pos = Pos2::new(
+                (crect.center().x - galley.size().x * 0.5).round(),
+                row_galley_top(ui.painter(), crect.center().y, &galley),
+            );
+            ui.painter().galley(text_pos, galley, text_col);
             let spoken = if is_local {
                 format!("Open local port {} ({}) in built-in browser", item.port, item.process)
             } else if let Some(fwd) = active_fwd {
@@ -3791,8 +4046,12 @@ fn show_footprint_bar(ui: &mut Ui, p: &Palette, view: &mut ProcessPage) {
             continue;
         }
         let (label, filter_key, color) = match &share.kind {
-            RowKind::Project { label, .. } => (label.clone(), label.clone(), identity_color(label)),
-            RowKind::Paseo => ("Daemon".to_owned(), "paseo".to_owned(), p.accent_bright),
+            RowKind::Project { label, .. } => (
+                label.clone(),
+                label.clone(),
+                if p.eink { crate::eink::grey(identity_color(label)) } else { identity_color(label) },
+            ),
+            RowKind::Paseo => ("Daemon".to_owned(), "daemon".to_owned(), p.accent_bright),
             RowKind::Leftover => (
                 "Not in the sidebar".to_owned(),
                 "not in the sidebar".to_owned(),
@@ -3842,11 +4101,13 @@ fn show_footprint_bar(ui: &mut Ui, p: &Palette, view: &mut ProcessPage) {
         let bar_left = x + lw + 12.0;
         let bar_right = rect.right() - 16.0;
         let bar_w = (bar_right - bar_left).max(1.0);
-        let bar_h = 18.0;
+        let bar_h = ui_row(18.0);
         let bar_top = (cy - bar_h * 0.5).round_to_pixels(ui.pixels_per_point());
         let bar_bg = Rect::from_min_size(Pos2::new(bar_left, bar_top), Vec2::new(bar_w, bar_h));
+        let outer_r = chip_radius(p, 4);
+        let inner_r = chip_radius(p, 2);
         ui.painter()
-            .rect_filled(bar_bg, CornerRadius::same(4), neutral_fill(p));
+            .rect_filled(bar_bg, CornerRadius::same(outer_r), neutral_fill(p));
 
         let mut cur_x = bar_left;
         let count = slices.len();
@@ -3872,20 +4133,23 @@ fn show_footprint_bar(ui: &mut Ui, p: &Palette, view: &mut ProcessPage) {
             let hot = active || resp.hovered() || resp.has_focus();
             let alpha = if hot { 0.88 } else { 0.68 };
             let cr = CornerRadius {
-                nw: if i == 0 { 4 } else { 2 },
-                sw: if i == 0 { 4 } else { 2 },
-                ne: if i + 1 == count { 4 } else { 2 },
-                se: if i + 1 == count { 4 } else { 2 },
+                nw: if i == 0 { outer_r } else { inner_r },
+                sw: if i == 0 { outer_r } else { inner_r },
+                ne: if i + 1 == count { outer_r } else { inner_r },
+                se: if i + 1 == count { outer_r } else { inner_r },
             };
             ui.painter()
                 .rect_filled(seg, cr, slice.color.gamma_multiply(alpha));
-            if hot {
+            if resp.has_focus() {
+                ui.painter()
+                    .rect_stroke(seg, cr, Stroke::new(1.0, p.border_focus), egui::StrokeKind::Inside);
+            } else if hot {
                 ui.painter()
                     .rect_stroke(seg, cr, Stroke::new(1.0, p.foreground), egui::StrokeKind::Inside);
             }
             let pct = (frac * 100.0).round() as u32;
             resp.widget_info(|| {
-                egui::WidgetInfo::selected(egui::Role::Button, true, active, format!("{}, {pct}%", slice.label))
+                egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, format!("{}, {pct}%", slice.label))
             });
             paint_share_label(ui.painter(), seg, &slice.label, &format!("{pct}%"), share_text(p, slice.color, alpha));
             if resp.clicked() {
@@ -3918,8 +4182,7 @@ fn leftover_color(p: &Palette) -> Color32 {
 /// The label colour on a segment of the share bar, over its card and track.
 fn share_text(p: &Palette, color: Color32, alpha: f32) -> Color32 {
     let under = p.surface1.blend(neutral_fill(p)).blend(color.gamma_multiply(alpha));
-    let text = if p.dark { Color32::WHITE } else { p.foreground };
-    p.status_text(text, under)
+    p.status_text(p.foreground, under)
 }
 
 /// The name and the figure in a segment of a share bar. A long name is cut, the figure never is.
@@ -3943,7 +4206,7 @@ fn show_folder_footprint_bar(
     ui: &mut Ui,
     folders: &[FolderRow<'_>],
     p: &Palette,
-    cache_hints: &HashMap<String, Vec<String>>,
+    cache_hints: &mut HashMap<String, Vec<String>>,
 ) -> Option<Action> {
     let known: Vec<&FolderRow<'_>> = folders.iter().filter(|f| f.bytes() > 0).collect();
     if known.len() < 2 {
@@ -3973,17 +4236,21 @@ fn show_folder_footprint_bar(
         let bar_left = x + lw + 12.0;
         let bar_right = rect.right() - 16.0;
         let bar_w = (bar_right - bar_left).max(1.0);
-        let bar_h = 18.0;
+        let bar_h = ui_row(18.0);
         let bar_top = (cy - bar_h * 0.5).round_to_pixels(ui.pixels_per_point());
         let bar_bg = Rect::from_min_size(Pos2::new(bar_left, bar_top), Vec2::new(bar_w, bar_h));
+        let outer_r = chip_radius(p, 4);
+        let inner_r = chip_radius(p, 2);
         ui.painter()
-            .rect_filled(bar_bg, CornerRadius::same(4), neutral_fill(p));
+            .rect_filled(bar_bg, CornerRadius::same(outer_r), neutral_fill(p));
 
         let shown = known.len().min(8);
+        let has_rest = known.len() > shown;
         let mut cur_x = bar_left;
         for (i, row) in known.iter().take(shown).enumerate() {
             let frac = (row.bytes() as f64 / total as f64) as f32;
-            let raw_w = if i + 1 == shown && known.len() <= shown {
+            let is_last = i + 1 == shown && !has_rest;
+            let raw_w = if is_last {
                 (bar_right - cur_x).max(0.0)
             } else {
                 (bar_w * frac).max(4.0).min((bar_right - cur_x).max(0.0))
@@ -3991,39 +4258,43 @@ fn show_folder_footprint_bar(
             if raw_w < 2.0 {
                 continue;
             }
-            let gap = if i + 1 == shown && known.len() <= shown { 0.0 } else { 1.5 };
+            let gap = if is_last { 0.0 } else { 1.5 };
             let seg = Rect::from_min_size(
                 Pos2::new(cur_x, bar_top),
                 Vec2::new((raw_w - gap).max(2.0), bar_h),
             );
             let color = identity_color(&row.agent.project_label);
+            let color = if p.eink { crate::eink::grey(color) } else { color };
             let resp = ui
                 .interact(seg, slot.id.with(("dfp", &row.folder)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             let cr = CornerRadius {
-                nw: if i == 0 { 4 } else { 2 },
-                sw: if i == 0 { 4 } else { 2 },
-                ne: if i + 1 == shown && known.len() <= shown { 4 } else { 2 },
-                se: if i + 1 == shown && known.len() <= shown { 4 } else { 2 },
+                nw: if i == 0 { outer_r } else { inner_r },
+                sw: if i == 0 { outer_r } else { inner_r },
+                ne: if is_last { outer_r } else { inner_r },
+                se: if is_last { outer_r } else { inner_r },
             };
             let hot = resp.hovered() || resp.has_focus();
             let alpha = if hot { 0.88 } else { 0.68 };
             ui.painter()
                 .rect_filled(seg, cr, color.gamma_multiply(alpha));
-            if hot {
+            if resp.has_focus() {
+                ui.painter()
+                    .rect_stroke(seg, cr, Stroke::new(1.0, p.border_focus), egui::StrokeKind::Inside);
+            } else if hot {
                 ui.painter()
                     .rect_stroke(seg, cr, Stroke::new(1.0, p.foreground), egui::StrokeKind::Inside);
             }
             let size = format_memory(row.bytes());
             resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}, {size}", row.agent.project_label))
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), format!("{}, {size}", row.agent.project_label))
             });
             paint_share_label(ui.painter(), seg, &row.agent.project_label, &size, share_text(p, color, alpha));
             if resp.clicked() {
                 action = Some(Action::Open(row.agent.snapshot.id.clone()));
             }
             let pct = frac * 100.0;
-            let caches = cache_hints.get(&row.folder).map(Vec::as_slice).unwrap_or(&[]);
+            let caches = cached_workspace_cache_dirs(cache_hints, &row.folder);
             let tip = if caches.is_empty() {
                 format!(
                     "{} · {} ({pct:.1}%)\n{}\nClick to open workspace",
@@ -4043,6 +4314,29 @@ fn show_folder_footprint_bar(
             text_tooltip(resp, p, &tip, ui_font(Weight::Regular, 11.5));
             cur_x += raw_w;
         }
+        if has_rest {
+            let rest_w = (bar_right - cur_x).max(0.0);
+            let rest_bytes: u64 = known[shown..].iter().map(|r| r.bytes()).sum();
+            if rest_w >= 2.0 && rest_bytes > 0 {
+                let seg = Rect::from_min_size(Pos2::new(cur_x, bar_top), Vec2::new(rest_w, bar_h));
+                let resp = ui.interact(seg, slot.id.with("dfp_other"), Sense::hover());
+                let color = leftover_color(p);
+                let alpha = if resp.hovered() { 0.88 } else { 0.68 };
+                let cr = CornerRadius { nw: inner_r, sw: inner_r, ne: outer_r, se: outer_r };
+                ui.painter().rect_filled(seg, cr, color.gamma_multiply(alpha));
+                let rest_count = known.len() - shown;
+                let size = format_memory(rest_bytes);
+                let label = plural(rest_count, "other folder");
+                paint_share_label(ui.painter(), seg, &label, &size, share_text(p, color, alpha));
+                let pct = (rest_bytes as f64 / total as f64) * 100.0;
+                text_tooltip(
+                    resp,
+                    p,
+                    &format!("{label} · {size} ({pct:.1}%)"),
+                    ui_font(Weight::Regular, 11.5),
+                );
+            }
+        }
     });
     ui.add_space(10.0);
     action
@@ -4058,7 +4352,7 @@ pub(crate) fn format_uptime(started_at: i64) -> Option<String> {
 
 /// The details of a process under its row.
 fn show_inspected(ui: &mut Ui, p: &Palette, info: &ProcessInfo, depth: u8, lines: u32, last: bool) {
-    let bottom = if last { 7 } else { 0 };
+    let bottom = if last { card_inner_radius(p) } else { 0 };
     let radius = CornerRadius { nw: 0, ne: 0, sw: bottom, se: bottom };
     let inset = FIRST_CHEVRON_X + f32::from(depth) * INDENT + 14.0;
     let rect = show_process_details(ui, p, info, None, inset, radius);
@@ -4129,9 +4423,7 @@ fn show_column_titles(
     ];
     for (column, title, at) in titles {
         let Some(x) = at else { continue };
-        let galley = ui
-            .painter()
-            .layout_no_wrap(title.to_owned(), font.clone(), Color32::PLACEHOLDER);
+        let galley = cached_no_wrap_galley(ui.painter(), title, font.clone(), Color32::PLACEHOLDER);
         let text_w = galley.size().x;
         let left = if column == SortColumn::Name { x } else { x - text_w };
         let sorted = view.column == column;
@@ -4148,6 +4440,7 @@ fn show_column_titles(
         let resp = ui
             .interact(hit, slot.id.with(title), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        paint_focus_ring(ui, p, hit, &resp);
         let color = if sorted || resp.hovered() || resp.has_focus() {
             p.foreground
         } else {
@@ -4228,7 +4521,7 @@ fn show_column_titles(
         .gap(4.0)
         .show(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.set_width(176.0);
+            ui.set_width(ui_row(176.0));
             menu_caption(ui, p, "Tree depth");
             let selected = depth.map_or(0, |depth| depth.saturating_add(1));
             let mut wanted = f32::from(selected);
@@ -4264,9 +4557,11 @@ struct ListContext<'a> {
 }
 
 /// Sets `still_asking` when the pointer is on the row whose end button waits for a second click.
+#[allow(clippy::too_many_arguments)]
 fn show_row(
     ui: &mut Ui,
     list: &ListContext<'_>,
+    rect: Rect,
     row: &Row,
     lines: u32,
     last: bool,
@@ -4274,26 +4569,32 @@ fn show_row(
     still_asking: &mut bool,
 ) -> Option<Action> {
     let (state, p) = (list.state, list.p);
-    let size = Vec2::new(ui.available_width(), ui_row(ROW_HEIGHT));
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return None;
-    }
     let is_leaf_process = row.open.is_none() && is_process(row);
-    let sense = if row.open.is_some() || is_leaf_process {
+    let is_clickable = row.open.is_some() || is_leaf_process;
+    let sense = if is_clickable {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let resp = ui.interact(rect, ui.scope_id().with(&row.key), sense);
-    let hovered = resp.has_focus() || pointer_in(ui, rect);
-    let bottom = if last { 7 } else { 0 };
+    let mut resp = ui.interact(rect, ui.scope_id().with(&row.key), sense);
+    if is_clickable {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    let hovered = resp.has_focus()
+        || ui.ctx().memory(|m| {
+            m.has_focus(resp.id.with("end"))
+                || m.has_focus(resp.id.with("end").with("confirm"))
+                || m.has_focus(resp.id.with("open"))
+        })
+        || pointer_in(ui, rect);
+    let bottom = if last { card_inner_radius(p) } else { 0 };
     let radius = CornerRadius { nw: 0, ne: 0, sw: bottom, se: bottom };
     if inspected {
         ui.painter().rect_filled(rect, radius, selected_fill(p));
     }
     let is_lit = (hovered || has_open_menu(ui, &resp)) && !inspected;
     paint_hover(ui, p, resp.id, rect, radius, is_lit);
+    paint_focus_ring(ui, p, rect, &resp);
     let p = &p.when_selected(inspected);
     flow::opens(&resp);
     let columns = Columns::new(rect, list.show_gpu, list.show_net, list.mode);
@@ -4331,7 +4632,7 @@ fn show_row(
         action = Some(picked);
     }
     let mut right = columns.name;
-    if let RowKind::Agent { id } = &row.kind && list.show_qos {
+    if let RowKind::Agent { id } = &row.kind && list.show_qos && right - left >= ui_row(64.0) {
         let compact = right - left < ui_row(210.0);
         let size = Vec2::new(if compact { 32.0 } else { 132.0 }, ui_row(CONTROL_HEIGHT));
         let area = Rect::from_center_size(Pos2::new(right - size.x * 0.5, cy), size);
@@ -4345,7 +4646,7 @@ fn show_row(
         }
     }
     let mut port_hit = false;
-    if right - left >= 150.0 {
+    if right - left >= ui_row(150.0) {
         let mut port_action = None;
         let label = match &row.kind {
             RowKind::Process { info, .. } => Some(info.name.as_str()),
@@ -4374,6 +4675,7 @@ fn show_row(
     let icon_at = Pos2::new(left + 8.0, cy);
     let name_at = left + 24.0;
     let mut pid = None;
+    let mut end_confirming = false;
     let mut full_command = None;
     let name = match &row.kind {
         RowKind::Process { info, is_root } => {
@@ -4384,6 +4686,7 @@ fn show_row(
                 *still_asking |= asked;
                 if asked {
                     pid = None;
+                    end_confirming = true;
                 }
                 let has_children = row.open.is_some();
                 if end_button(ui, p, rect, asked, has_children, resp.id.with("end")) {
@@ -4394,7 +4697,7 @@ fn show_row(
                     });
                 }
             }
-            let command = format!("{} {}", info.name, info.args);
+            let command = command_line(info);
             let (name, detail) = match &info.owner {
                 Owner::Terminal { .. } if *is_root => ("Terminal", command.as_str()),
                 Owner::Script { name, .. } if *is_root => (name.as_str(), command.as_str()),
@@ -4416,7 +4719,7 @@ fn show_row(
             paint_status_indicator(ui.painter(), icon_at, status, p, state.anim_time());
             if hovered {
                 let center = Pos2::new(rect.right() - ACTION_W * 0.5, cy);
-                let open = IconButton::new(Icon::ArrowRight, "Open workspace").small();
+                let open = IconButton::new(Icon::ArrowRight, "Open agent").small();
                 if open.show_at(ui, p, center, resp.id.with("open")).clicked() {
                     action = Some(Action::Open(id.clone()));
                 }
@@ -4475,10 +4778,11 @@ fn show_row(
         }
     };
 
-    paint_figures(ui, p, list, &columns, cy, row, pid);
-    if row.open.is_some() {
+    let figure_limit = end_confirming.then(|| rect.right() - ui_row(78.0));
+    paint_figures(ui, p, list, &columns, cy, row, pid, figure_limit);
+    if let Some(open) = row.open {
         resp.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, ui.is_enabled(), name)
+            egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, name)
         });
     } else if is_leaf_process {
         resp.widget_info(|| {
@@ -4539,6 +4843,8 @@ pub(crate) fn paint_interactive_ports(
     let mut any_hit = false;
 
     // Show optional "+N" overflow chip when more than 2 ports exist.
+    let pill_h = ui_row(16.0);
+    let pill_r = CornerRadius::same(chip_radius(p, 4));
     let visible = if ports.len() > 2 { &ports[..1] } else { ports };
     let extra_count = ports.len().saturating_sub(visible.len());
     if extra_count > 0 {
@@ -4549,11 +4855,24 @@ pub(crate) fn paint_interactive_ports(
         let w = (galley.size().x + 8.0).ceil();
         let left = cursor_right - w;
         if left - 8.0 > *room.start() {
-            let top = (cy - 8.0).round_to_pixels(ui.pixels_per_point());
-            let pill = Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, 16.0));
-            ui.painter().rect_filled(pill, CornerRadius::same(4), fill);
-            ui.painter()
-                .galley(pill.center() - galley.size() * 0.5, galley, color);
+            let top = (cy - pill_h * 0.5).round_to_pixels(ui.pixels_per_point());
+            let pill = Rect::from_min_size(Pos2::new(left, top), Vec2::new(w, pill_h));
+            ui.painter().rect_filled(pill, pill_r, fill);
+            let pos = Pos2::new(
+                (pill.center().x - galley.size().x * 0.5).round(),
+                row_galley_top(ui.painter(), cy, &galley),
+            );
+            ui.painter().galley(pos, galley, color);
+            let extra_resp = ui.interact(pill, id_salt.with("more_ports"), Sense::hover());
+            if extra_resp.hovered() || pointer_in(ui, pill) {
+                any_hit = true;
+            }
+            let hidden = ports[visible.len()..]
+                .iter()
+                .map(|port| format!(":{port}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            tooltip(extra_resp, p, &format!("Also listening on {hidden}"), None);
             cursor_right = left - 4.0;
         }
     }
@@ -4586,8 +4905,8 @@ pub(crate) fn paint_interactive_ports(
         if left - 8.0 <= *room.start() {
             break;
         }
-        let top = (cy - 8.0).round_to_pixels(ui.pixels_per_point());
-        let pill = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, 16.0));
+        let top = (cy - pill_h * 0.5).round_to_pixels(ui.pixels_per_point());
+        let pill = Rect::from_min_size(Pos2::new(left, top), Vec2::new(width, pill_h));
         let resp = ui
             .interact(pill, id_salt.with(port), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -4600,18 +4919,18 @@ pub(crate) fn paint_interactive_ports(
         } else {
             base_fill
         };
-        ui.painter().rect_filled(pill, CornerRadius::same(4), fill);
+        ui.painter().rect_filled(pill, pill_r, fill);
         if resp.has_focus() {
             ui.painter().rect_stroke(
                 pill,
-                CornerRadius::same(4),
+                pill_r,
                 Stroke::new(1.0, p.border_focus),
                 egui::StrokeKind::Inside,
             );
         } else if hot {
             ui.painter().rect_stroke(
                 pill,
-                CornerRadius::same(4),
+                pill_r,
                 Stroke::new(1.0, tone.color(p).gamma_multiply(0.55)),
                 egui::StrokeKind::Inside,
             );
@@ -4619,18 +4938,21 @@ pub(crate) fn paint_interactive_ports(
         if show_spinner {
             let center = Pos2::new(pill.left() + 8.0, cy);
             if motion::effect(motion::Effect::StatusMotion) {
-                paint_spinner(ui.painter(), center, 4.0, color, ui.input(|i| i.time));
+                paint_spinner(ui.painter(), center, 4.0, color, state.anim_time());
             } else {
                 paint_waiting_ring(ui.painter(), center, 4.0, color);
             }
             ui.painter().galley(
-                Pos2::new(pill.left() + 15.0, cy - galley.size().y * 0.5),
+                Pos2::new(pill.left() + 15.0, row_galley_top(ui.painter(), cy, &galley)),
                 galley,
                 color,
             );
         } else {
-            ui.painter()
-                .galley(pill.center() - galley.size() * 0.5, galley, color);
+            let pos = Pos2::new(
+                (pill.center().x - galley.size().x * 0.5).round(),
+                row_galley_top(ui.painter(), cy, &galley),
+            );
+            ui.painter().galley(pos, galley, color);
         }
 
         let spoken = if is_local {
@@ -4772,8 +5094,20 @@ pub(crate) fn show_port_forwards_card(ui: &mut Ui, state: &AppState, p: &Palette
         _ => "the host",
     };
     let mut action = None;
-    let frame = egui::Frame::new().fill(p.surface1).stroke(Stroke::new(1.0, p.border));
-    frame.corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+    let radius = card_radius(p);
+    let fill = if p.win2k || p.nextstep {
+        Color32::TRANSPARENT
+    } else if p.glass.is_some() {
+        Color32::from_rgba_unmultiplied(p.surface1.r(), p.surface1.g(), p.surface1.b(), 212)
+    } else {
+        p.surface1
+    };
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(radius))
+        .inner_margin(egui::Margin::symmetric(12, 6));
+    let shown = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 6.0;
         let row = Vec2::new(ui.available_width(), ui_row(CONTROL_HEIGHT));
@@ -4788,7 +5122,7 @@ pub(crate) fn show_port_forwards_card(ui: &mut Ui, state: &AppState, p: &Palette
             });
         });
         for forward in &state.port_forwards.forwards {
-            if let Some(picked) = show_port_forward(ui, p, forward, host) {
+            if let Some(picked) = show_port_forward(ui, p, forward, host, state.anim_time()) {
                 action = Some(picked);
             }
         }
@@ -4800,6 +5134,9 @@ pub(crate) fn show_port_forwards_card(ui: &mut Ui, state: &AppState, p: &Palette
             form = None;
         }
     });
+    if let Some(g) = p.glass {
+        super::glass::paint_glass_overlay_chrome(ui.painter(), shown.response.rect, f32::from(radius), g, 0.78);
+    }
     ui.data_mut(|d| match form {
         Some(form) => {
             d.insert_temp(form_id, form);
@@ -4809,7 +5146,13 @@ pub(crate) fn show_port_forwards_card(ui: &mut Ui, state: &AppState, p: &Palette
     action
 }
 
-fn show_port_forward(ui: &mut Ui, p: &Palette, forward: &PortForwardSummary, host: &str) -> Option<PortPillAction> {
+fn show_port_forward(
+    ui: &mut Ui,
+    p: &Palette,
+    forward: &PortForwardSummary,
+    host: &str,
+    anim_time: f64,
+) -> Option<PortPillAction> {
     let mut picked = None;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ui_row(26.0)), Sense::hover());
     let cy = rect.center().y;
@@ -4830,6 +5173,7 @@ fn show_port_forward(ui: &mut Ui, p: &Palette, forward: &PortForwardSummary, hos
         ),
     ];
     let mut right = rect.right();
+    let mut any_button = false;
     for (icon, tip, action) in buttons {
         let Some(action) = action else { continue };
         let button = IconButton::new(icon, tip).small();
@@ -4838,6 +5182,10 @@ fn show_port_forward(ui: &mut Ui, p: &Palette, forward: &PortForwardSummary, hos
             picked = Some(action);
         }
         right -= 26.0;
+        any_button = true;
+    }
+    if any_button {
+        right -= 6.0;
     }
     let (tone, state) = match &forward.status {
         PortForwardStatus::Active => (Tone::Success, forward.label.clone().unwrap_or_default()),
@@ -4854,14 +5202,22 @@ fn show_port_forward(ui: &mut Ui, p: &Palette, forward: &PortForwardSummary, hos
             ui.painter().circle_filled(mark, 3.5, tone.fill(p));
         }
         PortForwardStatus::Error(_) => paint_icon(ui, Icon::CircleAlert, mark, 14.0, tone.color(p)),
-        _ if motion::effect(motion::Effect::StatusMotion) => paint_spinner(ui.painter(), mark, 5.0, tone.fill(p), ui.input(|i| i.time)),
+        _ if motion::effect(motion::Effect::StatusMotion) => paint_spinner(ui.painter(), mark, 5.0, tone.fill(p), anim_time),
         _ => paint_waiting_ring(ui.painter(), mark, 5.0, tone.fill(p)),
     }
     let there = if forward.remote_port > 0 { format!("{host}:{}", forward.remote_port) } else { host.to_owned() };
     let here = format!("localhost:{}", forward.local_port);
     let route = if is_reverse { format!("{here} → {there}") } else { format!("{there} → {here}") };
     let left = rect.left() + 20.0;
-    let width = paint_truncated_text(ui.painter(), left, cy, right - left, &route, ui_mono(12.0), p.foreground);
+    let width = paint_truncated_text(
+        ui.painter(),
+        left,
+        cy,
+        (right - left).max(0.0),
+        &route,
+        ui_mono(12.0),
+        p.foreground,
+    );
     let left = left + width + 10.0;
     let color = if tone == Tone::Success { p.foreground_muted } else { tone.color(p) };
     let galley = truncated_galley(ui.painter(), &state, ui_font(Weight::Regular, 12.0), color, (right - left).max(0.0));
@@ -4886,7 +5242,7 @@ fn show_port_forward_form(
     const GAP: f32 = 6.0;
     let to_host = format!("To {host}");
     let sides = [(false, "To this computer"), (true, to_host.as_str())];
-    let width = ((ui.available_width() - GAP) * 0.5).min(150.0).floor();
+    let width = ((ui.available_width() - GAP) * 0.5).clamp(72.0, ui_row(150.0)).floor();
     let mut answer = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(GAP);
@@ -4908,16 +5264,27 @@ fn show_port_forward_form(
             fields.push(text_field(ui, p, "host_port", &mut draft.host_port, &hint, width, FieldStyle::default()));
         }
         let was_entered = fields.iter().any(egui::Response::lost_focus) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let was_escaped = fields.iter().any(egui::Response::lost_focus) && ui.input(|i| i.key_pressed(egui::Key::Escape));
         let action = draft.action();
         let label = if draft.is_reverse { "Forward" } else { "Forward and open" };
         let send = TextButton::new(ButtonKind::Primary, label).enabled(action.is_some());
         if send.show(ui, p).clicked() || was_entered && action.is_some() {
             answer = Some(action);
         }
-        if TextButton::new(ButtonKind::Secondary, "Cancel").show(ui, p).clicked() {
+        if was_escaped || TextButton::new(ButtonKind::Secondary, "Cancel").show(ui, p).clicked() {
             answer = Some(None);
         }
     });
+    let invalid_port = draft.action().is_none()
+        && (!draft.port.trim().is_empty()
+            || (draft.is_reverse && !draft.host_port.trim().is_empty()));
+    if invalid_port {
+        ui.label(
+            egui::RichText::new("Enter a valid port number (1-65535).")
+                .font(ui_font(Weight::Regular, 11.5))
+                .color(p.status_danger),
+        );
+    }
     ui.add_space(2.0);
     answer
 }
@@ -4944,25 +5311,39 @@ pub fn end_button(
     }
     let label = if has_children { "End all" } else { "End" };
     let font = ui_font(Weight::Medium, 12.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, p.status_danger);
-    let size = Vec2::new((galley.size().x + 16.0).ceil(), 22.0);
+    let galley = cached_no_wrap_galley(ui.painter(), label, font, Color32::PLACEHOLDER);
+    let height = ui_row(22.0);
+    let size = Vec2::new((galley.size().x + 16.0).ceil(), height);
     let right = row.right() - 6.0;
-    let button = Rect::from_min_size(Pos2::new(right - size.x, (cy - 11.0).round_to_pixels(ui.pixels_per_point())), size);
-    let resp = ui.interact(button, id.with("confirm"), Sense::click());
-    let alpha = if resp.hovered() { 0.28 } else { 0.16 };
+    let button = Rect::from_min_size(
+        Pos2::new(right - size.x, (cy - height * 0.5).round_to_pixels(ui.pixels_per_point())),
+        size,
+    );
+    let resp = ui
+        .interact(button, id.with("confirm"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let alpha = if resp.hovered() || resp.has_focus() { 0.28 } else { 0.16 };
+    let tint = p.status_danger.gamma_multiply(alpha);
+    let fill = p.surface1.blend(tint);
+    let radius = CornerRadius::same(chip_radius(p, 5));
     ui.painter().rect(
         button,
-        CornerRadius::same(5),
-        p.status_danger.gamma_multiply(alpha),
+        radius,
+        fill,
         Stroke::new(1.0, p.status_danger.gamma_multiply(0.5)),
         egui::StrokeKind::Inside,
     );
-    let pos = button.center() - galley.size() * 0.5;
-    ui.painter().galley(pos, galley, p.status_danger);
+    paint_focus_ring(ui, p, button, &resp);
+    let ink = p.status_text(p.status_danger, fill);
+    let pos = Pos2::new(
+        (button.center().x - galley.size().x * 0.5).round(),
+        row_galley_top(ui.painter(), button.center().y, &galley),
+    );
+    ui.painter().galley_with_override_text_color(pos, galley, ink);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    clicked_alone(&resp)
+    let confirmed = clicked_alone(&resp);
+    tooltip(resp, p, "Click to confirm, or press Escape to cancel", None);
+    confirmed
 }
 
 /// Paints title and muted detail clipped at `right`.
@@ -4989,14 +5370,17 @@ pub fn paint_name(
 }
 
 fn paint_detail(ui: &Ui, p: &Palette, x: f32, cy: f32, right: f32, detail: &str) {
+    if detail.is_empty() || right <= x {
+        return;
+    }
     let font = ui_font(Weight::Regular, 12.0);
     let color = p.foreground_extra_muted;
     // A few words that end in dots say nothing.
     let fits = || {
-        let galley = ui.painter().layout_no_wrap(detail.to_owned(), font.clone(), color);
+        let galley = cached_no_wrap_galley(ui.painter(), detail, font.clone(), color);
         galley.size().x <= right - x
     };
-    if right - x >= 120.0 || fits() {
+    if right - x >= ui_row(120.0) || fits() {
         paint_truncated_text(ui.painter(), x, cy, right - x, detail, font, color);
     }
 }
@@ -5014,10 +5398,12 @@ pub(crate) fn paint_command(
     let font = ui_font(Weight::Regular, 13.0);
     let painter = ui.painter();
     let name_w = paint_truncated_text(painter, left, cy, right - left, name, font, p.foreground);
+    if args.is_empty() {
+        return false;
+    }
     let x = left + name_w + 8.0;
     let mono = ui_mono(12.0);
-    let needed = painter
-        .layout_no_wrap(args.to_owned(), mono.clone(), Color32::PLACEHOLDER)
+    let needed = cached_no_wrap_galley(painter, args, mono.clone(), Color32::PLACEHOLDER)
         .size()
         .x;
     let color = p.foreground_extra_muted;
@@ -5025,6 +5411,7 @@ pub(crate) fn paint_command(
     needed > right - x
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_figures(
     ui: &Ui,
     p: &Palette,
@@ -5033,10 +5420,12 @@ fn paint_figures(
     cy: f32,
     row: &Row,
     pid: Option<u32>,
+    max_x: Option<f32>,
 ) {
+    let fits = |x: f32| max_x.is_none_or(|limit| x <= limit);
     let tone = cpu_tone(row.cpu, list.state.processes.snapshot.cores);
     let idle = row.cpu < 0.5;
-    if columns.bars {
+    if columns.bars && fits(columns.cpu) {
         let left = columns.cpu - columns.cpu_w - columns.bar_w + 8.0;
         let owner_hist = list.state.processes.owner_history.get(&row.key);
         let spark_series: Option<(Vec<f32>, f32, f32, Color32)> = owner_hist.and_then(|h| {
@@ -5100,6 +5489,9 @@ fn paint_figures(
     };
     let figure = ui_font(Weight::Regular, 12.0);
     let paint = |x: f32, text: String, color: Color32| {
+        if !fits(x) {
+            return;
+        }
         let at = Pos2::new(x, cy);
         paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, text, figure.clone(), color);
     };
@@ -5109,7 +5501,7 @@ fn paint_figures(
     }
     if let Some(x) = columns.gpu {
         if row.gpu < 0.5 {
-            paint(x, "\u{2014}".to_owned(), p.foreground_extra_muted);
+            paint(x, NO_VALUE.to_owned(), p.foreground_extra_muted);
         } else {
             let gpu_color = match row.gpu {
                 95.0.. => Tone::Danger.color(p),
@@ -5121,7 +5513,7 @@ fn paint_figures(
     }
     if let Some(x) = columns.vram {
         if row.vram == 0 {
-            paint(x, "\u{2014}".to_owned(), p.foreground_extra_muted);
+            paint(x, NO_VALUE.to_owned(), p.foreground_extra_muted);
         } else {
             let vram_color = if row.vram >= 1 << 30 {
                 p.foreground
@@ -6127,7 +6519,7 @@ mod tests {
     #[test]
     fn a_share_label_cuts_the_name_and_keeps_the_figure() {
         let ctx = egui::Context::default();
-        let mut shown = |width: f32| {
+        let shown = |width: f32| {
             let mut out = ctx.run_ui(Default::default(), |ui| {
                 let seg = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(width, 18.0));
                 paint_share_label(ui.painter(), seg, "Not in the sidebar", "18%", Color32::WHITE);
@@ -6161,5 +6553,138 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn process_page_row_cache_hits_and_keys_inputs() {
+        let mut st = state();
+        let mut page = ProcessPage::default();
+
+        page.ensure_fresh(&st);
+        assert_eq!(page.rebuilds, 1);
+
+        // Unchanged inputs hit the cache without rebuilding.
+        page.ensure_fresh(&st);
+        assert_eq!(page.rebuilds, 1);
+
+        // Filter, sort column, and toggle changes automatically invalidate.
+        page.filter = "cargo".into();
+        page.ensure_fresh(&st);
+        assert_eq!(page.rebuilds, 2);
+
+        page.ensure_fresh(&st);
+        assert_eq!(page.rebuilds, 2);
+
+        page.column = SortColumn::Memory;
+        page.ensure_fresh(&st);
+        assert_eq!(page.rebuilds, 3);
+
+        st.processes.revision += 1;
+        page.ensure_fresh(&st);
+        assert_eq!(page.rebuilds, 4);
+
+        // Renaming an agent invalidates automatically even without a process snapshot revision bump.
+        st.agents.get_mut("a").unwrap().snapshot.title = Some("Renamed task".into());
+        page.ensure_fresh(&st);
+        assert_eq!(page.rebuilds, 5);
+    }
+
+    #[test]
+    fn confirming_end_in_standard_mode_does_not_overlap_rightmost_column() {
+        let st = state();
+        let p = st.palette;
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fastframe_fonts::FontSetup::default().definitions());
+        let mut page = ProcessPage {
+            mode: ResourceMode::Standard,
+            agents_open: true,
+            ..Default::default()
+        };
+        page.ensure_fresh(&st);
+        let proc_row = page
+            .rows
+            .iter()
+            .find(|r| matches!(r.kind, RowKind::Process { info, .. } if info.pid == 12))
+            .expect("cargo process row");
+        let RowKind::Process { info, .. } = &proc_row.kind else { unreachable!() };
+        let list = ListContext {
+            state: &st,
+            p: &p,
+            confirming: Some((info.pid, info.started)),
+            full_bar: 200.0,
+            show_gpu: false,
+            show_net: false,
+            sort_column: SortColumn::Cpu,
+            mode: ResourceMode::Standard,
+            can_end: true,
+            show_qos: false,
+        };
+        let row_rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(700.0, ROW_HEIGHT));
+        let mut still_asking = false;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 100.0))),
+            events: vec![egui::Event::PointerMoved(row_rect.center())],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let _ = show_row(ui, &list, row_rect, proc_row, 0, true, false, &mut still_asking);
+        });
+        out.textures_delta.clear();
+        assert!(still_asking);
+        let end_rect = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "End" => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .expect("End confirmation label rendered");
+        // No column figure should intersect the End confirmation button area.
+        for s in &out.shapes {
+            if let egui::Shape::Text(t) = &s.shape {
+                let txt = t.galley.text();
+                if txt != "End" {
+                    assert!(
+                        !t.visual_bounding_rect().intersects(end_rect),
+                        "text {txt:?} overlaps End button: {:?} vs {:?}",
+                        t.visual_bounding_rect(),
+                        end_rect
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_cache_dir_hints_reuse_entries_and_stay_bounded() {
+        let mut cache = HashMap::new();
+        let first = cached_workspace_cache_dirs(&mut cache, "/nonexistent-hexu-test-a").to_vec();
+        assert!(first.is_empty());
+        assert_eq!(cache.len(), 1);
+        // Second lookup hits the cache without inserting a duplicate.
+        let _ = cached_workspace_cache_dirs(&mut cache, "/nonexistent-hexu-test-a");
+        assert_eq!(cache.len(), 1);
+
+        for i in 0..MAX_CACHE_DIR_HINTS {
+            cache.insert(format!("/fake/{i}"), Vec::new());
+        }
+        assert!(cache.len() >= MAX_CACHE_DIR_HINTS);
+        let _ = cached_workspace_cache_dirs(&mut cache, "/nonexistent-hexu-test-overflow");
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn daemon_filter_matches_daemon_group() {
+        let mut st = state();
+        let mut daemon = process(999, 1, "paseo", "hexu-server", 1.5);
+        daemon.owner = Owner::Paseo;
+        st.processes.snapshot.processes.push(daemon);
+        let mut page = ProcessPage { filter: "daemon".into(), ..ProcessPage::default() };
+        page.rebuild(&st);
+        assert!(
+            matches!(page.rows.first().map(|r| &r.kind), Some(RowKind::Paseo)),
+            "filtering by 'daemon' should match the Daemon group: {:?}",
+            summary(&page)
+        );
     }
 }

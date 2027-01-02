@@ -1,4 +1,4 @@
-//! Interactive embedded Paseo Browser workspace tab.
+//! Interactive embedded Hexu Browser workspace tab.
 
 use super::workspace_tab::{Action, Rail, Tab};
 use crate::browser::{
@@ -13,17 +13,102 @@ use crate::tabs_layout::PaneContent;
 use crate::theme::{Palette, ui_font, ui_row};
 use crate::toast::Toast;
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, FieldStyle, IconButton, TextButton, Tone, confirm_dialog, empty_state, hairline,
-    muted, notice, paint_icon, paint_spinner, text_field, tooltip,
+    ButtonKind, CONTROL_HEIGHT, FieldStyle, IconButton, TextButton, Tone, centered_galley,
+    confirm_dialog, empty_state, hairline, loading_mark, muted, notice, paint_icon, paint_spinner,
+    row_galley_top, text_field, tooltip, truncated_galley,
 };
 use egui::{
-    Align, Color32, CornerRadius, Event, Id, Key, Layout, Modifiers, PointerButton, Pos2, Rect,
-    Role, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
+    Align, Color32, CornerRadius, Event, Id, Key, Layout, Modifiers, MouseWheelUnit,
+    PointerButton, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
 };
 use fastframe_fonts::Weight;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const MARGIN: f32 = 8.0;
+
+fn chrome_radius(p: &Palette, modern: u8) -> CornerRadius {
+    if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(modern.min(4))
+    } else {
+        CornerRadius::same(modern)
+    }
+}
+
+fn paint_loading_bar(ui: &Ui, p: &Palette, rect: Rect) {
+    let h = 2.0;
+    let bar = Rect::from_min_size(rect.min, Vec2::new(rect.width(), h));
+    ui.painter()
+        .rect_filled(bar, CornerRadius::ZERO, p.accent_tint(0.18));
+    let color = p.accent_text();
+    if crate::motion::effect(crate::motion::Effect::StatusMotion) {
+        let phase = (ui.input(|i| i.time) as f32 * 0.9).fract();
+        let seg_w = (bar.width() * 0.28).clamp(48.0, 180.0);
+        let travel = bar.width() + seg_w;
+        let x0 = (bar.left() - seg_w + travel * phase).clamp(bar.left(), bar.right());
+        let x1 = (bar.left() + travel * phase).clamp(bar.left(), bar.right());
+        if x1 > x0 {
+            let seg = Rect::from_min_max(Pos2::new(x0, bar.top()), Pos2::new(x1, bar.bottom()));
+            ui.painter().rect_filled(seg, CornerRadius::ZERO, color);
+        }
+        crate::ui::widgets::keep_animated();
+    } else {
+        ui.painter().rect_filled(bar, CornerRadius::ZERO, color);
+    }
+}
+
+fn paint_viewport_loading(ui: &Ui, p: &Palette, rect: Rect, label: &str) {
+    let text = centered_galley(
+        ui,
+        label,
+        ui_font(Weight::Regular, 12.0),
+        p.foreground_muted,
+        (rect.width() - 24.0).max(40.0),
+    );
+    let gap = 10.0;
+    let total_h = 20.0 + gap + text.size().y;
+    let top = (rect.center().y - total_h * 0.5).max(rect.top() + 8.0);
+    let clip = ui.painter().with_clip_rect(rect);
+    let t = ui.input(|i| i.time);
+    paint_spinner(&clip, Pos2::new(rect.center().x, top + 10.0), 10.0, p.foreground_muted, t);
+    if crate::motion::effect(crate::motion::Effect::StatusMotion) {
+        crate::ui::widgets::keep_animated();
+    }
+    clip.galley(
+        Pos2::new(rect.center().x, top + 20.0 + gap).round(),
+        text,
+        p.foreground_muted,
+    );
+}
+
+fn paint_viewport_error(ui: &Ui, p: &Palette, rect: Rect, label: &str) {
+    let text = centered_galley(
+        ui,
+        label,
+        ui_font(Weight::Regular, 12.0),
+        p.foreground_muted,
+        (rect.width() - 24.0).max(40.0),
+    );
+    let gap = 10.0;
+    let total_h = 24.0 + gap + text.size().y;
+    let top = (rect.center().y - total_h * 0.5).max(rect.top() + 8.0);
+    if rect.width() >= 24.0 && rect.height() >= 24.0 {
+        paint_icon(
+            ui,
+            Icon::CircleAlert,
+            Pos2::new(rect.center().x, top + 12.0),
+            20.0,
+            p.status_text(p.status_danger, p.surface0),
+        );
+    }
+    let clip = ui.painter().with_clip_rect(rect);
+    clip.galley(
+        Pos2::new(rect.center().x, top + 24.0 + gap).round(),
+        text,
+        p.foreground_muted,
+    );
+}
 
 fn visible_tabs(state: &AppState) -> impl Iterator<Item = &BrowserTabSummary> {
     let workspace = state.selected_workspace_id.as_deref();
@@ -58,6 +143,7 @@ pub(crate) fn close_tab(state: &mut AppState, browser_id: String) {
     let browser = &mut state.browser;
     browser.tabs.retain(|tab| tab.browser_id != browser_id);
     browser.textures.remove(&browser_id);
+    browser.last_viewport_sizes.retain(|(_, id), _| id != &browser_id);
     browser.closing.insert(browser_id.clone());
     if let Some(handle) = &browser.handle {
         handle.close_tab(browser_id.clone());
@@ -77,6 +163,7 @@ pub fn close_active_tab(state: &mut AppState) {
         {
             profile.tabs.retain(|t| t.browser_id != tab_id);
             profile.textures.remove(&tab_id);
+            profile.last_viewport_sizes.retain(|(_, id), _| id != &tab_id);
             profile.closing.insert(tab_id.clone());
             profile.handle.close_tab(tab_id);
             profile.selected_tab_id = profile.tabs.last().map(|t| t.browser_id.clone());
@@ -123,7 +210,7 @@ pub fn show_browser_tab(ui: &mut Ui, state: &mut AppState) {
     let tab_error = active_tab.as_ref().and_then(|tab| tab.error.as_ref());
     if let Some(err) = state.browser.error.as_ref().or(tab_error) {
         egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(10, 8))
+            .inner_margin(egui::Margin::symmetric(MARGIN as i8, 8))
             .show(ui, |ui| {
                 notice(ui, &p, Icon::CircleAlert, Tone::Danger, err);
             });
@@ -170,7 +257,7 @@ pub fn show_browser_in_pane(
     let tab_error = tab.as_ref().and_then(|t| t.error.as_ref());
     if let Some(err) = state.browser.error.as_ref().or(tab_error) {
         egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(10, 8))
+            .inner_margin(egui::Margin::symmetric(MARGIN as i8, 8))
             .show(ui, |ui| {
                 notice(ui, &p, Icon::CircleAlert, Tone::Danger, err);
             });
@@ -180,6 +267,16 @@ pub fn show_browser_in_pane(
         show_empty_browser(ui, state, &p, Some(pane_id));
         return None;
     };
+
+    if tab.dialog.is_none()
+        && state
+            .browser
+            .prompt_draft
+            .as_ref()
+            .is_some_and(|(id, _)| id == &tab.browser_id)
+    {
+        state.browser.prompt_draft = None;
+    }
 
     if is_blank(&tab) && !tab.is_loading && tab.title.trim().is_empty() {
         show_blank_tab(ui, state, &p, &tab);
@@ -243,7 +340,7 @@ pub fn is_dialog_open(state: &AppState) -> bool {
 
 /// Asks the user what the page asks. The page stands still until the answer.
 fn show_page_dialog(ui: &mut Ui, state: &mut AppState, p: &Palette, tab: &BrowserTabSummary, dialog: &PageDialog) {
-    const WIDTH: f32 = 420.0;
+    let width = ui_row(420.0);
     let is_leaving = dialog.kind == "beforeunload";
     let (title, message, confirm) = if is_leaving {
         ("Leave this page?".to_owned(), "Your changes may not be saved.", "Leave")
@@ -252,9 +349,14 @@ fn show_page_dialog(ui: &mut Ui, state: &mut AppState, p: &Palette, tab: &Browse
     };
     let mut entered = false;
     let content = |ui: &mut Ui| {
-        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-            ui.add(egui::Label::new(muted(p, message)).wrap());
-        });
+        if !message.trim().is_empty() {
+            egui::ScrollArea::vertical()
+                .max_height(ui_row(240.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(muted(p, message)).wrap());
+                });
+        }
         if dialog.kind != "prompt" {
             return;
         }
@@ -263,7 +365,9 @@ fn show_page_dialog(ui: &mut Ui, state: &mut AppState, p: &Palette, tab: &Browse
             state.browser.prompt_draft = Some((tab.browser_id.clone(), dialog.default_text.clone()));
         }
         if let Some((_, draft)) = &mut state.browser.prompt_draft {
-            ui.add_space(8.0);
+            if !message.trim().is_empty() {
+                ui.add_space(8.0);
+            }
             let width = ui.available_width();
             let field = text_field(ui, p, "page_prompt", draft, "Your answer", width, FieldStyle::default());
             if is_new {
@@ -272,8 +376,9 @@ fn show_page_dialog(ui: &mut Ui, state: &mut AppState, p: &Palette, tab: &Browse
             entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         }
     };
-    let confirm = TextButton::new(ButtonKind::Primary, confirm);
-    let answer = confirm_dialog(ui.ctx(), p, "page_dialog", WIDTH, &title, content, confirm);
+    let confirm_kind = if is_leaving { ButtonKind::Danger } else { ButtonKind::Primary };
+    let confirm = TextButton::new(confirm_kind, confirm);
+    let answer = confirm_dialog(ui.ctx(), p, "page_dialog", width, &title, content, confirm);
     let Some(accept) = answer.or(entered.then_some(true)) else { return };
     let text = state.browser.prompt_draft.take().map_or(String::new(), |(_, text)| text);
     if let Some(shown) = state.browser.tabs.iter_mut().find(|shown| shown.browser_id == tab.browser_id) {
@@ -303,11 +408,30 @@ fn show_agent_access(ui: &mut Ui, state: &AppState, p: &Palette) {
     }
     ui.vertical_centered(|ui| {
         ui.add_space(24.0);
+        let max_w = (ui.available_width() - 32.0).clamp(120.0, 440.0);
         if without_tools {
-            ui.label(muted(p, "Agents cannot use these tabs. Their tools are off in the daemon settings."));
+            ui.scope(|ui| {
+                ui.set_max_width(max_w);
+                ui.add(
+                    egui::Label::new(muted(
+                        p,
+                        "Agents cannot use these tabs. Their tools are off in the daemon settings.",
+                    ))
+                    .wrap(),
+                );
+            });
             return;
         }
-        ui.label(muted(p, "Agents cannot use these tabs. If you let them, they act with your logins."));
+        ui.scope(|ui| {
+            ui.set_max_width(max_w);
+            ui.add(
+                egui::Label::new(muted(
+                    p,
+                    "Agents cannot use these tabs. If you let them, they act with your logins.",
+                ))
+                .wrap(),
+            );
+        });
         ui.add_space(8.0);
         if TextButton::new(ButtonKind::Secondary, "Let agents use the browser").show(ui, p).clicked() {
             state.send_cmd(UiCommand::SetDaemonConfig(browser_tools_patch(true, config.browser_tools.is_some())));
@@ -321,14 +445,20 @@ fn is_blank(tab: &BrowserTabSummary) -> bool {
 
 fn show_blank_tab(ui: &mut Ui, state: &AppState, p: &Palette, tab: &BrowserTabSummary) {
     let hint = "Enter an address above, or open what runs on this computer.";
-    let open = TextButton::new(ButtonKind::Secondary, "Open localhost:3000");
-    if empty_state(ui, p, Icon::Globe, "New tab", hint, Some(open))
-        && let Some(handle) = &state.browser.handle
-    {
+    let mut open_local = false;
+    egui::ScrollArea::vertical()
+        .id_salt(("browser_blank_scroll", &tab.browser_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let open = TextButton::new(ButtonKind::Secondary, "Open localhost:3000");
+            open_local = empty_state(ui, p, Icon::Globe, "New tab", hint, Some(open));
+            show_agent_access(ui, state, p);
+            ui.add_space(16.0);
+        });
+    if open_local && let Some(handle) = &state.browser.handle {
         let url = "http://localhost:3000".to_owned();
         handle.send(BrowserCommand::Navigate { browser_id: tab.browser_id.clone(), url });
     }
-    show_agent_access(ui, state, p);
 }
 
 pub fn rail(ui: &Ui, state: &AppState, available: f32, others: impl FnOnce() -> f32) -> Rail {
@@ -453,12 +583,15 @@ fn show_navigation_bar_for(
             };
             *synced_ref = Some(sync_key);
         }
+    } else if !url_focused && synced_ref.is_some() {
+        draft_ref.clear();
+        *synced_ref = None;
     }
 
     let control_h = ui_row(CONTROL_HEIGHT);
     let bar_h = control_h + 12.0;
     let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), Sense::hover());
-    let row = Vec2::new(bar.width() - 2.0 * MARGIN, control_h);
+    let row = Vec2::new((bar.width() - 2.0 * MARGIN).max(0.0), control_h);
     let top = (bar.center().y - control_h * 0.5).round();
     let mut child = ui.new_child(
         UiBuilder::new()
@@ -498,7 +631,7 @@ fn show_navigation_bar_for(
         .clicked();
 
     let open_ext_w = 28.0;
-    let field_w = (child.available_width() - open_ext_w - 6.0).max(80.0);
+    let field_w = (child.available_width() - open_ext_w).max(0.0);
     let draft_for_field = match pane_id {
         Some(pid) => &mut state.browser.pane_url_drafts.entry(pid).or_default().0,
         None => &mut state.browser.url_draft,
@@ -512,6 +645,15 @@ fn show_navigation_bar_for(
         field_w,
         FieldStyle::default(),
     );
+    if url_resp.lost_focus() && child.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if let Some(tab) = active {
+            *draft_for_field = if tab.url == "about:blank" {
+                String::new()
+            } else {
+                tab.url.clone()
+            };
+        }
+    }
     let should_focus = match pane_id {
         Some(pid) if state.browser.focus_url_bar_pane == Some(pid) => {
             state.browser.focus_url_bar_pane = None;
@@ -525,6 +667,14 @@ fn show_navigation_bar_for(
     };
     if should_focus {
         url_resp.request_focus();
+        let len = draft_for_field.chars().count();
+        let mut edit = egui::TextEdit::load_state(child.ctx(), url_id).unwrap_or_default();
+        let range = egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(len),
+        );
+        edit.cursor.set_char_range(Some(range));
+        edit.store(child.ctx(), url_id);
     }
     let submitted = url_resp.lost_focus() && child.input(|i| i.key_pressed(Key::Enter));
 
@@ -615,28 +765,40 @@ fn show_empty_browser(ui: &mut Ui, state: &mut AppState, p: &Palette, pane_id: O
         "Install Chromium or Google Chrome (or set PASEO_BROWSER_BIN) to enable the embedded browser."
     };
 
-    let open_web = empty_state(
-        ui,
-        p,
-        Icon::Globe,
-        "No page open",
-        hint,
-        Some(TextButton::new(ButtonKind::Primary, "New tab")),
-    );
-    let open_local = ui
-        .vertical_centered(|ui| {
-            ui.add_space(8.0);
-            let clicked = TextButton::new(ButtonKind::Secondary, "Open localhost:3000")
-                .show(ui, p)
-                .clicked();
-            if let Some(ref bin) = state.browser.binary_path {
-                ui.add_space(10.0);
-                ui.label(muted(p, &format!("Engine: {bin}")));
-            }
-            clicked
-        })
-        .inner;
-    show_agent_access(ui, state, p);
+    let mut open_web = false;
+    let mut open_local = false;
+    egui::ScrollArea::vertical()
+        .id_salt(("browser_empty_scroll", pane_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            open_web = empty_state(
+                ui,
+                p,
+                Icon::Globe,
+                "No page open",
+                hint,
+                Some(TextButton::new(ButtonKind::Primary, "New tab")),
+            );
+            open_local = ui
+                .vertical_centered(|ui| {
+                    ui.add_space(8.0);
+                    let clicked = TextButton::new(ButtonKind::Secondary, "Open localhost:3000")
+                        .show(ui, p)
+                        .clicked();
+                    if let Some(ref bin) = state.browser.binary_path {
+                        ui.add_space(10.0);
+                        ui.scope(|ui| {
+                            ui.set_max_width((ui.available_width() - 32.0).clamp(120.0, 440.0));
+                            let display_bin = crate::display::home_relative(Path::new(bin));
+                            ui.add(egui::Label::new(muted(p, format!("Engine: {display_bin}"))).wrap());
+                        });
+                    }
+                    clicked
+                })
+                .inner;
+            show_agent_access(ui, state, p);
+            ui.add_space(16.0);
+        });
     if open_web {
         if let Some(pid) = pane_id {
             state.create_browser_in_pane(pid);
@@ -675,9 +837,10 @@ fn show_viewport_for(
     let avail = ui.available_size();
     let vp_w = avail.x.max(1.0);
     let vp_h = avail.y.max(1.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(vp_w, vp_h), Sense::click_and_drag());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(vp_w, vp_h), Sense::hover());
     let vp_id = Id::unique(("paseo_browser_viewport", pane_id, &tab.browser_id));
     let interact = ui.interact(rect, vp_id, Sense::click_and_drag());
+    interact.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, tab_label(tab)));
     let dragging_tab = crate::ui::tab_drag::is_active(ui.ctx());
     if pane_id.is_some() && !dragging_tab {
         crate::pane::scrub(rect);
@@ -706,10 +869,18 @@ fn show_viewport_for(
     if let Some(tex) = state.browser.textures.get(&tab.browser_id) {
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+        if tab.is_loading {
+            paint_loading_bar(ui, p, rect);
+        }
+    } else if !tab.is_loading && (state.browser.error.is_some() || tab.error.is_some()) {
+        paint_viewport_error(ui, p, rect, "Could not load page");
     } else {
-        let center = rect.center();
-        let t = ui.input(|i| i.time);
-        paint_spinner(ui.painter(), center, 10.0, p.foreground_muted, t);
+        let label = if tab.is_loading {
+            "Loading page…"
+        } else {
+            "Starting browser…"
+        };
+        paint_viewport_loading(ui, p, rect, label);
     }
 
     if pane_id.is_some() && !is_active && interact.has_focus() {
@@ -717,22 +888,22 @@ fn show_viewport_for(
     }
     let focused = interact.has_focus() && (pane_id.is_none() || is_active);
     if !dragging_tab
-        && (resp.clicked()
-            || interact.clicked()
+        && (interact.clicked()
             || interact.drag_started()
             || (interact.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed())))
     {
         interact.request_focus();
     }
-    if focused && state.active_view == ActiveView::Cua {
+    if focused {
+        let capture_escape = state.active_view == ActiveView::Cua;
         ui.memory_mut(|memory| {
-            let all = egui::EventFilter {
+            let filter = egui::EventFilter {
                 tab: true,
                 horizontal_arrows: true,
                 vertical_arrows: true,
-                escape: true,
+                escape: capture_escape,
             };
-            memory.set_focus_lock_filter(vp_id, all);
+            memory.set_focus_lock_filter(vp_id, filter);
         });
     }
 
@@ -807,8 +978,16 @@ fn show_viewport_for(
                 });
             }
             Event::MouseWheel {
-                delta, modifiers, ..
+                unit,
+                delta,
+                modifiers,
+                ..
             } if pointer_in => {
+                let scale = match unit {
+                    MouseWheelUnit::Point => 1.0,
+                    MouseWheelUnit::Line => 40.0,
+                    MouseWheelUnit::Page => rect.height().max(240.0),
+                };
                 let (x, y) = to_page(pointer_pos.unwrap_or(rect.center()));
                 handle.send(BrowserCommand::Mouse {
                     browser_id: bid.clone(),
@@ -818,8 +997,8 @@ fn show_viewport_for(
                     button: BrowserMouseButton::None,
                     clicks: 0,
                     modifiers: egui_modifiers(*modifiers),
-                    delta_x: f64::from(-delta.x * 40.0),
-                    delta_y: f64::from(-delta.y * 40.0),
+                    delta_x: f64::from(-delta.x * scale),
+                    delta_y: f64::from(-delta.y * scale),
                 });
             }
             Event::Text(text) if focused && !text.is_empty() => {
@@ -878,7 +1057,7 @@ fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: Pat
     let p = state.palette;
     ui.spacing_mut().item_spacing.y = 0.0;
 
-    let (label, tabs_snapshot, selected_id, profile_error) = {
+    let (label, tabs_snapshot, selected_id, profile_error, engine_running) = {
         let Some(profile) = state.browser.isolated_profiles.get_mut(&profile_dir) else {
             return;
         };
@@ -901,6 +1080,7 @@ fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: Pat
             profile.tabs.clone(),
             active.as_ref().map(|t| t.browser_id.clone()),
             profile.error.clone(),
+            profile.engine_running,
         )
     };
     let active_tab = selected_id
@@ -923,12 +1103,15 @@ fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: Pat
         })
     });
 
-    let bar_h = ui_row(CONTROL_HEIGHT) + 10.0;
+    let bar_h = ui_row(CONTROL_HEIGHT) + 12.0;
     let (banner_rect, _) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), Sense::hover());
     ui.painter()
         .rect_filled(banner_rect, CornerRadius::ZERO, p.surface1);
-    let inner = banner_rect.shrink2(Vec2::new(MARGIN, 0.0));
+    let inner = Rect::from_min_size(
+        Pos2::new(banner_rect.left() + MARGIN, banner_rect.top()),
+        Vec2::new((banner_rect.width() - 2.0 * MARGIN).max(0.0), banner_rect.height()),
+    );
     let mut bar_ui = ui.new_child(
         UiBuilder::new()
             .max_rect(inner)
@@ -952,35 +1135,50 @@ fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: Pat
         ui.spacing_mut().item_spacing.x = 6.0;
         let badge_text = format!("Isolated profile: {label}");
         let pill_font = ui_font(Weight::SemiBold, 12.0);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(badge_text.clone(), pill_font, p.accent_text());
-        let pill_w = (galley.size().x + 28.0).min(ui.available_width().max(120.0));
+        let pill_fill = p.accent_tint(0.14);
+        let pill_ink = p.status_text(p.accent_text(), p.surface1.blend(pill_fill));
+        let avail_w = ui.available_width().max(0.0);
+        let max_pill_w = if tabs_snapshot.len() > 1 {
+            avail_w.min(ui_row(260.0))
+        } else {
+            avail_w
+        };
+        let galley = truncated_galley(
+            ui.painter(),
+            &badge_text,
+            pill_font,
+            pill_ink,
+            (max_pill_w - 30.0).max(0.0),
+        );
+        let pill_w = (galley.size().x + 30.0).min(max_pill_w);
         let pill_h = ui_row(22.0);
         let (pill_rect, pill_resp) =
             ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
-        let radius = CornerRadius::same(if p.win2k { 0 } else { 6 });
+        let radius = chrome_radius(&p, 6);
         ui.painter().rect(
             pill_rect,
             radius,
-            p.accent_tint(0.14),
+            pill_fill,
             Stroke::new(1.0, p.accent_tint(0.35)),
             StrokeKind::Inside,
         );
-        paint_icon(
-            ui,
-            Icon::ShieldCheck,
-            Pos2::new(pill_rect.left() + 11.0, pill_rect.center().y),
-            13.0,
-            p.accent_text(),
-        );
-        ui.painter().galley(
+        if pill_rect.width() >= 20.0 {
+            paint_icon(
+                ui,
+                Icon::ShieldCheck,
+                Pos2::new(pill_rect.left() + 12.0, pill_rect.center().y),
+                13.0,
+                pill_ink,
+            );
+        }
+        let clip = ui.painter().with_clip_rect(pill_rect);
+        clip.galley(
             Pos2::new(
-                pill_rect.left() + 21.0,
-                (pill_rect.center().y - galley.size().y * 0.5).round(),
+                pill_rect.left() + 22.0,
+                row_galley_top(ui.painter(), pill_rect.center().y, &galley),
             ),
             galley,
-            p.accent_text(),
+            pill_ink,
         );
         pill_resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &badge_text));
         tooltip(
@@ -988,33 +1186,52 @@ fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: Pat
             &p,
             &format!(
                 "Cookies and logins stay separate from the default browser profile.\n{}",
-                profile_dir.display()
+                crate::display::home_relative(&profile_dir)
             ),
             None,
         );
 
         if tabs_snapshot.len() > 1 {
-            for (idx, tab) in tabs_snapshot.iter().enumerate() {
-                let is_sel = selected_id.as_deref() == Some(tab.browser_id.as_str());
-                let title = crate::display::head(&tab_label(tab), 24);
-                let kind = if is_sel {
-                    ButtonKind::Secondary
-                } else {
-                    ButtonKind::Ghost
-                };
-                ui.push_id(("iso_tab", idx, &tab.browser_id), |ui| {
-                    if TextButton::new(kind, &title).show(ui, &p).clicked() {
-                        select_iso_tab = Some(tab.browser_id.clone());
-                    }
-                    if IconButton::new(Icon::X, &format!("Close {title}"))
-                        .small()
-                        .show(ui, &p)
-                        .clicked()
-                    {
-                        close_iso_tab = Some(tab.browser_id.clone());
-                    }
+            egui::ScrollArea::horizontal()
+                .id_salt(("iso_tabs_scroll", &profile_dir))
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (idx, tab) in tabs_snapshot.iter().enumerate() {
+                            let is_sel = selected_id.as_deref() == Some(tab.browser_id.as_str());
+                            let full_title = tab_label(tab);
+                            let title = crate::display::head(&full_title, 24);
+                            let kind = if is_sel {
+                                ButtonKind::Secondary
+                            } else {
+                                ButtonKind::Ghost
+                            };
+                            ui.push_id(("iso_tab", idx, &tab.browser_id), |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let btn = TextButton::new(kind, &title).show(ui, &p);
+                                    let btn = if title != full_title {
+                                        tooltip(btn, &p, &full_title, None)
+                                    } else {
+                                        btn
+                                    };
+                                    if btn.clicked() {
+                                        select_iso_tab = Some(tab.browser_id.clone());
+                                    }
+                                    if IconButton::new(Icon::X, &format!("Close {full_title}"))
+                                        .small()
+                                        .show(ui, &p)
+                                        .clicked()
+                                    {
+                                        close_iso_tab = Some(tab.browser_id.clone());
+                                    }
+                                });
+                            });
+                        }
+                    });
                 });
-            }
         }
     });
     hairline(ui, &p);
@@ -1035,6 +1252,7 @@ fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: Pat
     {
         profile.tabs.retain(|t| t.browser_id != tab_id);
         profile.textures.remove(&tab_id);
+        profile.last_viewport_sizes.retain(|(_, id), _| id != &tab_id);
         profile.closing.insert(tab_id.clone());
         profile.handle.close_tab(tab_id);
         profile.selected_tab_id = profile.tabs.last().map(|t| t.browser_id.clone());
@@ -1068,12 +1286,15 @@ fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: Pat
                 };
                 profile.url_synced_for = Some(sync_key);
             }
+        } else if !url_focused && profile.url_synced_for.is_some() {
+            profile.url_draft.clear();
+            profile.url_synced_for = None;
         }
         let control_h = ui_row(CONTROL_HEIGHT);
         let nav_h = control_h + 12.0;
         let (bar, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), nav_h), Sense::hover());
-        let row = Vec2::new(bar.width() - 2.0 * MARGIN, control_h);
+        let row = Vec2::new((bar.width() - 2.0 * MARGIN).max(0.0), control_h);
         let top = (bar.center().y - control_h * 0.5).round();
         let mut child = ui.new_child(
             UiBuilder::new()
@@ -1110,7 +1331,7 @@ fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: Pat
             .clicked();
 
         let open_ext_w = 28.0;
-        let field_w = (child.available_width() - open_ext_w - 6.0).max(80.0);
+        let field_w = (child.available_width() - open_ext_w).max(0.0);
         let url_resp = text_field(
             &mut child,
             &p,
@@ -1120,9 +1341,27 @@ fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: Pat
             field_w,
             FieldStyle::default(),
         );
+        if url_resp.lost_focus() && child.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            if let Some(ref tab) = active_tab {
+                profile.url_draft = if tab.url == "about:blank" {
+                    String::new()
+                } else {
+                    tab.url.clone()
+                };
+            }
+        }
         if profile.focus_url_bar {
             profile.focus_url_bar = false;
             url_resp.request_focus();
+            let len = profile.url_draft.chars().count();
+            let mut edit = egui::TextEdit::load_state(child.ctx(), url_id).unwrap_or_default();
+            let range = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(len),
+            );
+            edit.cursor.set_char_range(Some(range));
+            edit.store(child.ctx(), url_id);
         }
         submitted = url_resp.lost_focus() && child.input(|i| i.key_pressed(Key::Enter));
 
@@ -1202,7 +1441,7 @@ fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: Pat
     let tab_error = active_tab.as_ref().and_then(|t| t.error.as_ref());
     if let Some(err) = profile_error.as_ref().or(tab_error) {
         egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(10, 8))
+            .inner_margin(egui::Margin::symmetric(MARGIN as i8, 8))
             .show(ui, |ui| {
                 notice(ui, &p, Icon::CircleAlert, Tone::Danger, err);
             });
@@ -1210,17 +1449,53 @@ fn show_isolated_browser_tab(ui: &mut Ui, state: &mut AppState, profile_dir: Pat
 
     let Some(tab) = active_tab else {
         state.sync_browser_screencast(false);
-        let hint = format!(
-            "Opening isolated browser profile for {label}. Cookies and logins stay separate from the default browser."
-        );
-        if empty_state(
-            ui,
-            &p,
-            Icon::ShieldCheck,
-            "Starting isolated browser",
-            &hint,
-            Some(TextButton::new(ButtonKind::Secondary, "Default profile")),
-        ) {
+        let (icon, title, hint, show_spinner) = if profile_error.is_some() {
+            (
+                Icon::CircleAlert,
+                "Isolated browser unavailable",
+                format!("Could not start the isolated browser profile for {label}."),
+                false,
+            )
+        } else if engine_running {
+            (
+                Icon::ShieldCheck,
+                "No page open",
+                "Enter an http:// or https:// address above, or return to the default profile."
+                    .to_owned(),
+                false,
+            )
+        } else {
+            (
+                Icon::ShieldCheck,
+                "Starting isolated browser",
+                format!(
+                    "Opening isolated browser profile for {label}. Cookies and logins stay separate from the default browser."
+                ),
+                true,
+            )
+        };
+        let mut back_to_default = false;
+        egui::ScrollArea::vertical()
+            .id_salt(("iso_empty_scroll", &profile_dir))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                back_to_default = empty_state(
+                    ui,
+                    &p,
+                    icon,
+                    title,
+                    &hint,
+                    Some(TextButton::new(ButtonKind::Secondary, "Default profile")),
+                );
+                if show_spinner {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(12.0);
+                        loading_mark(ui, &p);
+                    });
+                }
+                ui.add_space(16.0);
+            });
+        if back_to_default {
             state.return_to_default_browser_profile();
         }
         return;
@@ -1243,9 +1518,10 @@ fn show_isolated_viewport(
     let avail = ui.available_size();
     let vp_w = avail.x.max(1.0);
     let vp_h = avail.y.max(1.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(vp_w, vp_h), Sense::click_and_drag());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(vp_w, vp_h), Sense::hover());
     let vp_id = Id::unique(("paseo_isolated_browser_viewport", profile_dir, &tab.browser_id));
     let interact = ui.interact(rect, vp_id, Sense::click_and_drag());
+    interact.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, tab_label(tab)));
     let dragging_tab = crate::ui::tab_drag::is_active(ui.ctx());
 
     let req_w = rect.width().round().max(240.0) as u32;
@@ -1272,20 +1548,40 @@ fn show_isolated_viewport(
     if let Some(tex) = profile.textures.get(&tab.browser_id) {
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+        if tab.is_loading {
+            paint_loading_bar(ui, p, rect);
+        }
+    } else if !tab.is_loading && (profile.error.is_some() || tab.error.is_some()) {
+        paint_viewport_error(ui, p, rect, "Could not load page");
     } else {
-        let center = rect.center();
-        let t = ui.input(|i| i.time);
-        paint_spinner(ui.painter(), center, 10.0, p.foreground_muted, t);
+        let label = if tab.is_loading {
+            "Loading page…"
+        } else {
+            "Starting isolated browser…"
+        };
+        paint_viewport_loading(ui, p, rect, label);
     }
 
     let focused = interact.has_focus();
     if !dragging_tab
-        && (resp.clicked()
-            || interact.clicked()
+        && (interact.clicked()
             || interact.drag_started()
             || (interact.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed())))
     {
         interact.request_focus();
+    }
+    if focused {
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                vp_id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: false,
+                },
+            );
+        });
     }
 
     if dragging_tab || tab.dialog.is_some() {
@@ -1351,8 +1647,16 @@ fn show_isolated_viewport(
                 });
             }
             Event::MouseWheel {
-                delta, modifiers, ..
+                unit,
+                delta,
+                modifiers,
+                ..
             } if pointer_in => {
+                let scale = match unit {
+                    MouseWheelUnit::Point => 1.0,
+                    MouseWheelUnit::Line => 40.0,
+                    MouseWheelUnit::Page => rect.height().max(240.0),
+                };
                 let (x, y) = to_page(pointer_pos.unwrap_or(rect.center()));
                 profile.handle.send(BrowserCommand::Mouse {
                     browser_id: bid.clone(),
@@ -1362,8 +1666,8 @@ fn show_isolated_viewport(
                     button: BrowserMouseButton::None,
                     clicks: 0,
                     modifiers: egui_modifiers(*modifiers),
-                    delta_x: f64::from(-delta.x * 40.0),
-                    delta_y: f64::from(-delta.y * 40.0),
+                    delta_x: f64::from(-delta.x * scale),
+                    delta_y: f64::from(-delta.y * scale),
                 });
             }
             Event::Text(text) if focused && !text.is_empty() => {
@@ -1417,7 +1721,7 @@ fn show_isolated_page_dialog(
     tab: &BrowserTabSummary,
     dialog: &PageDialog,
 ) {
-    const WIDTH: f32 = 420.0;
+    let width = ui_row(420.0);
     let is_leaving = dialog.kind == "beforeunload";
     let (title, message, confirm) = if is_leaving {
         ("Leave this page?".to_owned(), "Your changes may not be saved.", "Leave")
@@ -1426,9 +1730,14 @@ fn show_isolated_page_dialog(
     };
     let mut entered = false;
     let content = |ui: &mut Ui| {
-        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-            ui.add(egui::Label::new(muted(p, message)).wrap());
-        });
+        if !message.trim().is_empty() {
+            egui::ScrollArea::vertical()
+                .max_height(ui_row(240.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(muted(p, message)).wrap());
+                });
+        }
         if dialog.kind != "prompt" {
             return;
         }
@@ -1443,7 +1752,9 @@ fn show_isolated_page_dialog(
             profile.prompt_draft = Some((tab.browser_id.clone(), dialog.default_text.clone()));
         }
         if let Some((_, draft)) = &mut profile.prompt_draft {
-            ui.add_space(8.0);
+            if !message.trim().is_empty() {
+                ui.add_space(8.0);
+            }
             let width = ui.available_width();
             let field = text_field(
                 ui,
@@ -1460,8 +1771,9 @@ fn show_isolated_page_dialog(
             entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         }
     };
-    let confirm = TextButton::new(ButtonKind::Primary, confirm);
-    let answer = confirm_dialog(ui.ctx(), p, "iso_page_dialog", WIDTH, &title, content, confirm);
+    let confirm_kind = if is_leaving { ButtonKind::Danger } else { ButtonKind::Primary };
+    let confirm = TextButton::new(confirm_kind, confirm);
+    let answer = confirm_dialog(ui.ctx(), p, "iso_page_dialog", width, &title, content, confirm);
     let Some(accept) = answer.or(entered.then_some(true)) else {
         return;
     };
@@ -1804,5 +2116,113 @@ mod tests {
         assert!(got_shutdown, "isolated profile should receive Shutdown");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn closing_tab_prunes_viewport_size_cache_and_wheel_scales_by_unit() {
+        let (ctx, mut state) = test_ctx_and_state();
+        let (handle, mut commands) = crate::browser::BrowserHandle::for_tests();
+        state.browser.handle = Some(handle);
+        state.browser.tabs = vec![BrowserTabSummary {
+            browser_id: "tab-1".into(),
+            url: "http://localhost:3000/".into(),
+            title: "App".into(),
+            width: 900,
+            height: 600,
+            ..BrowserTabSummary::default()
+        }];
+        state.browser.selected_tab_id = Some("tab-1".into());
+
+        // First render populates last_viewport_sizes.
+        show(&ctx, &mut state, Vec::new());
+        assert!(
+            state
+                .browser
+                .last_viewport_sizes
+                .keys()
+                .any(|(_, id)| id == "tab-1")
+        );
+        while commands.try_recv().is_ok() {}
+
+        // Point wheel delta is forwarded 1:1 (not multiplied by 40x), Line is multiplied by 40x.
+        let hover = Pos2::new(450.0, 300.0);
+        show(
+            &ctx,
+            &mut state,
+            vec![
+                Event::PointerMoved(hover),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -12.0),
+                    modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Line,
+                    delta: Vec2::new(0.0, -2.0),
+                    modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ],
+        );
+        let mut wheel_ys = Vec::new();
+        while let Ok(cmd) = commands.try_recv() {
+            if let BrowserCommand::Mouse {
+                kind: BrowserMouseKind::Wheel,
+                delta_y,
+                ..
+            } = cmd
+            {
+                wheel_ys.push(delta_y);
+            }
+        }
+        assert_eq!(wheel_ys, [12.0, 80.0], "wheel delta should respect MouseWheelUnit");
+
+        // Closing the tab cleans up its viewport size cache entry.
+        close_tab(&mut state, "tab-1".into());
+        assert!(
+            state
+                .browser
+                .last_viewport_sizes
+                .keys()
+                .all(|(_, id)| id != "tab-1")
+        );
+    }
+
+    #[test]
+    fn closing_last_tab_clears_url_bar_and_failed_load_shows_static_error_state() {
+        let (ctx, mut state) = test_ctx_and_state();
+        let (handle, _commands) = crate::browser::BrowserHandle::for_tests();
+        state.browser.handle = Some(handle);
+        state.browser.tabs = vec![BrowserTabSummary {
+            browser_id: "tab-err".into(),
+            url: "http://localhost:3000/broken".into(),
+            is_loading: false,
+            error: Some("Navigation failed: net::ERR_CONNECTION_REFUSED".into()),
+            ..BrowserTabSummary::default()
+        }];
+        state.browser.selected_tab_id = Some("tab-err".into());
+
+        // Failed navigation with no texture should show static error state, not an endless loading label.
+        let texts = show(&ctx, &mut state, Vec::new());
+        assert_eq!(state.browser.url_draft, "http://localhost:3000/broken");
+        assert!(
+            texts.iter().any(|(text, _)| text == "Could not load page"),
+            "expected static error state, got: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|(text, _)| text == "Starting browser…"),
+            "failed tab must not show Starting browser spinner: {texts:?}"
+        );
+
+        // Closing the last tab clears the URL bar draft on the next pass.
+        close_tab(&mut state, "tab-err".into());
+        let _ = show(&ctx, &mut state, Vec::new());
+        assert!(
+            state.browser.url_draft.is_empty(),
+            "closing the last tab should clear the URL bar draft, got: {:?}",
+            state.browser.url_draft
+        );
+        assert!(state.browser.url_synced_for.is_none());
     }
 }

@@ -211,6 +211,38 @@ static PIRATES: Files = files!(
     }
 );
 
+static ATLANTIS: Files = Files {
+    stage: file!("atlantis/stage"),
+    fighters: [
+        file!("atlantis/fighter-a", (136.0, 76.0), (78.0, 74.0)),
+        file!("atlantis/fighter-b", (136.0, 76.0), (78.0, 74.0)),
+    ],
+    judge: file!("atlantis/judge", (164.0, 184.0), (82.0, 184.0)),
+    throne: file!("atlantis/throne", (41.0, 46.0), (20.0, 45.0)),
+    busts: file!("atlantis/busts", (128.0, 128.0), (0.0, 0.0)),
+    faces: file!("atlantis/faces", (34.0, 34.0), (0.0, 0.0)),
+    beasts: file!("atlantis/beasts", (90.0, 98.0), (45.0, 91.0)),
+    letters: PIRATES.letters,
+    letter_widths: PIRATES.letter_widths,
+    set: Set {
+        cry: "INTO THE ABYSS!",
+        prey: "Leviathan bait",
+        wet: true,
+        ground: 144.0,
+        pit: 214.0,
+        roam: 38.0,
+        throne: pos2(320.0, 97.0),
+        eyes: 20.0,
+        gaze: pos2(82.0, 80.0),
+        discs: [pos2(225.0, 66.0), pos2(415.0, 66.0)],
+        disc: 17.0,
+        rims: &[],
+        crowd: &[part(156.0, 27.0, 72.0, 30.0), part(426.0, 32.0, 114.0, 24.0)],
+        flames: &[],
+        lamps: &[(pos2(267.0, 74.0), NEON), (pos2(373.0, 74.0), NEON)],
+    },
+};
+
 static SAMURAI: Files = files!(
     "samurai",
     ((95.0, 77.0), (41.0, 76.0)),
@@ -344,6 +376,7 @@ fn files(theme: Theme) -> &'static Files {
     match theme {
         Theme::Gladiators => &GLADIATORS,
         Theme::Pirates => &PIRATES,
+        Theme::Atlantis => &ATLANTIS,
         Theme::Samurai => &SAMURAI,
         Theme::Space => &SPACE,
         Theme::Western => &WESTERN,
@@ -358,6 +391,7 @@ pub const STAGE: Vec2 = vec2(640.0, 224.0);
 const LETTER_ROW: f32 = 52.0;
 
 pub struct Art {
+    pub theme: Theme,
     pub set: &'static Set,
     pub stage: Sheet,
     pub fighters: [Sheet; 2],
@@ -381,6 +415,7 @@ impl Art {
             Banner::Versus => 0,
             Banner::Fight => 1,
             Banner::Finish => 2,
+            Banner::Pit if self.theme == Theme::Atlantis => return None,
             Banner::Pit => 3,
             Banner::Victory => 4,
             Banner::Spared => 5,
@@ -399,6 +434,7 @@ pub fn load(ctx: &Context, theme: Theme) -> Arc<OnceLock<Art>> {
     let decode = move || {
         let sheet = |file: File| Sheet::load(&ctx, file);
         let art = Art {
+            theme,
             set: &files.set,
             stage: sheet(files.stage),
             fighters: files.fighters.map(sheet),

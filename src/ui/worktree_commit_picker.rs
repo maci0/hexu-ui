@@ -14,11 +14,25 @@ pub(super) fn commit_sha(input: &str) -> Option<&str> {
         .then_some(sha)
 }
 
+/// Abbreviate long Git commit SHAs for compact pill and menu detail display.
+pub(super) fn short_sha(sha: &str) -> &str {
+    let sha = sha.trim();
+    if sha.len() > 12 && sha.is_char_boundary(8) {
+        &sha[..8]
+    } else {
+        sha
+    }
+}
+
 pub(super) fn show_candidate(ui: &mut Ui, p: &Palette, sha: &str, selected: Option<&str>) -> bool {
+    let sha = sha.trim();
+    let detail = short_sha(sha);
     let row = MenuRow {
         label: "Use commit SHA",
-        detail: sha,
-        selected: selected == Some(sha),
+        detail,
+        usage_note: if detail != sha { sha } else { "" },
+        announce_detail: true,
+        selected: selected.is_some_and(|current| current.trim().eq_ignore_ascii_case(sha)),
         ..Default::default()
     };
     menu_row(ui, p, row).clicked()
@@ -45,6 +59,36 @@ mod tests {
             assert_eq!(commit_sha(bad), None, "{bad}");
         }
         assert_eq!(commit_sha(&"0".repeat(65)), None);
+    }
+
+    #[test]
+    fn abbreviates_long_commit_shas_for_display() {
+        assert_eq!(short_sha("12ab"), "12ab");
+        assert_eq!(short_sha("  12ab  "), "12ab");
+        assert_eq!(short_sha("123456789abc"), "123456789abc");
+        let full = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b";
+        assert_eq!(short_sha(full), "9f86d081");
+        assert_eq!(short_sha(&format!("  {full}  ")), "9f86d081");
+    }
+
+    #[test]
+    fn candidate_row_shows_abbreviated_sha_for_full_commit() {
+        let (ctx, state) = crate::ui::tests::test_ctx_and_state();
+        let full = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b";
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            assert!(!show_candidate(ui, &state.palette, full, Some(&full.to_uppercase())));
+        });
+        output.textures_delta.clear();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "Use commit SHA"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "9f86d081"), "{texts:?}");
     }
 
     #[test]

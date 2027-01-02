@@ -3,6 +3,7 @@
 use super::{ACTIVITIES, AMBER, Groove};
 use crate::band::{Note, Touch};
 use crate::state::AppState;
+use crate::theme::{Palette, ui_px};
 use crate::ui::widgets::tooltip;
 use egui::{Align2, Color32, CursorIcon, FontId, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
 use std::fmt::Write;
@@ -52,9 +53,15 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, rect: Rect, channels: &[Gr
     if hold.as_ref().is_some_and(|(g, _)| live.is_none_or(|l| l.id != g.id)) {
         *hold = None;
     }
-    let response = ui.interact(rect, Id::unique("vibe_dump"), Sense::click());
+    let response = ui.interact(
+        rect,
+        Id::unique("vibe_dump"),
+        if live.is_some() { Sense::click() } else { Sense::hover() },
+    );
     if let Some(source) = live {
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
+        let crt_p = Palette { border_focus: PHOSPHOR, ..state.palette };
+        crate::ui::widgets::paint_focus_ring(ui, &crt_p, rect.shrink(2.0), &response);
         if response.clicked() {
             *hold = if hold.is_some() { None } else { Some((source.clone(), now)) };
         }
@@ -78,11 +85,12 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, rect: Rect, channels: &[Gr
     } else {
         82.0
     };
-    let size = (area.width() / (cells * 0.63)).clamp(9.5, 14.0);
+    let fit = area.width() / (cells * 0.63);
+    let size = ui_px(fit.clamp(9.5, 14.0)).min(fit.max(9.5));
     let font = FontId::monospace(size);
     let unit = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
     let pitch = size * 1.35;
-    let rows = if compact { 1 } else { ((area.height() - 5.0) / pitch).floor() as usize - 1 };
+    let rows = if compact { 1 } else { (((area.height() - 5.0) / pitch).floor() as usize).saturating_sub(1).max(1) };
     let top = area.center().y - (rows as f32 - f32::from(compact)) * pitch * 0.5;
     let at = |x: f32, row: usize| pos2(area.left() + unit * x, top + row as f32 * pitch);
     let write = |x, row, value: &str, ink| {
@@ -92,8 +100,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, rect: Rect, channels: &[Gr
     let status = if hold.is_some() { AMBER } else { PHOSPHOR };
     let ascii = if bytes == 8 { 32.0 } else { 57.0 };
     let side = if bytes == 8 { 42.0 } else { 76.0 };
-    let notes = source.into_iter().flat_map(|g| g.notes.iter()).take_while(|n| n.at <= clock);
-    let count = notes.clone().count();
+    let count = source.map_or(0, |g| g.notes.partition_point(|n| n.at <= clock));
     let agent = source.map_or("NO AGENT", |g| g.title.as_str());
     let channel = if source.is_some() { index + 1 } else { 0 };
     if !compact {
@@ -103,8 +110,12 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, rect: Rect, channels: &[Gr
         write(ascii, 0, &format!("ASCII {channel:02}"), DIM);
     }
     let start = (count + 1).saturating_sub(rows);
-    let buffer = std::iter::once(text_record(agent)).chain(notes.map(record));
-    for (row, data) in buffer.enumerate().skip(start) {
+    for row in start..=count {
+        let data = if row == 0 {
+            text_record(agent)
+        } else {
+            record(&source.unwrap().notes[row - 1])
+        };
         let y = row - start + usize::from(!compact);
         let newest = row == count;
         let ink = if newest { Color32::from_rgb(191, 255, 194) } else { PHOSPHOR };

@@ -17,6 +17,7 @@ pub const TEXT: Color32 = rgb(0x222222);
 pub const INK: Color32 = Color32::BLACK;
 pub const PAPER: Color32 = Color32::WHITE;
 pub const SELECTION: Color32 = rgb(0xCCCCFF);
+const SELECTION_HOT: Color32 = rgb(0xDDDDFF);
 pub const THUMB: Color32 = rgb(0x9999CC);
 pub const ACCENT_EDGE: Color32 = rgb(0x666699);
 pub const ACCENT: Color32 = rgb(0x333366);
@@ -57,7 +58,7 @@ pub fn style(style: &mut egui::Style) {
 }
 
 fn pixel(p: &Painter) -> f32 {
-    1.0 / p.ctx().pixels_per_point()
+    crate::win2k::line(p.ctx().pixels_per_point())
 }
 
 fn aligned(p: &Painter, r: Rect) -> Rect {
@@ -65,13 +66,19 @@ fn aligned(p: &Painter, r: Rect) -> Rect {
 }
 
 fn edge(m: &mut Mesh, r: Rect, w: f32, light: Color32, dark: Color32) {
-    if !r.is_positive() {
+    if r.width() < 2.0 * w || r.height() < 2.0 * w {
         return;
     }
-    m.add_colored_rect(r.with_max_y(r.top() + w), light);
-    m.add_colored_rect(r.with_max_x(r.left() + w), light);
-    m.add_colored_rect(r.with_min_y(r.bottom() - w), dark);
-    m.add_colored_rect(r.with_min_x(r.right() - w), dark);
+    m.add_colored_rect(Rect::from_min_max(r.min, Pos2::new(r.right() - w, r.top() + w)), light);
+    m.add_colored_rect(
+        Rect::from_min_max(Pos2::new(r.left(), r.top() + w), Pos2::new(r.left() + w, r.bottom() - w)),
+        light,
+    );
+    m.add_colored_rect(Rect::from_min_max(Pos2::new(r.left(), r.bottom() - w), r.max), dark);
+    m.add_colored_rect(
+        Rect::from_min_max(Pos2::new(r.right() - w, r.top()), Pos2::new(r.right(), r.bottom() - w)),
+        dark,
+    );
 }
 
 pub fn frame(p: &Painter, r: Rect, fill: Color32, inset: bool) {
@@ -85,7 +92,10 @@ pub fn frame(p: &Painter, r: Rect, fill: Color32, inset: bool) {
 /// The etched box of a group of controls, with lines as thick as `w`.
 pub fn group(r: Rect, fill: Color32, w: f32) -> Mesh {
     let mut m = Mesh::default();
-    let r = r.round_to_pixels(1.0 / w);
+    let r = if w > 0.0 { r.round_to_pixels(1.0 / w) } else { r };
+    if !r.is_positive() {
+        return m;
+    }
     m.add_colored_rect(r, fill);
     edge(&mut m, r, w, SHADOW, SHADOW);
     edge(&mut m, r.shrink(w), w, PAPER, PAPER);
@@ -103,11 +113,16 @@ pub fn ridges(p: &Painter, span: Rect, center: f32, gap: f32) {
         for i in 0..6 {
             let y = side.center().y + (i as f32 - 2.5) * 3.0 - w;
             let line = aligned(p, Rect::from_min_size(Pos2::new(side.left(), y), Vec2::new(side.width(), w)));
-            m.add_colored_rect(line, RIDGE);
-            m.add_colored_rect(line.translate(Vec2::new(0.0, w)), PAPER);
+            let shine = line.translate(Vec2::new(0.0, w));
+            if line.top() >= side.top() && shine.bottom() <= side.bottom() {
+                m.add_colored_rect(line, RIDGE);
+                m.add_colored_rect(shine, PAPER);
+            }
         }
     }
-    p.add(Shape::mesh(m));
+    if !m.is_empty() {
+        p.add(Shape::mesh(m));
+    }
 }
 
 pub fn caption(p: &Painter, rect: Rect, kind: WindowButton, hot: bool, held: bool, focus: bool) {
@@ -129,18 +144,24 @@ pub fn caption(p: &Painter, rect: Rect, kind: WindowButton, hot: bool, held: boo
         held,
         w,
     );
-    p.add(Shape::mesh(m));
     match kind {
         WindowButton::Close => {}
         WindowButton::MaximizeRestore => {
-            let nested = Rect::from_min_max(inner.min, inner.center() + Vec2::splat(w));
-            p.rect_stroke(aligned(p, nested), 0, Stroke::new(w, INK), StrokeKind::Inside);
+            let nested = aligned(p, Rect::from_min_max(inner.min, inner.center() + Vec2::splat(w)));
+            edge(&mut m, nested, w, INK, INK);
         }
         WindowButton::Minimize => {
-            let bar = Rect::from_center_size(r.center(), Vec2::new(inner.width() - 2.0 * w, 3.0 * w));
-            p.rect(aligned(p, bar), 0, PAPER, Stroke::new(w, INK), StrokeKind::Inside);
+            let bar = aligned(
+                p,
+                Rect::from_center_size(r.center(), Vec2::new((inner.width() - 2.0 * w).max(0.0), 3.0 * w)),
+            );
+            if bar.is_positive() {
+                m.add_colored_rect(bar, PAPER);
+                edge(&mut m, bar, w, INK, INK);
+            }
         }
     }
+    p.add(Shape::mesh(m));
     if focus {
         p.rect_stroke(r.expand(w), 0, Stroke::new(w, ACCENT), StrokeKind::Outside);
     }
@@ -150,13 +171,15 @@ pub fn button(p: &Painter, rect: Rect, resp: &Response, primary: bool, selected:
     let held = resp.is_pointer_button_down_on() && resp.hovered();
     let w = pixel(p);
     let mut r = aligned(p, rect);
-    if primary || resp.has_focus() {
+    if (primary || resp.has_focus()) && r.width() > 8.0 * w && r.height() > 8.0 * w {
         let ring = if resp.has_focus() { ACCENT } else { INK };
         p.rect_stroke(r, 5, Stroke::new(2.0 * w, ring), StrokeKind::Inside);
         r = r.shrink(3.0 * w);
     }
     let fill = if held {
         PRESSED
+    } else if selected && resp.hovered() {
+        SELECTION_HOT
     } else if selected {
         SELECTION
     } else if resp.hovered() {
@@ -208,23 +231,31 @@ pub fn choice(p: &Painter, center: Pos2, checked: bool, radio: bool, hot: bool, 
         if checked {
             let a = r.min;
             p.add(Shape::line(
-                vec![a + Vec2::new(3.0, 6.0), a + Vec2::new(6.0, 10.0), a + Vec2::new(12.0, 3.0)],
-                Stroke::new(2.0, INK),
+                vec![a + Vec2::new(3.0, 6.5), a + Vec2::new(6.0, 10.0), a + Vec2::new(11.2, 3.5)],
+                Stroke::new((2.0 * w).max(1.75), INK),
             ));
         }
     }
     if hot {
-        p.rect_stroke(r.expand(w), if radio { 8 } else { 0 }, Stroke::new(w, ACCENT), StrokeKind::Outside);
+        if radio {
+            p.circle_stroke(r.center(), 7.0 + w * 1.5, Stroke::new(w, ACCENT));
+        } else {
+            p.rect_stroke(r.expand(w), 0, Stroke::new(w, ACCENT), StrokeKind::Outside);
+        }
     }
 }
 
 pub fn tab(p: &Painter, rect: Rect, active: bool, hot: bool) {
-    let r = aligned(p, rect.with_min_y(rect.top() + if active { 1.0 } else { 4.0 }));
+    let top_inset = if active { 1.0 } else { 4.0 };
+    let r = aligned(p, rect.with_min_y((rect.top() + top_inset).min(rect.bottom())));
+    if !r.is_positive() {
+        return;
+    }
     let w = pixel(p);
-    let fill = if hot {
-        LIGHT
-    } else if active {
+    let fill = if active {
         FACE
+    } else if hot {
+        LIGHT
     } else {
         TRACK
     };
@@ -232,13 +263,21 @@ pub fn tab(p: &Painter, rect: Rect, active: bool, hot: bool) {
     p.rect(r, corners, fill, Stroke::new(w, INK), StrokeKind::Inside);
     let mut m = Mesh::default();
     edge(&mut m, r.shrink(w), w, PAPER, SHADOW);
-    if hot {
-        m.add_colored_rect(r.shrink(2.0 * w).with_max_y(r.top() + 3.0 * w), ACCENT);
+    if hot && r.width() > 6.0 * w && r.height() > 4.0 * w {
+        m.add_colored_rect(
+            Rect::from_min_max(
+                Pos2::new(r.left() + 3.0 * w, r.top() + w),
+                Pos2::new(r.right() - 3.0 * w, r.top() + 3.0 * w),
+            ),
+            ACCENT,
+        );
     }
-    if active {
+    if active && r.width() > 2.0 * w && r.height() > 2.0 * w {
         m.add_colored_rect(r.shrink2(Vec2::new(w, 0.0)).with_min_y(r.bottom() - 2.0 * w), fill);
     }
-    p.add(Shape::mesh(m));
+    if !m.is_empty() {
+        p.add(Shape::mesh(m));
+    }
 }
 
 pub fn bevel(m: &mut Mesh, r: Rect, fill: Color32, inset: bool, w: f32) {
@@ -252,7 +291,7 @@ pub fn bevel(m: &mut Mesh, r: Rect, fill: Color32, inset: bool, w: f32) {
 }
 
 pub fn thumb(m: &mut Mesh, rect: Rect, vertical: bool, pen: Color32, ppp: f32) {
-    let w = 1.0 / ppp;
+    let w = crate::win2k::line(ppp);
     let fill = if pen == HOT_PEN {
         SELECTION
     } else if pen == DOWN_PEN {
@@ -282,6 +321,7 @@ pub fn thumb(m: &mut Mesh, rect: Rect, vertical: bool, pen: Color32, ppp: f32) {
 
 /// A slider along `rect` with its thumb at `x`.
 pub fn slider(p: &Painter, rect: Rect, x: f32, resp: &Response) {
+    let ppp = p.ctx().pixels_per_point();
     let w = pixel(p);
     let mut m = Mesh::default();
     let groove = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 6.0));
@@ -294,10 +334,15 @@ pub fn slider(p: &Painter, rect: Rect, x: f32, resp: &Response) {
         THUMB_PEN
     };
     let knob = Rect::from_center_size(Pos2::new(x, rect.center().y), Vec2::new(12.0, 18.0));
-    thumb(&mut m, aligned(p, knob), false, pen, 1.0 / w);
+    thumb(&mut m, aligned(p, knob), false, pen, ppp);
     p.add(Shape::mesh(m));
     if resp.has_focus() {
-        p.rect_stroke(rect.expand2(Vec2::new(2.0, 1.0)), 0, Stroke::new(2.0, ACCENT_EDGE), StrokeKind::Inside);
+        p.rect_stroke(
+            aligned(p, rect.expand2(Vec2::new(2.0, 1.0))),
+            0,
+            Stroke::new(2.0 * w, ACCENT),
+            StrokeKind::Inside,
+        );
     }
 }
 
@@ -388,17 +433,52 @@ mod tests {
     #[test]
     fn caption_batches_bevels_into_single_mesh() {
         let ctx = egui::Context::default();
-        for (hot, held) in [(false, false), (true, false), (true, true)] {
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let r = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::splat(16.0));
-                caption(ui.painter(), r, WindowButton::Close, hot, held, false);
-            });
-            out.textures_delta.clear();
-            assert_eq!(out.shapes.len(), 1, "close caption must emit one batched mesh for both bevels");
-            let Shape::Mesh(mesh) = &out.shapes[0].shape else {
-                panic!("expected batched mesh for caption");
-            };
-            assert!(mesh.is_valid() && !mesh.is_empty());
+        for kind in [WindowButton::Close, WindowButton::MaximizeRestore, WindowButton::Minimize] {
+            for (hot, held) in [(false, false), (true, false), (true, true)] {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let r = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::splat(16.0));
+                    caption(ui.painter(), r, kind, hot, held, false);
+                });
+                out.textures_delta.clear();
+                assert_eq!(out.shapes.len(), 1, "{kind:?} caption must emit one batched mesh");
+                let Shape::Mesh(mesh) = &out.shapes[0].shape else {
+                    panic!("expected batched mesh for {kind:?} caption");
+                };
+                assert!(mesh.is_valid() && !mesh.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn no_platinum_surface_collides_with_scrollbar_pens() {
+        let p = crate::theme::Palette::for_theme(crate::theme::ThemeKind::MacOs9);
+        let surfaces = [
+            p.surface0,
+            p.surface1,
+            p.surface2,
+            p.surface3,
+            p.surface4,
+            p.surface_sidebar,
+            p.surface_hover,
+            p.surface_selected,
+            p.border,
+            p.border_accent,
+            p.border_focus,
+        ];
+        for pen in [TRACK_PEN, THUMB_PEN, HOT_PEN, DOWN_PEN] {
+            assert!(!surfaces.contains(&pen), "surface collides with pen {pen:?}");
+        }
+    }
+
+    #[test]
+    fn platinum_controls_stay_valid_across_dpi_scales_and_tiny_rects() {
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let w = crate::win2k::line(ppp);
+            let tiny = Rect::from_min_size(Pos2::new(5.0, 5.0), Vec2::splat(1.0));
+            assert!(group(tiny, FACE, w).is_valid());
+            let mut m = Mesh::default();
+            thumb(&mut m, Rect::from_min_size(Pos2::ZERO, Vec2::new(16.0, 40.0)), true, THUMB_PEN, ppp);
+            assert!(m.is_valid() && !m.is_empty());
         }
     }
 }

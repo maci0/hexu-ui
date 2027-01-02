@@ -8,10 +8,14 @@ use std::sync::LazyLock;
 const FILE: &str = "dictionary.txt";
 const MAX_WORD: usize = 40;
 const TERMS: &str = "hexu egui github gitlab repo repos cli api async await backend frontend config
-configs json yaml html css http https websocket websockets markdown wasm linux macos ios npm
+configs json jsonl yaml toml html css http https websocket websockets markdown wasm linux macos ios npm
 typescript javascript python rustup cargo tokio sqlite docker kubernetes plugins localhost
-multiline singleline checkbox dropdown tooltip refactor refactoring codebase changelog
-screenshot screenshots autocomplete autocorrect spellchecking squiggles";
+multiline singleline checkbox checkboxes dropdown dropdowns tooltip tooltips refactor refactoring
+codebase changelog screenshot screenshots autocomplete autocorrect spellcheck spellchecking
+squiggles worktree worktrees subagent subagents daemon daemons keybinding keybindings keybind keybinds
+unpushed uncommitted untracked symlink symlinks stdout stderr stdin tmux nvme btrfs tmpfs inotify systemd
+sidebar titlebar scrollbar scrollbars navbar combobox popover popovers webview spydr paseo codex
+openai anthropic oauth mcp";
 
 struct English {
     ranked: Vec<&'static str>,
@@ -28,12 +32,13 @@ static WORDS: LazyLock<String> = LazyLock::new(|| {
 });
 
 static ENGLISH: LazyLock<English> = LazyLock::new(|| {
-    let ranked: Vec<_> = WORDS.lines().collect();
-    let known = ranked
-        .iter()
-        .copied()
-        .chain(TERMS.split_whitespace())
-        .collect();
+    let mut ranked: Vec<_> = WORDS.lines().collect();
+    let mut known: HashSet<&'static str> = ranked.iter().copied().collect();
+    for term in TERMS.split_whitespace() {
+        if known.insert(term) {
+            ranked.push(term);
+        }
+    }
     English { ranked, known }
 });
 
@@ -124,6 +129,9 @@ fn normalize(s: &str) -> String {
 
 pub(super) fn suggestions(word: &str) -> Vec<String> {
     let lower = normalize(word);
+    if lower.is_empty() || lower.len() > MAX_WORD + 2 {
+        return Vec::new();
+    }
     let mut best = Vec::new();
     let mut next = Vec::new();
     // Dictionary order breaks ties. Only keep five candidates per distance.
@@ -143,7 +151,7 @@ pub(super) fn suggestions(word: &str) -> Vec<String> {
         .take(5)
         .map(|w| {
             let mut result = w.to_owned();
-            if word.starts_with(|c: char| c.is_ascii_uppercase()) {
+            if !result.is_empty() && word.starts_with(|c: char| c.is_ascii_uppercase()) {
                 result[..1].make_ascii_uppercase();
             }
             result
@@ -279,6 +287,10 @@ wrng"#;
         let choices = suggestions("speling");
         assert_eq!(choices.len(), 5);
         assert_eq!(choices[0], "spelling");
+        assert!(suggestions("heux").contains(&"hexu".to_owned()));
+        assert!(suggestions("worktre").contains(&"worktree".to_owned()));
+        assert!(suggestions("").is_empty());
+        assert!(Dictionary::load(None).check("hexu sidebar titlebar uncommitted toml").is_empty());
     }
 
     #[test]

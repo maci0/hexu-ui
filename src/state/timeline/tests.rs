@@ -26,6 +26,30 @@ fn timeline(items: &[serde_json::Value]) -> AgentTimeline {
 }
 
 #[test]
+fn live_step_duration_requires_a_terminal_tool_status() {
+    let call = |status: &str| item(json!({
+        "type": "tool_call", "callId": "c", "name": "Bash", "status": status,
+    }));
+    let mut timeline = AgentTimeline::new("agent");
+    timeline.push_item(call("running"), "2026-12-01T10:00:00Z", None);
+
+    for (status, expected) in [
+        ("completed", Some(1500)),
+        ("failed", Some(1500)),
+        ("canceled", Some(1500)),
+        ("pending", None),
+        ("running", None),
+        ("in_progress", None),
+        ("cancelled", None),
+        ("COMPLETED", None),
+        ("", None),
+    ] {
+        let live = LiveItem::new(call(status), "2026-12-01T10:00:01.500Z".into(), None);
+        assert_eq!(timeline.live_step_duration(&live), expected, "status={status:?}");
+    }
+}
+
+#[test]
 fn prepared_rows_share_their_timestamp_with_tool_updates() {
     let start = "1969-12-31T23:59:58.123456Z";
     let finish = "1970-01-01T00:00:01.456789Z";

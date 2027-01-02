@@ -41,11 +41,15 @@ impl Preview {
     }
 
     pub fn summary(&self) -> String {
-        format!(
-            "{} and {}",
-            plural(self.ids.len(), "workspace"),
-            plural(self.agents, "agent")
-        )
+        if self.agents == 0 {
+            plural(self.ids.len(), "workspace")
+        } else {
+            format!(
+                "{} and {}",
+                plural(self.ids.len(), "workspace"),
+                plural(self.agents, "agent")
+            )
+        }
     }
 
     pub fn recheck(&self, state: &AppState) -> Self {
@@ -85,6 +89,9 @@ impl BulkArchive {
 
 impl AppState {
     pub(crate) fn send_bulk_archive(&mut self, ids: Vec<String>, undoing: bool) {
+        if ids.is_empty() || self.sweep.bulk.busy() {
+            return;
+        }
         if !matches!(self.connection, ConnectionState::Connected(_)) {
             self.show_toast(
                 Toast::warning(if undoing {
@@ -120,11 +127,9 @@ impl AppState {
             }
         }
         if self.sweep.bulk.busy() {
-            self.show_toast(Toast::working(if undoing {
-                "Restoring workspaces"
-            } else {
-                "Archiving workspaces"
-            }));
+            let count = self.sweep.bulk.pending.len();
+            let action = if undoing { "Restoring" } else { "Archiving" };
+            self.show_toast(Toast::working(format!("{action} {}", plural(count, "workspace"))));
         } else {
             self.finish_bulk_archive();
         }
@@ -168,6 +173,11 @@ impl AppState {
         let verb = if bulk.undoing { "restored" } else { "archived" };
         let title = format!("{} {verb}", plural(count, "workspace"));
         let toast = match bulk.error {
+            Some(error) if count == 0 => {
+                let action = if bulk.undoing { "restore" } else { "archive" };
+                Toast::failed(format!("Failed to {action} {}", plural(bulk.failed, "workspace")))
+                    .detail(error)
+            }
             Some(error) => Toast::failed(format!("{title}, {} failed", bulk.failed)).detail(error),
             None => match bulk.warning {
                 Some(warning) => Toast::warning(title).detail(warning),
@@ -255,5 +265,46 @@ mod tests {
         let suffixes = path_suffixes([("a", "Fix", "dev/fix"), ("b", "Fix", "/dev/fix")]);
         assert_eq!(suffixes["a"], "dev/fix");
         assert_eq!(suffixes["b"], "/dev/fix");
+    }
+
+    #[test]
+    fn all_failed_bulk_archive_reports_failure_clearly() {
+        let (_, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.sweep.bulk = BulkArchive {
+            failed: 2,
+            error: Some("Refused".into()),
+            undoing: false,
+            ..Default::default()
+        };
+        state.finish_bulk_archive();
+        assert_eq!(
+            state.toast_text().as_deref(),
+            Some("Failed to archive 2 workspaces: Refused")
+        );
+    }
+
+    #[test]
+    fn all_failed_bulk_restore_reports_failure_clearly() {
+        let (_, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.sweep.bulk = BulkArchive {
+            failed: 1,
+            error: Some("Missing".into()),
+            undoing: true,
+            ..Default::default()
+        };
+        state.finish_bulk_archive();
+        assert_eq!(
+            state.toast_text().as_deref(),
+            Some("Failed to restore 1 workspace: Missing")
+        );
+    }
+
+    #[test]
+    fn empty_bulk_archive_batch_is_a_no_op() {
+        let (_, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.connection = ConnectionState::Connected(Default::default());
+        state.send_bulk_archive(Vec::new(), false);
+        assert!(!state.sweep.bulk.busy());
+        assert!(state.toast.is_none());
     }
 }

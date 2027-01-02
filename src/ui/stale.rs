@@ -5,13 +5,13 @@ use crate::icons::Icon;
 use crate::session::{recall, remember_flag};
 use crate::stale::{Stale, StaleItem};
 use crate::state::AppState;
-use crate::theme::{Palette, ui_font, ui_row};
+use crate::theme::{Palette, icon_px, ui_font, ui_row};
 use crate::ui::plugins::{OPENS_W, list_card, opening_row};
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, IconButton, TextButton, confirm_removal, muted, paint_icon,
-    paint_truncated_text,
+    ButtonKind, CONTROL_HEIGHT, IconButton, TextButton, confirm_removal, muted, paint_hairline,
+    paint_icon, paint_path, paint_truncated_text, text_tooltip,
 };
-use egui::{Align, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2};
+use egui::{Align, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Ui, UiBuilder, Vec2};
 use fastframe_fonts::Weight;
 
 /// Rows of a list before "Show all".
@@ -60,6 +60,15 @@ impl StaleKind {
             Self::Kept => None,
         }
     }
+
+    const fn fold_key(self) -> &'static str {
+        match self {
+            Self::Agent => "stale/Agent",
+            Self::Workspace => "stale/Workspace",
+            Self::Kept => "stale/Kept",
+            Self::Project => "stale/Project",
+        }
+    }
 }
 
 pub enum StaleAction {
@@ -98,6 +107,17 @@ pub fn apply(state: &mut AppState, action: StaleAction) {
     }
 }
 
+/// Inner corner radius of rows inside [`list_card`], matching the card border across themes.
+fn card_inner_radius(p: &Palette) -> u8 {
+    if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        3
+    } else {
+        7
+    }
+}
+
 fn show_list(ui: &mut Ui, p: &Palette, kind: StaleKind, items: &[StaleItem]) -> Option<StaleAction> {
     let mut action = None;
     // The item or the whole list that asks for a yes.
@@ -106,21 +126,41 @@ fn show_list(ui: &mut Ui, p: &Palette, kind: StaleKind, items: &[StaleItem]) -> 
     let mut asks = asked.clone();
     const ALL: &str = "";
 
+    let key = kind.fold_key();
+    let all = items.len() <= FOLDED_ROWS + 1 || recall(key).unwrap_or(false);
+    let shown = if all { items } else { &items[..FOLDED_ROWS] };
+
+    // Drop stale confirmation state if the list shrank or the item was folded/removed.
+    if let Some(target) = asks.as_deref() {
+        let valid = if target == ALL {
+            items.len() > 1 && kind.verb().is_some()
+        } else {
+            shown.iter().any(|item| item.id == target)
+        };
+        if !valid {
+            asks = None;
+        }
+    }
+
     ui.horizontal(|ui| {
         ui.set_min_height(ui_row(CONTROL_HEIGHT));
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new(kind.title()).font(ui_font(Weight::SemiBold, 13.0)).color(p.foreground));
+        let heading = RichText::new(kind.title())
+            .font(ui_font(Weight::SemiBold, 13.0))
+            .color(p.foreground);
+        ui.add(egui::Label::new(heading).truncate());
         ui.label(muted(p, items.len().to_string()));
         let Some(verb) = kind.verb().filter(|_| items.len() > 1) else { return };
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if asked.as_deref() == Some(ALL) {
+            if asks.as_deref() == Some(ALL) {
                 if let Some(yes) = confirm_removal(ui, p, verb) {
                     asks = None;
                     if yes {
                         action = Some(StaleAction::Clean(kind, items.iter().map(|item| item.id.clone()).collect()));
                     }
                 }
-                ui.label(muted(p, format!("{verb} {}?", plural(items.len(), kind.noun()))));
+                let prompt = muted(p, format!("{verb} {}?", plural(items.len(), kind.noun())));
+                ui.add(egui::Label::new(prompt).truncate());
             } else if TextButton::new(ButtonKind::Secondary, &format!("{verb} all {}", items.len())).show(ui, p).clicked() {
                 asks = Some(ALL.to_owned());
             }
@@ -128,23 +168,26 @@ fn show_list(ui: &mut Ui, p: &Palette, kind: StaleKind, items: &[StaleItem]) -> 
     });
     ui.add_space(6.0);
 
-    let key = format!("stale/{kind:?}");
-    let all = items.len() <= FOLDED_ROWS + 1 || recall(&key).unwrap_or(false);
-    let shown = if all { items } else { &items[..FOLDED_ROWS] };
+    let inner_r = card_inner_radius(p);
     list_card(ui, p, |ui| {
         let row_h = ui_row(ROW_H);
         let size = Vec2::new(ui.available_width(), row_h * shown.len() as f32);
         let (block, _) = ui.allocate_exact_size(size, Sense::hover());
         let view = ui.clip_rect();
-        let first = ((view.top() - block.top()) / row_h).floor().max(0.0) as usize;
-        let last = ((view.bottom() - block.top()) / row_h).ceil().max(0.0) as usize;
-        for (i, item) in shown.iter().enumerate().take(last).skip(first) {
+        let first = (((view.top() - block.top()) / row_h).floor().max(0.0) as usize).min(shown.len());
+        let last = (((view.bottom() - block.top()) / row_h).ceil().max(0.0) as usize).min(shown.len());
+        let last_idx = shown.len().saturating_sub(1);
+        for i in first..last {
+            let item = &shown[i];
             let top = block.top() + row_h * i as f32;
             let row = Rect::from_x_y_ranges(block.x_range(), top..=top + row_h);
             if i > 0 {
-                ui.painter().hline(row.x_range(), row.top(), Stroke::new(1.0, p.border));
+                paint_hairline(ui, p, row);
             }
-            match show_row(ui, p, kind, item, row, asked.as_deref() == Some(&item.id)) {
+            let top_r = if i == 0 { inner_r } else { 0 };
+            let bot_r = if i == last_idx { inner_r } else { 0 };
+            let radius = CornerRadius { nw: top_r, ne: top_r, sw: bot_r, se: bot_r };
+            match show_row(ui, p, kind, item, row, radius, asks.as_deref() == Some(&item.id)) {
                 Some(RowAction::Open) => action = Some(StaleAction::Open(kind, item.id.clone())),
                 Some(RowAction::Ask) => asks = Some(item.id.clone()),
                 Some(RowAction::Keep) => asks = None,
@@ -160,7 +203,10 @@ fn show_list(ui: &mut Ui, p: &Palette, kind: StaleKind, items: &[StaleItem]) -> 
         ui.add_space(4.0);
         let label = if all { "Show fewer".to_owned() } else { format!("Show all {}", items.len()) };
         if TextButton::new(ButtonKind::Ghost, &label).show(ui, p).clicked() {
-            remember_flag(&key, !all);
+            remember_flag(key, !all);
+            if all && asks.as_deref().is_some_and(|t| t != ALL) {
+                asks = None;
+            }
         }
     }
     if asks != asked {
@@ -183,19 +229,32 @@ enum RowAction {
     Clean,
 }
 
-fn show_row(ui: &mut Ui, p: &Palette, kind: StaleKind, item: &StaleItem, row: Rect, asks: bool) -> Option<RowAction> {
+fn show_row(
+    ui: &mut Ui,
+    p: &Palette,
+    kind: StaleKind,
+    item: &StaleItem,
+    row: Rect,
+    radius: CornerRadius,
+    asks: bool,
+) -> Option<RowAction> {
     let id = ui.scope_id().with(("stale", kind, &item.id));
     let mut action = None;
     let opens = kind != StaleKind::Project;
     let mut right = row.right() - 14.0;
-    if opens {
+    let row_resp = if opens {
         let label = format!("Open {}. {}", item.name, item.reason);
-        if opening_row(ui, p, row, id, &label, CornerRadius::same(5)).clicked() {
+        let resp = opening_row(ui, p, row, id, &label, radius);
+        if resp.clicked() {
             action = Some(RowAction::Open);
         }
         right = row.right() - OPENS_W;
-    }
+        resp
+    } else {
+        ui.interact(row, id, Sense::hover())
+    };
     let cy = row.center().y;
+    let mut child_hovered = false;
     if let Some(verb) = kind.verb() {
         if asks {
             let place = UiBuilder::new()
@@ -206,12 +265,16 @@ fn show_row(ui: &mut Ui, p: &Palette, kind: StaleKind, item: &StaleItem, row: Re
             action = confirm_removal(&mut line, p, verb)
                 .map(|yes| if yes { RowAction::Clean } else { RowAction::Keep })
                 .or(action);
-            right = line.min_rect().left() - 12.0;
+            let used = line.min_rect();
+            child_hovered = ui.rect_contains_pointer(used);
+            right = used.left() - 12.0;
         } else {
             let icon = if kind == StaleKind::Project { Icon::Trash } else { Icon::Archive };
             let label = format!("{verb} {}", item.name);
             let at = Pos2::new(right - 12.0, cy);
-            if IconButton::new(icon, &label).small().show_at(ui, p, at, id.with("clean")).clicked() {
+            let btn = IconButton::new(icon, &label).small().danger().show_at(ui, p, at, id.with("clean"));
+            child_hovered = btn.hovered() || btn.contains_pointer();
+            if btn.clicked() {
                 // A project has no dialog of its own here, and an agent goes without one.
                 action = Some(if kind == StaleKind::Workspace { RowAction::Clean } else { RowAction::Ask });
             }
@@ -219,16 +282,44 @@ fn show_row(ui: &mut Ui, p: &Palette, kind: StaleKind, item: &StaleItem, row: Re
         }
     }
     paint_icon(ui, kind.icon(), Pos2::new(row.left() + 24.0, cy), 16.0, p.foreground_muted);
-    let left = row.left() + 40.0;
+    let left = row.left() + 24.0 + icon_px(16.0) * 0.5 + 8.0;
+    let avail = (right - left).max(0.0);
     let line = ui_row(9.0);
     let font = ui_font(Weight::Medium, 13.0);
-    paint_truncated_text(ui.painter(), left, cy - line, right - left, &item.name, font, p.foreground);
+    paint_truncated_text(ui.painter(), left, cy - line, avail, &item.name, font, p.foreground);
     let small = ui_font(Weight::Regular, 12.0);
-    let detail = match home_relative(item.folder.as_ref()) {
-        folder if folder.is_empty() => item.reason.clone(),
-        folder => format!("{} · {folder}", item.reason),
+    let folder = home_relative(item.folder.as_ref());
+    let detail_full = if folder.is_empty() {
+        item.reason.clone()
+    } else if item.reason.is_empty() {
+        folder.clone()
+    } else {
+        format!("{} · {folder}", item.reason)
     };
-    paint_truncated_text(ui.painter(), left, cy + line, right - left, &detail, small, p.foreground_muted);
+    if folder.is_empty() {
+        paint_truncated_text(ui.painter(), left, cy + line, avail, &item.reason, small.clone(), p.foreground_muted);
+    } else if item.reason.is_empty() {
+        paint_path(ui.painter(), left, cy + line, avail, &folder, small.clone(), p.foreground_muted);
+    } else {
+        let used = paint_truncated_text(ui.painter(), left, cy + line, avail, &item.reason, small.clone(), p.foreground_muted);
+        let rem = (avail - used).max(0.0);
+        // Only paint the middot separator when enough room remains for a readable path.
+        if rem > ui_row(28.0) {
+            let sep_w = paint_truncated_text(ui.painter(), left + used, cy + line, rem, " · ", small.clone(), p.foreground_muted);
+            let path_w = (rem - sep_w).max(0.0);
+            if path_w > ui_row(16.0) {
+                paint_path(ui.painter(), left + used + sep_w, cy + line, path_w, &folder, small.clone(), p.foreground_muted);
+            }
+        }
+    }
+    if !child_hovered {
+        let tip = if detail_full.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{}\n{detail_full}", item.name)
+        };
+        text_tooltip(row_resp, p, &tip, small);
+    }
     action
 }
 
@@ -436,5 +527,67 @@ mod tests {
         page.purged(json!({ "purged": [] }));
         assert!(page.state.cleanup.last_message.is_none());
         assert!(page.state.cleanup.error.is_some());
+    }
+
+    #[test]
+    fn card_inner_radius_matches_classic_and_modern_themes() {
+        use crate::theme::ThemeKind;
+        assert_eq!(card_inner_radius(&Palette::for_theme(ThemeKind::Windows2000)), 0);
+        assert_eq!(card_inner_radius(&Palette::for_theme(ThemeKind::MacOs9)), 0);
+        assert_eq!(card_inner_radius(&Palette::for_theme(ThemeKind::NextStep)), 0);
+        assert_eq!(card_inner_radius(&Palette::for_theme(ThemeKind::WinXp)), 3);
+        assert_eq!(card_inner_radius(&Palette::for_theme(ThemeKind::PaseoDark)), 7);
+        assert_eq!(card_inner_radius(&Palette::for_theme(ThemeKind::HighContrastDark)), 7);
+        assert_eq!(card_inner_radius(&Palette::for_theme(ThemeKind::EInk)), 7);
+    }
+
+    #[test]
+    fn stale_bulk_confirmation_clears_when_list_shrinks_to_one() {
+        let mut page = Page::new(2);
+        page.click("Archive all 2");
+        page.find("Keep").expect("bulk confirmation shown");
+        // One agent wakes up, leaving only 1 stale agent (no bulk button).
+        page.state.agents.get_mut("old-0").unwrap().snapshot.status = "running".into();
+        assert!(page.find("Keep").is_none());
+        // When another agent goes stale again, the old confirmation must not reopen on its own.
+        page.state.agents.get_mut("old-0").unwrap().snapshot.status = "idle".into();
+        assert!(page.find("Archive all 2").is_some());
+        assert!(page.find("Keep").is_none());
+    }
+
+    #[test]
+    fn narrow_row_omits_dangling_separator_when_path_cannot_fit() {
+        use crate::theme::ThemeKind;
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let item = StaleItem {
+            id: "a1".into(),
+            name: "Old task".into(),
+            reason: "Quiet for 14 days".into(),
+            folder: "/very/long/workspace/path/atlas".into(),
+        };
+        let row = Rect::from_min_size(Pos2::ZERO, Vec2::new(210.0, ui_row(ROW_H)));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 120.0))),
+                ..Default::default()
+            },
+            |ui| {
+                show_row(ui, &p, StaleKind::Agent, &item, row, CornerRadius::same(7), false);
+            },
+        );
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        out.textures_delta.clear();
+        assert!(
+            !texts.iter().any(|t| t.trim_end().ends_with('·')),
+            "narrow row must not leave a trailing middot separator: {texts:?}"
+        );
     }
 }

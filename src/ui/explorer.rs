@@ -1,4 +1,6 @@
 pub(super) mod board;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) mod shared_board;
 mod files;
 mod memory;
 mod processes;
@@ -37,13 +39,14 @@ use crate::ui::file_menu::{self, FileAction, FileOffers};
 use crate::ui::fit::{self, FitPanel};
 use crate::ui::{CARD_MARGIN, frame_stats};
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, IconButton, MenuRow, ScrollKey, SelectStyle, TextButton,
-    cached_no_wrap_galley, confirm_removal, context_menu, copy_button, dialog_backdrop, diff_sign_width,
-    empty_state, hairline, has_open_menu, label_at, menu_row, menu_separator, muted,
-    name_button, neutral_fill, paint_cached_text, paint_file_icon, paint_focus_ring, paint_hover, paint_icon, paint_meter,
+    ButtonKind, CONTROL_HEIGHT, FxBuildHasher, FxHasher, IconButton, MenuRow, ScrollKey,
+    SelectStyle, TextButton, cached_no_wrap_galley, confirm_removal, context_menu, copy_button,
+    dialog_backdrop, diff_sign_width, empty_state, frame_ctx_uid, frame_render_metrics, hairline,
+    has_open_menu, label_at, menu_row, menu_separator, muted, name_button, neutral_fill,
+    paint_cached_text, paint_file_icon, paint_focus_ring, paint_hover, paint_icon, paint_meter,
     paint_path, paint_spinner, paint_text_fades, paint_truncated_text, paint_vertical_rule,
-    row_galley_top, scroll_with_key, search_field, segmented_control, select,
-    show_with_end_fades, tooltip,
+    row_galley_top, scroll_with_key, search_field, segmented_control, select, show_with_end_fades,
+    tooltip,
 };
 use egui::emath::GuiRounding as _;
 use egui::{
@@ -113,20 +116,40 @@ pub fn show_right_explorer(ui: &mut Ui, state: &mut AppState) {
         state.explorer.files.len().hash(&mut h);
         state.explorer.files_loaded.hash(&mut h);
         state.explorer.file_listing_revision.hash(&mut h);
+        state.explorer.file_error.is_some().hash(&mut h);
+        state.explorer.file_tree.version.hash(&mut h);
+        state.explorer.git_ignore.version.hash(&mut h);
+        (state.config.explorer_files_view as u8).hash(&mut h);
         state.explorer.preview_path.hash(&mut h);
         state.explorer.preview_content.len().hash(&mut h);
         state.explorer.preview_error.is_some().hash(&mut h);
         state.explorer.preview_request.is_some().hash(&mut h);
+        state.explorer.preview_highlight_line.hash(&mut h);
+        state.explorer.preview_scroll_line.hash(&mut h);
         state.explorer.diff_version.hash(&mut h);
         state.explorer.diff_loaded.hash(&mut h);
+        state.explorer.diff_error.is_some().hash(&mut h);
         (state.explorer.diff_scope as u8).hash(&mut h);
+        std::mem::discriminant(&state.connection).hash(&mut h);
+        state
+            .worktrees
+            .listing()
+            .map(|l| (l.current.as_str(), l.rows.len()))
+            .hash(&mut h);
+        state.config.hide_whitespace.hash(&mut h);
         state.board.feed_revision.hash(&mut h);
         state.board.query.hash(&mut h);
         state.board.pinned_open.hash(&mut h);
+        state.board.unread_count().hash(&mut h);
+        state.manager.memory_count.hash(&mut h);
+        state.provider_subagents_version.hash(&mut h);
         state.processes.revision.hash(&mut h);
+        state.scratch.revision.hash(&mut h);
+        state.worktrees.left().hash(&mut h);
         state.workspaces_version.hash(&mut h);
         state.agents_version.hash(&mut h);
         state.config.ui_font_size.to_bits().hash(&mut h);
+        state.config.content_font_size.to_bits().hash(&mut h);
         state.config.code_font_size.to_bits().hash(&mut h);
         (state.config.density as u8).hash(&mut h);
         state.frame_stats.show_hud.hash(&mut h);
@@ -298,7 +321,9 @@ fn show_tabs(ui: &mut Ui, state: &mut AppState, p: &Palette) -> TabAction {
         let processes = state.workspace_spawned_processes().len();
         let subagent_count = state.selected_subagent_count();
         let show_subagents = subagent_count > 0 || state.explorer.active_tab == ExplorerTab::Subagents;
-        let board = state.features().workspace_board || state.explorer.active_tab == ExplorerTab::Board;
+        let board = (cfg!(not(target_arch = "wasm32"))
+            && state.config.builtin_plugin_uis.uses_builtin_for("hexu-ui-shared-board"))
+            || state.features().workspace_board || state.explorer.active_tab == ExplorerTab::Board;
         let board_unread = if state.explorer.active_tab == ExplorerTab::Board {
             0
         } else {
@@ -360,7 +385,15 @@ fn show_tabs(ui: &mut Ui, state: &mut AppState, p: &Palette) -> TabAction {
             let tip_owned: String;
             let tip: &str = match tab {
                 ExplorerTab::Memory => "Manager memory facts",
+                ExplorerTab::Changes if count > 0 => {
+                    tip_owned = format!("Changes ({})", crate::display::plural(count, "file"));
+                    tip_owned.as_str()
+                }
                 ExplorerTab::Tasks => &tasks_tip,
+                ExplorerTab::Processes if count > 0 => {
+                    tip_owned = format!("Processes ({count} running)");
+                    tip_owned.as_str()
+                }
                 ExplorerTab::Subagents => "Subagents and swarm workers",
                 ExplorerTab::Board if unread > 0 => {
                     let noun = if unread == 1 { "message" } else { "messages" };
@@ -375,10 +408,15 @@ fn show_tabs(ui: &mut Ui, state: &mut AppState, p: &Palette) -> TabAction {
             let response = if let Some(style) = style {
                 let sense = if draggable { Sense::click_and_drag() } else { Sense::click() };
                 let button = tab_button(ui, p, &pill, style, icon, label, count, unread, active, sense);
-                if matches!(
+                let show_tip = matches!(
                     tab,
-                    ExplorerTab::Tasks | ExplorerTab::Subagents | ExplorerTab::Board | ExplorerTab::Cua
-                ) {
+                    ExplorerTab::Memory
+                        | ExplorerTab::Tasks
+                        | ExplorerTab::Subagents
+                        | ExplorerTab::Board
+                        | ExplorerTab::Cua
+                ) || (!style.has_counts && count > 0);
+                if show_tip {
                     tooltip(button, p, tip, None)
                 } else {
                     button
@@ -511,12 +549,22 @@ pub(crate) fn sub_bar(ui: &mut Ui, p: &Palette, height: f32, content: impl FnOnc
     hairline(ui, p);
 }
 
+fn theme_radius(p: &Palette, modern: u8) -> CornerRadius {
+    if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(modern.min(4))
+    } else {
+        CornerRadius::same(modern)
+    }
+}
+
 fn show_bar(ui: &mut Ui, height: f32, content: impl FnOnce(&mut Ui)) {
     let control_h = ui_row(CONTROL_HEIGHT);
     let size = Vec2::new(ui.available_width(), height);
     let (bar, _) = ui.allocate_exact_size(size, Sense::hover());
     // Exact control height (matches inner scroll area height).
-    let row = Vec2::new(bar.width() - 2.0 * MARGIN, control_h);
+    let row = Vec2::new((bar.width() - 2.0 * MARGIN).max(0.0), control_h);
     // Rounds down the page, which lines the tabs up with the main tab bar.
     let center = if height == BAR_HEIGHT { bar_center(ui, bar) } else { bar.center().y };
     let top = (center - control_h * 0.5).round_to_pixels(ui.pixels_per_point());
@@ -608,7 +656,8 @@ impl TabText {
 
     fn width(&self, style: TabStyle) -> f32 {
         let count = self.count.as_ref().map(|galley| galley.size().x);
-        let unread = self.unread.as_ref().map(|galley| unread_width(galley, UNREAD_HEIGHT));
+        let unread_h = ui_row(UNREAD_HEIGHT);
+        let unread = self.unread.as_ref().map(|galley| unread_width(galley, unread_h));
         (style.icon_width()
             + self.name.size().x
             + count.or(unread).map_or(0.0, |width| width + style.count_gap)
@@ -639,10 +688,13 @@ fn paint_unread(ui: &Ui, p: &Palette, rect: Rect, galley: Arc<Galley>) {
 /// The number of new messages at the corner of an icon.
 fn paint_unread_corner_badge(ui: &Ui, p: &Palette, icon_rect: Rect, unread: usize) {
     const HEIGHT: f32 = 13.0;
+    let height = ui_row(HEIGHT);
     let font = ui_font(Weight::SemiBold, 9.5);
     let galley = cached_no_wrap_galley(ui.painter(), &unread_text(unread), font, p.on_accent(p.accent));
+    let size = Vec2::new(unread_width(&galley, height), height);
     let center = Pos2::new(icon_rect.right() - 3.0, icon_rect.top() + 5.0);
-    let rect = Rect::from_center_size(center, Vec2::new(unread_width(&galley, HEIGHT), HEIGHT));
+    let min = (center - size * 0.5).round_to_pixels(ui.pixels_per_point());
+    let rect = Rect::from_min_size(min, size);
     paint_unread(ui, p, rect, galley);
 }
 
@@ -671,7 +723,7 @@ fn tab_button(
 ) -> Response {
     let text = TabText::new(ui, p, style, label, count, unread);
     let label_w = text.name.size().x;
-    let size = Vec2::new(text.width(style), CONTROL_HEIGHT);
+    let size = Vec2::new(text.width(style), ui_row(CONTROL_HEIGHT));
     let (rect, resp) = ui.allocate_exact_size(size, sense);
     let hovered = resp.hovered() || resp.has_focus();
     if p.classic_controls() {
@@ -701,8 +753,9 @@ fn tab_button(
         .galley_with_override_text_color(at, text.name, color);
     left += label_w + style.count_gap;
     if let Some(galley) = text.unread {
-        let size = Vec2::new(unread_width(&galley, UNREAD_HEIGHT), UNREAD_HEIGHT);
-        let rect = Rect::from_min_size(Pos2::new(left, (cy - UNREAD_HEIGHT * 0.5).round()), size);
+        let unread_h = ui_row(UNREAD_HEIGHT);
+        let size = Vec2::new(unread_width(&galley, unread_h), unread_h);
+        let rect = Rect::from_min_size(Pos2::new(left, (cy - unread_h * 0.5).round()), size);
         paint_unread(ui, p, rect, galley);
     } else if let Some(galley) = text.count {
         let at = Pos2::new(left, row_galley_top(ui.painter(), cy, &galley));
@@ -732,6 +785,9 @@ pub(super) fn show_loading(ui: &mut Ui, p: &Palette, text: &str) {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
         let time = ui.input(|i| i.time);
         paint_spinner(ui.painter(), rect.center(), 8.0, p.foreground_muted, time);
+        if crate::motion::is_on() {
+            ui.ctx().request_repaint();
+        }
         ui.add_space(8.0);
         ui.label(muted(p, text));
     });
@@ -766,6 +822,14 @@ pub(super) fn show_file_preview(ui: &mut Ui, state: &mut AppState) {
     };
     let content = &state.explorer.preview_content;
     let is_image = is_raster_image_path(&path);
+    let is_loading = !is_image
+        && state.explorer.preview_error.is_none()
+        && state.explorer.preview_request.is_some()
+        && content.is_empty();
+    let can_copy = !is_image
+        && state.explorer.preview_error.is_none()
+        && !is_loading
+        && !content.is_empty();
     let mut back = false;
     sub_bar(ui, &p, sub_bar_height(), |ui| {
         back = IconButton::new(Icon::ArrowLeft, "Back to files")
@@ -773,29 +837,35 @@ pub(super) fn show_file_preview(ui: &mut Ui, state: &mut AppState) {
             .clicked();
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if !is_image {
+            if can_copy {
                 copy_button(ui, &p, "Copy file", content);
                 ui.add_space(4.0);
             }
             let rect = ui.available_rect_before_wrap();
+            let header_resp = ui.interact(rect, ui.scope_id().with("preview_header_path"), Sense::hover());
             let cy = rect.center().y;
-            let icon_at = Pos2::new(rect.left() + 12.0, cy);
-            paint_file_icon(ui, FileIcon::for_name(name), icon_at, 16.0);
+            if rect.width() >= 20.0 {
+                let icon_at = Pos2::new(rect.left() + 12.0, cy);
+                paint_file_icon(ui, FileIcon::for_name(name), icon_at, 16.0);
+            }
             let left = rect.left() + 28.0;
             let font = ui_font(Weight::Medium, 13.0);
-            let width = rect.right() - left;
+            let width = (rect.right() - left - 4.0).max(0.0);
             lacks_for_file(ui.painter(), name, dir, width);
             let name_w =
                 paint_truncated_text(ui.painter(), left, cy, width, name, font, p.foreground);
-            paint_truncated_text(
-                ui.painter(),
-                left + name_w + 8.0,
-                cy,
-                width - name_w - 8.0,
-                dir,
-                ui_font(Weight::Regular, 12.0),
-                p.foreground_extra_muted,
-            );
+            if !dir.is_empty() && width > name_w + 16.0 {
+                paint_path(
+                    ui.painter(),
+                    left + name_w + 8.0,
+                    cy,
+                    (width - name_w - 8.0).max(0.0),
+                    dir,
+                    ui_font(Weight::Regular, 12.0),
+                    p.foreground_extra_muted,
+                );
+            }
+            tooltip(header_resp, &p, &path, None);
         });
     });
 
@@ -803,6 +873,8 @@ pub(super) fn show_file_preview(ui: &mut Ui, state: &mut AppState) {
     let cwd = state.explorer.current_cwd.as_str();
     if let Some(error) = &state.explorer.preview_error {
         show_error(ui, &p, error);
+    } else if is_loading {
+        show_waiting(ui, &p, &state.connection, "Loading file");
     } else if is_image {
         let bounds =
             crate::media::explorer_image_bounds(ui.available_width() - 2.0 * FILE_PREVIEW_MARGIN);
@@ -810,6 +882,8 @@ pub(super) fn show_file_preview(ui: &mut Ui, state: &mut AppState) {
         media_scroll(ui, &path, |ui, width| {
             crate::media::show_explorer_image(ui, &p, &path, cwd, revision, width, bounds);
         });
+    } else if content.is_empty() {
+        empty_state(ui, &p, Icon::FileText, "Empty file", &path, None);
     } else if has_extension(&path, &["svg"]) {
         media_scroll(ui, &path, |ui, _| {
             crate::media::show_inline_svg(ui, ("explorer_svg", &path), content, &p, code_size);
@@ -1101,7 +1175,7 @@ fn show_code(
         show_with_end_fades(ui, area, |ui, viewport| {
             ui.set_min_size(Vec2::new(width, lines.len() as f32 * metrics.row_height));
             let origin = ui.max_rect().min;
-            let first = (viewport.top() / metrics.row_height) as usize;
+            let first = (viewport.top() / metrics.row_height).max(0.0) as usize;
             let scroll_x = view.left() - origin.x;
             for (index, line) in lines.iter().enumerate().skip(first) {
                 let top = index as f32 * metrics.row_height;
@@ -1111,16 +1185,16 @@ fn show_code(
                 let top = origin.y + top;
                 let row = Rect::from_x_y_ranges(view.x_range(), top..=top + metrics.row_height);
                 let line_no = (index + 1) as u32;
-                if let Some((start, end)) = highlight_range
-                    && line_no >= start
-                    && line_no <= end
-                {
+                let highlighted = highlight_range.is_some_and(|(start, end)| line_no >= start && line_no <= end);
+                let row_p = p.when_selected(highlighted);
+                if highlighted {
                     ui.painter().rect_filled(row, 0.0, p.surface_selected);
                     let edge = row.with_max_x(row.left() + 2.0);
-                    ui.painter().rect_filled(edge, 0.0, p.accent_text());
+                    ui.painter().rect_filled(edge, 0.0, row_p.accent_text());
                 }
+                let row_fill = if highlighted { p.surface_selected } else { Color32::TRANSPARENT };
                 let number_right = view.left() + gutter - 4.0;
-                metrics.paint_number(ui.painter(), number_right, row.center().y, index + 1, p);
+                metrics.paint_number(ui.painter(), number_right, row.center().y, index + 1, &row_p);
                 let rect = row.with_min_x(view.left() + gutter);
                 fit::lacks(ui.painter(), |width| metrics.line_width(&line.text, width) + 16.0 - rect.width());
                 if let Some(win) =
@@ -1130,7 +1204,7 @@ fn show_code(
                         ui.painter(),
                         win.slice,
                         metrics.font.clone(),
-                        p.foreground,
+                        row_p.foreground,
                     );
                     paint_code_window(
                         ui,
@@ -1139,12 +1213,12 @@ fn show_code(
                         win.start_col as f32 * metrics.column_width,
                         win.total_cols as f32 * metrics.column_width,
                         galley,
-                        p.foreground,
-                        Color32::TRANSPARENT,
+                        row_p.foreground,
+                        row_fill,
                     );
                 } else {
-                    let galley = preview_galley(ui, line, &metrics.font, p);
-                    paint_code(ui, rect, scroll_x, galley, p.foreground, Color32::TRANSPARENT);
+                    let galley = preview_galley(ui, line, &metrics.font, &row_p);
+                    paint_code(ui, rect, scroll_x, galley, row_p.foreground, row_fill);
                 }
             }
         })
@@ -1186,18 +1260,121 @@ fn paint_code_window(
     paint_text_fades(ui, rect, Rangef::new(line_left, line_left + total_width), fill);
 }
 
+const MAX_PREVIEW_GALLEY_HALF: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct PreviewGalleyKey {
+    text_hash: u64,
+    text_len: usize,
+    spans_hash: u64,
+    spans_len: usize,
+    palette_hash: u64,
+    dark: bool,
+    foreground: [u8; 4],
+    font_size_bits: u32,
+    font_family_hash: u64,
+    ppp_bits: u32,
+    atlas_resets: u32,
+    ctx_uid: u64,
+}
+
+#[derive(Default)]
+struct PreviewGalleyCache {
+    current: std::collections::HashMap<PreviewGalleyKey, Arc<Galley>, FxBuildHasher>,
+    previous: std::collections::HashMap<PreviewGalleyKey, Arc<Galley>, FxBuildHasher>,
+}
+
+impl PreviewGalleyCache {
+    fn get(&mut self, key: &PreviewGalleyKey) -> Option<Arc<Galley>> {
+        if let Some(galley) = self.current.get(key) {
+            return Some(Arc::clone(galley));
+        }
+        if let Some(galley) = self.previous.remove(key) {
+            self.insert(*key, Arc::clone(&galley));
+            return Some(galley);
+        }
+        None
+    }
+
+    fn insert(&mut self, key: PreviewGalleyKey, galley: Arc<Galley>) {
+        if self.current.len() >= MAX_PREVIEW_GALLEY_HALF {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.insert(key, galley);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.current.len() + self.previous.len()
+    }
+}
+
+thread_local! {
+    static PREVIEW_GALLEY_CACHE: std::cell::RefCell<PreviewGalleyCache> =
+        std::cell::RefCell::new(PreviewGalleyCache::default());
+}
+
+#[cfg(test)]
+thread_local! {
+    static PREVIEW_GALLEY_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREVIEW_GALLEY_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn preview_galley_key(ui: &Ui, line: &PreviewLine, font: &FontId, p: &Palette) -> PreviewGalleyKey {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut text_h = FxHasher::default();
+    line.text.hash(&mut text_h);
+    let mut spans_h = FxHasher::default();
+    for span in &line.spans {
+        span.range.start.hash(&mut spans_h);
+        span.range.end.hash(&mut spans_h);
+        (span.token as u8).hash(&mut spans_h);
+    }
+    let mut pal_h = FxHasher::default();
+    p.hash(&mut pal_h);
+    let mut fam_h = FxHasher::default();
+    font.family.hash(&mut fam_h);
+    let (ppp_bits, atlas_resets) = frame_render_metrics(ui.ctx());
+    PreviewGalleyKey {
+        text_hash: text_h.finish(),
+        text_len: line.text.len(),
+        spans_hash: spans_h.finish(),
+        spans_len: line.spans.len(),
+        palette_hash: pal_h.finish(),
+        dark: p.dark,
+        foreground: p.foreground.to_array(),
+        font_size_bits: font.size.to_bits(),
+        font_family_hash: fam_h.finish(),
+        ppp_bits,
+        atlas_resets,
+        ctx_uid: frame_ctx_uid(),
+    }
+}
+
 fn preview_galley(ui: &Ui, line: &PreviewLine, font: &FontId, p: &Palette) -> Arc<Galley> {
     if line.spans.is_empty() {
         return cached_no_wrap_galley(ui.painter(), &line.text, font.clone(), p.foreground);
     }
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
-    let format = TextFormat {
-        font_id: font.clone(),
-        ..Default::default()
-    };
-    append_line(&mut job, &line.text, &line.spans, &format, p);
-    ui.painter().layout_job(job)
+    let key = preview_galley_key(ui, line, font, p);
+    PREVIEW_GALLEY_CACHE.with(|cell| {
+        if let Some(galley) = cell.borrow_mut().get(&key) {
+            #[cfg(test)]
+            PREVIEW_GALLEY_HITS.set(PREVIEW_GALLEY_HITS.get() + 1);
+            return galley;
+        }
+        #[cfg(test)]
+        PREVIEW_GALLEY_MISSES.set(PREVIEW_GALLEY_MISSES.get() + 1);
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = f32::INFINITY;
+        let format = TextFormat {
+            font_id: font.clone(),
+            ..Default::default()
+        };
+        append_line(&mut job, &line.text, &line.spans, &format, p);
+        let galley = ui.painter().layout_job(job);
+        cell.borrow_mut().insert(key, Arc::clone(&galley));
+        galley
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1261,14 +1438,14 @@ fn show_diff_scope_select(
         .map(|base| format!("vs {base}"))
         .unwrap_or_default();
     let committed_detail = match (branch_label, base_label) {
-        (Some(branch), Some(base)) if branch != base => format!("{branch} -> {base}"),
+        (Some(branch), Some(base)) if branch != base => format!("{branch} → {base}"),
         (_, Some(base)) => format!("vs {base}"),
         _ => String::new(),
     };
 
     let style = SelectStyle {
         tooltip: "Choose which git changes to show",
-        max_text_width: 120.0,
+        max_text_width: (ui.available_width() - 36.0).clamp(48.0, 120.0),
         menu_width: 240.0,
         ..Default::default()
     };
@@ -1360,15 +1537,27 @@ fn show_changes_header_or_turn_edits(ui: &mut Ui, state: &mut AppState) -> bool 
                     selected = None;
                     return;
                 };
-                if IconButton::new(Icon::ChevronLeft, "Previous turn").show(ui, &p).clicked()
-                    && let Some(row) = rows[..at].iter().rfind(|r| is_user(r))
+                let prev_row = rows[..at].iter().rfind(|r| is_user(r)).map(|r| r.id);
+                let next_row = rows[at + 1..].iter().find(|r| is_user(r)).map(|r| r.id);
+                if ui
+                    .add_enabled_ui(prev_row.is_some(), |ui| {
+                        IconButton::new(Icon::ChevronLeft, "Previous turn").show(ui, &p)
+                    })
+                    .inner
+                    .clicked()
+                    && let Some(prev_id) = prev_row
                 {
-                    selected = Some(row.id);
+                    selected = Some(prev_id);
                 }
-                if IconButton::new(Icon::ChevronRight, "Next turn").show(ui, &p).clicked()
-                    && let Some(row) = rows[at + 1..].iter().find(|r| is_user(r))
+                if ui
+                    .add_enabled_ui(next_row.is_some(), |ui| {
+                        IconButton::new(Icon::ChevronRight, "Next turn").show(ui, &p)
+                    })
+                    .inner
+                    .clicked()
+                    && let Some(next_id) = next_row
                 {
-                    selected = Some(row.id);
+                    selected = Some(next_id);
                 }
             } else if has_workspace {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1406,48 +1595,57 @@ fn show_changes_header_or_turn_edits(ui: &mut Ui, state: &mut AppState) -> bool 
         wrap: true,
         raw: false,
     };
-    egui::ScrollArea::vertical().id_salt((key, id)).show(ui, |ui| {
-        egui::Frame::new().inner_margin(10).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 8.0;
-            if let TimelineRowKind::User { text, .. } = &rows[at].kind {
-                ui.label(egui::RichText::new(text).strong().color(p.foreground));
-            }
-            ui.label(muted(&p, "Recorded tool edits only. Shell changes may be missing."));
-            let mut found = false;
-            for row in rows[at + 1..].iter().take_while(|r| !is_user(r)) {
-                if let TimelineRowKind::ToolCall { detail: Some(detail), status, error: None, .. } = &row.kind
-                    && status != "failed"
-                    && (detail.unified_diff.as_ref().is_some_and(|d| !d.is_empty())
-                        || detail.old_string.is_some()
-                        || detail.new_string.is_some())
-                {
-                    found = true;
-                    hairline(ui, &p);
-                    let path = detail.file_path.as_deref().or(detail.path.as_deref()).unwrap_or("Patch");
-                    let path = relative_path(path, style.cwd);
-                    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-                    let size = Vec2::new(ui.available_width(), ui_row(20.0));
-                    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-                    let (left, cy) = (rect.left() + 24.0, rect.center().y);
-                    paint_file_icon(ui, FileIcon::for_name(name), Pos2::new(rect.left() + 8.0, cy), 16.0);
-                    let room = rect.width() - 24.0 - paint_diff_stats(ui, &p, rect.right(), cy, detail.diff_stats());
-                    lacks_for_file(ui.painter(), name, dir, room);
-                    let font = ui_font(Weight::Medium, 13.0);
-                    let used = 8.0 + paint_truncated_text(ui.painter(), left, cy, room, name, font, p.foreground);
-                    let font = ui_font(Weight::Regular, 12.0);
-                    let room = (room - used).max(0.0);
-                    paint_path(ui.painter(), left + used, cy, room, dir, font, p.foreground_extra_muted);
-                    tooltip(response, &p, path, None);
-                    ui.scope(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        show_diff(ui, detail, style);
-                    });
+    let area = egui::ScrollArea::vertical()
+        .id_salt((key, id))
+        .auto_shrink([false, false]);
+    tab_scroll(ui, &format!("changes/turn/{agent_id}/{id}"), area, |ui, area| {
+        area.show(ui, |ui| {
+            egui::Frame::new().inner_margin(10).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                if let TimelineRowKind::User { text, .. } = &rows[at].kind {
+                    ui.label(
+                        egui::RichText::new(text)
+                            .font(ui_font(Weight::Medium, 13.0))
+                            .color(p.foreground),
+                    );
                 }
-            }
-            if !found {
-                ui.label(muted(&p, "No recorded edits in this turn."));
-            }
-        });
+                ui.label(muted(&p, "Recorded tool edits only. Shell changes may be missing."));
+                let mut found = false;
+                for row in rows[at + 1..].iter().take_while(|r| !is_user(r)) {
+                    if let TimelineRowKind::ToolCall { detail: Some(detail), status, error: None, .. } = &row.kind
+                        && status != "failed"
+                        && (detail.unified_diff.as_ref().is_some_and(|d| !d.is_empty())
+                            || detail.old_string.is_some()
+                            || detail.new_string.is_some())
+                    {
+                        found = true;
+                        hairline(ui, &p);
+                        let path = detail.file_path.as_deref().or(detail.path.as_deref()).unwrap_or("Patch");
+                        let path = relative_path(path, style.cwd);
+                        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+                        let size = Vec2::new(ui.available_width(), ui_row(24.0));
+                        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+                        let (left, cy) = (rect.left() + 24.0, rect.center().y);
+                        paint_file_icon(ui, FileIcon::for_name(name), Pos2::new(rect.left() + 8.0, cy), 16.0);
+                        let room = (rect.width() - 24.0 - paint_diff_stats(ui, &p, rect.right(), cy, detail.diff_stats())).max(0.0);
+                        lacks_for_file(ui.painter(), name, dir, room);
+                        let font = ui_font(Weight::Medium, 13.0);
+                        let used = 8.0 + paint_truncated_text(ui.painter(), left, cy, room, name, font, p.foreground);
+                        let font = ui_font(Weight::Regular, 12.0);
+                        let room = (room - used).max(0.0);
+                        paint_path(ui.painter(), left + used, cy, room, dir, font, p.foreground_extra_muted);
+                        tooltip(response, &p, path, None);
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            show_diff(ui, detail, style);
+                        });
+                    }
+                }
+                if !found {
+                    ui.label(muted(&p, "No recorded edits in this turn."));
+                }
+            });
+        })
     });
     true
 }
@@ -1478,7 +1676,7 @@ fn show_changes_tab(ui: &mut Ui, state: &mut AppState) {
                 &p,
                 Icon::FileDiff,
                 "No changes",
-                "Changes of whitespace are hidden.",
+                "Whitespace changes are hidden.",
                 Some(show),
             ) {
                 toggle_whitespace(state);
@@ -1581,11 +1779,6 @@ fn show_changes_tab(ui: &mut Ui, state: &mut AppState) {
             let mut tree_mutated = false;
 
             sub_bar(ui, &p, sub_bar_height(), |ui| {
-                if let Some(ref b) = branch {
-                    paint_branch_pill(ui, &p, b, files.len(), added, removed);
-                } else {
-                    paint_diff_summary_labels(ui, &p, files.len(), added, removed);
-                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if has_folders {
                         let (icon, label) = if all_folders_folded {
@@ -1629,9 +1822,32 @@ fn show_changes_tab(ui: &mut Ui, state: &mut AppState) {
                     if let Some(layout) = segmented_control(ui, &p, &layouts, view.changes_layout) {
                         view.changes_layout = layout;
                     }
-                    if branch.is_some() && ui.available_width() >= 90.0 {
-                        ui.add_space(4.0);
-                        paint_compact_stat_pair(ui, &p, added, removed);
+                    let left_room = ui.available_rect_before_wrap();
+                    if left_room.width() >= 24.0 {
+                        let mut left_ui = ui.new_child(
+                            UiBuilder::new()
+                                .max_rect(left_room)
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        left_ui.set_clip_rect(left_room.intersect(ui.clip_rect()));
+                        left_ui.spacing_mut().item_spacing.x = 4.0;
+                        if let Some(ref b) = branch {
+                            let reserve = if left_room.width() >= 190.0 { 76.0 } else { 0.0 };
+                            let max_pill = (left_room.width() - reserve).min(left_room.width());
+                            if max_pill >= 44.0 {
+                                paint_branch_pill(&mut left_ui, &p, b, files.len(), added, removed, max_pill);
+                                if left_ui.available_width() >= 40.0 {
+                                    left_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.add_space(4.0);
+                                        paint_compact_stat_pair(ui, &p, added, removed);
+                                    });
+                                }
+                            } else {
+                                paint_diff_summary_labels(&mut left_ui, &p, files.len(), added, removed);
+                            }
+                        } else {
+                            paint_diff_summary_labels(&mut left_ui, &p, files.len(), added, removed);
+                        }
                     }
                 });
             });
@@ -1649,7 +1865,7 @@ fn show_changes_tab(ui: &mut Ui, state: &mut AppState) {
             }
 
             show_change_balance(ui, &p, state.explorer.diff_loaded, added, removed);
-            let reviewed_count = view.reviewed_files.len();
+            let reviewed_count = view.reviewed_files.len().min(files.len());
             if reviewed_count > 0 && show_review_progress(ui, &p, reviewed_count, files.len()) {
                 view.reviewed_files.clear();
                 view.reviewed_version = view.reviewed_version.wrapping_add(1);
@@ -1758,7 +1974,6 @@ fn show_changes_tab(ui: &mut Ui, state: &mut AppState) {
         let removed = view.diff_cache.total_deletions();
         let mut diff_mutated = false;
         sub_bar(ui, &p, sub_bar_height(), |ui| {
-            paint_diff_summary_labels(ui, &p, files.len(), added, removed);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let all_folded = view.collapsed.all_collapsed(files.len());
                 let (icon, label) = if all_folded {
@@ -1790,10 +2005,21 @@ fn show_changes_tab(ui: &mut Ui, state: &mut AppState) {
                 if let Some(layout) = segmented_control(ui, &p, &layouts, view.changes_layout) {
                     view.changes_layout = layout;
                 }
+                let left_room = ui.available_rect_before_wrap();
+                if left_room.width() >= 24.0 {
+                    let mut left_ui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(left_room)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    left_ui.set_clip_rect(left_room.intersect(ui.clip_rect()));
+                    left_ui.spacing_mut().item_spacing.x = 4.0;
+                    paint_diff_summary_labels(&mut left_ui, &p, files.len(), added, removed);
+                }
             });
         });
         show_change_balance(ui, &p, state.explorer.diff_loaded, added, removed);
-        let reviewed_count = view.reviewed_files.len();
+        let reviewed_count = view.reviewed_files.len().min(files.len());
         if reviewed_count > 0 && show_review_progress(ui, &p, reviewed_count, files.len()) {
             view.reviewed_files.clear();
             view.reviewed_version = view.reviewed_version.wrapping_add(1);
@@ -1998,7 +2224,7 @@ pub fn show_diff_popup(ctx: &egui::Context, state: &mut AppState) {
     let p = state.palette;
     let screen = ctx.viewport_rect();
     let historical = turn.is_some();
-    let panel = if historical { Id::new("turn_diff_popup") } else { Id::unique("paseo_diff_popup") };
+    let panel = if historical { Id::unique("turn_diff_popup") } else { Id::unique("paseo_diff_popup") };
     let can_scroll_id = panel.with("can_scroll");
     let mut close = dialog_backdrop(ctx, &p, panel);
     let mut open_file = false;
@@ -2030,8 +2256,9 @@ pub fn show_diff_popup(ctx: &egui::Context, state: &mut AppState) {
         if reset_scroll {
             view.pending_diff_scroll_y = Some(0.0);
         }
+        let popup_open = egui::Popup::is_any_open(ctx);
         ctx.input_mut(|i| {
-            if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
+            if !popup_open && i.consume_key(egui::Modifiers::NONE, Key::Escape) {
                 close = true;
             } else if i.consume_key(egui::Modifiers::NONE, Key::OpenBracket)
                 || i.consume_key(egui::Modifiers::ALT, Key::ArrowUp)
@@ -2059,15 +2286,16 @@ pub fn show_diff_popup(ctx: &egui::Context, state: &mut AppState) {
 
         let margin = (screen.size().min_elem() * 0.05).clamp(12.0, 48.0);
         let size = Vec2::new((screen.width() - 2.0 * margin).min(MAX_WIDTH), screen.height() - 2.0 * margin);
+        let popup_radius = theme_radius(&p, 12);
         egui::Area::new(panel)
             .order(egui::Order::Foreground)
             .fixed_pos((screen.center() - size * 0.5).floor())
             .show(ctx, |ui| {
-                egui::Frame::new()
+                let shown = egui::Frame::new()
                     .fill(p.surface1)
                     .stroke(Stroke::new(1.0, p.surface1.blend(p.border_accent)))
-                    .corner_radius(CornerRadius::same(12))
-                    .shadow(ui.visuals().window_shadow)
+                    .corner_radius(popup_radius)
+                    .shadow(p.shadow(ui.visuals().window_shadow))
                     .inner_margin(egui::Margin { bottom: BOTTOM as i8, ..egui::Margin::ZERO })
                     .show(ui, |ui| {
                         // The frame adds a 1 pt border on each side.
@@ -2078,12 +2306,14 @@ pub fn show_diff_popup(ctx: &egui::Context, state: &mut AppState) {
                         scroll_with_key(ui, ui.available_height() - sub_bar_height(), can_scroll);
                         let diff_key = {
                             use std::hash::{Hash as _, Hasher as _};
-                            let mut h = crate::ui::widgets::FxHasher::default();
+                            let mut h = FxHasher::default();
                             historical.hash(&mut h);
                             file_idx.hash(&mut h);
+                            path.hash(&mut h);
                             diff_version.hash(&mut h);
                             (view.diff_mode as u8).hash(&mut h);
                             view.reviewed_version.hash(&mut h);
+                            state.config.ui_font_size.to_bits().hash(&mut h);
                             code_font_size.to_bits().hash(&mut h);
                             h.finish()
                         };
@@ -2110,6 +2340,15 @@ pub fn show_diff_popup(ctx: &egui::Context, state: &mut AppState) {
                             d.insert_temp(can_scroll_id, shown);
                         });
                     });
+                if let Some(g) = p.glass {
+                    super::glass::paint_glass_overlay_chrome(
+                        ui.painter(),
+                        shown.response.rect,
+                        f32::from(popup_radius.nw),
+                        g,
+                        0.92,
+                    );
+                }
             });
 
         if let Some(target) = navigate_idx.and_then(|idx| files.get(idx)) {
@@ -2151,9 +2390,10 @@ fn paint_branch_pill(
     file_count: usize,
     added: u32,
     removed: u32,
+    max_pill_width: f32,
 ) {
     let font = ui_font(Weight::Medium, 12.0);
-    let max_text = (ui.available_width() - 150.0).clamp(48.0, 180.0);
+    let max_text = (max_pill_width - 30.0).clamp(8.0, 180.0);
     let galley = crate::ui::widgets::truncated_galley(
         ui.painter(),
         branch,
@@ -2161,9 +2401,9 @@ fn paint_branch_pill(
         p.foreground,
         max_text,
     );
-    let size = Vec2::new((galley.size().x + 30.0).ceil(), ui_row(24.0));
+    let size = Vec2::new((galley.size().x + 30.0).ceil().min(max_pill_width), ui_row(24.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(6), neutral_fill(p));
+    ui.painter().rect_filled(rect, theme_radius(p, 6), neutral_fill(p));
     let cy = rect.center().y;
     paint_icon(
         ui,
@@ -2193,9 +2433,10 @@ fn show_change_balance(ui: &mut Ui, p: &Palette, complete: bool, added: u32, rem
     let (slot, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), Sense::hover());
     let track = Rect::from_center_size(slot.center(), Vec2::new(width, 4.0));
+    let bar_radius = theme_radius(p, 2);
     if !complete {
         // As tall as the balance, so that the rows below stay in place when it comes.
-        ui.painter().rect_filled(track, 2.0, p.surface3);
+        ui.painter().rect_filled(track, bar_radius, p.surface3);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), "Loading diff lines"));
         tooltip(response, p, "Loading diff lines", None);
         return;
@@ -2218,7 +2459,7 @@ fn show_change_balance(ui: &mut Ui, p: &Palette, complete: bool, added: u32, rem
                 Pos2::new(left, track.top()),
                 Vec2::new(width, track.height()),
             );
-            ui.painter().rect_filled(segment, 2.0, color);
+            ui.painter().rect_filled(segment, bar_radius, color);
         }
     }
     tooltip(response, p, &format!("+{added} added · −{removed} removed"), None);
@@ -2232,17 +2473,20 @@ fn paint_diff_summary_labels(
     removed: u32,
 ) {
     let noun = if file_count == 1 { "file" } else { "files" };
-    let label = |ui: &mut Ui, text: &str, size: f32, color: Color32| {
+    let label = |ui: &mut Ui, text: &str, size: f32, color: Color32| -> bool {
         let font = ui_font(Weight::Medium, size);
         let galley = cached_no_wrap_galley(ui.painter(), text, font, color);
+        if galley.size().x > ui.available_width() {
+            return false;
+        }
         let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
         let top = row_galley_top(ui.painter(), ui.max_rect().center().y, &galley);
         label_at(ui, Pos2::new(rect.left(), top), galley);
+        true
     };
     ui.add_space(4.0);
     // The tab says it too, so it makes way for the controls in a narrow panel.
-    if ui.available_width() >= 360.0 {
-        label(ui, &format!("{file_count} {noun}"), 13.0, p.foreground);
+    if ui.available_width() >= 140.0 && label(ui, &format!("{file_count} {noun}"), 13.0, p.foreground) {
         ui.add_space(4.0);
     }
     for (text, count, color) in [
@@ -2264,6 +2508,9 @@ fn paint_compact_stat_pair(ui: &mut Ui, p: &Palette, added: u32, removed: u32) {
         }
         let text = format!("{sign}{}", format_diff_count(count));
         let galley = cached_no_wrap_galley(ui.painter(), &text, font.clone(), color);
+        if galley.size().x > ui.available_width() {
+            continue;
+        }
         let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
         let top = row_galley_top(ui.painter(), ui.max_rect().center().y, &galley);
         label_at(ui, Pos2::new(rect.left(), top), galley);
@@ -2310,91 +2557,130 @@ fn show_changes_filter_strip(
     });
 
     ui.add_space(5.0);
-    ui.horizontal(|ui| {
-        ui.add_space(MARGIN);
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let show_unreviewed =
-            !view.reviewed_files.is_empty() || view.changes_status_filter == DiffStatusFilter::Unreviewed;
-        let font = ui_font(Weight::Medium, 11.0);
-        for filter in DiffStatusFilter::ALL {
-            if filter == DiffStatusFilter::Unreviewed && !show_unreviewed {
-                continue;
-            }
-            let active = view.changes_status_filter == filter;
-            let accent = match filter {
-                DiffStatusFilter::All => p.foreground,
-                DiffStatusFilter::Modified => p.status_warning,
-                DiffStatusFilter::Added => p.diff_add_text,
-                DiffStatusFilter::Deleted => p.diff_del_text,
-                DiffStatusFilter::Unreviewed => p.accent_bright,
-            };
-            let text_color = if active {
-                accent
-            } else {
-                p.foreground_muted
-            };
-            let galley = cached_no_wrap_galley(ui.painter(), filter.label(), font.clone(), text_color);
-            let chip_size = Vec2::new((galley.size().x + 12.0).ceil(), 20.0);
-            let (rect, resp) = ui.allocate_exact_size(chip_size, Sense::click());
-            let fill = if active {
-                accent.gamma_multiply(if p.dark { 0.18 } else { 0.13 })
-            } else if resp.hovered() {
-                neutral_fill(p)
-            } else {
-                Color32::TRANSPARENT
-            };
-            ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
-            if active {
-                ui.painter().rect_stroke(
-                    rect,
-                    CornerRadius::same(5),
-                    Stroke::new(1.0, accent.gamma_multiply(0.35)),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            let text_pos = Pos2::new(
-                rect.center().x - galley.size().x * 0.5,
-                row_galley_top(ui.painter(), rect.center().y, &galley),
-            );
-            ui.painter().galley(text_pos, galley, text_color);
-            let tip = match filter {
-                DiffStatusFilter::All => "Show all changed files",
-                DiffStatusFilter::Modified => "Modified or renamed files",
-                DiffStatusFilter::Added => "Added or untracked files",
-                DiffStatusFilter::Deleted => "Deleted files",
-                DiffStatusFilter::Unreviewed => "Files not yet marked reviewed",
-            };
-            paint_focus_ring(ui, p, rect, &resp);
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, filter.label()));
-            tooltip(resp.clone(), p, tip, None);
-            if resp.clicked() {
-                view.changes_status_filter = if active && filter != DiffStatusFilter::All {
-                    DiffStatusFilter::All
-                } else {
-                    filter
-                };
-                changed = true;
-            }
-        }
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(MARGIN as i8, 0))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                let show_unreviewed = !view.reviewed_files.is_empty()
+                    || view.changes_status_filter == DiffStatusFilter::Unreviewed;
+                let font = ui_font(Weight::Medium, 11.0);
+                let chip_radius = theme_radius(p, 5);
+                for filter in DiffStatusFilter::ALL {
+                    if filter == DiffStatusFilter::Unreviewed && !show_unreviewed {
+                        continue;
+                    }
+                    let active = view.changes_status_filter == filter;
+                    let accent = match filter {
+                        DiffStatusFilter::All => p.foreground,
+                        DiffStatusFilter::Modified => p.status_warning,
+                        DiffStatusFilter::Added => p.diff_add_text,
+                        DiffStatusFilter::Deleted => p.diff_del_text,
+                        DiffStatusFilter::Unreviewed => p.accent_bright,
+                    };
+                    let base_alpha = if p.dark { 0.18 } else { 0.13 };
+                    let galley = cached_no_wrap_galley(
+                        ui.painter(),
+                        filter.label(),
+                        font.clone(),
+                        Color32::PLACEHOLDER,
+                    );
+                    let chip_size = Vec2::new((galley.size().x + 12.0).ceil(), ui_row(20.0));
+                    let (rect, resp) = ui.allocate_exact_size(chip_size, Sense::click());
+                    let hot = resp.hovered() || resp.has_focus();
+                    let fill = if active {
+                        let alpha = if hot { base_alpha + 0.06 } else { base_alpha };
+                        accent.gamma_multiply(alpha)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let text_color = if active {
+                        if filter == DiffStatusFilter::All {
+                            p.foreground
+                        } else {
+                            p.status_text(accent, p.surface_sidebar.blend(fill))
+                        }
+                    } else if hot {
+                        p.foreground
+                    } else {
+                        p.foreground_muted
+                    };
+                    if active {
+                        ui.painter().rect_filled(rect, chip_radius, fill);
+                        let stroke_color = if p.high_contrast {
+                            p.border_accent
+                        } else {
+                            accent.gamma_multiply(0.35)
+                        };
+                        ui.painter().rect_stroke(
+                            rect,
+                            chip_radius,
+                            Stroke::new(1.0, stroke_color),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else {
+                        paint_hover(ui, p, resp.id, rect, chip_radius, hot);
+                    }
+                    let text_pos = Pos2::new(
+                        rect.center().x - galley.size().x * 0.5,
+                        row_galley_top(ui.painter(), rect.center().y, &galley),
+                    );
+                    ui.painter()
+                        .galley_with_override_text_color(text_pos, galley, text_color);
+                    let tip = match filter {
+                        DiffStatusFilter::All => "Show all changed files",
+                        DiffStatusFilter::Modified => "Modified or renamed files",
+                        DiffStatusFilter::Added => "Added or untracked files",
+                        DiffStatusFilter::Deleted => "Deleted files",
+                        DiffStatusFilter::Unreviewed => "Files not yet marked reviewed",
+                    };
+                    paint_focus_ring(ui, p, rect, &resp);
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            ui.is_enabled(),
+                            active,
+                            filter.label(),
+                        )
+                    });
+                    tooltip(resp.clone(), p, tip, None);
+                    if resp.clicked() {
+                        view.changes_status_filter = if active && filter != DiffStatusFilter::All {
+                            DiffStatusFilter::All
+                        } else {
+                            filter
+                        };
+                        changed = true;
+                    }
+                }
 
-        let filtering = !view.changes_filter.trim().is_empty()
-            || view.changes_status_filter != DiffStatusFilter::All;
-        if filtering && ui.available_width() >= 48.0 {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(MARGIN);
-                let label = format!("{matched}/{total}");
-                let galley = cached_no_wrap_galley(
-                    ui.painter(),
-                    &label,
-                    ui_font(Weight::Regular, 11.0),
-                    p.foreground_extra_muted,
-                );
-                let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
-                let top = row_galley_top(ui.painter(), rect.center().y, &galley);
-                label_at(ui, Pos2::new(rect.left(), top), galley);
+                let filtering = !view.changes_filter.trim().is_empty()
+                    || view.changes_status_filter != DiffStatusFilter::All;
+                if filtering {
+                    let label = format!("{matched}/{total}");
+                    let galley = cached_no_wrap_galley(
+                        ui.painter(),
+                        &label,
+                        ui_font(Weight::Regular, 11.0),
+                        p.foreground_extra_muted,
+                    );
+                    let avail = ui.available_width();
+                    let row_h = ui_row(20.0);
+                    let (rect, _) = if avail >= galley.size().x + 4.0 {
+                        ui.allocate_exact_size(Vec2::new(avail, row_h), Sense::hover())
+                    } else {
+                        ui.allocate_exact_size(Vec2::new(galley.size().x, row_h), Sense::hover())
+                    };
+                    let x = if avail >= galley.size().x + 4.0 {
+                        rect.right() - galley.size().x
+                    } else {
+                        rect.left()
+                    };
+                    let top = row_galley_top(ui.painter(), rect.center().y, &galley);
+                    label_at(ui, Pos2::new(x, top), galley);
+                }
             });
-        }
-    });
+        });
     ui.add_space(4.0);
     hairline(ui, p);
     changed
@@ -2407,6 +2693,7 @@ fn show_review_progress(ui: &mut Ui, p: &Palette, reviewed: usize, total: usize)
     }
     let asking = ui.scope_id().with("ask_reset_reviewed");
     if ui.data(|d| d.get_temp::<bool>(asking)).is_some() {
+        ui.add_space(4.0);
         let answer = ui
             .horizontal_wrapped(|ui| {
                 ui.add_space(MARGIN);
@@ -2414,13 +2701,14 @@ fn show_review_progress(ui: &mut Ui, p: &Palette, reviewed: usize, total: usize)
                 confirm_removal(ui, p, "Clear marks")
             })
             .inner;
+        ui.add_space(4.0);
         if answer.is_some() {
             ui.data_mut(|d| d.remove::<bool>(asking));
         }
         return answer == Some(true);
     }
     let width = ui.available_width();
-    let (slot, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+    let (slot, _) = ui.allocate_exact_size(Vec2::new(width, ui_row(20.0)), Sense::hover());
     let cy = slot.center().y;
     let left = slot.left() + MARGIN;
     paint_icon(ui, Icon::CircleCheck, Pos2::new(left + 6.0, cy), 12.0, p.diff_add_text);
@@ -2442,12 +2730,16 @@ fn show_review_progress(ui: &mut Ui, p: &Palette, reviewed: usize, total: usize)
         ui_font(Weight::Regular, 11.0),
         p.foreground_extra_muted,
     );
+    let clear_w = (clear_galley.size().x + 10.0).ceil();
     let clear_rect = Rect::from_min_size(
-        Pos2::new(slot.right() - MARGIN - clear_galley.size().x - 6.0, slot.top() + 1.0),
-        Vec2::new(clear_galley.size().x + 6.0, slot.height() - 2.0),
+        Pos2::new(slot.right() - MARGIN - clear_w, slot.top() + 1.0),
+        Vec2::new(clear_w, slot.height() - 2.0),
     );
     let clear_resp = ui.interact(clear_rect, ui.scope_id().with("reset_reviewed"), Sense::click());
-    let clear_color = if clear_resp.hovered() {
+    let clear_hot = clear_resp.hovered() || clear_resp.has_focus();
+    let clear_radius = theme_radius(p, 4);
+    paint_hover(ui, p, clear_resp.id, clear_rect, clear_radius, clear_hot);
+    let clear_color = if clear_hot {
         p.foreground
     } else {
         p.foreground_extra_muted
@@ -2509,7 +2801,7 @@ fn paint_diffstat_bar(
         };
         let x = start_x + f32::from(idx) * (BLOCK_W + GAP);
         let rect = Rect::from_min_size(Pos2::new(x, top), Vec2::new(BLOCK_W, BLOCK_H));
-        painter.rect_filled(rect, CornerRadius::same(1), color);
+        painter.rect_filled(rect, theme_radius(p, 1), color);
     }
     start_x - 8.0
 }
@@ -2573,6 +2865,7 @@ fn show_diff_tree_row(
             let resp = ui.interact(slot, id, Sense::click());
             let hot = resp.hovered() || resp.has_focus() || has_open_menu(ui, &resp);
             paint_hover(ui, p, id, slot, CornerRadius::ZERO, hot);
+            paint_focus_ring(ui, p, slot, &resp);
             paint_tree_indent_guides(ui, slot, *depth, lines, p);
 
             let cy = slot.center().y;
@@ -2586,12 +2879,20 @@ fn show_diff_tree_row(
                 paint_icon(ui, chevron, icon_center, 14.0, p.foreground_muted);
             }
 
+            let left = icon_center.x + TREE_ICON_SLOT * 0.5 + TREE_ICON_GAP;
             let mut right = slot.right() - 10.0;
-            if slot.width() >= 330.0 && (*additions > 0 || *deletions > 0) {
+            if slot.width() >= 330.0 && right - left >= 160.0 && (*additions > 0 || *deletions > 0) {
                 right = paint_diffstat_bar(ui.painter(), p, right, cy, *additions, *deletions);
             }
-            right = paint_trailing_diff_stats(ui.painter(), p, right, cy, *additions, *deletions);
-            let left = icon_center.x + TREE_ICON_SLOT * 0.5 + TREE_ICON_GAP;
+            right = paint_trailing_diff_stats(
+                ui.painter(),
+                p,
+                left + 32.0,
+                right,
+                cy,
+                *additions,
+                *deletions,
+            );
             let name_color = if hot { p.foreground } else { p.dimmed(p.foreground, 0.86) };
             fit::paint_text(
                 ui.painter(),
@@ -2604,9 +2905,10 @@ fn show_diff_tree_row(
             );
 
             resp.widget_info(|| {
-                egui::WidgetInfo::labeled(
+                egui::WidgetInfo::selected(
                     egui::Role::DisclosureTriangle,
                     ui.is_enabled(),
+                    !*collapsed,
                     display_name,
                 )
             });
@@ -2648,6 +2950,9 @@ fn show_diff_tree_row(
             if resp.clicked() {
                 action = Some(ChangeTreeAction::ToggleFolder(dir_path.clone()));
             }
+            if !has_open_menu(ui, &resp) {
+                tooltip(resp, p, dir_path, None);
+            }
         }
         DiffTreeRow::File {
             path,
@@ -2666,12 +2971,14 @@ fn show_diff_tree_row(
             }
             let hot = resp.hovered() || resp.has_focus() || has_open_menu(ui, &resp);
             paint_hover(ui, p, id, slot, CornerRadius::ZERO, hot);
+            paint_focus_ring(ui, p, slot, &resp);
             paint_tree_indent_guides(ui, slot, *depth, lines, p);
 
             let cy = slot.center().y;
             let icon_center = tree_icon_center(slot, *depth, p);
             paint_file_icon(ui, FileIcon::for_name(name), icon_center, 16.0);
 
+            let left = icon_center.x + TREE_ICON_SLOT * 0.5 + TREE_ICON_GAP;
             let badge_center = Pos2::new(slot.right() - 10.0 - 7.0, cy);
             paint_change_status_icon(ui, *status, badge_center, p);
             let mut stats_right = badge_center.x - 13.0;
@@ -2680,19 +2987,19 @@ fn show_diff_tree_row(
                 paint_icon(ui, Icon::CircleCheck, check_center, 13.0, p.diff_add_text);
                 stats_right = check_center.x - 12.0;
             }
-            if slot.width() >= 330.0 && (*additions > 0 || *deletions > 0) {
+            if slot.width() >= 330.0 && stats_right - left >= 150.0 && (*additions > 0 || *deletions > 0) {
                 stats_right =
                     paint_diffstat_bar(ui.painter(), p, stats_right, cy, *additions, *deletions);
             }
             let right = paint_trailing_diff_stats(
                 ui.painter(),
                 p,
+                left + 32.0,
                 stats_right,
                 cy,
                 *additions,
                 *deletions,
             );
-            let left = icon_center.x + TREE_ICON_SLOT * 0.5 + TREE_ICON_GAP;
             let name_color = if is_reviewed {
                 p.dimmed(p.foreground, if hot { 0.78 } else { 0.56 })
             } else if hot {
@@ -2710,7 +3017,14 @@ fn show_diff_tree_row(
                 name_color,
             );
 
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+            let spoken = if is_reviewed {
+                format!("{name}, reviewed")
+            } else {
+                name.clone()
+            };
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), spoken.clone())
+            });
             context_menu(&resp, |ui| {
                 let diff = MenuRow {
                     icon: Some(Icon::FileDiff),
@@ -2797,7 +3111,9 @@ fn changed_entry_rows(
             *action = Some(ChangeTreeAction::File(picked));
         }
     };
-    menu_separator(ui, p);
+    if kind != Changed::Deleted || offers.discard {
+        menu_separator(ui, p);
+    }
     if kind != Changed::Deleted {
         if kind == Changed::File {
             take(file_menu::open_row(ui, p, offers, path));
@@ -2830,24 +3146,34 @@ fn paint_tree_indent_guides(ui: &Ui, slot: Rect, depth: u16, lines: u32, p: &Pal
     }
 }
 
-/// Paints right-aligned counts, without those that are 0. Returns where the name has to end.
+/// Paints right-aligned counts, without those that are 0 or would crowd past `min_left`.
+/// Returns where the name has to end.
 fn paint_trailing_diff_stats(
     painter: &Painter,
     p: &Palette,
+    min_left: f32,
     mut right: f32,
     cy: f32,
     additions: u32,
     deletions: u32,
 ) -> f32 {
     let font = ui_font(Weight::Regular, 11.5);
+    let mut painted_any = false;
     for (sign, count, color) in [('−', deletions, p.diff_del_text), ('+', additions, p.diff_add_text)] {
         if count > 0 {
             let text = format!("{sign}{}", format_diff_count(count));
-            let at = Pos2::new(right, cy);
-            right -= paint_cached_text(painter, at, Align2::RIGHT_CENTER, text, font.clone(), color).width() + 5.0;
+            let galley = cached_no_wrap_galley(painter, &text, font.clone(), color);
+            let w = galley.size().x;
+            if right - w < min_left {
+                break;
+            }
+            let at = Pos2::new(right - w, row_galley_top(painter, cy, &galley));
+            painter.galley(at, galley, color);
+            right -= w + 5.0;
+            painted_any = true;
         }
     }
-    right - 5.0
+    if painted_any { right - 5.0 } else { right }
 }
 
 fn paint_change_status_icon(ui: &Ui, status: FileStatusBadge, center: Pos2, p: &Palette) {
@@ -2893,25 +3219,38 @@ fn show_single_file_diff(
             }
             if !historical {
                 let review_tip = if is_reviewed {
-                    "Mark file as not reviewed"
+                    "Mark as unreviewed"
                 } else {
-                    "Mark file as reviewed"
+                    "Mark as reviewed"
                 };
                 let review_size = Vec2::splat(24.0);
                 let (check_rect, check_resp) = ui.allocate_exact_size(review_size, Sense::click());
+                let check_hot = check_resp.hovered() || check_resp.has_focus();
+                let check_radius = theme_radius(p, 6);
                 if is_reviewed {
-                    ui.painter().rect_filled(
-                        check_rect,
-                        CornerRadius::same(6),
-                        p.diff_add_text.gamma_multiply(if p.dark { 0.18 } else { 0.14 }),
-                    );
-                } else if check_resp.hovered() || check_resp.has_focus() {
-                    ui.painter()
-                        .rect_filled(check_rect, CornerRadius::same(6), neutral_fill(p));
+                    let alpha = if p.dark {
+                        if check_hot { 0.24 } else { 0.18 }
+                    } else if check_hot {
+                        0.20
+                    } else {
+                        0.14
+                    };
+                    let fill = p.diff_add_text.gamma_multiply(alpha);
+                    ui.painter().rect_filled(check_rect, check_radius, fill);
+                    if p.high_contrast {
+                        ui.painter().rect_stroke(
+                            check_rect,
+                            check_radius,
+                            Stroke::new(1.0, p.border_accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                } else {
+                    paint_hover(ui, p, check_resp.id, check_rect, check_radius, check_hot);
                 }
                 let check_color = if is_reviewed {
                     p.diff_add_text
-                } else if check_resp.hovered() {
+                } else if check_hot {
                     p.foreground
                 } else {
                     p.foreground_muted
@@ -2928,10 +3267,14 @@ fn show_single_file_diff(
                 let next_tip = next_file
                     .map(|f| format!("Next file: {}", f.path))
                     .unwrap_or_else(|| "Last changed file".to_owned());
-                let next_resp = IconButton::new(Icon::ChevronRight, &next_tip)
-                    .shortcut("]")
-                    .small()
-                    .show(ui, p);
+                let next_resp = ui
+                    .add_enabled_ui(next_file.is_some(), |ui| {
+                        IconButton::new(Icon::ChevronRight, &next_tip)
+                            .shortcut("]")
+                            .small()
+                            .show(ui, p)
+                    })
+                    .inner;
                 if next_resp.clicked() && next_file.is_some() {
                     *navigate_idx = Some(file_idx + 1);
                 }
@@ -2950,10 +3293,14 @@ fn show_single_file_diff(
                 let prev_tip = prev_file
                     .map(|f| format!("Previous file: {}", f.path))
                     .unwrap_or_else(|| "First changed file".to_owned());
-                let prev_resp = IconButton::new(Icon::ChevronLeft, &prev_tip)
-                    .shortcut("[")
-                    .small()
-                    .show(ui, p);
+                let prev_resp = ui
+                    .add_enabled_ui(prev_file.is_some(), |ui| {
+                        IconButton::new(Icon::ChevronLeft, &prev_tip)
+                            .shortcut("[")
+                            .small()
+                            .show(ui, p)
+                    })
+                    .inner;
                 if prev_resp.clicked()
                     && let Some(prev_idx) = file_idx.checked_sub(1)
                 {
@@ -2962,9 +3309,12 @@ fn show_single_file_diff(
             }
 
             let rect = ui.available_rect_before_wrap();
+            let header_resp = ui.interact(rect, ui.scope_id().with("diff_popup_header_path"), Sense::hover());
             let cy = rect.center().y;
-            let icon_at = Pos2::new(rect.left() + 12.0, cy);
-            paint_file_icon(ui, FileIcon::for_name(name), icon_at, 16.0);
+            if rect.width() >= 20.0 {
+                let icon_at = Pos2::new(rect.left() + 12.0, cy);
+                paint_file_icon(ui, FileIcon::for_name(name), icon_at, 16.0);
+            }
             let left = rect.left() + 28.0;
             let width = (rect.right() - left - 4.0).max(0.0);
             lacks_for_file(ui.painter(), name, dir, width);
@@ -2978,16 +3328,17 @@ fn show_single_file_diff(
                 p.foreground,
             );
             if !dir.is_empty() && width > name_w + 16.0 {
-                paint_truncated_text(
+                paint_path(
                     ui.painter(),
-                    left + name_w + 6.0,
+                    left + name_w + 8.0,
                     cy,
-                    width - name_w - 6.0,
+                    (width - name_w - 8.0).max(0.0),
                     dir,
                     ui_font(Weight::Regular, 12.0),
                     p.foreground_extra_muted,
                 );
             }
+            tooltip(header_resp, p, &file.path, None);
         });
     });
 
@@ -3320,13 +3671,13 @@ fn show_diff_rows(
                 };
                 let path = files.get(*file_idx).map_or("", |f| f.path.as_str());
                 let is_reviewed = reviewed.contains(path);
+                let id = ui.scope_id().with(("diff_file", file_idx));
+                let sense = if hidden.is_some() { Sense::hover() } else { Sense::click() };
+                let resp = ui.interact(rect, id, sense);
                 let check_center = Pos2::new(rect.right() - 10.0 - 7.0 - 20.0, rect.center().y);
                 let check_rect = Rect::from_center_size(check_center, Vec2::splat(20.0));
                 let check_id = ui.scope_id().with(("diff_file_reviewed", file_idx));
                 let check_resp = ui.interact(check_rect, check_id, Sense::click());
-                let id = ui.scope_id().with(("diff_file", file_idx));
-                let sense = if hidden.is_some() { Sense::empty() } else { Sense::click() };
-                let resp = ui.interact(rect, id, sense);
                 paint_diff_file_header(
                     ui,
                     p,
@@ -3338,9 +3689,13 @@ fn show_diff_rows(
                     &check_resp,
                     index > 0,
                 );
-                let review_tip = if is_reviewed { "Mark file as not reviewed" } else { "Mark file as reviewed" };
+                let review_tip = if is_reviewed { "Mark as unreviewed" } else { "Mark as reviewed" };
                 name_button(ui, p, &check_resp, review_tip);
+                let check_hovered = check_resp.contains_pointer();
                 tooltip(check_resp.clone(), p, review_tip, None);
+                if !check_hovered {
+                    tooltip(resp.clone(), p, path, None);
+                }
                 flow::opens(&resp);
                 if check_resp.clicked() {
                     outcome.reviewed_file = Some(*file_idx);
@@ -3366,17 +3721,20 @@ fn show_diff_rows(
                 if row_hovered {
                     let target = match row {
                         FlatDiffRow::UnifiedLine { old_line, new_line, line_ref, .. } =>
-                            Some((new_line.is_none(), new_line.or(*old_line), *line_ref)),
+                            Some((rect, new_line.is_none(), new_line.or(*old_line), *line_ref)),
                         FlatDiffRow::SplitLine { left, right } => {
-                            let old = ui.rect_contains_pointer(rect.with_max_x(rect.center().x.floor()));
-                            (if old { left } else { right }).as_ref().map(|cell| (old, cell.line_num, cell.line_ref))
+                            let middle = rect.center().x.floor();
+                            let left_rect = rect.with_max_x(middle);
+                            let old = ui.rect_contains_pointer(left_rect);
+                            let half_rect = if old { left_rect } else { rect.with_min_x(middle + 1.0) };
+                            (if old { left } else { right }).as_ref().map(|cell| (half_rect, old, cell.line_num, cell.line_ref))
                         }
                         _ => None,
                     };
-                    if let Some((old, line, source)) = target
+                    if let Some((hit_rect, old, line, source)) = target
                         && let Some(file) = files.get(source.file_idx as usize)
                     {
-                        review.target(ui, p, rect, &file.path, old, line, DiffCache::line_text(files, source));
+                        review.target(ui, p, hit_rect, &file.path, old, line, DiffCache::line_text(files, source));
                     }
                 }
                 match row {
@@ -3400,7 +3758,7 @@ fn show_diff_rows(
                             ui.painter(),
                             rect.left() + 12.0,
                             rect.center().y,
-                            rect.width() - 24.0,
+                            (rect.width() - 24.0).max(0.0),
                             header,
                             layout.metrics.font.clone(),
                             p.foreground_extra_muted,
@@ -3461,7 +3819,7 @@ fn show_diff_rows(
                 }
             }
             if let Some((index, rect)) = pinned {
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, p.surface_sidebar);
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, layout.surface);
                 file_header(ui, index, rect);
                 ui.painter().hline(
                     rect.x_range(),
@@ -3516,7 +3874,12 @@ fn paint_diff_minimap(
     }
 
     let id = ui.scope_id().with(("diff_minimap", scroll_key));
-    let resp = ui.interact(hit_rect, id, Sense::click_and_drag());
+    let resp = ui
+        .interact(hit_rect, id, Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Slider, ui.is_enabled(), "Diff overview scrollbar")
+    });
     let active = resp.hovered() || resp.dragged();
     let painter = ui.painter().with_clip_rect(viewport_rect.intersect(ui.clip_rect()));
 
@@ -3549,7 +3912,7 @@ fn paint_diff_minimap(
             let y0 = rail.top() + start as f32 * step;
             let y1 = (rail.top() + idx as f32 * step).max(y0 + 1.5);
             let mark_rect = Rect::from_min_max(Pos2::new(rail.left(), y0), Pos2::new(rail.right(), y1));
-            painter.rect_filled(mark_rect, CornerRadius::same(1), color);
+            painter.rect_filled(mark_rect, theme_radius(p, 1), color);
         }
     }
 
@@ -3563,7 +3926,7 @@ fn paint_diff_minimap(
     );
     painter.rect_filled(
         thumb,
-        CornerRadius::same(3),
+        theme_radius(p, 3),
         p.foreground.gamma_multiply(if active { 0.30 } else { 0.16 }),
     );
 
@@ -3602,8 +3965,16 @@ fn paint_diff_file_header(
     };
     let painter = ui.painter();
     paint_hover(ui, p, resp.id, rect, CornerRadius::ZERO, resp.hovered() || resp.has_focus());
+    paint_focus_ring(ui, p, rect, resp);
     if hidden.is_none() {
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, true, !collapsed, path));
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::Role::DisclosureTriangle,
+                ui.is_enabled(),
+                !collapsed,
+                path,
+            )
+        });
     }
     if ruled {
         let y = rect.top() + 0.5;
@@ -3627,44 +3998,53 @@ fn paint_diff_file_header(
     paint_change_status_icon(ui, *status, badge_center, p);
 
     let check_rect = check_resp.rect;
+    let check_hot = check_resp.hovered() || check_resp.has_focus();
+    let check_radius = theme_radius(p, 5);
     if is_reviewed {
-        painter.rect_filled(
-            check_rect,
-            CornerRadius::same(5),
-            p.diff_add_text.gamma_multiply(if p.dark { 0.18 } else { 0.14 }),
-        );
-    } else if check_resp.hovered() {
-        painter.rect_filled(check_rect, CornerRadius::same(5), neutral_fill(p));
+        let alpha = if p.dark {
+            if check_hot { 0.24 } else { 0.18 }
+        } else if check_hot {
+            0.20
+        } else {
+            0.14
+        };
+        painter.rect_filled(check_rect, check_radius, p.diff_add_text.gamma_multiply(alpha));
+        if p.high_contrast {
+            painter.rect_stroke(
+                check_rect,
+                check_radius,
+                Stroke::new(1.0, p.border_accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+    } else {
+        paint_hover(ui, p, check_resp.id, check_rect, check_radius, check_hot);
     }
     let check_color = if is_reviewed {
         p.diff_add_text
-    } else if check_resp.hovered() {
+    } else if check_hot {
         p.foreground
     } else {
         p.dimmed(p.foreground_extra_muted, 0.7)
     };
     paint_icon(ui, Icon::CircleCheck, check_rect.center(), 13.0, check_color);
 
+    let left = rect.left() + 52.0;
     let mut right = check_rect.left() - 6.0;
     let small = ui_font(Weight::Regular, 11.5);
     if let Some(reason) = hidden {
-        let at = Pos2::new(right, cy);
-        right -= paint_cached_text(
-            painter,
-            at,
-            Align2::RIGHT_CENTER,
-            (*reason).to_owned(),
-            small.clone(),
-            p.foreground_extra_muted,
-        )
-        .width()
-            + 8.0;
-    } else if rect.width() >= 340.0 && (*additions > 0 || *deletions > 0) {
+        let galley = cached_no_wrap_galley(painter, reason, small.clone(), p.foreground_extra_muted);
+        let w = galley.size().x;
+        if right - w >= left + 32.0 {
+            let at = Pos2::new(right - w, row_galley_top(painter, cy, &galley));
+            painter.galley(at, galley, p.foreground_extra_muted);
+            right -= w + 8.0;
+        }
+    } else if rect.width() >= 340.0 && right - left >= 140.0 && (*additions > 0 || *deletions > 0) {
         right = paint_diffstat_bar(painter, p, right, cy, *additions, *deletions);
     }
-    right = paint_trailing_diff_stats(painter, p, right, cy, *additions, *deletions);
+    right = paint_trailing_diff_stats(painter, p, left + 32.0, right, cy, *additions, *deletions);
 
-    let left = rect.left() + 52.0;
     let width = (right - left).max(0.0);
     let font = ui_font(Weight::Medium, 13.0);
     let name_color = if is_reviewed {
@@ -3674,7 +4054,7 @@ fn paint_diff_file_header(
     };
     lacks_for_file(painter, name, dir, width);
     let name_w = paint_truncated_text(painter, left, cy, width, name, font, name_color);
-    paint_truncated_text(
+    paint_path(
         painter,
         left + name_w + 8.0,
         cy,
@@ -5393,5 +5773,132 @@ mod tests {
             // Narrow tier: icon-only fallback with no overflow and corner unread badge.
             check_tier(&mut state, MIN_WIDTH, active_label, true, false, false);
         }
+    }
+
+    #[test]
+    fn preview_galley_cache_hits_invalidates_and_stays_bounded() {
+        use crate::highlight::{Span, Token};
+
+        let ctx = egui::Context::default();
+        let light = Palette::for_theme(crate::theme::ThemeKind::Light);
+        let dark = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let line = PreviewLine {
+            text: "fn hello() -> u32 { 42 }".to_owned(),
+            spans: vec![
+                Span { range: 0..2, token: Token::Keyword },
+                Span { range: 3..8, token: Token::Function },
+                Span { range: 20..22, token: Token::Constant },
+            ],
+        };
+        let font12 = FontId::monospace(12.0);
+        let font14 = FontId::monospace(14.0);
+
+        PREVIEW_GALLEY_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            cache.current.clear();
+            cache.previous.clear();
+        });
+        PREVIEW_GALLEY_HITS.set(0);
+        PREVIEW_GALLEY_MISSES.set(0);
+
+        let mut run = |l: &PreviewLine, font: &FontId, p: &Palette, scale: f32| {
+            ctx.set_pixels_per_point(scale);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = preview_galley(ui, l, font, p);
+            });
+            out.textures_delta.clear();
+        };
+
+        // First call misses; repeated steady-state calls hit cache.
+        run(&line, &font12, &light, 1.0);
+        assert_eq!((PREVIEW_GALLEY_HITS.get(), PREVIEW_GALLEY_MISSES.get()), (0, 1));
+        for _ in 0..4 {
+            run(&line, &font12, &light, 1.0);
+        }
+        assert_eq!((PREVIEW_GALLEY_HITS.get(), PREVIEW_GALLEY_MISSES.get()), (4, 1));
+
+        // Changing palette, font size, or pixels_per_point invalidates cleanly.
+        run(&line, &font12, &dark, 1.0);
+        assert_eq!(PREVIEW_GALLEY_MISSES.get(), 2);
+        run(&line, &font14, &dark, 1.0);
+        assert_eq!(PREVIEW_GALLEY_MISSES.get(), 3);
+        run(&line, &font14, &dark, 1.5);
+        assert_eq!(PREVIEW_GALLEY_MISSES.get(), 4);
+
+        // Cache stays bounded at 2 * MAX_PREVIEW_GALLEY_HALF even after many distinct lines.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for i in 0..(MAX_PREVIEW_GALLEY_HALF * 2 + 40) {
+                let unique = PreviewLine {
+                    text: format!("let value_{i} = {i};"),
+                    spans: vec![Span { range: 0..3, token: Token::Keyword }],
+                };
+                let _ = preview_galley(ui, &unique, &font12, &light);
+            }
+        });
+        out.textures_delta.clear();
+        let len = PREVIEW_GALLEY_CACHE.with(|c| c.borrow().len());
+        assert!(
+            len <= MAX_PREVIEW_GALLEY_HALF * 2,
+            "preview galley cache exceeded bound: {len}"
+        );
+    }
+
+    #[test]
+    fn changes_filter_strip_wraps_chips_and_counter_within_narrow_panel() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let p = Palette::for_theme(crate::theme::ThemeKind::Light);
+        let mut view = crate::diff_cache::ExplorerViewState::default();
+        view.changes_filter = "src".to_owned();
+        view.changes_filter_open = true;
+        view.changes_status_filter = DiffStatusFilter::Unreviewed;
+        view.reviewed_files.insert("src/a.rs".to_owned());
+
+        let width = MIN_WIDTH;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 200.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let _ = show_changes_filter_strip(ui, &p, &mut view, 3, 12);
+                });
+        });
+        out.textures_delta.clear();
+
+        let tree = out
+            .platform_output
+            .accesskit_update
+            .take()
+            .expect("accessibility tree");
+        for label in ["All", "Modified", "Added", "Deleted", "Unreviewed"] {
+            let bounds = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("missing filter chip {label:?}"));
+            assert!(
+                bounds.x0 >= f64::from(MARGIN) - 1.0 && bounds.x1 <= f64::from(width - MARGIN) + 1.0,
+                "chip {label:?} overflowed narrow panel bounds: {bounds:?}"
+            );
+        }
+        let counter_rect = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "3/12" => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .expect("expected 3/12 counter");
+        assert!(
+            counter_rect.left() >= MARGIN - 1.0 && counter_rect.right() <= width - MARGIN + 1.0,
+            "counter overflowed narrow panel bounds: {counter_rect:?}"
+        );
     }
 }

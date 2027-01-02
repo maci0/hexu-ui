@@ -4,7 +4,7 @@
 use crate::icons::Icon;
 use crate::markdown::{code_area, highlighted_source};
 use crate::session::{recall, remember_flag};
-use crate::theme::{Palette, contrast, ui_font};
+use crate::theme::{Palette, contrast, ui_font, ui_row};
 use crate::ui::widgets::{
     IconButton, copy_button, copy_icon, hover_fill, mark_copied, paint_icon, paint_spinner,
     paint_truncated_text, segmented_control, titled_block, tooltip, tooltip_text,
@@ -872,6 +872,23 @@ pub fn show_mermaid_viewer(
                 return;
             }
 
+            if trimmed.is_empty() {
+                let (rect, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), MIN_INLINE_HEIGHT),
+                    Sense::hover(),
+                );
+                if ui.is_rect_visible(rect) {
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Empty diagram",
+                        ui_font(Weight::Regular, 12.5),
+                        p.foreground_muted,
+                    );
+                }
+                return;
+            }
+
             match lookup {
                 Lookup::Pending => {
                     let (rect, _) = ui.allocate_exact_size(
@@ -1010,15 +1027,22 @@ fn render_inline_canvas(
             CursorIcon::Grabbing
         } else if view.zoom > 1.01 {
             CursorIcon::Grab
-        } else {
+        } else if !zoomed {
             CursorIcon::ZoomIn
+        } else {
+            CursorIcon::Default
         };
         ui.ctx().set_cursor_icon(cursor);
     }
 
     if !zoomed && !pill_clicked && resp.contains_pointer() {
+        let hint = if cfg!(target_os = "macos") {
+            "Click to open fullscreen · ⌘+scroll to zoom"
+        } else {
+            "Click to open fullscreen · Ctrl+scroll to zoom"
+        };
         resp.on_hover_ui_at_pointer(|ui| {
-            tooltip_text(ui, p, "Click to open fullscreen · Ctrl+scroll to zoom", None);
+            tooltip_text(ui, p, hint, None);
         });
     }
 
@@ -1027,7 +1051,7 @@ fn render_inline_canvas(
 
 /// Draws the fullscreen Mermaid viewer overlay when open.
 pub fn show_fullscreen_if_open(ctx: &egui::Context, p: &Palette) {
-    const BAR_HEIGHT: f32 = 48.0;
+    let bar_height = ui_row(48.0);
     let id = fullscreen_id();
     let Some(mut state) = ctx.data(|d| d.get_temp::<FullscreenState>(id)) else {
         return;
@@ -1052,14 +1076,15 @@ pub fn show_fullscreen_if_open(ctx: &egui::Context, p: &Palette) {
 
     let screen = ctx.viewport_rect();
     let canvas_area = Rect::from_min_max(
-        pos2(screen.left(), screen.top() + BAR_HEIGHT),
+        pos2(screen.left(), screen.top() + bar_height),
         screen.max,
     );
     let fit = Fit::fullscreen(canvas_area);
     let (_, lookup) = lookup_or_queue(ctx, &state.source, p, fit);
-    let diagram = match lookup {
-        Lookup::Ready(d) => Some(d),
-        _ => None,
+    let (diagram, render_error) = match lookup {
+        Lookup::Ready(d) => (Some(d), None),
+        Lookup::Failed(err) => (None, Some(err)),
+        Lookup::Pending => (None, None),
     };
 
     if key_reset {
@@ -1086,7 +1111,7 @@ pub fn show_fullscreen_if_open(ctx: &egui::Context, p: &Palette) {
             ui.painter().rect_filled(screen, 0.0, p.block_fill());
 
             // Top bar
-            let bar = Rect::from_min_size(screen.min, vec2(screen.width(), BAR_HEIGHT));
+            let bar = Rect::from_min_size(screen.min, vec2(screen.width(), bar_height));
             ui.painter().rect_filled(bar, 0.0, p.surface0);
             ui.painter().hline(
                 bar.x_range(),
@@ -1158,10 +1183,13 @@ pub fn show_fullscreen_if_open(ctx: &egui::Context, p: &Palette) {
                 }
                 x -= 40.0;
                 let pct_rect = Rect::from_center_size(pos2(x, cy), vec2(48.0, 28.0));
-                let pct_resp = ui.interact(pct_rect, id.with("zoom_pct"), Sense::click());
+                let pct_resp = ui
+                    .interact(pct_rect, id.with("zoom_pct"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
                 if pct_resp.hovered() {
+                    let radius = if p.win2k || p.nextstep { 0 } else { 6 };
                     ui.painter()
-                        .rect_filled(pct_rect, CornerRadius::same(6), hover_fill(p));
+                        .rect_filled(pct_rect, CornerRadius::same(radius), hover_fill(p));
                 }
                 ui.painter().text(
                     pct_rect.center(),
@@ -1195,7 +1223,15 @@ pub fn show_fullscreen_if_open(ctx: &egui::Context, p: &Palette) {
             };
             let left = bar.left() + 20.0;
             let font = ui_font(Weight::Medium, 13.0);
-            paint_truncated_text(ui.painter(), left, cy, x - 34.0 - left, &title, font, p.foreground);
+            paint_truncated_text(
+                ui.painter(),
+                left,
+                cy,
+                (x - 34.0 - left).max(0.0),
+                &title,
+                font,
+                p.foreground,
+            );
 
             // Interactive fullscreen canvas
             let resp = ui.interact(canvas_area, id.with("canvas"), Sense::click_and_drag());
@@ -1252,13 +1288,28 @@ pub fn show_fullscreen_if_open(ctx: &egui::Context, p: &Palette) {
                 let center = canvas_area.center() + state.view.pan;
                 diagram.paint(&painter, p, center, size, &state.view);
 
-                if resp.hovered() {
+                if resp.hovered() && state.view.zoom > 1.01 {
                     ctx.set_cursor_icon(if resp.dragged() {
                         CursorIcon::Grabbing
                     } else {
                         CursorIcon::Grab
                     });
                 }
+            } else if let Some(ref err) = render_error {
+                let center = canvas_area.center();
+                paint_icon(ui, Icon::CircleAlert, pos2(center.x, center.y - 16.0), 18.0, p.status_danger);
+                let max_w = (canvas_area.width() - 64.0).max(120.0);
+                let galley = ui.painter().layout(
+                    err.clone(),
+                    ui_font(Weight::Regular, 13.0),
+                    p.foreground_muted,
+                    max_w,
+                );
+                ui.painter().galley(
+                    pos2(center.x - galley.size().x * 0.5, center.y + 4.0),
+                    galley,
+                    p.foreground_muted,
+                );
             } else {
                 let now = ui.input(|i| i.time);
                 paint_spinner(ui.painter(), canvas_area.center(), 10.0, p.foreground_muted, now);
@@ -1332,9 +1383,11 @@ fn paint_zoom_pill(
     } else {
         Color32::from_rgba_unmultiplied(p.surface0.r(), p.surface0.g(), p.surface0.b(), 240)
     };
+    let pill_radius = if p.win2k || p.nextstep { 0 } else { 6 };
+    let pct_radius = if p.win2k || p.nextstep { 0 } else { 4 };
     ui.painter().rect(
         rect,
-        CornerRadius::same(6),
+        CornerRadius::same(pill_radius),
         bg,
         Stroke::new(1.0, p.border_accent),
         StrokeKind::Inside,
@@ -1354,10 +1407,12 @@ fn paint_zoom_pill(
     let plus = IconButton::new(Icon::Plus, "Zoom in")
         .tiny()
         .show_at(ui, p, plus_at, id.with("plus"));
-    let pct = ui.interact(pct_rect, id.with("pct"), Sense::click());
+    let pct = ui
+        .interact(pct_rect, id.with("pct"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
     if pct.hovered() {
         ui.painter()
-            .rect_filled(pct_rect, CornerRadius::same(4), hover_fill(p));
+            .rect_filled(pct_rect, CornerRadius::same(pct_radius), hover_fill(p));
     }
     ui.painter().text(
         pct_rect.center(),
@@ -1369,11 +1424,11 @@ fn paint_zoom_pill(
     let pct = tooltip(pct, p, "Reset zoom", None);
 
     if minus.clicked() {
-        view.zoom = (view.zoom / 1.25).clamp(min_zoom, max_zoom);
+        apply_zoom_at(view, 0.8, Pos2::ZERO, Pos2::ZERO, min_zoom, max_zoom);
         return true;
     }
     if plus.clicked() {
-        view.zoom = (view.zoom * 1.25).clamp(min_zoom, max_zoom);
+        apply_zoom_at(view, 1.25, Pos2::ZERO, Pos2::ZERO, min_zoom, max_zoom);
         return true;
     }
     if pct.clicked() {
@@ -1398,7 +1453,8 @@ fn render_error_banner(ui: &mut Ui, p: &Palette, error: &str) {
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+            let (rect, resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), ui_row(18.0)), Sense::hover());
             let cy = rect.center().y;
             paint_icon(ui, Icon::CircleAlert, pos2(rect.left() + 8.0, cy), 14.0, p.status_danger);
             paint_truncated_text(
@@ -1408,7 +1464,7 @@ fn render_error_banner(ui: &mut Ui, p: &Palette, error: &str) {
                 (rect.width() - 28.0).max(40.0),
                 error,
                 ui_font(Weight::Regular, 12.0),
-                p.foreground_muted,
+                p.foreground,
             );
             tooltip(resp, p, error, None);
         });

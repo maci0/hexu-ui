@@ -50,7 +50,7 @@ const SECTIONS: &[(&str, Option<SettingsLevel>, &str)] = {
         ),
         ("Updates", Some(Simple), "downloadUpdates restartOnUpdate"),
         ("Bug reports", Some(Standard), "bugReports.*"),
-        ("Performance", Some(Expert), "vsync maxFps showFpsHud"),
+        ("Performance", Some(Expert), "vsync adaptiveSync maxFps showFpsHud"),
         (
             "Experimental",
             Some(Experimental),
@@ -233,6 +233,12 @@ fn displayed_value<'a>(key: &str, value: &'a Value) -> &'a Value {
     }
 }
 
+#[cfg(test)]
+pub(super) fn has_local_key(key: &str) -> bool {
+    let doc = local_document(&AppConfig::default(), false);
+    local_keys(&doc).any(|(_, _, name)| name == key)
+}
+
 fn local_rows(doc: &Value, plugin_themes: &[AotPluginTheme], query: &str) -> Vec<Value> {
     local_keys(doc)
         .filter_map(|(section, level, key)| {
@@ -242,6 +248,7 @@ fn local_rows(doc: &Value, plugin_themes: &[AotPluginTheme], query: &str) -> Vec
                 "dictationContextBiasing" => "context biasing voice dictation vocabulary workspace terms",
                 "dictationCustomTerms" => "custom vocabulary bias terms phrases dictation",
                 "animateInterface" => "motion",
+                "adaptiveSync" => "adaptive sync vrr variable refresh rate",
                 "monoFont" => "terminal font code font fonts typography",
                 "uiFontSize" | "contentFontSize" | "codeFontSize" | "terminalFontSize" => "fonts typography",
                 _ => "",
@@ -1272,6 +1279,11 @@ mod tests {
         assert!(change_config(&config, "splitPaneGap", &json!(30), &[]).is_err());
         assert!(change_config(&config, "density", &json!("invalid"), &[]).is_err());
         assert!(change_config(&config, "animateInterface", &json!("false"), &[]).is_err());
+        let config = change_config(&config, "adaptiveSync", &json!(true), &[]).unwrap();
+        let rows = local_rows(&local_document(&config, false), &[], "vrr");
+        assert_eq!(rows[0]["key"], "adaptiveSync");
+        assert_eq!(rows[0]["value"], true);
+        assert!(!change_config(&config, "adaptiveSync", &Value::Null, &[]).unwrap().adaptive_sync);
         assert_eq!(
             change_config(&config, "splitPaneGap", &Value::Null, &[])
                 .unwrap()

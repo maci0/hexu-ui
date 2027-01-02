@@ -227,6 +227,38 @@ fn a_toast_stands_above_the_message_box_that_made_room_for_the_overview() {
 }
 
 #[test]
+fn jump_to_latest_button_aligns_with_conversation_column_beside_overview() {
+    let (ctx, mut state) = test_ctx_and_state();
+    state.config.animate_interface = false;
+    state.config.show_overview = true;
+    let tl = state
+        .timelines
+        .entry("agent-0".into())
+        .or_insert_with(|| AgentTimeline::new("agent-0"));
+    for i in 0..60 {
+        tl.push_item(message(&format!("Message {i}")), "2026-12-27T10:00:00Z", Some(i));
+    }
+    for _ in 0..10 {
+        run_pass(&ctx, &mut state, Vec::new());
+    }
+    run_pass(&ctx, &mut state, key_press(Key::Home));
+    for _ in 0..10 {
+        run_pass(&ctx, &mut state, Vec::new());
+    }
+    let (_, page) = shapes_and_page(&mut state, &ctx);
+    let message_box = ctx.read_response(composer::composer_id()).expect("the message box").rect;
+    let jump_rect = ctx
+        .data(|data| data.get_temp::<(u64, egui::Rect)>(egui::Id::unique("timeline_jump_button")))
+        .expect("jump button rect")
+        .1;
+    assert!((message_box.center().x - page.center().x).abs() > 20.0);
+    assert!(
+        (jump_rect.center().x - message_box.center().x).abs() <= 2.0,
+        "jump button {jump_rect:?} should align with composer {message_box:?}"
+    );
+}
+
+#[test]
 fn a_group_that_folds_moves_the_rows_below_it() {
     let (ctx, mut state) = test_ctx_and_state();
     for (id, cwd) in [("a1", "/tmp/aaa"), ("a2", "/tmp/aaa"), ("b1", "/tmp/bbb"), ("b2", "/tmp/bbb")] {

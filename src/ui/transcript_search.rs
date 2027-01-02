@@ -167,8 +167,13 @@ impl ConversationSearch {
             .partition_point(|(existing, _)| Reverse(*existing) <= Reverse(score));
         if at < LIMIT {
             self.matches.insert(at, (score, hit));
-            self.matches.truncate(LIMIT);
+            if self.matches.len() > LIMIT {
+                self.matches.truncate(LIMIT);
+                self.more = true;
+            }
             self.revision += 1;
+        } else {
+            self.more = true;
         }
     }
 
@@ -270,19 +275,15 @@ fn scan_loaded(
             let start = text.floor_char_boundary(scan.byte.min(text.len()));
             let end = text.floor_char_boundary((start + CHUNK_BYTES).min(text.len()));
             if let Some((score, marked)) = matcher.score(&text[start..end])
-                && let Some(first) = marked.first()
+                && let Some(&first) = marked.first()
             {
-                let snippet: String = text[start..end]
-                    .chars()
-                    .skip(first.saturating_sub(24))
-                    .take(180)
-                    .collect();
+                let snippet = build_snippet(&text[start..end], first, start > 0);
                 search.add(
                     score,
                     Hit {
                         agent_id: agent.clone(),
                         target: Target::Row(row.id),
-                        snippet: single_line_summary(&snippet, 180),
+                        snippet,
                         title: None,
                     },
                 );
@@ -304,6 +305,36 @@ fn scan_loaded(
         }
     }
     Some(scan)
+}
+
+/// Extracts a clean single-line snippet around `match_char`, aligning to a word boundary and
+/// prepending an ellipsis when the snippet starts mid-text.
+fn build_snippet(chunk: &str, match_char: usize, chunk_starts_mid_text: bool) -> String {
+    let mut skip = match_char.saturating_sub(24);
+    let trimmed_start = skip > 0 || chunk_starts_mid_text;
+    if skip > 0 {
+        let iter = chunk.chars().enumerate().skip(skip);
+        let starts_mid_word = chunk
+            .chars()
+            .nth(skip - 1)
+            .is_some_and(|prev| !prev.is_whitespace());
+        if starts_mid_word {
+            // Advance past the leading partial word when whitespace appears before the match.
+            if let Some((ws_idx, _)) = iter
+                .take(match_char.saturating_sub(skip))
+                .find(|(_, ch)| ch.is_whitespace())
+            {
+                skip = ws_idx + 1;
+            }
+        }
+    }
+    let body: String = chunk.chars().skip(skip).take(180).collect();
+    let clean = single_line_summary(&body, 180);
+    if trimmed_start && !clean.is_empty() && !clean.starts_with('…') {
+        format!("…{clean}")
+    } else {
+        clean
+    }
 }
 
 pub(super) fn id_score(query: &str, id: &str) -> Option<i32> {
@@ -461,5 +492,48 @@ mod tests {
         search.pending_until = Some(Instant::now());
         search.answer(3, Err("Unavailable".into()));
         assert!(search.local.is_some());
+    }
+
+    #[test]
+    fn mid_text_snippets_align_to_word_boundary_with_leading_ellipsis() {
+        let text = "This introductory sentence explains why the configuration pipeline failed during deployment.";
+        let match_at = text.find("pipeline").unwrap();
+        let snippet = build_snippet(text, match_at, false);
+        assert!(snippet.starts_with('…'), "expected leading ellipsis: {snippet:?}");
+        assert!(
+            snippet.contains("configuration pipeline failed"),
+            "expected whole word before match: {snippet:?}"
+        );
+        assert!(!snippet.starts_with("…onfiguration"), "should not cut mid-word: {snippet:?}");
+
+        let start_snippet = build_snippet("Deployment finished cleanly", 0, false);
+        assert_eq!(start_snippet, "Deployment finished cleanly");
+    }
+
+    #[test]
+    fn local_search_sets_more_when_matches_exceed_limit() {
+        let mut timeline = AgentTimeline::new("agent");
+        timeline.loaded = true;
+        for i in 0..(LIMIT + 5) {
+            timeline.push_item(
+                TimelineItem::AssistantMessage {
+                    text: format!("Deployment check {i}"),
+                    message_id: None,
+                },
+                "",
+                Some(i as u64),
+            );
+        }
+        let timelines = [("agent".into(), timeline)].into_iter().collect();
+        let mut search = ConversationSearch {
+            query: "Deployment".into(),
+            ..Default::default()
+        };
+        let mut scan = Some(Scan::default());
+        while let Some(next) = scan {
+            scan = scan_loaded(&["agent".into()], &timelines, &mut search, next);
+        }
+        assert_eq!(search.hits().count(), LIMIT);
+        assert!(search.more, "exceeding LIMIT in local search must flag more");
     }
 }

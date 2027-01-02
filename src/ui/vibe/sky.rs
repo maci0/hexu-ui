@@ -102,6 +102,7 @@ pub(super) struct Record {
     pub label: f32,
     pub large: bool,
     pub edge: Color32,
+    pub text: Color32,
     pub mood: Mood,
     pub dark: bool,
     /// How much the label glows from what the user said, from 0 to 1.
@@ -652,6 +653,7 @@ mod tests {
                     label: 57.2,
                     large: true,
                     edge: Color32::WHITE,
+                    text: Color32::WHITE,
                     mood: Mood::Aurora,
                     dark: true,
                     heat: 0.0,
@@ -690,6 +692,7 @@ mod tests {
                 label: 52.0,
                 large: true,
                 edge: Color32::from_rgb(92, 205, 168),
+                text: Color32::BLACK,
                 mood: Mood::Aurora,
                 dark: false,
                 heat: 0.0,

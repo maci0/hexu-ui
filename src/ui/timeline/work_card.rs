@@ -1,22 +1,22 @@
 use super::details::has_diff;
+use super::headers::diff_stats_width;
 use super::scroll::scrolling_body;
 use super::tools::show_tool_call;
 use super::{
     CARD_PAD, ICON_X, LABEL_X, OPEN_CARD_GAP, RowContext, TimelineAction, format_running_tool_badge,
-    paint_diff_stats, relative_path, shorten_path, show_diff, show_rule, show_tool_detail, tool_target,
+    paint_diff_stats, relative_path, shorten_path, show_diff, show_rule, show_tool_detail,
+    themed_radius, tool_target,
 };
 use crate::display::{home_relative, plural};
 use crate::icons::{FileIcon, Icon};
 use crate::session::{recall, remember_flag};
-use crate::state::{
-    FOREGROUND_WAIT_WARNING_SECS, TimelineRow, TimelineRowKind, is_shell_tool_call, is_tool_running_status,
-};
+use crate::state::{TimelineRow, TimelineRowKind, is_shell_tool_call, is_tool_running_status};
 use crate::theme::{Palette, ui_font, ui_row};
 use crate::ui::timeline_tasks::{BlockDetailsTarget, WorkFilter};
 use crate::ui::widgets::{
-    IconButton, MenuRow, Tone, cached_no_wrap_galley, context_menu, hairline, menu_row, paint_cached_text,
-    paint_file_icon, paint_hover, paint_icon, paint_pulsing_text, paint_spinner, paint_truncated_text,
-    row_galley_top, tooltip,
+    IconButton, MenuRow, Tone, cached_no_wrap_galley, context_menu, hairline, has_open_menu,
+    menu_row, paint_cached_text, paint_file_icon, paint_focus_ring, paint_hover, paint_icon,
+    paint_pulsing_text, paint_spinner, paint_truncated_text, painted_fill, row_galley_top, tooltip,
 };
 use crate::{flow, pane};
 use egui::{
@@ -114,29 +114,33 @@ pub(super) fn show_work_card(ui: &mut Ui, group: &mut [TimelineRow], ctx: &RowCo
         if is_tool_running_status(status) {
             if ctx.live {
                 let (target, _) = tool_target(summary, detail.as_deref(), ctx.cwd);
-                running = Some(format!("{name}  {target}"));
+                running = Some(if target.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name}  {target}")
+                });
                 if is_shell_tool_call(name, detail.as_deref()) {
-                    let started_secs = timing
-                        .start_ms
-                        .map(|ms| ms.div_euclid(1000))
-                        .or(row.ts_secs);
-                    let last_output_secs = timing
-                        .last_update_ms
-                        .map(|ms| ms.div_euclid(1000))
-                        .or(started_secs);
-                    let elapsed = started_secs
-                        .map(|s| ctx.now_secs.saturating_sub(s).max(0));
-                    let quiet = last_output_secs
-                        .map(|s| ctx.now_secs.saturating_sub(s).max(0))
-                        .or(elapsed);
-                    let warn = quiet.is_some_and(|s| s >= FOREGROUND_WAIT_WARNING_SECS);
-                    running_shell_badge = Some((format_running_tool_badge(elapsed), warn));
+                    let wait = crate::core_services::activity_presentation().project_wait(
+                        hexu_activity_api::WaitTimingInput {
+                            now_secs: ctx.now_secs,
+                            start_ms: timing.start_ms,
+                            row_ts_secs: row.ts_secs,
+                            last_update_ms: timing.last_update_ms,
+                            live: ctx.live,
+                        },
+                    );
+                    running_shell_badge =
+                        Some((format_running_tool_badge(wait.elapsed_secs), wait.warn_quiet));
                 }
             } else {
                 unfinished += 1;
             }
         }
-        failed += usize::from(status == "failed" || error.is_some());
+        failed += usize::from(
+            crate::core_services::activity_presentation().classify_tool_phase(status)
+                == hexu_activity_api::ToolPhase::Failed
+                || error.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        );
         let edited = detail
             .as_ref()
             .filter(|d| matches!(d.kind.as_str(), "edit" | "write"))
@@ -171,13 +175,23 @@ pub(super) fn show_work_card(ui: &mut Ui, group: &mut [TimelineRow], ctx: &RowCo
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = resp.hovered() || resp.has_focus();
     let below = !files.is_empty() || open;
+    let card_r = themed_radius(p, 8);
+    let r = card_r.nw;
     let radius = CornerRadius {
-        nw: 8,
-        ne: 8,
-        sw: if below { 0 } else { 8 },
-        se: if below { 0 } else { 8 },
+        nw: r,
+        ne: r,
+        sw: if below { 0 } else { r },
+        se: if below { 0 } else { r },
     };
     paint_hover(ui, p, resp.id, row, radius, hovered);
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            row,
+            radius,
+            Stroke::new(1.0, p.border_focus),
+            StrokeKind::Inside,
+        );
+    }
     let cy = row.center().y;
     let slot = Pos2::new(row.left() + CARD_PAD + ICON_X, cy);
     if running.is_some() {
@@ -194,70 +208,151 @@ pub(super) fn show_work_card(ui: &mut Ui, group: &mut [TimelineRow], ctx: &RowCo
     let mark_tint = if hovered { p.foreground } else { p.foreground_muted };
     paint_icon(ui, mark_icon, mark, 14.0, mark_tint);
 
+    let left = row.left() + CARD_PAD + LABEL_X;
+    let min_badge_x = left + 24.0;
     let mut right = mark.x - 16.0;
     let mut show_failed = false;
+    let mut failed_hovered = false;
     if failed > 0 {
         let font = ui_font(Weight::Medium, 11.0);
-        let text = format!("{failed} failed");
-        let text = cached_no_wrap_galley(ui.painter(), &text, font, p.status_danger);
-        let size = Vec2::new((text.size().x + 12.0).ceil(), ui_row(18.0));
-        let badge = Rect::from_min_size(Pos2::new(right - size.x, cy - size.y * 0.5), size);
-        let resp = ui.interact(badge, widget.with("failed"), Sense::click());
-        let strength = if resp.hovered() || resp.has_focus() { 0.24 } else { 0.14 };
-        let fill = p.dot_danger.gamma_multiply(strength);
-        ui.painter().rect_filled(badge, CornerRadius::same(5), fill);
-        let at = badge.center() - text.size() * 0.5;
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text.text()));
-        ui.painter().galley(at, text, p.status_danger);
-        right = badge.left() - 10.0;
-        show_failed = !inline && resp.clicked();
-        if !inline {
-            tooltip(resp, p, "Show failed calls", None);
+        let text_str = format!("{failed} failed");
+        let badge_sense = if inline { Sense::hover() } else { Sense::click() };
+        let measured = cached_no_wrap_galley(ui.painter(), &text_str, font.clone(), p.status_danger);
+        let size = Vec2::new((measured.size().x + 12.0).ceil(), ui_row(18.0));
+        if right - size.x >= min_badge_x {
+            let badge = Rect::from_min_size(Pos2::new(right - size.x, cy - size.y * 0.5), size);
+            let resp = ui.interact(badge, widget.with("failed"), badge_sense);
+            let resp = if inline { resp } else { resp.on_hover_cursor(egui::CursorIcon::PointingHand) };
+            failed_hovered = resp.contains_pointer();
+            let strength = if !inline && (resp.hovered() || resp.has_focus()) { 0.24 } else { 0.14 };
+            let fill = p.dot_danger.gamma_multiply(strength);
+            let danger_ink = p.status_text(p.status_danger, p.surface1.blend(fill));
+            let text = cached_no_wrap_galley(ui.painter(), &text_str, font, danger_ink);
+            let badge_r = themed_radius(p, 5);
+            ui.painter().rect_filled(badge, badge_r, fill);
+            if !inline && resp.has_focus() {
+                ui.painter().rect_stroke(
+                    badge,
+                    badge_r,
+                    Stroke::new(1.0, p.border_focus),
+                    StrokeKind::Inside,
+                );
+            }
+            let at = Pos2::new(
+                badge.center().x - text.size().x * 0.5,
+                row_galley_top(ui.painter(), badge.center().y, &text),
+            );
+            let role = if inline { egui::Role::Label } else { egui::Role::Button };
+            resp.widget_info(|| egui::WidgetInfo::labeled(role, ui.is_enabled(), text.text()));
+            ui.painter().galley(at, text, danger_ink);
+            right = badge.left() - 10.0;
+            show_failed = !inline && resp.clicked();
+            if !inline {
+                tooltip(resp, p, "Show failed calls", None);
+            }
         }
     }
     if let Some((badge_text, warn)) = &running_shell_badge {
         pane::changes_in(1);
         let tone = if *warn { Tone::Warning } else { Tone::Info };
+        let badge_fill = tone.badge_fill(p);
+        let ink = p.status_text(tone.color(p), p.surface1.blend(badge_fill));
         let font = ui_font(Weight::Medium, 11.0);
-        let text = cached_no_wrap_galley(ui.painter(), badge_text, font, tone.color(p));
+        let text = cached_no_wrap_galley(ui.painter(), badge_text, font, ink);
         let size = Vec2::new((text.size().x + 12.0).ceil(), ui_row(18.0));
-        let badge = Rect::from_min_size(Pos2::new(right - size.x, cy - size.y * 0.5), size);
-        ui.painter()
-            .rect_filled(badge, CornerRadius::same(5), tone.badge_fill(p));
-        let at = Pos2::new(
-            badge.center().x - text.size().x * 0.5,
-            row_galley_top(ui.painter(), badge.center().y, &text),
-        );
-        ui.painter().galley(at, text, tone.color(p));
-        right = badge.left() - 10.0;
+        if right - size.x >= min_badge_x {
+            let badge = Rect::from_min_size(Pos2::new(right - size.x, cy - size.y * 0.5), size);
+            ui.painter()
+                .rect_filled(badge, themed_radius(p, 5), badge_fill);
+            let at = Pos2::new(
+                badge.center().x - text.size().x * 0.5,
+                row_galley_top(ui.painter(), badge.center().y, &text),
+            );
+            ui.painter().galley(at, text, ink);
+            right = badge.left() - 10.0;
+        }
     }
     if unfinished > 0 && running.is_none() {
         let font = ui_font(Weight::Medium, 11.0);
         let text = format!("{unfinished} unfinished");
-        let text = cached_no_wrap_galley(ui.painter(), &text, font, p.status_warning);
+        let badge_fill = Tone::Warning.badge_fill(p);
+        let warn_ink = p.status_text(Tone::Warning.color(p), p.surface1.blend(badge_fill));
+        let text = cached_no_wrap_galley(ui.painter(), &text, font, warn_ink);
         let size = Vec2::new((text.size().x + 12.0).ceil(), ui_row(18.0));
-        let badge = Rect::from_min_size(Pos2::new(right - size.x, cy - size.y * 0.5), size);
-        ui.painter()
-            .rect_filled(badge, CornerRadius::same(5), p.dot_warning.gamma_multiply(0.14));
-        let at = badge.center() - text.size() * 0.5;
-        ui.painter().galley(at, text, p.status_warning);
-        right = badge.left() - 10.0;
+        if right - size.x >= min_badge_x {
+            let badge = Rect::from_min_size(Pos2::new(right - size.x, cy - size.y * 0.5), size);
+            ui.painter()
+                .rect_filled(badge, themed_radius(p, 5), badge_fill);
+            let at = Pos2::new(
+                badge.center().x - text.size().x * 0.5,
+                row_galley_top(ui.painter(), badge.center().y, &text),
+            );
+            ui.painter().galley(at, text, warn_ink);
+            right = badge.left() - 10.0;
+        }
     }
-    let left = row.left() + CARD_PAD + LABEL_X;
+    let label_room = (right - left).max(0.0);
     let label = plural(group.len(), "tool call");
     let font = ui_font(Weight::Medium, 13.0);
+    let label_full_w = cached_no_wrap_galley(ui.painter(), &label, font.clone(), p.foreground)
+        .size()
+        .x;
     let label_w = if running.is_some() {
         let (base, bright) = (p.foreground_muted, p.foreground);
-        paint_pulsing_text(ui.painter(), left, cy, right - left, &label, font, base, bright, ctx.anim_time)
+        paint_pulsing_text(ui.painter(), left, cy, label_room, &label, font, base, bright, ctx.anim_time)
     } else {
-        paint_truncated_text(ui.painter(), left, cy, right - left, &label, font, p.foreground)
+        paint_truncated_text(ui.painter(), left, cy, label_room, &label, font, p.foreground)
     };
+    let label_cut = label_full_w > label_room + 0.5;
     let after = left + label_w + 10.0;
     let note = running.unwrap_or_else(|| work_summary(group));
-    let font = ui_font(Weight::Regular, 13.0);
-    let color = p.foreground_extra_muted;
-    paint_truncated_text(ui.painter(), after, cy, right - after, &note, font, color);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+    let note_room = (right - after).max(0.0);
+    let mut note_cut = false;
+    if !note.is_empty() {
+        if note_room > 12.0 {
+            let font = ui_font(Weight::Regular, 13.0);
+            let color = p.foreground_extra_muted;
+            let note_full_w = cached_no_wrap_galley(ui.painter(), &note, font.clone(), color)
+                .size()
+                .x;
+            note_cut = note_full_w > note_room + 0.5;
+            paint_truncated_text(ui.painter(), after, cy, note_room, &note, font, color);
+        } else {
+            note_cut = true;
+        }
+    }
+    resp.widget_info(|| {
+        if inline {
+            egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, &label)
+        } else {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label)
+        }
+    });
+    if inline {
+        ui.ctx()
+            .accesskit_node_builder(resp.id, |node| node.set_expanded(open));
+    }
+    let resp = if !failed_hovered {
+        if label_cut || note_cut {
+            let full = if note.is_empty() {
+                label.clone()
+            } else {
+                format!("{label} · {note}")
+            };
+            let tip = if inline {
+                full
+            } else {
+                format!("{full} · Open in the details panel")
+            };
+            tooltip(resp, p, &tip, None)
+        } else if !inline {
+            tooltip(resp, p, "Open in the details panel", None)
+        } else {
+            resp
+        }
+    } else {
+        resp
+    };
     if show_failed {
         open_calls(WorkFilter::Failed);
     } else if resp.clicked() {
@@ -279,15 +374,26 @@ pub(super) fn show_work_card(ui: &mut Ui, group: &mut [TimelineRow], ctx: &RowCo
             let stats = files.values().fold((0, 0), |sum, f| (sum.0 + f.stats.0, sum.1 + f.stats.1));
             let title = format!("{} edited", plural(files.len(), "file"));
             let chevron = if listed { Icon::ChevronDown } else { Icon::ChevronRight };
+            let mut title_cut = false;
             let resp = work_card_row(ui, p, widget.with("files"), &title, listed, |ui, inner, hot| {
                 let cy = inner.center().y;
                 let slot = Pos2::new(inner.left() + ICON_X, cy);
                 let color = if hot { p.foreground } else { p.foreground_muted };
                 paint_icon(ui, chevron, slot, 14.0, color);
-                let right = inner.right() - paint_diff_stats(ui, p, inner.right(), cy, stats);
                 let left = inner.left() + LABEL_X;
+                let min_tail_x = left + 24.0;
+                let mut right = inner.right();
+                let stats_w = diff_stats_width(ui, p, stats);
+                if stats_w > 0.0 && right - stats_w >= min_tail_x {
+                    right -= paint_diff_stats(ui, p, right, cy, stats);
+                }
+                let room = (right - left).max(0.0);
                 let font = ui_font(Weight::Regular, 13.0);
-                paint_truncated_text(ui.painter(), left, cy, right - left, &title, font, color);
+                let full_w = cached_no_wrap_galley(ui.painter(), &title, font.clone(), color)
+                    .size()
+                    .x;
+                title_cut = full_w > room + 0.5;
+                paint_truncated_text(ui.painter(), left, cy, room, &title, font, color);
             });
             if resp.clicked() {
                 listed = !listed;
@@ -295,6 +401,9 @@ pub(super) fn show_work_card(ui: &mut Ui, group: &mut [TimelineRow], ctx: &RowCo
                 ctx.toggled.set(true);
             }
             flow::opens(&resp);
+            if title_cut {
+                tooltip(resp, p, &title, None);
+            }
         }
         let mut unique = None;
         for (&path, file) in files.iter().filter(|_| listed) {
@@ -302,6 +411,7 @@ pub(super) fn show_work_card(ui: &mut Ui, group: &mut [TimelineRow], ctx: &RowCo
             let file_key = work_card_file_key(id, path);
             let mut file_open = recall::<bool>(&file_key).unwrap_or(false);
             let mut to_panel = false;
+            let mut was_shortened = false;
             let resp = work_card_row(ui, p, widget.with(path), &shown, file_open, |ui, inner, hot| {
                 let cy = inner.center().y;
                 let name = path.rsplit('/').next().unwrap_or(path);
@@ -312,6 +422,8 @@ pub(super) fn show_work_card(ui: &mut Ui, group: &mut [TimelineRow], ctx: &RowCo
                 } else {
                     paint_file_icon(ui, FileIcon::for_name(name), slot, 16.0);
                 }
+                let left = inner.left() + LABEL_X;
+                let min_tail_x = left + 24.0;
                 let mut right = inner.right();
                 if file_open && !inline {
                     let button = IconButton::new(Icon::PanelRight, "Open in the details panel").small();
@@ -319,30 +431,42 @@ pub(super) fn show_work_card(ui: &mut Ui, group: &mut [TimelineRow], ctx: &RowCo
                     to_panel = button.show_at(ui, p, at, widget.with((path, "panel"))).clicked();
                     right -= 24.0;
                 }
-                right -= paint_diff_stats(ui, p, right, cy, file.stats);
+                let stats_w = diff_stats_width(ui, p, file.stats);
+                if stats_w > 0.0 && right - stats_w >= min_tail_x {
+                    right -= paint_diff_stats(ui, p, right, cy, file.stats);
+                }
                 if file.edits.len() > 1 {
-                    let at = Pos2::new(right, cy);
                     let font = ui_font(Weight::Regular, 12.0);
                     let text = plural(file.edits.len(), "edit");
                     let color = p.foreground_extra_muted;
-                    let painted = paint_cached_text(
-                        ui.painter(),
-                        at,
-                        Align2::RIGHT_CENTER,
-                        text,
-                        font,
-                        color,
-                    );
-                    right = painted.left() - 12.0;
+                    let text_w = cached_no_wrap_galley(ui.painter(), &text, font.clone(), color)
+                        .size()
+                        .x;
+                    if right - text_w >= min_tail_x {
+                        let at = Pos2::new(right, cy);
+                        let painted = paint_cached_text(
+                            ui.painter(),
+                            at,
+                            Align2::RIGHT_CENTER,
+                            text,
+                            font,
+                            color,
+                        );
+                        right = painted.left() - 12.0;
+                    }
                 }
-                let left = inner.left() + LABEL_X;
+                let room = (right - left).max(0.0);
                 let font = FontId::monospace(ctx.opts.code_font_size);
-                let column = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
-                let shown = shorten_path(&shown, ((right - left) / column).max(0.0) as usize);
+                let column = ui.fonts_mut(|f| f.glyph_width(&font, '0')).max(1.0);
+                let shortened = shorten_path(&shown, (room / column).max(0.0) as usize);
                 let color = if hot || file_open { p.foreground } else { p.foreground_muted };
-                paint_truncated_text(ui.painter(), left, cy, right - left, &shown, font, color);
+                let full_w = cached_no_wrap_galley(ui.painter(), &shortened, font.clone(), color)
+                    .size()
+                    .x;
+                was_shortened = shortened.as_ref() != shown.as_str() || full_w > room + 0.5;
+                paint_truncated_text(ui.painter(), left, cy, room, &shortened, font, color);
             });
-            if resp.clicked() {
+            if resp.clicked() && !to_panel {
                 file_open = !file_open;
                 remember_flag(&file_key, file_open);
                 ctx.toggled.set(true);
@@ -361,8 +485,11 @@ pub(super) fn show_work_card(ui: &mut Ui, group: &mut [TimelineRow], ctx: &RowCo
                     *ctx.action.borrow_mut() = Some(TimelineAction::Toast("Copied".to_owned()));
                 }
             });
+            if was_shortened {
+                tooltip(resp, p, &shown, None);
+            }
             if copied_path {
-                ui.ctx().copy_text(path.to_owned());
+                crate::clipboard::write_clipboard_text(ui.ctx(), path);
             }
             if to_panel {
                 let target = BlockDetailsTarget::EditedFile {
@@ -387,21 +514,26 @@ pub(super) fn show_work_card(ui: &mut Ui, group: &mut [TimelineRow], ctx: &RowCo
     }
     if open {
         hairline(ui, p);
-        egui::Frame::new()
-            .inner_margin(Margin::symmetric(CARD_PAD as i8, 6))
-            .show(ui, |ui| {
-                for (i, row) in group.iter_mut().enumerate() {
-                    if i > 0 {
-                        ui.add_space(ctx.opts.tool_gap);
-                    }
-                    show_tool_call(ui, row, ctx);
-                }
-            });
+        ui.scope_builder(
+            egui::UiBuilder::new().ui_stack_info(painted_fill(p.surface1)),
+            |ui| {
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(CARD_PAD as i8, 6))
+                    .show(ui, |ui| {
+                        for (i, row) in group.iter_mut().enumerate() {
+                            if i > 0 {
+                                ui.add_space(ctx.opts.tool_gap);
+                            }
+                            show_tool_call(ui, row, ctx);
+                        }
+                    });
+            },
+        );
     }
     let card = Rect::from_min_max(top, Pos2::new(top.x + width, ui.cursor().top()));
     let stroke = Stroke::new(1.0, p.border);
     let shape =
-        egui::epaint::RectShape::new(card, CornerRadius::same(8), p.surface1, stroke, StrokeKind::Inside);
+        egui::epaint::RectShape::new(card, card_r, p.surface1, stroke, StrokeKind::Inside);
     ui.painter().set(frame, shape);
     ui.add_space(OPEN_CARD_GAP);
 }
@@ -424,7 +556,7 @@ fn show_work_card_file_diff(
         .outer_margin(Margin { left: 8, right: 8, top: 2, bottom: 6 })
         .fill(p.surface0)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(themed_radius(p, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -459,21 +591,16 @@ fn work_card_row(
     let resp = ui
         .interact(row, id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let hot = resp.hovered() || resp.has_focus();
+    let hot = resp.hovered() || resp.has_focus() || has_open_menu(ui, &resp);
     let fill_rect = row.shrink2(Vec2::new(4.0, 0.0));
-    paint_hover(ui, p, id, fill_rect, CornerRadius::same(6), hot);
-    if resp.has_focus() {
-        ui.painter().rect_stroke(
-            fill_rect,
-            CornerRadius::same(6),
-            Stroke::new(1.0, p.border_focus),
-            StrokeKind::Inside,
-        );
-    }
+    paint_hover(ui, p, id, fill_rect, themed_radius(p, 6), hot);
+    paint_focus_ring(ui, p, fill_rect, &resp);
     content(ui, row.shrink2(Vec2::new(CARD_PAD, 0.0)), hot);
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, name)
     });
+    ui.ctx()
+        .accesskit_node_builder(resp.id, |node| node.set_expanded(open));
     resp
 }
 
@@ -652,6 +779,7 @@ mod tests {
                     now_secs: 0,
                     opts,
                     live: false,
+                    can_stop: true,
                     quiet_secs: None,
                     toggled: &toggled,
                     wanted: None,
@@ -838,6 +966,7 @@ mod tests {
                     now_secs: 0,
                     opts,
                     live,
+                    can_stop: true,
                     quiet_secs: None,
                     toggled: &toggled,
                     wanted: None,
@@ -883,5 +1012,122 @@ mod tests {
             !live_texts.iter().any(|t| t.contains("unfinished")),
             "live work card must not mark active tool unfinished, got: {live_texts:?}"
         );
+    }
+
+    #[test]
+    fn narrow_work_card_omits_overlapping_diff_stats_and_edit_counts() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(150.0, 240.0));
+        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let agents: HashMap<String, AgentEntry> = HashMap::new();
+        let remote_images: HashMap<String, RemoteImageState> = HashMap::new();
+        let opts = TimelineOpts {
+            content_width: ContentWidthPreset::Default,
+            user_bubble_percent: 60,
+            content_font_size: 14.0,
+            code_font_size: 12.0,
+            auto_expand_reasoning: false,
+            display: ChatDisplay::default(),
+            message_gap: 12.0,
+            tool_gap: 4.0,
+            agent_steps: Some(AgentStepsLevel::Standard),
+            tool_icons: true,
+            open_failed_calls: true,
+            block_details_panel: false,
+            rich_turn_footer: false,
+            quote_actions: false,
+        };
+        let make_edit = |id: u64| TimelineRow {
+            id,
+            time: String::new(),
+            ts_secs: None,
+            turn_id: None,
+            turn_metrics: Vec::new(),
+            last_height: 0.0,
+            kind: TimelineRowKind::ToolCall {
+                call_id: format!("c-{id}"),
+                name: "Edit".into(),
+                status: "completed".into(),
+                summary: "src/very_long_module_name.rs".into(),
+                detail: Some(Box::new(ToolCallDetail {
+                    kind: "edit".into(),
+                    file_path: Some("src/very_long_module_name.rs".into()),
+                    ..Default::default()
+                })),
+                error: None,
+                timing: Default::default(),
+                diff_stats: (12345, 67890),
+                expanded: false,
+            },
+        };
+        let mut group = vec![make_edit(701), make_edit(702)];
+        let toggled = Cell::new(false);
+        let wanted_top = Cell::new(None);
+        let first = Cell::new(None);
+        let action = RefCell::new(None);
+        let reqs = RefCell::new(Vec::new());
+        let exec_sel = Cell::new(None);
+        let exec_jump = Cell::new(None);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let anchor = Anchor::of(ui, egui::Id::unique("narrow_wc_anchor"));
+                let rctx = RowContext {
+                    message_slot: &[],
+                    turn_navigation: false,
+                    fork_turn: false,
+                    p: &p,
+                    agent_id: "agent-narrow",
+                    agents: &agents,
+                    provider_subagents: &[],
+                    cwd: None,
+                    providers: &[],
+                    provider: None,
+                    model: None,
+                    thinking: None,
+                    usage: None,
+                    session_metrics: &[],
+                    anim_time: 0.0,
+                    now_secs: 0,
+                    opts,
+                    live: false,
+                    can_stop: true,
+                    quiet_secs: None,
+                    toggled: &toggled,
+                    wanted: None,
+                    find_key: 0,
+                    wanted_top: &wanted_top,
+                    first: &first,
+                    anchor: &anchor,
+                    action: &action,
+                    remote_images: &remote_images,
+                    remote_image_requests: &reqs,
+                    find_active: false,
+                    execution_selection: &exec_sel,
+                    execution_jump: &exec_jump,
+                };
+                show_work_card(ui, &mut group, &rctx);
+            },
+        );
+        out.textures_delta.clear();
+        let min_text_x = CARD_PAD + LABEL_X - 1.0;
+        for clipped in &out.shapes {
+            if let Shape::Text(text) = &clipped.shape {
+                assert!(
+                    text.pos.x >= min_text_x,
+                    "text {:?} overlapped icon column at x={} < {min_text_x}",
+                    text.galley.text(),
+                    text.pos.x
+                );
+                assert!(
+                    text.pos.x + text.galley.size().x <= screen.right() + 1.0,
+                    "text {:?} overflowed narrow work card",
+                    text.galley.text()
+                );
+            }
+        }
     }
 }

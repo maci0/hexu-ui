@@ -1769,3 +1769,16 @@ fn a_saved_case_gets_the_component_of_its_crash_until_work_begins() {
         assert_eq!(app.case().component, expected);
     }
 }
+
+#[test]
+fn bug_question_opens_the_waiting_agent_tab() {
+    let mut app = App::new(Level::Pull);
+    app.start();
+    app.answer(Outcome::Triage(Err("triage.json is missing".into())));
+    let agent = app.run().agent.clone();
+    app.state.bug_reports = app.reports;
+    app.state.active_view = crate::state::ActiveView::Settings;
+    app.state.open_alert(crate::alerts::AlertTarget::BugReport(ID.into()), None, &app.ctx);
+    assert_eq!(app.state.active_view, crate::state::ActiveView::Conversation);
+    assert_eq!(app.state.selected_agent_id.as_deref(), Some(agent.as_str()));
+}

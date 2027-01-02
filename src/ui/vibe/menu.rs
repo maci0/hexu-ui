@@ -23,16 +23,16 @@ pub(in crate::ui) fn show(resp: &egui::Response, state: &mut AppState) {
     }
     egui::Popup::context_menu(resp).anchor(resp.rect).show(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        ui.set_width(260.0);
-        let p = &state.palette;
-        let (icon, label) = if state.vibe.active {
-            (Icon::Minimize2, "Minimize to orb")
+        ui.set_width(crate::theme::ui_row(260.0));
+        let p = &state.palette.on_own_surface();
+        let (icon, label, shortcut) = if state.vibe.active {
+            (Icon::Minimize2, "Minimize to orb", "-")
         } else if state.vibe.minimized {
-            (Icon::Maximize2, "Restore Vibe Mode")
+            (Icon::Maximize2, "Restore Vibe Mode", "")
         } else {
-            (Icon::Disc3, "Start Vibe Mode")
+            (Icon::Disc3, "Start Vibe Mode", "")
         };
-        let first = menu_row(ui, p, MenuRow { icon: Some(icon), label, ..Default::default() });
+        let first = menu_row(ui, p, MenuRow { icon: Some(icon), label, shortcut, ..Default::default() });
         if keyboard {
             first.request_focus();
         }
@@ -54,7 +54,7 @@ fn choice(ui: &mut Ui, p: &Palette, icon: Icon, label: &str, selected: bool) -> 
 
 fn options(ui: &mut Ui, state: &mut AppState, id: Id) {
     let ctx = &ui.ctx().clone();
-    let palette = state.palette;
+    let palette = state.palette.on_own_surface();
     let p = &palette;
     let running = state.vibe.is_running();
     let mut taste = if running {
@@ -73,12 +73,13 @@ fn options(ui: &mut Ui, state: &mut AppState, id: Id) {
         }
     }
     let (icon, label) = if taste.muted { (Icon::Volume2, "Unmute music") } else { (Icon::VolumeX, "Mute music") };
-    if choice(ui, p, icon, label, false) {
+    let mute_shortcut = if state.vibe.active { "M" } else { "" };
+    if menu_row(ui, p, MenuRow { icon: Some(icon), label, shortcut: mute_shortcut, ..Default::default() }).clicked() {
         taste.muted = !taste.muted;
     }
     menu_separator(ui, p);
     submenu_row(ui, p, Icon::MicVocal, "Voice", |ui| {
-        ui.set_width(280.0);
+        ui.set_width(crate::theme::ui_row(280.0));
         crate::ui::widgets::menu_caption(ui, p, "Fullscreen dictation");
         for (hands_free, label) in [(false, "Tap to talk"), (true, "Hands-free (send on pause)")] {
             if choice(ui, p, Icon::MicVocal, label, hands_free == taste.hands_free) {
@@ -98,6 +99,8 @@ fn options(ui: &mut Ui, state: &mut AppState, id: Id) {
         submenu_row(ui, p, Icon::Bot, "Agent", |ui| agents(ui, state, &targets));
     }
     submenu_row(ui, p, Icon::Palette, "Appearance", |ui| {
+        ui.set_width(crate::theme::ui_row(210.0));
+        crate::ui::widgets::menu_caption(ui, p, "Layout");
         for (layout, icon, label) in
             [(VibeLayout::Record, Icon::Disc3, "Record"), (VibeLayout::Stream, Icon::MessageSquare, "Conversation")]
         {
@@ -105,37 +108,45 @@ fn options(ui: &mut Ui, state: &mut AppState, id: Id) {
                 taste.layout = layout;
             }
         }
-        if !motion::is_calm() && choice(ui, p, Icon::Disc3, "Potato mode", taste.potato) {
-            taste.potato = !taste.potato;
-        }
         menu_separator(ui, p);
+        crate::ui::widgets::menu_caption(ui, p, "Mood");
         for mood in [Mood::Aurora, Mood::Ember, Mood::Mono] {
             if choice(ui, p, Icon::Palette, mood.label(), taste.mood == mood) {
                 taste.mood = mood;
             }
         }
-    });
-    submenu_row(ui, p, Icon::Disc3, "Sound style", |ui| {
-        let random_label = if taste.random_style {
-            format!("Random · {}", taste.style.label())
-        } else {
-            "Random".to_owned()
-        };
-        if choice(ui, p, Icon::Disc3, &random_label, taste.random_style) {
-            taste.random_style = true;
-        }
-        menu_separator(ui, p);
-        for style in SoundStyle::ALL {
-            let label = if taste.random_style && taste.style == style {
-                format!("{} (playing)", style.label())
-            } else {
-                style.label().to_owned()
-            };
-            if choice(ui, p, Icon::Disc3, &label, !taste.random_style && taste.style == style) {
-                taste.random_style = false;
-                taste.style = style;
+        if !motion::is_calm() {
+            menu_separator(ui, p);
+            if choice(ui, p, Icon::SlidersHorizontal, "Potato mode", taste.potato) {
+                taste.potato = !taste.potato;
             }
         }
+    });
+    submenu_row(ui, p, Icon::Disc3, "Sound style", |ui| {
+        ui.set_width(crate::theme::ui_row(224.0));
+        let room = (ui.ctx().viewport_rect().height() - 120.0).max(120.0);
+        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+            let random_label = if taste.random_style {
+                format!("Random · {}", taste.style.label())
+            } else {
+                "Random".to_owned()
+            };
+            if choice(ui, p, Icon::Disc3, &random_label, taste.random_style) {
+                taste.random_style = true;
+            }
+            menu_separator(ui, p);
+            for style in SoundStyle::ALL {
+                let label = if taste.random_style && taste.style == style {
+                    format!("{} (playing)", style.label())
+                } else {
+                    style.label().to_owned()
+                };
+                if choice(ui, p, Icon::Disc3, &label, !taste.random_style && taste.style == style) {
+                    taste.random_style = false;
+                    taste.style = style;
+                }
+            }
+        });
     });
     if before != taste {
         apply_taste(ctx, state, before, taste);
@@ -147,8 +158,18 @@ fn options(ui: &mut Ui, state: &mut AppState, id: Id) {
         state.open_view(ActiveView::Settings);
     }
     if running
-        && menu_row(ui, p, MenuRow { label: "Exit Vibe Mode", icon: Some(Icon::X), danger: true, ..Default::default() })
-            .clicked()
+        && menu_row(
+            ui,
+            p,
+            MenuRow {
+                label: "Exit Vibe Mode",
+                icon: Some(Icon::X),
+                shortcut: if state.vibe.active { "Esc" } else { "" },
+                danger: true,
+                ..Default::default()
+            },
+        )
+        .clicked()
     {
         state.exit_vibe_mode(ctx);
     }
@@ -210,16 +231,24 @@ fn recent_targets(state: &AppState) -> Arc<[String]> {
 }
 
 fn agents(ui: &mut Ui, state: &mut AppState, targets: &[String]) {
-    ui.set_width(244.0);
-    let p = &state.palette;
+    ui.set_width(crate::theme::ui_row(244.0));
+    let p = &state.palette.on_own_surface();
     let pinned = state.manager_row_visible();
     if pinned && choice(ui, p, Icon::Bot, state.manager_display_name(), state.is_manager_chat_selected()) {
         state.open_manager_chat();
         return;
     }
+    let anim_time = state.anim_time();
     for id in targets {
         let Some(agent) = state.agents.get(id) else { continue };
-        if choice(ui, p, Icon::Bot, agent.snapshot.display_title(), state.selected_agent_id.as_ref() == Some(id)) {
+        let selected = state.selected_agent_id.as_ref() == Some(id);
+        let row = MenuRow {
+            label: agent.snapshot.display_title(),
+            status: Some((agent.snapshot.agent_status(), anim_time)),
+            selected,
+            ..Default::default()
+        };
+        if menu_row(ui, p, row).clicked() {
             state.select_agent(id.clone());
             return;
         }
@@ -259,6 +288,7 @@ fn agents(ui: &mut Ui, state: &mut AppState, targets: &[String]) {
     }
     if !modes.is_empty() {
         submenu_row(ui, p, Icon::Settings, "Mode", |ui| {
+            ui.set_width(crate::theme::ui_row(200.0));
             for m in modes {
                 if choice(ui, p, permission_mode_icon(&m.id), &m.label, snap.current_mode_id.as_ref() == Some(&m.id)) {
                     mode = Some(m.id.clone());

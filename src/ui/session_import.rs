@@ -1,4 +1,4 @@
-//! Lists the sessions that agent CLIs kept on the daemon's host, to go on with them in Paseo.
+//! Lists the sessions that agent CLIs kept on the daemon's host, to go on with them in Hexu.
 
 pub(super) mod live;
 use crate::display::{plural, provider_name, provider_name_cow, relative_time};
@@ -12,10 +12,10 @@ use crate::ui::settings::open_agents_section;
 use crate::ui::timeline::show_unconnected;
 use crate::ui::widgets::{
     ButtonKind, CONTROL_HEIGHT, IconButton, ScrollKey, TextButton, Tone, cached_no_wrap_galley, checkbox, empty_state,
-    icon_line, key_hints, lines_tooltip, muted, notice, page, page_header,
-    paint_cached_text, paint_checkbox, paint_hairline, paint_hover, paint_icon, paint_meter, paint_provider, paint_spinner,
-    paint_path, paint_truncated_text, row_galley_top, scroll_into_view, search_field, segmented_control, selected_fill,
-    truncated_galley,
+    icon_line, key_hints, lines_tooltip, loading_row, muted, notice, page, page_header,
+    paint_cached_text, paint_checkbox, paint_focus_ring, paint_hairline, paint_hover, paint_icon, paint_meter,
+    paint_path, paint_provider, paint_selection, paint_spinner, paint_truncated_text, row_galley_top,
+    scroll_into_view, search_field, segmented_control, selected_fill, tooltip, truncated_galley,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Modifiers, Pos2, Rect, Role, Sense, Stroke, StrokeKind,
@@ -93,7 +93,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             action = Some(picked);
         }
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
             if import.has_more() {
                 let more = TextButton::new(ButtonKind::Secondary, "Show older sessions");
                 let more = if import.is_loading() { more.busy() } else { more };
@@ -101,13 +102,12 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                     import.show_more();
                     ui.ctx().request_repaint();
                 }
-                ui.add_space(8.0);
             }
             key_hints(ui, &p, &[("↑↓", "select"), ("Space", "tick"), ("Enter", "import")]);
         });
-        if !import.review && let Some(text) = in_paseo(&import) {
+        if !import.review && let Some(text) = already_imported(&import) {
             ui.add_space(8.0);
-            ui.label(muted(&p, text));
+            ui.add(egui::Label::new(muted(&p, text)).wrap());
         }
     });
     if import.with_temporary != state.config.import_temporary {
@@ -396,7 +396,7 @@ fn show_review(ui: &mut Ui, p: &Palette, import: &mut SessionImport) {
                 import.select_matching(true);
             }
             if import.is_loading() {
-                ui.label(muted(p, "Scanning…"));
+                loading_row(ui, p, "Scanning…");
             } else {
                 ui.label(muted(p, &plural(import.rows().len(), "session")));
             }
@@ -422,16 +422,18 @@ fn show_outcomes(ui: &mut Ui, p: &Palette, import: &mut SessionImport) {
         egui::ScrollArea::vertical().max_height(ui_row(114.0)).show_rows(
             ui, ui_row(22.0), import.outcomes.len(), |ui, visible| {
                 for outcome in &import.outcomes[visible] {
-                    ui.add(egui::Label::new(muted(p, outcome)).truncate()).on_hover_text(outcome);
+                    let resp = ui.add(egui::Label::new(muted(p, outcome)).truncate());
+                    tooltip(resp, p, outcome, None);
                 }
             },
         );
     }
+    ui.add_space(6.0);
 }
 
 fn chip(ui: &mut Ui, p: &Palette, provider: Option<&str>, name: &str, count: usize, is_chosen: bool) -> bool {
     let font = ui_font(Weight::Medium, 12.0);
-    let (on_page, p) = (p, &p.when_selected(is_chosen));
+    let (on_page, p) = (p, &p.in_row(is_chosen));
     let color = if is_chosen { p.foreground } else { p.foreground_muted };
     let name_galley = cached_no_wrap_galley(ui.painter(), name, font, color);
     let text = count.to_string();
@@ -439,11 +441,21 @@ fn chip(ui: &mut Ui, p: &Palette, provider: Option<&str>, name: &str, count: usi
     let mark = if provider.is_some() { 20.0 } else { 0.0 };
     let width = 10.0 + mark + name_galley.size().x + 6.0 + count_galley.size().x + 10.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width.ceil(), ui_row(26.0)), Sense::click());
-    let radius = CornerRadius::same(6);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    crate::render_cache::record_widget(&response);
+    let radius_px = if on_page.win2k || on_page.macos9 || on_page.nextstep {
+        0
+    } else if on_page.winxp {
+        4
+    } else {
+        6
+    };
+    let radius = CornerRadius::same(radius_px);
     if is_chosen {
-        ui.painter().rect_filled(rect, radius, selected_fill(p));
+        paint_selection(ui.painter(), on_page, rect, radius_px, selected_fill(on_page));
+    } else {
+        paint_hover(ui, on_page, response.id, rect, radius, response.hovered() || response.has_focus());
     }
-    paint_hover(ui, p, response.id, rect, radius, response.hovered());
     let edge = if response.has_focus() {
         on_page.border_focus
     } else if is_chosen {
@@ -452,6 +464,7 @@ fn chip(ui: &mut Ui, p: &Palette, provider: Option<&str>, name: &str, count: usi
         on_page.border
     };
     ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, edge), StrokeKind::Inside);
+    paint_focus_ring(ui, on_page, rect, &response);
     if let Some(provider) = provider {
         paint_provider(ui, p, provider, Pos2::new(rect.left() + 17.0, rect.center().y), 14.0);
     }
@@ -487,7 +500,7 @@ fn show_failures(ui: &mut Ui, state: &AppState, p: &Palette, import: &SessionImp
     ui.add_space(6.0);
 }
 
-fn in_paseo(import: &SessionImport) -> Option<String> {
+fn already_imported(import: &SessionImport) -> Option<String> {
     let count = import.in_paseo();
     let (verb, them) = if count == 1 { ("is", "it is") } else { ("are", "they are") };
     (count > 0).then(|| format!("{} {verb} already imported, so {them} not listed.", plural(count, "session")))
@@ -505,10 +518,10 @@ fn show_nothing(ui: &mut Ui, state: &AppState, p: &Palette, import: &SessionImpo
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
         paint_spinner(ui.painter(), rect.center(), 8.0, p.foreground_muted, state.anim_time());
         ui.add_space(8.0);
-        ui.vertical_centered(|ui| ui.label(muted(p, "Looking through the sessions of your agents")));
+        ui.vertical_centered(|ui| ui.label(muted(p, "Looking through the sessions of your agents…")));
         return false;
     }
-    let already = in_paseo(import);
+    let already = already_imported(import);
     let (title, detail) = if import.hides_temporary() && import.temporary() > 0 && import.provider.is_none() {
         ("Only sessions in temporary folders", "Tick the box above to list them.")
     } else if !import.query.trim().is_empty() || import.provider.is_some() || import.filters != Default::default() {
@@ -583,33 +596,45 @@ fn show_row(
     is_current: bool,
 ) -> (bool, bool) {
     let id = ui.scope_id().with(("session", &session.key));
-    let response = ui.interact(rect, id, Sense::click());
-    crate::render_cache::record_widget(&response);
     let job = import.job(session);
     let is_ticked = import.is_ticked(session);
     let can_tick = import.selectable(session);
     let status = import.status(session);
-    let inner = rect.shrink2(Vec2::new(1.0, 1.0));
-    let radius = CornerRadius::same(7);
-    if is_ticked {
-        ui.painter().rect_filled(inner, radius, selected_fill(p));
+    let mut response = ui.interact(rect, id, Sense::click());
+    if can_tick {
+        response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
-    paint_hover(ui, p, response.id, inner, radius, response.hovered());
+    crate::render_cache::record_widget(&response);
+    let inner = rect.shrink2(Vec2::new(1.0, 1.0));
+    let radius_px = if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        7
+    };
+    let radius = CornerRadius::same(radius_px);
+    if is_ticked {
+        paint_selection(ui.painter(), p, inner, radius_px, selected_fill(p));
+    } else {
+        paint_hover(ui, p, response.id, inner, radius, response.hovered());
+    }
     if is_current || response.has_focus() {
         ui.painter().rect_stroke(inner, radius, Stroke::new(1.0, p.border_focus), StrokeKind::Inside);
     }
-    let p = &p.when_selected(is_ticked);
+    let row_bg = if is_ticked { p.surface1.blend(selected_fill(p)) } else { p.surface1 };
+    let p = &p.in_row_on(is_ticked, row_bg);
     let middle = rect.center().y;
     let mark = Pos2::new(rect.left() + PAD + 7.0, middle);
     match job {
-        Some(Job::Done { .. }) => paint_icon(ui, Icon::Check, mark, 14.0, p.status_success),
+        Some(Job::Done { .. }) => paint_icon(ui, Icon::Check, mark, 14.0, p.status_text(p.status_success, row_bg)),
         Some(Job::Running) => paint_spinner(ui.painter(), mark, 5.5, p.foreground_muted, state.anim_time()),
         Some(Job::Waiting) => paint_icon(ui, Icon::Clock, mark, 14.0, p.foreground_extra_muted),
         None | Some(Job::Failed(_)) if !can_tick => {
             let (icon, color) = if status == Status::Imported {
-                (Icon::Check, p.status_success)
+                (Icon::Check, p.status_text(p.status_success, row_bg))
             } else {
-                (Icon::TriangleAlert, p.status_warning)
+                (Icon::TriangleAlert, p.status_text(p.status_warning, row_bg))
             };
             paint_icon(ui, icon, mark, 14.0, color)
         }
@@ -809,7 +834,7 @@ mod tests {
             {"provider":"codex","pid":123,"token":"one","cwd":"/work","importable":true,"canClose":true}
         ]})));
         page.click("Import snapshot only (keep terminal open)");
-        page.click("Import & Resume Selected");
+        page.click("Import and resume selected");
         let ask = std::iter::from_fn(|| page.sent.try_recv().ok()).find_map(|cmd| match cmd {
             UiCommand::Ask(ask @ Ask::HandoffLiveSession { .. }) => Some(ask),
             _ => None,

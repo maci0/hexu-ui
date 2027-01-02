@@ -17,8 +17,8 @@ use crate::ui::composer::conversation_column;
 use crate::ui::find;
 use crate::ui::transcript_search::{Jump, resolve_jump};
 use crate::ui::widgets::{
-    ButtonKind, IconButton, ScrollKey, TextButton, empty_state, hairline, paint_spinner,
-    paint_status_indicator, paint_truncated_text, scroll_with_key,
+    ButtonKind, IconButton, ScrollKey, TextButton, cached_no_wrap_galley, empty_state, hairline,
+    paint_spinner, paint_status_indicator, paint_truncated_text, scroll_with_key, tooltip,
 };
 use crate::{flow, motion};
 use egui::{Align, Layout, Pos2, Rangef, Rect, Sense, Ui, Vec2};
@@ -97,9 +97,11 @@ pub fn show_timeline_for(
     }
     let Some(tl) = timeline.filter(|tl| tl.loaded || !tl.rows.is_empty()) else {
         if matches!(state.connection, ConnectionState::Connected(_)) {
-            let center = ui.max_rect().center();
+            let center = ui.available_rect_before_wrap().center();
             paint_spinner(ui.painter(), center, 8.0, p.foreground_muted, anim_time);
-            ui.ctx().request_repaint();
+            if motion::is_on() {
+                ui.ctx().request_repaint();
+            }
         } else {
             show_no_selection(ui, state, &p);
         }
@@ -202,6 +204,7 @@ pub fn show_timeline_for(
         now_secs,
         opts,
         live: running || !permissions.is_empty(),
+        can_stop: true,
         quiet_secs,
         toggled: &toggled,
         wanted: tl.restoring.as_ref().map(|r| r.reading.row),
@@ -399,18 +402,24 @@ pub fn show_timeline_for(
         }
     }
     jump_to_end = false;
-    let fade_left = view.left() + side_pad - ROW_OUTSET;
+    let fade_left = (view.left() + side_pad - ROW_OUTSET).max(view.left());
     let fade_right = (view.left() + side_pad + content_w + ROW_OUTSET)
         .min(view.right() - SCROLL_BAR_SPACE);
-    let fade_x = fade_left..=fade_right;
-    paint_bottom_fade(ui, &p, Rect::from_x_y_ranges(fade_x, view.y_range()));
+    if fade_right > fade_left {
+        let fade_x = fade_left..=fade_right;
+        paint_bottom_fade(ui, &p, Rect::from_x_y_ranges(fade_x, view.y_range()));
+    }
+    let column_view = Rect::from_x_y_ranges(
+        (view.left() + side_pad)..=(view.left() + side_pad + content_w),
+        view.y_range(),
+    );
     let range = scroll.content_size.y - view.height();
     let activity = if !permissions.is_empty() {
         Some(("Approval needed", p.dot_warning))
     } else {
         running.then_some(("Working", p.dot_running))
     };
-    if scroll_to_bottom_button(ui, &p, list, view, below, range, &tl.rows, activity) {
+    if scroll_to_bottom_button(ui, &p, list, column_view, below, range, &tl.rows, activity) {
         if pane_state_id.is_some() {
             pane_stick = true;
             jump_to_end = true;
@@ -457,7 +466,9 @@ pub fn show_timeline_for(
     if tl.is_fetching_older() && offset < 24.0 {
         let at = Pos2::new(column_center.round(), view.top() + 12.0);
         paint_spinner(ui.painter(), at, 5.0, p.foreground_muted, anim_time);
-        ui.ctx().request_repaint();
+        if motion::is_on() {
+            ui.ctx().request_repaint();
+        }
     }
     if is_active_pane {
         state.find.first_row = first.get().map(|(row, _)| row);
@@ -555,16 +566,54 @@ fn show_subagent_bar(
     hairline(ui, p);
     let cy = rect.center().y;
     let tip = format!("Back to {parent_title}");
-    // Its icon starts where the texts below do.
+    // Its icon starts where the texts below do, clamped so it never clips on narrow viewports.
+    let back_x = (column.min + 8.0).max(rect.left() + 16.0);
     let back = IconButton::new(Icon::ArrowLeft, &tip)
-        .show_at(ui, p, Pos2::new(column.min + 8.0, cy), resp.id.with("back"));
-    paint_status_indicator(ui.painter(), Pos2::new(column.min + 35.0, cy), status, p, anim_time);
-    let left = column.min + 50.0;
+        .show_at(ui, p, Pos2::new(back_x, cy), resp.id.with("back"));
+    paint_status_indicator(ui.painter(), Pos2::new(back_x + 27.0, cy), status, p, anim_time);
+    let left = back_x + 42.0;
+    let right = column.max.min(rect.right() - 12.0);
+    let title_room = (right - left).max(0.0);
     let font = ui_font(Weight::Medium, 13.0);
-    let width = paint_truncated_text(ui.painter(), left, cy, column.max - left, title, font, p.foreground);
-    let left = left + width + 10.0;
-    let font = ui_font(Weight::Regular, 13.0);
-    paint_truncated_text(ui.painter(), left, cy, column.max - left, about, font, p.foreground_muted);
+    let title_full_w = cached_no_wrap_galley(ui.painter(), title, font.clone(), p.foreground)
+        .size()
+        .x;
+    let width = paint_truncated_text(ui.painter(), left, cy, title_room, title, font, p.foreground);
+    let mut truncated = title_full_w > title_room + 0.5;
+    let about_left = left + width + 10.0;
+    let about_room = (right - about_left).max(0.0);
+    if !about.is_empty() {
+        if about_room > 12.0 {
+            let font = ui_font(Weight::Regular, 13.0);
+            let about_full_w =
+                cached_no_wrap_galley(ui.painter(), about, font.clone(), p.foreground_muted)
+                    .size()
+                    .x;
+            paint_truncated_text(
+                ui.painter(),
+                about_left,
+                cy,
+                about_room,
+                about,
+                font,
+                p.foreground_muted,
+            );
+            truncated |= about_full_w > about_room + 0.5;
+        } else {
+            truncated = true;
+        }
+    }
+    if truncated && right > left {
+        let full = if about.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title} · {about}")
+        };
+        let label_rect =
+            Rect::from_min_max(Pos2::new(left, rect.top()), Pos2::new(right, rect.bottom()));
+        let label_resp = ui.interact(label_rect, resp.id.with("title_tip"), Sense::hover());
+        tooltip(label_resp, p, &full, None);
+    }
     back.clicked()
 }
 
@@ -698,9 +747,15 @@ fn show_provider_subagent_timeline(
         return;
     }
     let Some(tl) = timeline.filter(|tl| tl.loaded || !tl.rows.is_empty()) else {
-        let center = ui.available_rect_before_wrap().center();
-        paint_spinner(ui.painter(), center, 8.0, p.foreground_muted, anim_time);
-        ui.ctx().request_repaint();
+        if matches!(state.connection, ConnectionState::Connected(_)) {
+            let center = ui.available_rect_before_wrap().center();
+            paint_spinner(ui.painter(), center, 8.0, p.foreground_muted, anim_time);
+            if motion::is_on() {
+                ui.ctx().request_repaint();
+            }
+        } else {
+            super::empty::show_unconnected(ui, state, &p);
+        }
         return;
     };
     let jump = resolve_jump(&mut state.command_center.conversation_search, tl, parent_id, Some(subagent_id));
@@ -760,6 +815,7 @@ fn show_provider_subagent_timeline(
         now_secs: state.frame_now_secs,
         opts,
         live: running,
+        can_stop: false,
         quiet_secs: None,
         toggled: &toggled,
         wanted: None,
@@ -790,7 +846,7 @@ fn show_provider_subagent_timeline(
     }
     let from = motion::mark(ui);
     let scroll = area.show(ui, |ui| {
-        let top = ui.max_rect().min + Vec2::new(side_pad, 16.0);
+        let top = ui.max_rect().min + Vec2::new(side_pad, 20.0);
         anchor.rows_top.set(top.y);
         anchor.content_top.set(ui.max_rect().top());
         let column = Rect::from_min_size(top, Vec2::new(content_w, f32::INFINITY));
@@ -818,26 +874,42 @@ fn show_provider_subagent_timeline(
     }
     anchor.follow(ui, list, &scroll);
     let view = scroll.inner_rect;
-    let below = scroll.content_size.y - scroll.state.clamped_offset().y - view.height();
+    let offset = scroll.state.clamped_offset().y;
+    let column_center = view.left() + side_pad + content_w * 0.5;
+    let below = scroll.content_size.y - offset - view.height();
     flow::list(ui, list, from, &scroll);
     let below = below - flow::trailed(ui, list, &scroll, tl.stick_to_bottom && !toggled.get());
     tl.stick_to_bottom = below <= 40.0 && !toggled.get();
+    let wants_older = offset < 2.0 * view.height();
     if execution_selection.get() != selected_execution_row {
         save_execution_selection(ui, profile_id, execution_selection.get());
     }
-    let fade_left = view.left() + side_pad - ROW_OUTSET;
+    let fade_left = (view.left() + side_pad - ROW_OUTSET).max(view.left());
     let fade_right = (view.left() + side_pad + content_w + ROW_OUTSET)
         .min(view.right() - SCROLL_BAR_SPACE);
-    let fade_x = fade_left..=fade_right;
-    paint_bottom_fade(ui, &p, Rect::from_x_y_ranges(fade_x, view.y_range()));
+    if fade_right > fade_left {
+        let fade_x = fade_left..=fade_right;
+        paint_bottom_fade(ui, &p, Rect::from_x_y_ranges(fade_x, view.y_range()));
+    }
+    let column_view = Rect::from_x_y_ranges(
+        (view.left() + side_pad)..=(view.left() + side_pad + content_w),
+        view.y_range(),
+    );
     let range = scroll.content_size.y - view.height();
     let activity = running.then_some(("Working", p.dot_running));
-    if scroll_to_bottom_button(ui, &p, list, view, below, range, &tl.rows, activity) {
+    if scroll_to_bottom_button(ui, &p, list, column_view, below, range, &tl.rows, activity) {
         tl.go_to_end();
         ui.ctx().request_repaint();
     }
+    if tl.is_fetching_older() && offset < 24.0 {
+        let at = Pos2::new(column_center.round(), view.top() + 12.0);
+        paint_spinner(ui.painter(), at, 5.0, p.foreground_muted, anim_time);
+        if motion::is_on() {
+            ui.ctx().request_repaint();
+        }
+    }
 
-    if seek_older {
+    if wants_older || seek_older {
         state.fetch_older_provider_subagent(parent_id, subagent_id);
     }
 

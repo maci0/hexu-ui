@@ -235,6 +235,11 @@ fn dress_shape(shape: &mut Shape, p: &Palette) {
                 rect.stroke_kind = StrokeKind::Inside;
             }
         }
+        Shape::Circle(circle) if circle.stroke.width > 0.0 => {
+            if circle.stroke.color == p.border_focus {
+                circle.stroke.width = circle.stroke.width.max(FOCUS_WIDTH);
+            }
+        }
         Shape::Circle(circle) if circle.stroke.width == 0.0 && 2.0 * circle.radius >= LEAST_BOX => {
             if let Some(edge) = edge_of(circle.fill, p) {
                 circle.stroke = edge;
@@ -263,6 +268,9 @@ fn ring_focus(ctx: &Context, p: &Palette) {
         return;
     };
     let ring = at.rect.expand(FOCUS_WIDTH).intersect(ctx.content_rect());
+    if !ring.is_positive() {
+        return;
+    }
     ctx.layer_painter(at.layer_id).with_clip_rect(at.interact_rect.expand(FOCUS_WIDTH)).rect_stroke(
         ring,
         6.0,
@@ -303,9 +311,12 @@ pub fn dress_part(shapes: &mut [ClippedShape]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(hexu_ui_ghostty)]
     use crate::config::TerminalTheme;
     use crate::highlight::DiffColors;
-    use crate::theme::{TerminalPalette, assert_apart};
+    #[cfg(hexu_ui_ghostty)]
+    use crate::theme::TerminalPalette;
+    use crate::theme::assert_apart;
     use crate::ui::widgets::Tone;
     use egui::epaint::RectShape;
     use egui::{CornerRadius, Vec2};
@@ -499,6 +510,12 @@ mod tests {
             let ring = |color| Shape::rect_stroke(place, CornerRadius::ZERO, Stroke::new(1.0, color), StrokeKind::Inside);
             assert_eq!(line(ring(p.border_focus)).width, FOCUS_WIDTH, "{kind:?}");
             assert_eq!(line(ring(p.border)).width, 1.0, "{kind:?}");
+            let mut circle = Shape::circle_stroke(egui::Pos2::ZERO, 10.0, Stroke::new(1.0, p.border_focus));
+            dress_shape(&mut circle, &p);
+            match circle {
+                Shape::Circle(c) => assert_eq!(c.stroke.width, FOCUS_WIDTH, "{kind:?} focused circle"),
+                other => panic!("{other:?}"),
+            }
         }
     }
 
@@ -509,7 +526,7 @@ mod tests {
             set_active(&p);
             let ctx = Context::default();
             let place = Rect::from_min_size(egui::pos2(40.0, 40.0), Vec2::new(80.0, 24.0));
-            let id = egui::Id::new("control");
+            let id = egui::Id::unique("control");
             // The control paints nothing itself.
             let rings = |focus: bool| {
                 let output = ctx.run_ui(egui::RawInput::default(), |ui| {

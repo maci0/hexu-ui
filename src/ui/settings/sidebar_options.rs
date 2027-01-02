@@ -2,12 +2,12 @@ use super::*;
 use crate::config::{SidebarFold, SidebarSection, SidebarStart, ToolCategory};
 use crate::ui::sidebar::tools::Tool;
 
-fn startup(ui: &mut Ui, p: &Palette, section: SidebarSection, fold: &mut SidebarFold) -> bool {
+fn startup(ui: &mut Ui, p: &Palette, section: SidebarSection, title: &str, fold: &mut SidebarFold) -> bool {
     let mut changed = false;
     let current = fold.start.label();
     let width = ui_row(118.0).min(ui.available_width().max(64.0));
     let style = SelectStyle { width: Some(width), ..Default::default() };
-    select(ui, p, ("sidebar_start", section), current, style, |ui| {
+    let resp = select(ui, p, ("sidebar_start", section), current, style, |ui| {
         for mode in SidebarStart::ALL {
             let row = MenuRow { label: mode.label(), selected: fold.start == mode, ..Default::default() };
             if menu_row(ui, p, row).clicked() {
@@ -15,6 +15,13 @@ fn startup(ui: &mut Ui, p: &Palette, section: SidebarSection, fold: &mut Sidebar
                 changed = true;
             }
         }
+    });
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::ComboBox,
+            ui.is_enabled(),
+            format!("{title} on startup: {current}"),
+        )
     });
     changed
 }
@@ -44,7 +51,9 @@ pub(super) fn sections(ui: &mut Ui, config: &mut AppConfig, p: &Palette) -> bool
                         None
                     }
                     Tasks => {
-                        changed |= toggle(ui, &mut config.timeline_tasks.sidebar_tasks_card);
+                        ui.add_enabled_ui(config.timeline_tasks.enabled, |ui| {
+                            changed |= toggle(ui, &mut config.timeline_tasks.sidebar_tasks_card);
+                        });
                         None
                     }
                     Inbox => Some(&mut config.sidebar.inbox),
@@ -66,7 +75,9 @@ pub(super) fn sections(ui: &mut Ui, config: &mut AppConfig, p: &Palette) -> bool
                     }
                 }
                 if let Some(fold) = fold {
-                    changed |= startup(ui, p, section, fold);
+                    ui.add_enabled_ui(fold.visible, |ui| {
+                        changed |= startup(ui, p, section, title, fold);
+                    });
                 }
                 if let Some(next) = destination {
                     config.sidebar.order.swap(index, next);
@@ -78,7 +89,7 @@ pub(super) fn sections(ui: &mut Ui, config: &mut AppConfig, p: &Palette) -> bool
             crate::ui::ping::mark(ui, "settings.manager_pinned", row.response.rect);
         }
         if index + 1 < order.len() {
-            ui.add_space(6.0);
+            row_rule(ui, p);
         }
     }
     changed
@@ -111,7 +122,12 @@ pub(super) fn tools(ui: &mut Ui, config: &mut AppConfig, p: &Palette, tools: &[T
                 }
                 let mut rows = tools.iter().filter(|t| t.category == category).peekable();
                 if rows.peek().is_none() {
-                    ui.label(muted(p, "No plugin screens available."));
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(20.0);
+                        ui.label(muted(p, "No plugin screens available."));
+                    });
+                    ui.add_space(2.0);
                 }
                 for tool in rows {
                     let key = tool.key.as_ref();
@@ -144,7 +160,7 @@ pub(super) fn tools(ui: &mut Ui, config: &mut AppConfig, p: &Palette, tools: &[T
 /// A short row with a fixed trailing column, even in the narrow Settings layout.
 fn option_row(ui: &mut Ui, p: &Palette, icon: Icon, title: &str, nested: bool, controls: impl FnOnce(&mut Ui)) {
     let size = Vec2::new(ui.available_width(), ui_row(32.0));
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -158,7 +174,14 @@ fn option_row(ui: &mut Ui, p: &Palette, icon: Icon, title: &str, nested: bool, c
     let color = if nested { p.foreground_muted } else { p.accent_text() };
     paint_icon(ui, icon, Pos2::new(x + 8.0, y), 15.0, color);
     let weight = if nested { Weight::Regular } else { Weight::SemiBold };
-    paint_truncated_text(ui.painter(), x + 24.0, y, right.min_rect().left() - x - 32.0, title, ui_font(weight, 13.0), p.foreground);
+    let max_w = (right.min_rect().left() - x - 32.0).max(1.0);
+    let label = truncated_galley(ui.painter(), title, ui_font(weight, 13.0), p.foreground, max_w);
+    let is_cut = label.elided;
+    let top = row_galley_top(ui.painter(), y, &label);
+    ui.painter().galley(Pos2::new(x + 24.0, top), label, p.foreground);
+    if is_cut {
+        tooltip(resp, p, title, None);
+    }
 }
 
 #[cfg(test)]

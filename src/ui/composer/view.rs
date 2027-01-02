@@ -38,9 +38,14 @@ fn handle_session_drop(response: &egui::Response, ui: &Ui, state: &mut AppState,
         return;
     };
     ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+    let drop_radius = if state.palette.win2k || state.palette.nextstep {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same(box_radius(&state.palette))
+    };
     ui.painter().rect_stroke(
         response.rect,
-        CornerRadius::same(18),
+        drop_radius,
         Stroke::new(1.0, state.palette.border_focus),
         StrokeKind::Inside,
     );
@@ -259,7 +264,7 @@ pub fn show_composer(ui: &mut Ui, state: &mut AppState) {
             show_dictation_strip(ui, state, &p, None, true);
             let (broadcast_count, action) = show_broadcast_bar(ui, state, &p);
             broadcast_action = action;
-            let base_frame = if broadcast_count > 1 {
+            let base_frame = if broadcast_count > 1 && !p.win2k && !p.nextstep {
                 let mut f = composer_frame(&p, is_focused, pad_v);
                 f.stroke = Stroke::new(1.0, p.accent_bright.gamma_multiply(if is_focused { 0.85 } else { 0.55 }));
                 f
@@ -325,7 +330,7 @@ pub fn show_composer(ui: &mut Ui, state: &mut AppState) {
                         ui,
                         state,
                         &p,
-                        bar.right() - 2.0 * DISC - 10.0,
+                        bar.right() - 2.0 * DISC - 8.0,
                         cy,
                         composer_id,
                         broadcast_count,
@@ -333,16 +338,19 @@ pub fn show_composer(ui: &mut Ui, state: &mut AppState) {
                     );
 
                     let freeze_width = super::freeze::show(
-                        ui, state, &agent_id, composer_id, Pos2::new(bar.right() - 2.0 * DISC - bc_width - 14.0, cy),
+                        ui, state, &agent_id, composer_id, Pos2::new(bar.right() - 2.0 * DISC - bc_width - 12.0, cy),
                     );
                     let settings = Rect::from_min_max(
                         Pos2::new(bar.left() + DISC + 2.0, bar.top()),
-                        Pos2::new((bar.right() - 2.0 * DISC - bc_width - freeze_width - 14.0).max(bar.left() + DISC + 2.0), bar.bottom()),
+                        Pos2::new((bar.right() - 2.0 * DISC - bc_width - freeze_width - 12.0).max(bar.left() + DISC + 2.0), bar.bottom()),
                     );
                     let mut toolbar = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(settings)
                             .layout(egui::Layout::left_to_right(Align::Center)),
+                    );
+                    toolbar.set_clip_rect(
+                        toolbar.clip_rect().intersect(settings.expand2(Vec2::new(0.0, 2.0))),
                     );
                     toolbar.spacing_mut().item_spacing.x = 2.0;
                     let entry = state.providers.iter().find(|e| e.provider == provider);
@@ -437,8 +445,8 @@ pub fn show_composer(ui: &mut Ui, state: &mut AppState) {
                     if is_focused { 1.0 } else { 0.72 },
                 );
             }
-            // Only the text field has an edge in NeXTSTEP.
-            let lit = if p.nextstep { text_field } else { edge };
+            // Only the text field has an edge in Windows 2000 and NeXTSTEP.
+            let lit = if p.win2k || p.nextstep { text_field } else { edge };
             composer_light::show(ui, &p, &agent_id, status, lit, box_radius(&p), state.anim_time());
             handle_session_drop(&frame.response, ui, state, &agent_id);
             if let Some((pid, ev)) = aot_event {

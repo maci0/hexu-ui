@@ -40,7 +40,7 @@ pub(super) enum DockEdge {
 
 impl DockEdge {
     fn slide(self, available: egui::Rect, width: f32, visibility: f32) -> (egui::Rect, egui::Rect) {
-        let visible = (width * visibility).round();
+        let visible = (width * visibility.clamp(0.0, 1.0)).round();
         let mut clip = available;
         let mut shifted = available;
         match self {
@@ -59,6 +59,28 @@ impl DockEdge {
     }
 }
 
+/// Saves and restores [`LACK`] so nested [`FitPanel`]s or panics never corrupt an outer measurement.
+struct LackGuard(Option<f32>);
+
+impl LackGuard {
+    fn begin(measure: bool) -> Self {
+        let prev = LACK.replace(measure.then_some(f32::NEG_INFINITY));
+        Self(prev)
+    }
+
+    fn finish(self) -> Option<f32> {
+        let current = LACK.replace(self.0);
+        std::mem::forget(self);
+        current
+    }
+}
+
+impl Drop for LackGuard {
+    fn drop(&mut self) {
+        LACK.set(self.0);
+    }
+}
+
 impl FitPanel<'_> {
     pub(super) fn show_dock<R>(
         mut self,
@@ -69,19 +91,21 @@ impl FitPanel<'_> {
         visibility: f32,
         content: impl FnOnce(&mut Ui) -> R,
     ) -> egui::Rect {
-        if visibility == 1.0 {
-            self.widths.min = self.widths.min.min(ui.available_width());
+        if visibility >= 1.0 {
+            self.widths.min = self.widths.min.min(ui.available_width().max(0.0));
             return self.show(ui, content).response.rect;
         }
 
         let available = ui.available_rect_before_wrap();
         let scope = ui.scope_id();
+        let min_w = self.widths.min.min(self.widths.max);
         // A narrow window can leave less than the minimum width at rest. Keep that width
         // as the other dock slides away and frees room.
         let width = egui::containers::panel::PanelState::load(ui.ctx(), scope.with(self.id))
-            .map_or(default_width.clamp(self.widths.min, self.widths.max), |panel| panel.size().x)
+            .map_or(default_width.clamp(min_w, self.widths.max), |panel| panel.size().x)
             .min(self.widths.max)
-            .min(available.width())
+            .min(available.width().max(0.0))
+            .max(0.0)
             .round();
         let (shifted, clip) = edge.slide(available, width, visibility);
         let kind = match edge {
@@ -118,6 +142,7 @@ impl FitPanel<'_> {
 
     pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
         let Self { id, panel, widths } = self;
+        let widths = Rangef::new(widths.min.min(widths.max), widths.max);
         let id = ui.scope_id().with(id);
         let key = id.with("fit");
         let step = ui.data_mut(|d| d.remove_temp::<Step>(key));
@@ -126,11 +151,11 @@ impl FitPanel<'_> {
         let frames = if is_asked { FRAMES } else { step.map_or(0, |step| step.frames) };
         let room = ui.available_width();
 
-        LACK.set((frames > 0).then_some(f32::NEG_INFINITY));
+        let guard = LackGuard::begin(frames > 0);
         // egui keeps the width that a panel was held at.
         let held = step.map_or(widths, |step| Rangef::point(step.width));
         let shown = panel.resizable(true).size_range(held).show(ui, content);
-        let Some(lack) = LACK.take().filter(|lack| lack.is_finite()) else {
+        let Some(lack) = guard.finish().filter(|lack| lack.is_finite()) else {
             return shown;
         };
 
@@ -414,5 +439,54 @@ mod tests {
         let client_width = 1600.0 - 2.0 * inset;
         let page = client_width - window.state.left_sidebar_width - window.state.right_explorer_width;
         assert!((page - super::BESIDE).abs() <= 1.0, "the page keeps its room: {page}");
+    }
+
+    #[test]
+    fn nested_lack_guard_preserves_outer_measurement_and_recovers_from_drop() {
+        let outer = super::LackGuard::begin(true);
+        super::LACK.set(Some(42.0));
+        {
+            let inner = super::LackGuard::begin(false);
+            assert_eq!(super::LACK.get(), None);
+            assert_eq!(inner.finish(), None);
+        }
+        assert_eq!(super::LACK.get(), Some(42.0));
+        {
+            let _dropped = super::LackGuard::begin(true);
+            super::LACK.set(Some(99.0));
+        }
+        assert_eq!(super::LACK.get(), Some(42.0));
+        assert_eq!(outer.finish(), Some(42.0));
+        assert_eq!(super::LACK.get(), None);
+    }
+
+    #[test]
+    fn fit_panel_handles_inverted_width_ranges_without_panicking() {
+        use super::{DockEdge, FitPanel};
+        use egui::{Frame, Panel, Rangef};
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(60.0, 200.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        ctx.run_ui(input, |ui| {
+            let panel = Panel::left("inverted_dock").frame(Frame::NONE).show_separator_line(false);
+            let rect = FitPanel {
+                id: "inverted_dock",
+                panel,
+                widths: Rangef::new(220.0, 120.0),
+            }
+            .show_dock(ui, DockEdge::Left, 180.0, Frame::NONE, 0.5, |_| {});
+            assert!(rect.width() >= 0.0 && rect.width() <= screen.width());
+
+            let panel2 = Panel::right("inverted_show").frame(Frame::NONE).show_separator_line(false);
+            let shown = FitPanel {
+                id: "inverted_show",
+                panel: panel2,
+                widths: Rangef::new(220.0, 120.0),
+            }
+            .show(ui, |_| {});
+            assert!(shown.response.rect.width() >= 0.0);
+        })
+        .drop_without_applying_deltas();
     }
 }

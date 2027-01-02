@@ -8,24 +8,33 @@ use egui::{Pos2, Response, Ui};
 use std::time::Duration;
 
 /// The default popup ID belongs to the context menu of the button.
+pub(super) fn popup_id_for(button: egui::Id) -> egui::Id {
+    button.with("themes")
+}
+
 fn popup_id(button: &Response) -> egui::Id {
-    button.id.with("themes")
+    popup_id_for(button.id)
 }
 
 pub(super) fn show(button: &Response, right: f32, state: &mut AppState, p: &Palette) {
     let ctx = &button.ctx;
     let id = popup_id(button);
     let mut pointed = Pointed::default();
+    let screen = ctx.viewport_rect();
+    let frame_margin = egui::Frame::menu(&ctx.global_style()).total_margin().sum().x;
+    let width = ui_row(244.0).min((screen.width() - frame_margin - 16.0).max(0.0));
+    let anchor_x = right
+        .max(screen.left() + width + frame_margin + 8.0)
+        .min((screen.right() - 8.0).max(screen.left()));
     egui::Popup::menu(button)
         .id(id)
-        .anchor(Pos2::new(right, button.rect.top()))
+        .anchor(Pos2::new(anchor_x, button.rect.top()))
         .align(egui::RectAlign::TOP_END)
         .align_alternatives(&[])
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .gap(4.0)
+        .gap(if p.win2k { 0.0 } else { 4.0 })
         .show(|ui| {
-            let screen = ctx.viewport_rect();
-            ui.set_width(ui_row(244.0).min((screen.width() - 28.0).max(0.0)));
+            ui.set_width(width);
             ui.set_max_height((button.rect.top() - screen.top() - 24.0).max(80.0));
             ui.spacing_mut().item_spacing.y = 0.0;
             pointed = menu(ui, state, p);
@@ -298,6 +307,54 @@ mod tests {
             });
             let toggled = node.unwrap_or_else(|| panic!("{kind:?} has no name")).toggled();
             assert_eq!(toggled == Some(egui::accesskit::Toggled::True), kind == ThemeKind::PaseoDark, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn theme_menu_stays_inside_viewport_at_minimum_sidebar_width() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        let size = Vec2::new(640.0, 600.0);
+        let mut time = 0.0;
+        let mut run = |open: Option<bool>| {
+            time += 0.1;
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                // Minimum 220px sidebar puts `bar.right()` at 211.0, narrower than the 244px menu.
+                let rect = Rect::from_center_size(Pos2::new(150.0, size.y - 50.0), Vec2::splat(24.0));
+                let button = ui.interact(rect, ui.scope_id().with("narrow_theme"), Sense::click());
+                let id = popup_id(&button);
+                if open == Some(true) {
+                    egui::Popup::open_id(ui.ctx(), id);
+                }
+                let p = state.palette;
+                show(&button, 211.0, &mut state, &p);
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        for _ in 0..3 {
+            run(None);
+        }
+        run(Some(true));
+        let shapes = run(None);
+        let texts: Vec<Rect> = shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.visual_bounding_rect()),
+                _ => None,
+            })
+            .collect();
+        assert!(!texts.is_empty(), "theme menu should render rows");
+        for rect in texts {
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= size.x,
+                "theme menu text {rect:?} escaped viewport 0..{}",
+                size.x
+            );
         }
     }
 }

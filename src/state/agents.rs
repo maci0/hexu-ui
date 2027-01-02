@@ -18,7 +18,7 @@ use crate::time::{Duration, Instant};
 /// How long a running agent can stay silent before the UI flags it as quiet/stalled.
 pub const QUIET_WORKING_THRESHOLD_SECS: i64 = 180;
 /// How long a foreground tool call can run without new output before showing a warning tint.
-pub const FOREGROUND_WAIT_WARNING_SECS: i64 = 30;
+pub const FOREGROUND_WAIT_WARNING_SECS: i64 = hexu_activity_api::FOREGROUND_WAIT_WARNING_SECS;
 /// Max characters kept in the composer pill's inline command summary.
 const FOREGROUND_SHORT_CMD_CHARS: usize = 36;
 /// Max characters kept in the tooltip's full command text.
@@ -299,9 +299,7 @@ impl AppState {
         self.show_toast(Toast::working(notice));
     }
 
-    /// Seconds since the last observed activity for a running agent (snapshot update or timeline
-    /// event), or `None` if the agent is not running or is waiting for user approval.
-    pub fn agent_quiet_secs(&self, agent_id: &str, now_secs: i64) -> Option<i64> {
+    fn agent_last_activity_secs(&self, agent_id: &str) -> Option<i64> {
         let entry = self.agents.get(agent_id)?;
         if !entry.snapshot.is_running() || entry.snapshot.has_pending_permissions() {
             return None;
@@ -309,11 +307,25 @@ impl AppState {
         let tl = self.timelines.get(agent_id);
         let last_row_secs = tl.and_then(|t| t.rows.last().and_then(|r| r.ts_secs));
         let last_stream_secs = tl.and_then(|t| t.last_activity_secs);
-        let latest = [entry.updated_secs, last_row_secs, last_stream_secs]
+        [entry.updated_secs, last_row_secs, last_stream_secs]
             .into_iter()
             .flatten()
-            .max()?;
-        Some(now_secs.saturating_sub(latest).max(0))
+            .max()
+    }
+
+    /// Seconds since the last observed activity for a running agent (snapshot update or timeline
+    /// event), or `None` if the agent is not running or is waiting for user approval.
+    pub fn agent_quiet_secs(&self, agent_id: &str, now_secs: i64) -> Option<i64> {
+        let latest = self.agent_last_activity_secs(agent_id)?;
+        crate::core_services::activity_presentation()
+            .project_wait(hexu_activity_api::WaitTimingInput {
+                now_secs,
+                start_ms: None,
+                row_ts_secs: Some(latest),
+                last_update_ms: None,
+                live: true,
+            })
+            .elapsed_secs
     }
 
     /// Detects whether `agent_id` is running and currently blocked on an active foreground tool
@@ -369,23 +381,22 @@ impl AppState {
             } else {
                 single_line_summary(&normalized, FOREGROUND_FULL_CMD_CHARS)
             };
-            let started_secs = timing
-                .start_ms
-                .map(|ms| ms.div_euclid(1000))
-                .or(row.ts_secs)
-                .or_else(|| {
-                    fg_proc
-                        .as_ref()
-                        .and_then(|p| (p.started_at > 0).then_some(p.started_at))
-                });
-            let last_output_secs = timing
-                .last_update_ms
-                .map(|ms| ms.div_euclid(1000))
-                .or(started_secs);
-            let elapsed_secs =
-                started_secs.map_or(0, |start| now_secs.saturating_sub(start).max(0));
-            let quiet_secs = last_output_secs
-                .map_or(elapsed_secs, |last| now_secs.saturating_sub(last).max(0));
+            let fallback_start = row.ts_secs.or_else(|| {
+                fg_proc
+                    .as_ref()
+                    .and_then(|p| (p.started_at > 0).then_some(p.started_at))
+            });
+            let wait = crate::core_services::activity_presentation().project_wait(
+                hexu_activity_api::WaitTimingInput {
+                    now_secs,
+                    start_ms: timing.start_ms,
+                    row_ts_secs: fallback_start,
+                    last_update_ms: timing.last_update_ms,
+                    live: true,
+                },
+            );
+            let elapsed_secs = wait.elapsed_secs.unwrap_or(0);
+            let quiet_secs = wait.quiet_secs.unwrap_or(elapsed_secs);
             return Some(ForegroundWaitInfo {
                 is_command,
                 tool_name: name.clone(),
@@ -393,7 +404,7 @@ impl AppState {
                 full_summary,
                 elapsed_secs,
                 quiet_secs,
-                warning: quiet_secs >= FOREGROUND_WAIT_WARNING_SECS,
+                warning: wait.warn_quiet,
                 process_pid: fg_proc.map(|p| p.pid),
                 target: ForegroundWaitTarget::TimelineRow(row.id),
             });
@@ -408,11 +419,20 @@ impl AppState {
             let short_summary = single_line_summary(&cmd, FOREGROUND_SHORT_CMD_CHARS);
             let full_summary = single_line_summary(&cmd, FOREGROUND_FULL_CMD_CHARS);
             let started_secs = (proc_info.started_at > 0).then_some(proc_info.started_at);
-            let elapsed_secs =
-                started_secs.map_or(0, |start| now_secs.saturating_sub(start).max(0));
-            let quiet_secs = self
-                .agent_quiet_secs(agent_id, now_secs)
-                .unwrap_or(elapsed_secs);
+            let last_update_ms = self
+                .agent_last_activity_secs(agent_id)
+                .and_then(|secs| secs.checked_mul(1000));
+            let wait = crate::core_services::activity_presentation().project_wait(
+                hexu_activity_api::WaitTimingInput {
+                    now_secs,
+                    start_ms: None,
+                    row_ts_secs: started_secs,
+                    last_update_ms,
+                    live: true,
+                },
+            );
+            let elapsed_secs = wait.elapsed_secs.unwrap_or(0);
+            let quiet_secs = wait.quiet_secs.unwrap_or(elapsed_secs);
             return Some(ForegroundWaitInfo {
                 is_command: true,
                 tool_name: "Command".to_owned(),
@@ -420,7 +440,7 @@ impl AppState {
                 full_summary,
                 elapsed_secs,
                 quiet_secs,
-                warning: quiet_secs >= FOREGROUND_WAIT_WARNING_SECS,
+                warning: wait.warn_quiet,
                 process_pid: Some(proc_info.pid),
                 target: ForegroundWaitTarget::Process { pid: proc_info.pid },
             });

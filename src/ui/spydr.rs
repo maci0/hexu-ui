@@ -152,7 +152,9 @@ pub struct View {
 
 impl View {
     fn open_settings(&mut self) {
-        self.return_to = self.screen;
+        if self.screen != Screen::Settings {
+            self.return_to = self.screen;
+        }
         self.screen = Screen::Settings;
     }
 
@@ -267,6 +269,9 @@ impl View {
 
     pub(crate) fn open_settings_screen(&mut self) {
         self.asking = None;
+        if self.screen != Screen::Settings {
+            self.return_to = self.screen;
+        }
         self.screen = Screen::Settings;
     }
 
@@ -610,7 +615,9 @@ impl Page<'_> {
         let spydr = &self.state.spydr;
         if let Some(error) = &spydr.open_error {
             let text = format!("Cannot open Hive runs. Retrying in a few seconds. {error}");
-            notice(ui, &self.p, Icon::CircleAlert, Tone::Danger, &text);
+            page(ui, "spydr_open_error", PAGE_WIDTH, |ui| {
+                notice(ui, &self.p, Icon::CircleAlert, Tone::Danger, &text);
+            });
             return None;
         }
         if spydr.opening() {
@@ -658,12 +665,15 @@ impl Page<'_> {
         let spydr = &self.state.spydr;
         let is_narrow = view.width() < SPLIT_WIDTH;
         let activity = recall::<bool>(ACTIVITY_KEY).unwrap_or(view.width() >= ROOMY_WIDTH);
-        let bar = Rect::from_min_size(view.min + Vec2::splat(MARGIN), Vec2::new(view.width() - 2.0 * MARGIN, ui_row(32.0)));
+        let bar = Rect::from_min_size(view.min + Vec2::splat(MARGIN), Vec2::new((view.width() - 2.0 * MARGIN).max(0.0), ui_row(32.0)));
         let controls = Rect::from_min_size(
             Pos2::new(bar.left(), bar.bottom() + 6.0),
             Vec2::new(bar.width(), ui_row(CONTROL_HEIGHT + 18.0) + 2.0 * replay::PADDING.y),
         );
         let mut header_bottom = bar.bottom();
+        if self.view.timeline || self.view.replay.is_some() {
+            ui.painter().rect_filled(view, crate::ui::CARD_RADIUS, self.p.surface0);
+        }
         if let Some(play) = &mut self.view.replay {
             let visible = ui.is_rect_visible(controls) && !ui.input(|i| i.viewport().minimized.unwrap_or(false));
             let ended = play.tick(ui.ctx().cumulative_frame_nr(), ui.input(|i| i.time), crate::motion::is_on(), visible);
@@ -687,19 +697,28 @@ impl Page<'_> {
             let result = if bounds.is_positive() {
                 plate(ui.painter(), &self.p, bounds, self.p.border_accent);
                 let content = bounds.shrink(12.0);
-                ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
-                    ui.set_clip_rect(ui.clip_rect().intersect(content));
-                    if let (Some(play), Some((at, frame))) = (&mut self.view.replay, &replay_frame) {
-                        timeline::show_replay(ui, self.state, &self.look, run, play, *at, frame)
-                    } else {
-                        timeline::show(ui, self.state, &self.look, run, &mut self.view.timeline_projection)
-                    }
-                }).inner
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(content)
+                        .ui_stack_info(super::widgets::painted_fill(self.p.surface1)),
+                    |ui| {
+                        ui.set_clip_rect(ui.clip_rect().intersect(content));
+                        if let (Some(play), Some((at, frame))) = (&mut self.view.replay, &replay_frame) {
+                            timeline::show_replay(ui, self.state, &self.look, run, play, *at, frame)
+                        } else {
+                            timeline::show(ui, self.state, &self.look, run, &mut self.view.timeline_projection)
+                        }
+                    },
+                )
+                .inner
             } else {
-                (None, None)
+                (None, None, false)
             };
             self.show_bar(ui, bar, run, icon, false);
-            if let Some(id) = result.0 {
+            if result.2 {
+                self.view.timeline = false;
+                ui.ctx().request_repaint();
+            } else if let Some(id) = result.0 {
                 self.view.go_to(id, tasks);
                 ui.ctx().request_repaint();
             }
@@ -717,7 +736,7 @@ impl Page<'_> {
         let right = if replay.is_some() { right } else { flow::toward(ui.scope_id().with("free"), right, 0.5) };
         let cards = self.cards(run, tasks, replay, cursor);
         let banner = if replay.is_none() { self.banner(run, &cards) } else { None };
-        let low = if banner.is_some() { 74.0 + BANNER_HEIGHT } else { 74.0 };
+        let low = ui_row(74.0) + if banner.is_some() { ui_row(BANNER_HEIGHT) } else { 0.0 };
         let free = Rect::from_min_max(
             Pos2::new(view.left() + 30.0, header_bottom + ui_row(58.0)),
             Pos2::new(right - 30.0, view.bottom() - low),
@@ -754,7 +773,12 @@ impl Page<'_> {
                 task => self.view.select(task),
             }
         }
-        if mode != Mode::Text && !is_narrow && free.height() > 2.0 * MAP.y {
+        let controls_w = ui.data(|d| d.get_temp::<f32>(ui.scope_id().with("controls"))).unwrap_or(290.0) + 12.0;
+        if mode != Mode::Text
+            && !is_narrow
+            && free.height() > 2.0 * MAP.y
+            && right - view.left() >= controls_w + MAP.x + 3.0 * MARGIN
+        {
             let corner = Pos2::new(right - MARGIN, view.bottom() - MARGIN);
             stage.show_map(ui, &scene, Rect::from_min_max(corner - MAP, corner));
         }
@@ -764,27 +788,29 @@ impl Page<'_> {
         if self.view.timeline {
             return None;
         }
-        self.show_chips(ui, bar.with_max_y(header_bottom), run, &cards, right, replay, cursor);
         if !(is_narrow && has_panel) {
-            action = self.show_controls(ui, view, free, mode, replay.is_none()).or(action);
+            self.show_chips(ui, bar.with_max_y(header_bottom), run, &cards, right, replay, cursor);
+            action = self.show_controls(ui, view, free, right, mode, replay.is_none()).or(action);
             if let Some(banner) = banner {
                 action = self.show_banner(ui, free, &banner).or(action);
             }
         }
-        action = self.steer(ui, run, tasks, mode, replay.is_none()).or(action);
+        action = self.steer(ui, run, tasks, mode, free, replay.is_none()).or(action);
         if !has_panel {
             return action;
         }
         // Clicks on the panel do not reach the web.
         ui.interact(panel, ui.scope_id().with("panel"), Sense::click_and_drag());
         plate(ui.painter(), &self.p, panel, self.p.border_accent);
-        let inner = UiBuilder::new().max_rect(panel.shrink(1.0));
+        let inner = UiBuilder::new()
+            .max_rect(panel.shrink(1.0))
+            .ui_stack_info(super::widgets::painted_fill(self.p.surface1));
         ui.scope_builder(inner, |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(panel.shrink(1.0)));
             match self.view.selected {
                 Some(id) => {
                     if let Some(frame) = replay {
-                        self.show_replay_details(ui, id, frame);
+                        self.show_replay_details(ui, id, frame, cursor);
                         None
                     } else {
                         self.show_details(ui, id)
@@ -834,24 +860,35 @@ impl Page<'_> {
         let p = self.p;
         let id = ui.scope_id().with("banner");
         let last = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(420.0);
-        let size = Vec2::new((last + 32.0).min(free.width() + 32.0), BANNER_HEIGHT - 8.0);
-        let rect = Rect::from_center_size(Pos2::new(free.center().x, free.bottom() + BANNER_HEIGHT * 0.5 + 6.0), size);
+        let banner_h = ui_row(BANNER_HEIGHT);
+        let size = Vec2::new((last + 32.0).min(free.width() + 32.0), banner_h - 8.0);
+        let rect = Rect::from_center_size(Pos2::new(free.center().x, free.bottom() + banner_h * 0.5 + 6.0), size);
         ui.interact(rect, id.with("plate"), Sense::click_and_drag());
         plate(ui.painter(), &p, rect, banner.tint.gamma_multiply(0.8));
-        ui.painter().rect_filled(rect.shrink(1.0), CornerRadius::same(11), banner.tint.gamma_multiply(0.09));
+        let radius = web::plate_radius(&p).saturating_sub(1);
+        ui.painter().rect_filled(rect.shrink(1.0), CornerRadius::same(radius), banner.tint.gamma_multiply(0.09));
         let builder = UiBuilder::new()
             .max_rect(rect.shrink2(Vec2::new(16.0, 6.0)))
             .layout(Layout::left_to_right(Align::Center));
         let shown = ui.scope_builder(builder, |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(rect.shrink(1.0)));
             ui.spacing_mut().item_spacing.x = 14.0;
             let font = ui_font(Weight::Medium, 13.0);
-            let room = (free.width() - 130.0).max(60.0);
+            let room = (free.width() - ui_row(130.0)).max(60.0);
+            let full_w = cached_no_wrap_galley(ui.painter(), &banner.text, font.clone(), p.foreground).size().x;
             let galley = truncated_galley(ui.painter(), &banner.text, font, p.foreground, room);
-            let (at, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+            let (at, resp) = ui.allocate_exact_size(galley.size(), Sense::hover());
             ui.painter().galley(at.min, galley, p.foreground);
+            if full_w > room + 1.0 {
+                text_tooltip(resp, &p, &banner.text, ui_font(Weight::Regular, 12.0));
+            }
             TextButton::new(ButtonKind::Primary, banner.button).show(ui, &p).clicked()
         });
-        ui.data_mut(|d| d.insert_temp(id, shown.response.rect.width()));
+        let width = shown.response.rect.width();
+        if (width - last).abs() > 0.5 {
+            ui.ctx().request_repaint();
+        }
+        ui.data_mut(|d| d.insert_temp(id, width));
         if !shown.inner {
             return None;
         }
@@ -1029,7 +1066,12 @@ impl Page<'_> {
                 self.view.select(None);
                 ui.ctx().request_repaint();
             }
-            if TextButton::new(ButtonKind::Secondary, "Replay").enabled(can_replay).show(ui, &p).clicked()
+            let replay_btn = TextButton::new(ButtonKind::Secondary, "Replay").enabled(can_replay).show(ui, &p);
+            if !can_replay {
+                replay_btn.on_disabled_hover_ui(|ui| {
+                    super::widgets::tooltip_text(ui, &p, "No recorded events to replay yet", None);
+                });
+            } else if replay_btn.clicked()
                 && let Some(bounds) = spydr.replay_bounds(run)
             {
                 let history = ReplayHistory::new(spydr, run, self.state.frame_now_secs, bounds);
@@ -1045,8 +1087,8 @@ impl Page<'_> {
                     icon: Some(icon),
                     inner_scroll: true,
                     tooltip: "Runs",
-                    max_text_width: (ui.available_width() - 60.0).max(40.0),
-                    menu_width: 340.0,
+                    max_text_width: (ui.available_width() - 60.0).max(20.0),
+                    menu_width: 340.0_f32.min(bar.width().max(200.0)),
                     tint: Some(p.foreground),
                     ..Default::default()
                 };
@@ -1059,6 +1101,8 @@ impl Page<'_> {
                             let task = &spydr.tasks()[&id];
                             let progress = self.progress(id, task);
                             let row = MenuRow {
+                                icon: Some(progress.icon),
+                                icon_tint: Some(self.look.text(progress.tint)),
                                 label: &task.title,
                                 detail: &progress.text,
                                 detail_at_edge: true,
@@ -1120,17 +1164,31 @@ impl Page<'_> {
                 break;
             }
             let resp = ui.interact(rect, ui.scope_id().with(("chip", group as usize)), Sense::click());
+            crate::render_cache::record_widget(&resp);
             let is_hot = resp.hovered() || resp.has_focus();
-            let round = CornerRadius::same((size.y * 0.5) as u8);
+            let round = CornerRadius::same(if p.classic_controls() {
+                0
+            } else if p.winxp {
+                4
+            } else {
+                (size.y * 0.5) as u8
+            });
             let tint = group.tint(&look);
             let fill = tint.gamma_multiply(if is_hot { 0.30 } else { 0.14 });
             let edge = Stroke::new(1.0, tint.gamma_multiply(if is_hot { 0.9 } else { 0.4 }));
             ui.painter().rect_filled(rect, round, p.surface1);
             ui.painter().rect(rect, round, fill, edge, StrokeKind::Inside);
-            paint_icon(ui, group.icon(), Pos2::new(rect.left() + 12.0, rect.center().y), 13.0, look.text(tint));
+            super::widgets::paint_focus_ring(ui, &p, rect, &resp);
+            let icon_tint = p.status_text(tint, p.surface1.blend(fill));
+            paint_icon(ui, group.icon(), Pos2::new(rect.left() + 12.0, rect.center().y), 12.0, icon_tint);
             ui.painter().galley(Pos2::new(rect.left() + 22.0, rect.center().y - galley.size().y * 0.5), galley, p.foreground);
             resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, format!("{count} {}", group.label())));
-            let resp = if is_tight { super::widgets::tooltip(resp, &p, group.label(), None) } else { resp };
+            let resp = if is_tight {
+                let tip = format!("{count} {} · Click to jump", group.label());
+                super::widgets::tooltip(resp, &p, &tip, None)
+            } else {
+                super::widgets::tooltip(resp, &p, "Click to jump to next", None)
+            };
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 picked = targets[group as usize];
             }
@@ -1147,15 +1205,17 @@ impl Page<'_> {
             }
         }
         // All of the run in one line, in the colours of the chips.
-        let line = Rect::from_min_size(Pos2::new(start, at.y + ui_row(24.0) + 8.0), Vec2::new(width, 3.0));
-        ui.painter().rect_filled(line, 1.5, p.foreground.gamma_multiply(0.1));
-        let mut from = line.left();
-        for (group, count) in Group::ALL.into_iter().zip(counts) {
-            let share = count as f32 / total as f32;
-            let share = if replay.is_some() { share } else { flow::toward(ui.scope_id().with(("share", group as usize)), share, 0.002) };
-            let to = from + width * share;
-            ui.painter().rect_filled(Rect::from_x_y_ranges(from..=to, line.y_range()), 1.5, group.tint(&look));
-            from = to;
+        if width > 0.0 && total > 0 {
+            let line = Rect::from_min_size(Pos2::new(start, at.y + ui_row(24.0) + 8.0), Vec2::new(width, 3.0));
+            ui.painter().rect_filled(line, 1.5, super::widgets::neutral_fill(&p));
+            let mut from = line.left();
+            for (group, count) in Group::ALL.into_iter().zip(counts) {
+                let share = count as f32 / total as f32;
+                let share = if replay.is_some() { share } else { flow::toward(ui.scope_id().with(("share", group as usize)), share, 0.002) };
+                let to = (from + width * share).min(line.right());
+                ui.painter().rect_filled(Rect::from_x_y_ranges(from..=to, line.y_range()), 1.5, group.tint(&look));
+                from = to;
+            }
         }
         if let Some(id) = picked {
             self.view.go_to(id, replay.map_or_else(|| spydr.tasks(), |frame| &frame.tasks));
@@ -1163,17 +1223,20 @@ impl Page<'_> {
     }
 
     /// Web display-mode toggles.
-    fn show_controls(&mut self, ui: &mut Ui, view: Rect, free: Rect, mode: Mode, live: bool) -> Option<Action> {
+    fn show_controls(&mut self, ui: &mut Ui, view: Rect, free: Rect, right: f32, mode: Mode, live: bool) -> Option<Action> {
         let p = self.p;
         let mut concurrency = self.spydr().settings().concurrency;
         let id = ui.scope_id().with("controls");
         let last = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(290.0);
-        let size = Vec2::new(last + 12.0, ui_row(28.0) + 12.0);
+        let canvas_width = (right - view.left()).max(0.0);
+        let max_width = (canvas_width - 2.0 * MARGIN).max(40.0);
+        let size = Vec2::new((last + 12.0).min(max_width), ui_row(28.0) + 12.0);
         let rect = Rect::from_min_size(Pos2::new(view.left() + MARGIN, view.bottom() - MARGIN - size.y), size);
         ui.interact(rect, id.with("plate"), Sense::click_and_drag());
         plate(ui.painter(), &p, rect, p.border_accent);
         let builder = UiBuilder::new().max_rect(rect.shrink(6.0)).layout(Layout::left_to_right(Align::Center));
         let used = ui.scope_builder(builder, |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(rect.shrink(1.0)));
             ui.spacing_mut().item_spacing.x = 4.0;
             if let Some(mode) = segmented_control(ui, &p, &[(Mode::Web, "Hive"), (Mode::Tree, "Tree"), (Mode::Text, "Text")], mode) {
                 remember(MODE_KEY, mode);
@@ -1197,25 +1260,29 @@ impl Page<'_> {
                     self.view.stage.follows = !follows;
                 }
             }
-            if live && view.width() >= 440.0 {
+            if live && canvas_width >= ui_row(440.0) {
                 ui.add_space(4.0);
                 let (rule, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
                 ui.painter().vline(rule.center().x, rule.y_range(), Stroke::new(1.0, p.border));
                 ui.add_space(4.0);
                 let (icon, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                paint_icon(ui, Icon::Bot, icon.center(), 15.0, p.foreground_muted);
-                lines_tooltip(resp, &p, &[("Agents at once, in all runs together".to_owned(), false)]);
+                paint_icon(ui, Icon::Bot, icon.center(), 14.0, p.foreground_muted);
+                text_tooltip(resp, &p, "Agents at once, in all runs together", ui_font(Weight::Regular, 12.0));
                 stepper(ui, &p, "Agents at once", &mut concurrency, AGENTS, 1);
             }
         });
-        ui.data_mut(|d| d.insert_temp(id, used.response.rect.width()));
+        let width = used.response.rect.width();
+        if (width - last).abs() > 0.5 {
+            ui.ctx().request_repaint();
+        }
+        ui.data_mut(|d| d.insert_temp(id, width));
         (concurrency != self.spydr().settings().concurrency).then(|| {
             Action::Set(Box::new(Settings { concurrency, ..self.spydr().settings().clone() }))
         })
     }
 
     /// Keys for the hive: arrows go from task to task, and Enter opens the chat of the one selected.
-    fn steer(&mut self, ui: &Ui, run: TaskId, tasks: &BTreeMap<TaskId, Task>, mode: Mode, live: bool) -> Option<Action> {
+    fn steer(&mut self, ui: &Ui, run: TaskId, tasks: &BTreeMap<TaskId, Task>, mode: Mode, free: Rect, live: bool) -> Option<Action> {
         if !ui.memory(|m| m.focused().is_none()) || egui::Popup::is_any_open(ui.ctx()) || self.view.asking.is_some() {
             return None;
         }
@@ -1231,16 +1298,17 @@ impl Page<'_> {
             };
             return if live { task_menu::open_chat(self.state, id, task_menu::ChatTarget::Task) } else { None };
         }
-        if pressed(Key::F) {
-            (self.view.stage.camera, self.view.stage.follows) = (None, false);
-        }
-        if pressed(Key::A) {
-            self.view.stage.follows = !self.view.stage.follows;
-        }
-        let middle = ui.clip_rect();
-        for (key, by) in [(Key::Minus, 0.8), (Key::Plus, 1.25), (Key::Equals, 1.25)] {
-            if pressed(key) {
-                self.view.stage.zoom_by(middle, by);
+        if mode != Mode::Text {
+            if pressed(Key::F) {
+                (self.view.stage.camera, self.view.stage.follows) = (None, false);
+            }
+            if pressed(Key::A) {
+                self.view.stage.follows = !self.view.stage.follows;
+            }
+            for (key, by) in [(Key::Minus, 0.8), (Key::Plus, 1.25), (Key::Equals, 1.25)] {
+                if pressed(key) {
+                    self.view.stage.zoom_by(free, by);
+                }
             }
         }
         let selected = self.view.selected;
@@ -1373,9 +1441,11 @@ impl Page<'_> {
         let mut action = None;
         egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 6, top: 14, bottom: 6 }).show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.set_min_height(ui_row(24.0));
                 ui.label(heading_text(&p, "Activity"));
                 ui.label(muted(&p, "Newest first"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.0);
                     if IconButton::new(Icon::X, "Close activity").small().show(ui, &p).clicked() {
                         remember(ACTIVITY_KEY, false);
                     }
@@ -1383,9 +1453,15 @@ impl Page<'_> {
             });
             ui.add_space(8.0);
             if len == 0 {
-                ui.label(muted(&p, "No recent events in this run."));
+                let empty = if replay.is_some() {
+                    "No events at this point in the replay."
+                } else {
+                    "No recent events in this run."
+                };
+                ui.add(egui::Label::new(muted(&p, empty)).wrap());
                 return;
             }
+            let tasks = replay.map_or_else(|| spydr.tasks(), |frame| &frame.tasks);
             let row = ui_row(44.0);
             let area = egui::ScrollArea::vertical().id_salt(("spydr_activity", run)).auto_shrink([false, false]);
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1396,7 +1472,7 @@ impl Page<'_> {
                     } else {
                         (events[at], &spydr.log()[events[at]])
                     };
-                    let (clicked, menu) = self.show_event(ui, event, index, row, replay.is_none());
+                    let (clicked, menu) = self.show_event(ui, tasks, event, index, row, replay.is_none());
                     action = menu.or(action.take());
                     if clicked {
                         picked = Some(event.task);
@@ -1410,16 +1486,20 @@ impl Page<'_> {
         action
     }
 
-    fn show_event(&self, ui: &mut Ui, event: &Event, index: usize, height: f32, live: bool) -> (bool, Option<Action>) {
+    fn show_event(&self, ui: &mut Ui, tasks: &BTreeMap<TaskId, Task>, event: &Event, index: usize, height: f32, live: bool) -> (bool, Option<Action>) {
         let p = &self.p;
-        let title = &self.spydr().tasks()[&event.task].title;
+        let title = tasks.get(&event.task).map_or("", |task| task.title.as_str());
         let (icon, tint, text) = tell(&self.look, event);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width() - 8.0, height), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new((ui.available_width() - 8.0).max(1.0), height), Sense::hover());
         let id = ui.scope_id().with(("activity_task", event.task, index));
         let resp = ui.interact(rect, id, Sense::click());
-        if resp.hovered() || resp.has_focus() {
-            ui.painter().rect_filled(rect.expand2(Vec2::new(8.0, 0.0)), 6.0, p.foreground.gamma_multiply(0.07));
-        }
+        crate::render_cache::record_widget(&resp);
+        crate::render_cache::record_tooltip_rect(rect);
+        let row_rect = Rect::from_min_max(Pos2::new(rect.left() - 8.0, rect.top()), Pos2::new(rect.right(), rect.bottom()));
+        let is_hot = resp.hovered() || resp.has_focus() || super::widgets::has_open_menu(ui, &resp);
+        let row_radius = CornerRadius::same(if p.classic_controls() { 0 } else if p.winxp { 3 } else { 6 });
+        super::widgets::paint_hover(ui, p, resp.id, row_rect, row_radius, is_hot);
+        super::widgets::paint_focus_ring(ui, p, row_rect, &resp);
         let mark = Pos2::new(rect.left() + 8.0, rect.center().y - ui_row(8.5));
         paint_icon(ui, icon, mark, 14.0, self.look.text(tint));
         let time = clock(event.at);
@@ -1434,7 +1514,7 @@ impl Page<'_> {
         paint_truncated_text(ui.painter(), left, y, rect.right() - left, title, font, p.foreground_muted);
         resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, format!("{title}: {text}, {time}")));
         let resp = if resp.hovered() {
-            lines_tooltip(resp, p, &[(title.clone(), false), (text, false)])
+            lines_tooltip(resp, p, &[(title.to_owned(), false), (text, false)])
         } else {
             resp
         };
@@ -1444,34 +1524,95 @@ impl Page<'_> {
 
     // -- One task --------------------------------------------------------------------------------
 
-    fn show_replay_details(&mut self, ui: &mut Ui, id: TaskId, frame: &ReplayFrame) {
+    fn show_replay_details(&mut self, ui: &mut Ui, id: TaskId, frame: &ReplayFrame, cursor: Option<i64>) {
+        let p = self.p;
         let task = &frame.tasks[&id];
         let progress = self.card_progress(id, task, Some(frame));
-        egui::ScrollArea::vertical().id_salt(("spydr_replay_details", id)).show(ui, |ui| {
+        let mut go_parent = None;
+        egui::ScrollArea::vertical().id_salt(("spydr_replay_details", id)).auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 16)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(heading_text(&self.p, &task.title));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if IconButton::new(Icon::X, "Close").small().show(ui, &self.p).clicked() {
-                            self.view.select(None);
-                        }
-                    });
-                });
-                pill(ui, &self.look, progress.tint, &progress.text);
-                for agent in frame.agents.get(&id).into_iter().flatten() {
-                    let label = if agent.role == Role::Worker {
-                        format!("{} {}", agent.role.label(), agent.seat + 1)
+                ui.set_width(ui.available_width());
+                let width = ui.available_width();
+                let title = wrapped_galley(ui, &task.title, ui_font(Weight::SemiBold, 15.0), p.foreground, (width - 36.0).max(40.0));
+                let row_h = title.size().y.max(ui_row(24.0));
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+                let title_y = rect.top() + ((row_h - title.size().y) * 0.5).max(0.0);
+                let title_bounds = Rect::from_min_size(Pos2::new(rect.left(), title_y), title.size());
+                ui.new_child(UiBuilder::new().max_rect(title_bounds)).add(egui::Label::new(title).selectable(true));
+                let corner = Pos2::new(rect.right() - 12.0, rect.top() + ui_row(24.0) * 0.5);
+                if IconButton::new(Icon::X, "Close").small().show_at(ui, &p, corner, ui.scope_id().with("replay_close")).clicked() {
+                    self.view.select(None);
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    let role = role_style::task_role(task, frame.agents.get(&id).and_then(|agents| agents.first()).map(|agent| agent.role));
+                    let style = self.look.task_role(role);
+                    let badge_label = if task.parent.is_none() {
+                        Cow::Owned(format!("Queen · {}", role.label()))
                     } else {
-                        agent.role.label().to_owned()
+                        Cow::Borrowed(role.label())
                     };
-                    ui.label(muted(&self.p, &label));
+                    let text = style.badge_text(ui.painter(), &badge_label, 1.0);
+                    let (badge, _) = ui.allocate_exact_size(Vec2::new(text.size().x + 28.0, ui_row(20.0)), Sense::hover());
+                    style.badge(ui, ui.painter(), p.surface1, badge, text, 1.0);
+                    pill(ui, &self.look, progress.tint, &progress.text);
+                    let time = cursor.and_then(|at| {
+                        let since = frame.agents.get(&id).and_then(|agents| agents.iter().map(|agent| agent.began).min());
+                        let secs = since.map(|since| at - since).or_else(|| Some(task.ended? - task.began?));
+                        secs.map(format_duration_secs)
+                    });
+                    if let Some(time) = time.filter(|t| !t.is_empty()) {
+                        ui.label(egui::RichText::new(time).font(ui_mono(11.0)).color(p.foreground_muted));
+                    }
+                });
+                if let Some(parent) = task.parent.filter(|parent| frame.tasks.contains_key(parent)) {
+                    ui.add_space(4.0);
+                    if show_parent_link(ui, &p, &frame.tasks[&parent].title) {
+                        go_parent = Some(parent);
+                    }
+                }
+                if !task.error.is_empty() {
+                    ui.add_space(12.0);
+                    notice(ui, &p, Icon::CircleAlert, Tone::Danger, &task.error);
+                }
+                if let Some(agents) = frame.agents.get(&id).filter(|agents| !agents.is_empty()) {
+                    self.heading(ui, "Agents");
+                    for agent in agents {
+                        let label = if agent.role == Role::Worker {
+                            format!("{} {}", agent.role.label(), agent.seat + 1)
+                        } else {
+                            agent.role.label().to_owned()
+                        };
+                        ui.label(muted(&p, &label));
+                    }
+                }
+                if let Some(result) = &task.result {
+                    ui.add_space(20.0);
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(ui_row(24.0));
+                        ui.label(heading_text(&p, "Result"));
+                        copy_button(ui, &p, "Copy the result", result);
+                    });
+                    ui.add_space(4.0);
+                    self.markdown(ui, "replay_result", result);
                 }
                 if !task.description.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(muted(&self.p, &task.description));
+                    self.heading(ui, "Task");
+                    self.markdown(ui, "replay_description", &task.description);
+                }
+                if !task.reason.is_empty() {
+                    self.heading(ui, if task.children.is_empty() { "Why it is not split" } else { "Why it is split" });
+                    self.markdown(ui, "replay_reason", &task.reason);
+                }
+                if let Some(verdict) = task.verdict.as_ref().filter(|verdict| !verdict.notes.trim().is_empty()) {
+                    self.heading(ui, if verdict.accepted { "Review" } else { "Last rejection" });
+                    self.markdown(ui, "replay_verdict", &verdict.notes);
                 }
             });
         });
+        if let Some(parent) = go_parent {
+            self.view.go_to(parent, &frame.tasks);
+        }
     }
 
     fn show_details(&mut self, ui: &mut Ui, id: TaskId) -> Option<Action> {
@@ -1492,21 +1633,26 @@ impl Page<'_> {
         let task = &spydr.tasks()[&id];
         let progress = self.progress(id, task);
         let width = ui.available_width();
-        let title = wrapped_galley(ui, &task.title, ui_font(Weight::SemiBold, 15.0), p.foreground, width - 36.0);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, title.size().y.max(24.0)), Sense::hover());
-        let header = ui.interact(rect.with_max_x(rect.right() - 32.0), ui.scope_id().with("task_title"), Sense::click());
+        let title = wrapped_galley(ui, &task.title, ui_font(Weight::SemiBold, 15.0), p.foreground, (width - 36.0).max(40.0));
+        let row_h = title.size().y.max(ui_row(24.0));
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+        let header = ui.interact(rect.with_max_x(rect.right() - 32.0), ui.scope_id().with("task_title"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        crate::render_cache::record_widget(&header);
         header.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, format!("Inspect {}", task.title)));
-        if header.contains_pointer() || header.has_focus() {
-            ui.painter().rect_filled(header.rect, 4.0, p.foreground.gamma_multiply(0.07));
-        }
+        let header_hot = header.contains_pointer() || header.has_focus();
+        let header_radius = CornerRadius::same(if p.classic_controls() { 0 } else if p.winxp { 3 } else { 4 });
+        super::widgets::paint_hover(ui, &p, header.id, header.rect, header_radius, header_hot);
+        super::widgets::paint_focus_ring(ui, &p, header.rect, &header);
         if header.clicked() {
             self.view.go_to(id, spydr.tasks());
         }
-        let title_bounds = Rect::from_min_size(rect.min, title.size());
+        let title_y = rect.top() + ((row_h - title.size().y) * 0.5).max(0.0);
+        let title_bounds = Rect::from_min_size(Pos2::new(rect.left(), title_y), title.size());
         let mut title_ui = ui.new_child(UiBuilder::new().max_rect(title_bounds));
         let title = title_ui.add(egui::Label::new(title).selectable(true));
         let mut action = task_menu::show(ui, &header.union(title), state, id, task_menu::ChatTarget::Task, None);
-        let corner = Pos2::new(rect.right() - 12.0, rect.top() + 12.0);
+        let corner = Pos2::new(rect.right() - 12.0, rect.top() + ui_row(24.0) * 0.5);
         let close = IconButton::new(Icon::X, "Close").small();
         if close.show_at(ui, &p, corner, ui.scope_id().with("close")).clicked() {
             self.view.select(None);
@@ -1521,7 +1667,7 @@ impl Page<'_> {
                 Cow::Borrowed(role.label())
             };
             let text = style.badge_text(ui.painter(), &badge_label, 1.0);
-            let (badge, _) = ui.allocate_exact_size(Vec2::new(text.size().x + 26.0, ui_row(20.0)), Sense::hover());
+            let (badge, _) = ui.allocate_exact_size(Vec2::new(text.size().x + 28.0, ui_row(20.0)), Sense::hover());
             style.badge(ui, ui.painter(), p.surface1, badge, text, 1.0);
             pill(ui, &self.look, progress.tint, &progress.text);
             let time = self.time_of(id, task);
@@ -1531,13 +1677,9 @@ impl Page<'_> {
         });
         if let Some(parent) = task.parent {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let label = format!("Part of {}", spydr.tasks()[&parent].title);
-                let link = egui::Label::new(muted(&p, label)).truncate().sense(Sense::click());
-                if ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.view.go_to(parent, spydr.tasks());
-                }
-            });
+            if show_parent_link(ui, &p, &spydr.tasks()[&parent].title) {
+                self.view.go_to(parent, spydr.tasks());
+            }
         }
         ui.add_space(12.0);
         action = self.show_task_buttons(ui, id, task).or(action);
@@ -1555,8 +1697,9 @@ impl Page<'_> {
         }
         if spydr.calls(id).next().is_some() {
             self.heading(ui, "Agents");
+            let multi_worker = spydr.calls(id).filter(|call| call.role == Role::Worker).nth(1).is_some();
             for call in spydr.calls(id) {
-                action = self.show_call(ui, call).or(action);
+                action = self.show_call(ui, call, multi_worker).or(action);
             }
         }
         if let Some(result) = &task.result {
@@ -1611,16 +1754,18 @@ impl Page<'_> {
         let p = self.p;
         match self.view.asking {
             Some(Asking::Reject) if task.status == Status::AwaitingApproval => {
-                ui.label(muted(&p, "What should be different?"));
+                ui.add(egui::Label::new(muted(&p, "What should be different?")).wrap());
                 ui.add_space(6.0);
                 let width = ui.available_width();
                 let hint = "The next attempt has to address this.";
                 growing_field(ui, &p, "spydr_reject", &mut self.view.notes, hint, width);
+                let shortcut = !egui::Popup::is_any_open(ui.ctx())
+                    && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
                 ui.add_space(8.0);
                 return ui
                     .horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let send = TextButton::new(ButtonKind::Primary, "Send back").show(ui, &p).clicked();
+                        let send = shortcut || TextButton::new(ButtonKind::Primary, "Send back").show(ui, &p).clicked();
                         if TextButton::new(ButtonKind::Ghost, "Cancel").show(ui, &p).clicked() {
                             self.view.asking = None;
                         }
@@ -1635,7 +1780,7 @@ impl Page<'_> {
                 self.view.asking = None;
             }
             Some(Asking::Stop) => {
-                ui.label(muted(&p, "This cancels agents for this task and its subtasks. You can resume the task later."));
+                ui.add(egui::Label::new(muted(&p, "This cancels agents for this task and its subtasks. You can resume the task later.")).wrap());
                 ui.add_space(8.0);
                 let answer = ui.horizontal(|ui| confirm_removal(ui, &p, "Stop")).inner?;
                 self.view.asking = None;
@@ -1647,7 +1792,7 @@ impl Page<'_> {
                     0 => "This stops its agents and removes the task.".to_owned(),
                     _ => format!("This stops its agents and removes the task with {} below it.", plural(below, "task")),
                 };
-                ui.label(muted(&p, text));
+                ui.add(egui::Label::new(muted(&p, text)).wrap());
                 ui.add_space(8.0);
                 let answer = ui.horizontal(|ui| confirm_removal(ui, &p, "Delete")).inner?;
                 self.view.asking = None;
@@ -1694,15 +1839,24 @@ impl Page<'_> {
         action
     }
 
-    fn show_call(&self, ui: &mut Ui, call: &Call) -> Option<Action> {
+    fn show_call(&self, ui: &mut Ui, call: &Call, show_seat: bool) -> Option<Action> {
         let p = &self.p;
         let is_known = self.state.agents.contains_key(call.agent_id());
         let mut open = false;
-        let text = if self.asks(call) { "Asks you" } else { call.progress() };
+        let asks = self.asks(call);
+        let role_label = if show_seat && call.role == Role::Worker {
+            Cow::Owned(format!("{} {}", call.role.label(), call.seat().1 + 1))
+        } else {
+            Cow::Borrowed(call.role.label())
+        };
         ui.horizontal_wrapped(|ui| {
             ui.set_min_height(ui_row(CONTROL_HEIGHT));
-            ui.label(egui::RichText::new(call.role.label()).font(ui_font(Weight::Medium, 13.0)).color(p.foreground));
-            ui.label(muted(p, text));
+            ui.label(egui::RichText::new(role_label.as_ref()).font(ui_font(Weight::Medium, 13.0)).color(p.foreground));
+            if asks {
+                ui.label(egui::RichText::new("Asks you").font(ui_font(Weight::Medium, 12.0)).color(self.look.text(self.look.asks)));
+            } else {
+                ui.label(muted(p, call.progress()));
+            }
             if is_known {
                 open = TextButton::new(ButtonKind::Secondary, "Open chat").show(ui, p).clicked();
             }
@@ -1787,15 +1941,19 @@ impl Page<'_> {
             if self.show_save_error(ui, &p) {
                 action = Some(Action::RetrySave);
             }
+            let radius = web::plate_radius(&p);
             let frame = egui::Frame::new()
                 .fill(p.surface1)
                 .stroke(Stroke::new(1.0, p.border_accent))
-                .corner_radius(12)
+                .corner_radius(CornerRadius::same(radius))
                 .inner_margin(egui::Margin::symmetric(if column < 480.0 { 12 } else { 20 }, 12));
-            frame.show(ui, |ui| {
+            let shown = frame.show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 action = self.show_fields(ui, &mut draft, &mut settings).or(action.take());
             });
+            if let Some(g) = p.glass {
+                super::glass::paint_glass_overlay_chrome(ui.painter(), shown.response.rect, f32::from(radius), g, 0.78);
+            }
         });
         if draft != before {
             remember(DRAFT_KEY, &draft);
@@ -1837,9 +1995,10 @@ impl Page<'_> {
                 self.view.in_place = !create;
             }
             let detail = if create { "Starts from the default branch." } else { ws.directory() };
-            ui.label(muted(&p, detail));
+            ui.add(egui::Label::new(muted(&p, detail)).wrap());
         }
         if let Some(error) = &self.view.worktree_error {
+            ui.add_space(6.0);
             notice(ui, &p, Icon::CircleAlert, Tone::Danger, error);
         }
         ui.add_space(8.0);
@@ -1878,7 +2037,7 @@ impl Page<'_> {
             let depth = draft.depth.map(levels_of);
             let text = depth.map(depth_label);
             ui.horizontal(|ui| {
-                let room = width - 24.0 - ui.spacing().item_spacing.x;
+                let room = (width - ui_row(24.0) - ui.spacing().item_spacing.x).max(80.0);
                 let picked = depth_select(ui, &p, "spydr_draft_depth", room, text.as_deref().unwrap_or(&default), Some(&default), depth);
                 if let Some(picked) = picked {
                     draft.depth = picked.map(|levels| levels.map_or(Depth::Unlimited, Depth::Levels));
@@ -1894,7 +2053,7 @@ impl Page<'_> {
                 });
             }
             ui.add_space(8.0);
-            ui.label(muted(&p, "Shared limits • Changes apply to all runs on this daemon."));
+            ui.label(muted(&p, "Shared limits · Changes apply to all runs on this daemon."));
             ui.add_space(6.0);
             self.show_numbers(ui, width, settings, &defaults);
         } else {
@@ -1917,9 +2076,19 @@ impl Page<'_> {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(12.0, 6.0);
             let button = TextButton::new(ButtonKind::Primary, "Start").icon(Icon::Zap);
-            start = ui.add_enabled_ui(reason.is_none(), |ui| button.show(ui, &p)).inner.clicked();
+            let btn_resp = ui.add_enabled_ui(reason.is_none(), |ui| button.show(ui, &p)).inner;
             if let Some(reason) = &reason {
-                ui.add(egui::Label::new(muted(&p, reason.as_ref())).wrap());
+                btn_resp.on_disabled_hover_ui(|ui| super::widgets::tooltip_text(ui, &p, reason.as_ref(), None));
+            } else {
+                start = btn_resp.clicked();
+            }
+            if let Some(reason) = &reason {
+                let text = if draft.title.trim().is_empty() {
+                    muted(&p, reason.as_ref())
+                } else {
+                    muted(&p, reason.as_ref()).color(p.status_text(p.status_warning, p.surface1))
+                };
+                ui.add(egui::Label::new(text).wrap());
             } else {
                 ui.label(muted(&p, if cfg!(target_os = "macos") { "⌘ Enter" } else { "Ctrl + Enter" }));
             }
@@ -1953,7 +2122,7 @@ impl Page<'_> {
             }
         }
         let p = self.p;
-        let narrow = width < 460.0;
+        let narrow = width < ui_row(460.0);
         let mut controls = |ui: &mut Ui| {
             for (name, help, value, default, range) in [
                 (
@@ -2082,7 +2251,8 @@ impl Page<'_> {
                 setting_row(ui, &p, "Depth", "Default for new runs. Override it in Run options.", |ui| {
                     reset(ui, &p, "Depth", &mut set.max_depth, defaults.max_depth, depth_label(defaults.max_depth));
                     let text = depth_label(set.max_depth);
-                    let picked = depth_select(ui, &p, "spydr_depth", 210.0, &text, None, Some(set.max_depth));
+                    let width = 210.0_f32.min(ui.available_width().max(120.0));
+                    let picked = depth_select(ui, &p, "spydr_depth", width, &text, None, Some(set.max_depth));
                     if let Some(Some(levels)) = picked {
                         set.max_depth = levels;
                     }
@@ -2267,6 +2437,12 @@ fn model_settings(ui: &mut Ui, p: &Palette, state: &AppState, set: &mut Settings
     };
     card(ui, p, |ui| {
         ui.label(heading_text(p, "Default model"));
+        if !set.model.is_available(&state.providers) {
+            ui.label(
+                muted(p, "Unavailable. Choose an available provider and model.")
+                    .color(p.status_text(p.status_warning, p.surface1)),
+            );
+        }
         ui.add_space(6.0);
         model_picker::show_fields(ui, p, &state.providers, "spydr_model", &mut set.model, "Default", &label);
         for role in Role::ALL {
@@ -2281,7 +2457,10 @@ fn model_settings(ui: &mut Ui, p: &Palette, state: &AppState, set: &mut Settings
             });
             if let Some(choice) = choice {
                 if !choice.is_available(&state.providers) {
-                    ui.label(muted(p, "Unavailable. Choose another model or turn off this override."));
+                    ui.label(
+                        muted(p, "Unavailable. Choose another model or turn off this override.")
+                            .color(p.status_text(p.status_warning, p.surface1)),
+                    );
                 }
                 ui.add_space(6.0);
                 model_picker::show_fields(ui, p, &state.providers, role.label(), choice, role.label(), &label);
@@ -2337,6 +2516,28 @@ fn clock(secs: i64) -> String {
 
 fn heading_text(p: &Palette, text: &str) -> egui::RichText {
     egui::RichText::new(text).font(ui_font(Weight::SemiBold, 13.0)).color(p.foreground)
+}
+
+fn show_parent_link(ui: &mut Ui, p: &Palette, parent_title: &str) -> bool {
+    let label = format!("Part of {parent_title}");
+    let font = ui_font(Weight::Regular, 12.0);
+    let max_width = ui.available_width().max(1.0);
+    let full_w = cached_no_wrap_galley(ui.painter(), &label, font.clone(), p.foreground_muted).size().x;
+    let width = full_w.min(max_width);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ui_row(20.0)), Sense::hover());
+    let resp = ui.interact(rect, ui.scope_id().with("parent_link"), Sense::click());
+    crate::render_cache::record_widget(&resp);
+    let is_hot = resp.hovered() || resp.has_focus();
+    let ink = if is_hot { p.foreground } else { p.foreground_muted };
+    paint_truncated_text(ui.painter(), rect.left(), rect.center().y, rect.width(), &label, font, ink);
+    super::widgets::paint_focus_ring(ui, p, rect, &resp);
+    resp.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, label.clone()));
+    let resp = if full_w > max_width + 1.0 {
+        text_tooltip(resp, p, &label, ui_font(Weight::Regular, 12.0))
+    } else {
+        resp
+    };
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// A small label in the colour of a status.
@@ -2439,6 +2640,7 @@ fn ranked_presets(
     p: &Palette,
     providers: &[ProviderSnapshotEntry],
     eligible: &[&ProviderSnapshotEntry],
+    now: i64,
     is_first: &mut bool,
     set: &mut Settings,
 ) -> bool {
@@ -2460,7 +2662,6 @@ fn ranked_presets(
         };
         let Some(default) = other.or(worker) else { continue };
         let describe = |m: benchmarks::Candidate<'_>, unit: &str| model_picker::describe_candidate(providers, m, unit);
-        let now = jiff::Timestamp::now().as_second();
         let (summary, origin) = match (worker, other) {
             (Some(w), Some(o)) => (
                 format!("Worker: {}\nOther roles: {}", describe(w, "%"), describe(o, " Elo")),
@@ -2494,7 +2695,7 @@ fn model_presets(ui: &mut Ui, p: &Palette, state: &AppState, set: &mut Settings)
             is_first = false;
             ui.label(muted(p, "No providers available for presets. Check your accounts and quota."));
         } else {
-            has_scores = ranked_presets(ui, p, providers, eligible, &mut is_first, set);
+            has_scores = ranked_presets(ui, p, providers, eligible, state.frame_now_secs, &mut is_first, set);
             provider_presets(ui, p, providers, eligible, &mut is_first, set);
         }
         let single = ("Single model", "Use your default for every role.");
@@ -4177,5 +4378,93 @@ mod tests {
             }),
             "child task should not be labeled Queen"
         );
+    }
+
+    #[test]
+    fn spydr_timeline_replay_keeps_replay_toolbar_above_background_and_closes_from_header() {
+        let (mut app, root) = App::with_run(vec2(1280.0, 820.0));
+        app.state.config.animate_interface = false;
+        app.state.spydr.retime_test_run(root);
+        let replay = app.button_bounds("Replay", true);
+        app.click_at(replay.center());
+        let timeline = app.button_bounds("Timeline", true);
+        app.click_at(timeline.center());
+        app.settle();
+
+        let out = app.render(Vec::new());
+        let live_idx = out
+            .shapes
+            .iter()
+            .position(|shape| matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Live"))
+            .expect("replay Live button text");
+        let live_rect = match &out.shapes[live_idx].shape {
+            Shape::Text(text) => Rect::from_min_size(text.pos, text.galley.size()),
+            _ => unreachable!(),
+        };
+        let bg = app.state.palette.surface0;
+        let occluded = out.shapes[live_idx + 1..].iter().any(|shape| match &shape.shape {
+            Shape::Rect(rect) => rect.fill == bg && rect.rect.intersects(live_rect),
+            _ => false,
+        });
+        assert!(!occluded, "background surface0 must not paint over the replay toolbar in timeline view");
+
+        let close = app.button_bounds("Close timeline", true);
+        app.click_at(close.center());
+        assert!(!app.state.spydr.view.timeline);
+    }
+
+    #[test]
+    fn spydr_controls_and_chips_stay_clear_of_panels_and_popups_block_wheel_zoom() {
+        // Narrow viewport with full-width details panel: chips must not be drawn underneath it.
+        let (mut narrow, root) = App::with_run(vec2(420.0, 820.0));
+        narrow.state.spydr.view.selected = Some(root);
+        let texts = narrow.settle();
+        assert!(find(&texts, "5 waiting").is_none() && find(&texts, "waiting").is_none());
+
+        // Split viewport with side panel: controls plate must stay to the left of the panel.
+        let (mut split, root) = App::with_run(vec2(780.0, 820.0));
+        split.state.show_left_sidebar = false;
+        split.state.spydr.view.selected = Some(root);
+        split.settle();
+        let panel_left = 780.0 - MARGIN - (780.0_f32 * 0.34).clamp(330.0, 460.0).round();
+        let out = split.render(Vec::new());
+        let text_mode = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "Text" => {
+                    Some(Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                _ => None,
+            })
+            .expect("Text mode control");
+        assert!(text_mode.right() <= panel_left, "{text_mode:?} vs panel_left={panel_left}");
+        assert!(
+            !out.shapes.iter().any(|shape| match &shape.shape {
+                Shape::Text(text) => text.galley.text() == "4" && text.pos.y > 700.0 && text.pos.x > panel_left - 20.0,
+                _ => false,
+            }),
+            "concurrency stepper must not overlap side panel"
+        );
+
+        // Scrolling inside an open Runs popup must not zoom the Hive canvas behind it.
+        let (mut app, _) = App::with_run(vec2(1280.0, 820.0));
+        app.state.show_left_sidebar = false;
+        app.settle();
+        let before = app.state.spydr.view.stage.camera;
+        let run_select = find(&app.settle(), "Write the manual").expect("run selector");
+        app.click_at(run_select.center());
+        assert!(egui::Popup::is_any_open(&app.ctx));
+        app.frame(vec![
+            Event::PointerMoved(pos2(400.0, 300.0)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, 180.0),
+                source: egui::MouseWheelSource::Wheel,
+                phase: egui::TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(app.state.spydr.view.stage.camera, before);
     }
 }

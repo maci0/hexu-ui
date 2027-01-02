@@ -159,7 +159,7 @@ const GROUPS: &[Destination] = &[
     ),
     at(Expert, group(Agents, "Shell", "agent shell executable path login custom bash zsh")),
     at(Expert, group(Agents, "Metadata generation", "instructions workspace titles branch names commits pull request drafts")),
-    at(Expert, group(Agents, "System prompt", "paseo instructions append default")),
+    at(Expert, group(Agents, "System prompt", "hexu paseo instructions append default")),
     at(
         Expert,
         group(Agents, "Tools", "give tools plugins orchestration schedules heartbeats pull requests browser"),
@@ -241,11 +241,11 @@ const GROUPS: &[Destination] = &[
     group(BugReports, "Privacy", "remove personal data redact words secrets"),
     group(BugReports, "Requirements", "checks dependencies"),
     group(BugReports, "Try it", "test crash"),
-    group(Performance, "Frame rate", "vsync max fps custom limit uncapped display refresh power"),
+    group(Performance, "Frame rate", "vsync adaptive sync vrr variable refresh rate max fps custom limit uncapped display refresh power"),
     group(Performance, "Frame timing", "diagnostics fps hud cpu graphs overlay"),
     group(Doctor, "Doctor", "health check diagnostics issues errors warnings outdated skills service relay key host plugin crash repair report json run again"),
     group(Doctor, "Daemon", "endpoint listener port executable"),
-    group(Doctor, "Installation", "release prefix paseo home folders executable another installation restart reload"),
+    group(Doctor, "Installation", "release prefix hexu paseo home folders executable another installation restart reload"),
     group(
         SettingsSection::Experimental,
         "Experimental",
@@ -268,7 +268,6 @@ const GROUPS: &[Destination] = &[
     ),
     group(SettingsSection::Experimental, "Plugin catalog", "official daemon plugin catalog client bundles registry"),
     group(SettingsSection::Experimental, "Agent Freeze", "pause suspend to disk checkpoint criu memory plugin"),
-    group(SettingsSection::Experimental, "Shared Board", "shared message board tailcat host join people plugin"),
 ];
 
 /// What the page of `section` leaves out at `level`: the next level that shows more, and a button label for it.
@@ -352,7 +351,8 @@ impl Target {
             ui.scroll_to_rect_animation(rect.expand(12.0), Some(Align::Min), egui::style::ScrollAnimation::none());
             ui.data_mut(|d| d.insert_temp(target_id(), Target { picked_on: None, is_missing, ..self }));
         }
-        ui.painter().rect_stroke(rect.expand(4.0), 4, Stroke::new(1.5, p.border_focus), StrokeKind::Outside);
+        let radius = if p.win2k || p.macos9 || p.nextstep { 0 } else { 4 };
+        ui.painter().rect_stroke(rect.expand(4.0), radius, Stroke::new(1.5, p.border_focus), StrokeKind::Outside);
     }
 }
 
@@ -376,6 +376,11 @@ fn active_field() -> Id {
 
 pub(in crate::ui) fn wants_escape(ctx: &egui::Context) -> bool {
     ctx.memory(|m| m.data.get_temp::<Id>(active_field()).is_some_and(|id| m.had_focus_last_frame(id)))
+}
+
+/// Whether the search box holds a query or was focused last frame, so the cached header stays live.
+pub(super) fn is_active(ctx: &egui::Context) -> bool {
+    ctx.memory(|m| m.data.get_temp::<Id>(active_field()).is_some())
 }
 
 pub(super) fn show(ui: &mut Ui, p: &Palette, section: &mut SettingsSection, level: &mut SettingsLevel) -> bool {
@@ -452,14 +457,23 @@ pub(super) fn show(ui: &mut Ui, p: &Palette, section: &mut SettingsSection, leve
                 let row = MenuRow { icon: Some(item.section.icon()), label, detail, selected, ..Default::default() };
                 let response = menu_row(ui, p, row);
                 if selected {
-                    ui.painter().rect_stroke(response.rect, 5, Stroke::new(1.5, p.border_focus), StrokeKind::Inside);
+                    let radius = if p.win2k || p.macos9 || p.nextstep {
+                        0
+                    } else if p.winxp {
+                        3
+                    } else {
+                        5
+                    };
+                    ui.painter().rect_stroke(response.rect, radius, Stroke::new(1.5, p.border_focus), StrokeKind::Inside);
                 }
                 if response.clicked() || selected && key == Some(Key::Enter) {
                     picked = Some(item);
                 }
             }
             if count > PAGE {
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if IconButton::new(Icon::ChevronLeft, "Previous matches").small().show(ui, p).clicked() {
                         state.cursor = if start == 0 { count - 1 } else { start - 1 };
                     }
@@ -628,7 +642,6 @@ mod tests {
             ("qos", "Auto-optimize", SettingsLevel::Experimental),
             ("daemon plugin catalog", "Plugin catalog", SettingsLevel::Experimental),
             ("suspend to disk", "Agent Freeze", SettingsLevel::Experimental),
-            ("tailcat", "Shared Board", SettingsLevel::Experimental),
             ("experimental", "Experimental", SettingsLevel::Experimental),
         ] {
             let item = search_settings(query).next().unwrap_or_else(|| panic!("nothing for {query}"));

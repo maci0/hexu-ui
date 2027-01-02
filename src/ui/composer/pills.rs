@@ -37,7 +37,7 @@ pub(in crate::ui) fn fit_account_pills(ui: &Ui, pills: &mut [Pill<'_>], usage_at
 
 fn pill_text_width(ui: &Ui, text: &str) -> f32 {
     let font = ui_font(Weight::Regular, 13.0);
-    let galley = crate::ui::widgets::cached_no_wrap_galley(ui.painter(), text, font, Color32::WHITE);
+    let galley = crate::ui::widgets::cached_no_wrap_galley(ui.painter(), text, font, Color32::PLACEHOLDER);
     galley.size().x.ceil() + 1.0
 }
 

@@ -8,13 +8,13 @@ use crate::motion;
 use crate::state::AppState;
 use crate::tabs_layout::{PaneContent, SplitAxis};
 use crate::terminal_osc::TerminalCommandStatus;
-use crate::theme::{Palette, ui_font, ui_mono, ui_row};
+use crate::theme::{Palette, icon_px, ui_font, ui_mono, ui_row};
 use crate::toast::Toast;
 use crate::ui::{split, tab_drag};
 use crate::ui::widgets::{
     FieldStyle, IconButton, MenuRow, Tone, cached_no_wrap_galley, context_menu, has_open_menu,
-    hover_fill, menu_row, menu_separator, paint_icon, paint_spinner, paint_truncated_text,
-    paint_waiting_ring, pointer_in, text_field, tooltip,
+    hover_fill, menu_opened, menu_row, menu_row_height, menu_separator, paint_icon, paint_spinner,
+    paint_truncated_text, paint_waiting_ring, pointer_in, row_galley_top, text_field, tooltip,
 };
 use egui::{
     Align, Color32, CornerRadius, Id, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
@@ -210,25 +210,41 @@ fn show_menu(ui: &Ui, palette: &Palette, id_salt: &str, center: Pos2, tabs: &[Ta
     let id = ui.scope_id().with((id_salt, "all"));
     let popup = id.with("menu");
     let open = egui::Popup::is_id_open(ui.ctx(), popup);
+    let escape_pressed = open && ui.input(|i| i.key_pressed(egui::Key::Escape));
     let tip = format!("All {} tabs", tabs.len());
     let button = IconButton::new(Icon::ChevronDown, &tip).small().active(open).show_at(ui, palette, center, id);
     let mut picked = None;
     egui::Popup::menu(&button).id(popup).gap(4.0).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+        let p = &palette.on_own_surface();
+        let menu_w = ui_row(320.0).min((ui.ctx().viewport_rect().width() - 24.0).max(140.0));
+        ui.set_width(menu_w);
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-            for (i, tab) in tabs.iter().enumerate() {
-                let row = MenuRow {
-                    icon: Some(tab.icon),
-                    label: tab.title,
-                    selected: tab.selected,
-                    ..Default::default()
-                };
-                if menu_row(ui, palette, row).clicked() {
-                    picked = Some(i);
+        let max_h = 420.0_f32.min((ui.ctx().viewport_rect().height() - 80.0).max(120.0));
+        egui::ScrollArea::vertical()
+            .max_height(max_h)
+            .show_rows(ui, menu_row_height(), tabs.len(), |ui, visible| {
+                for i in visible {
+                    #[cfg(test)]
+                    tests::MENU_VISITS.set(tests::MENU_VISITS.get() + 1);
+                    let tab = &tabs[i];
+                    let failed = tab.command_status.failed_badge_text();
+                    let row = MenuRow {
+                        icon: Some(tab.icon),
+                        label: tab.title,
+                        detail: failed.as_deref().unwrap_or(""),
+                        selected: tab.selected,
+                        ..Default::default()
+                    };
+                    if menu_row(ui, p, row).clicked() {
+                        picked = Some(i);
+                    }
                 }
-            }
-        });
+            });
     });
+    let closed_now = open && !egui::Popup::is_id_open(ui.ctx(), popup);
+    if picked.is_some() || (closed_now && escape_pressed) {
+        button.request_focus();
+    }
     picked
 }
 
@@ -245,9 +261,10 @@ pub(crate) fn terminal_status_badge_width(ui: &Ui, status: TerminalCommandStatus
     let Some(text) = status.failed_badge_text() else {
         return 0.0;
     };
+    let icon_s = icon_px(10.0);
     let galley = cached_no_wrap_galley(ui.painter(), &text, ui_mono(10.0), Color32::PLACEHOLDER);
-    // Left gap (6) + icon (10) + inner gap (3) + text + horizontal padding (8)
-    (6.0 + 10.0 + 3.0 + galley.size().x + 8.0).ceil()
+    // Left gap (6) + left pad (5) + icon + inner gap (3) + text + right pad (5)
+    (6.0 + 5.0 + icon_s + 3.0 + galley.size().x + 5.0).ceil()
 }
 
 /// Paints the leading mark for a terminal tab or pane header reflecting OSC 133/633 status.
@@ -300,16 +317,22 @@ pub(crate) fn paint_failed_exit_badge(
     };
     let fill = Tone::Danger.badge_fill(palette);
     let fg = palette.status_text(Tone::Danger.color(palette), bg_surface.blend(fill));
+    let icon_s = icon_px(10.0);
     let galley = cached_no_wrap_galley(ui.painter(), &text, ui_mono(10.0), fg);
-    let pill_w = (10.0 + 3.0 + galley.size().x + 8.0).ceil();
-    let pill_h = 16.0;
+    let pill_w = (5.0 + icon_s + 3.0 + galley.size().x + 5.0).ceil();
+    let pill_h = ui_row(16.0).max((galley.size().y + 4.0).ceil());
     let left = (right_edge - pill_w).floor();
     let top = (cy - pill_h * 0.5).round();
     let pill = Rect::from_min_size(Pos2::new(left, top), Vec2::new(pill_w, pill_h));
-    ui.painter().rect_filled(pill, CornerRadius::same(4), fill);
-    paint_icon(ui, Icon::CircleAlert, Pos2::new(pill.left() + 8.0, cy), 10.0, fg);
+    let pill_radius = if palette.macos9 || palette.win2k || palette.nextstep {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same(4)
+    };
+    ui.painter().rect_filled(pill, pill_radius, fill);
+    paint_icon(ui, Icon::CircleAlert, Pos2::new(pill.left() + 5.0 + icon_s * 0.5, cy), 10.0, fg);
     ui.painter().galley(
-        Pos2::new(pill.left() + 15.0, cy - galley.size().y * 0.5),
+        Pos2::new(pill.left() + 5.0 + icon_s + 3.0, row_galley_top(ui.painter(), cy, &galley)),
         galley,
         fg,
     );
@@ -363,8 +386,18 @@ impl Tab<'_> {
             WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), self.selected, spoken)
         });
         crate::render_cache::record_widget(&tab);
-        let radius = CornerRadius::same(6);
-        let lit = tab.has_focus() || has_open_menu(ui, &tab) || pointer_in(ui, rect);
+        let radius = if palette.macos9 || palette.win2k || palette.nextstep {
+            CornerRadius::ZERO
+        } else if palette.winxp {
+            CornerRadius::same(4)
+        } else {
+            CornerRadius::same(6)
+        };
+        let close_id = id.with("close");
+        let lit = tab.has_focus()
+            || ui.memory(|m| m.has_focus(close_id))
+            || has_open_menu(ui, &tab)
+            || pointer_in(ui, rect);
         let hot = self.selected || lit;
         let fill = if palette.win2k {
             crate::win2k::FACE
@@ -409,9 +442,8 @@ impl Tab<'_> {
         }
         let trailing = CLOSE_W + if self.pinned { PIN_W } else { 0.0 };
         let left = rect.left() + MARK_W;
-        let badge_w = if self.command_status.failed_badge_text().is_some()
-            && rect.right() - trailing - left > 48.0
-        {
+        let badge_needed = terminal_status_badge_width(ui, self.command_status);
+        let badge_w = if badge_needed > 0.0 && rect.right() - trailing - left > badge_needed + 24.0 {
             paint_failed_exit_badge(
                 ui,
                 palette,
@@ -430,11 +462,11 @@ impl Tab<'_> {
         if hot && tail < trailing + badge_w {
             cover_title_end(ui, rect, palette.surface_sidebar.blend(fill));
         }
-        if in_split && !self.selected && !palette.win2k {
+        if in_split && !self.selected && !palette.classic_controls() {
             let stroke = Stroke::new(1.0, palette.border_accent);
             ui.painter().rect_stroke(rect, radius, stroke, StrokeKind::Inside);
         }
-        if tab.has_focus() {
+        if tab.has_focus() && !palette.win2k {
             let stroke = Stroke::new(1.0, palette.border_focus);
             ui.painter().rect_stroke(rect, radius, stroke, StrokeKind::Inside);
         }
@@ -447,7 +479,7 @@ impl Tab<'_> {
         if hot {
             let at = Pos2::new(rect.right() - 14.0, cy);
             let close = IconButton::new(Icon::X, self.close_label).tiny();
-            if close.show_at(ui, palette, at, id.with("close")).clicked() {
+            if close.show_at(ui, palette, at, close_id).clicked() {
                 action = Some(Action::Close);
             }
         }
@@ -456,7 +488,7 @@ impl Tab<'_> {
         }
         context_menu(&tab, |ui| {
             if let Some(name) = self.name {
-                ui.set_width(260.0);
+                ui.set_width(ui_row(260.0).min((ui.ctx().viewport_rect().width() - 24.0).max(160.0)));
                 let target = RenameTarget::Terminal(self.id.to_owned());
                 let retry = state.rename_drafts.get(&target).map(String::as_str);
                 if let Some(name) = name_field(ui, palette, &tab, name, retry) {
@@ -527,9 +559,16 @@ impl Tab<'_> {
             reveal_selection(ui, ui.scope_id().with("revealed_tab"), self.id, rect);
         }
         if self.tooltip != self.title || cut || in_split {
-            let mut tip = self.tooltip.to_owned();
+            let mut tip = if self.tooltip.is_empty() {
+                self.title.to_owned()
+            } else {
+                self.tooltip.to_owned()
+            };
             if in_split {
-                tip.push_str("\nShown in the split view");
+                if !tip.is_empty() {
+                    tip.push('\n');
+                }
+                tip.push_str("Shown in the split view");
             }
             tooltip(tab, palette, &tip, None);
         }
@@ -544,7 +583,7 @@ pub(super) fn rename_menu(
     target: RenameTarget,
     name: &str,
 ) -> Option<(RenameTarget, String)> {
-    ui.set_width(260.0);
+    ui.set_width(ui_row(260.0).min((ui.ctx().viewport_rect().width() - 24.0).max(160.0)));
     let retry = state.rename_drafts.get(&target).map(String::as_str);
     name_field(ui, &state.palette, row, name, retry).map(|new| (target, new))
 }
@@ -558,7 +597,7 @@ fn name_field(
 ) -> Option<String> {
     // Only one context menu can be open. Start fresh on each right-click.
     let key = Id::unique("rename_menu_draft");
-    let opened = row.secondary_clicked();
+    let opened = row.secondary_clicked() || menu_opened(ui);
     let mut draft = if opened {
         retry.unwrap_or(name).to_owned()
     } else {
@@ -603,6 +642,55 @@ fn reveal_selection(ui: &Ui, id: Id, tab_id: &str, rect: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static MENU_VISITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn overflow_menu_lays_out_only_visible_rows() {
+        let (ctx, state) = super::super::tests::test_ctx_and_state();
+        let names: Vec<String> = (0..120).map(|i| format!("Terminal {i:03}")).collect();
+        let tabs: Vec<Tab<'_>> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| Tab {
+                id: name,
+                title: name,
+                tooltip: name,
+                icon: Icon::SquareTerminal,
+                selected: i == 0,
+                loading: false,
+                command_status: TerminalCommandStatus::Idle,
+                pinned: false,
+                close_label: "Close terminal",
+                name: Some(name),
+                split_content: None,
+                split_pane_id: None,
+            })
+            .collect();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 520.0));
+        let mut run = |open: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let id = ui.scope_id().with(("terms", "all"));
+                if open {
+                    egui::Popup::open_id(&ctx, id.with("menu"));
+                }
+                show_menu(ui, &state.palette, "terms", Pos2::new(500.0, 20.0), &tabs);
+            });
+            out.textures_delta.clear();
+        };
+        run(true);
+        MENU_VISITS.set(0);
+        run(false);
+        let visits = MENU_VISITS.get();
+        assert!((1..=22).contains(&visits), "expected visible-row scaling, visited {visits} rows");
+    }
 
     #[test]
     fn closing_more_tabs_keeps_the_one_that_was_asked() {

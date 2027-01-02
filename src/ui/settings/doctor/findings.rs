@@ -66,6 +66,31 @@ pub(super) fn lacks_key(host: &SavedHost) -> bool {
     (host.is_relay || is_route) && !has_key(host)
 }
 
+/// Allocation-free check matching `list(snapshot, hosts).iter().any(|item| item.severity != Severity::Info)`.
+pub(super) fn has_warning(snapshot: &Snapshot, hosts: &[SavedHost]) -> bool {
+    if hosts.iter().any(lacks_key) {
+        return true;
+    }
+    let mut knows_crashes = false;
+    let report_warns = match &snapshot.report {
+        Ok(report) if report.findings.is_empty() => {
+            report.issues.iter().any(|issue| !is_about_skills(issue))
+        }
+        Ok(report) => report.findings.iter().any(|finding| {
+            knows_crashes |= finding.id == "crash.recent";
+            !is_skipped_cli_finding(finding) && finding.severity != Severity::Info
+        }),
+        Err(Trouble::Missing | Trouble::Failed(_)) => true,
+    };
+    if report_warns {
+        return true;
+    }
+    if !knows_crashes && !snapshot.crashes.is_empty() {
+        return true;
+    }
+    false
+}
+
 /// The findings of both, without those that the page shows in another way.
 pub(super) fn list(snapshot: &Snapshot, hosts: &[SavedHost]) -> Vec<Item> {
     let mut items: Vec<Item> = hosts.iter().filter(|host| lacks_key(host)).map(|host| keyless(host, &snapshot.known_hosts)).collect();
@@ -128,9 +153,13 @@ fn is_about_skills(issue: &str) -> bool {
     issue.starts_with("Outdated local skill: ")
 }
 
-fn of_cli(finding: &Finding) -> Option<Item> {
+fn is_skipped_cli_finding(finding: &Finding) -> bool {
     // `path.missing` is about the PATH of the app, which a desktop starts without that of a shell.
-    if matches!(finding.id.as_str(), "relay.missing_key" | "skills.outdated" | "path.missing") {
+    matches!(finding.id.as_str(), "relay.missing_key" | "skills.outdated" | "path.missing")
+}
+
+fn of_cli(finding: &Finding) -> Option<Item> {
+    if is_skipped_cli_finding(finding) {
         return None;
     }
     Some(Item {
@@ -206,7 +235,14 @@ pub(super) mod tests {
     use std::sync::{Arc, OnceLock};
 
     pub(in crate::ui::settings::doctor) fn snapshot(report: Result<Report, Trouble>) -> Snapshot {
-        Snapshot { report, json: "{}".into(), checked: "Now".into(), known_hosts: Vec::new(), crashes: Vec::new() }
+        Snapshot {
+            id: super::next_snapshot_id(),
+            report,
+            json: "{}".into(),
+            checked: "Now".into(),
+            known_hosts: Vec::new(),
+            crashes: Vec::new(),
+        }
     }
 
     pub(in crate::ui::settings::doctor) fn put(ctx: &egui::Context, snapshot: Snapshot) {
@@ -420,6 +456,44 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn has_warning_matches_list_severity_across_cases() {
+        let info_only = snapshot(Ok(report(serde_json::json!([
+            finding("links.legacy_hexud", "info", ""),
+            finding("path.missing", "warning", ""),
+            finding("skills.outdated", "warning", "open_skills"),
+        ]))));
+        let warn = snapshot(Ok(report(serde_json::json!([
+            finding("links.legacy_hexud", "info", ""),
+            finding("service.missing", "warning", "install_service"),
+        ]))));
+        let mut crash_only = snapshot(Ok(Report::default()));
+        crash_only.crashes = vec![("hexu-ui", 1)];
+        let mut crash_covered_by_info = snapshot(Ok(report(serde_json::json!([
+            finding("crash.recent", "info", ""),
+        ]))));
+        crash_covered_by_info.crashes = vec![("hexu-ui", 1)];
+        let legacy_skills_only = snapshot(Ok(Report {
+            issues: vec!["Outdated local skill: x".into()],
+            ..Report::default()
+        }));
+        let cases: Vec<(Snapshot, Vec<SavedHost>)> = vec![
+            (snapshot(Ok(Report::default())), vec![]),
+            (info_only, vec![]),
+            (warn, vec![]),
+            (crash_only, vec![]),
+            (crash_covered_by_info, vec![]),
+            (legacy_skills_only, vec![]),
+            (snapshot(Err(Trouble::Missing)), vec![]),
+            (snapshot(Err(Trouble::Failed("boom".into()))), vec![]),
+            (snapshot(Ok(Report::default())), vec![host(BARE, true)]),
+        ];
+        for (snap, hosts) in &cases {
+            let expected = list(snap, hosts).iter().any(|item| item.severity != Severity::Info);
+            assert_eq!(has_warning(snap, hosts), expected);
+        }
+    }
+
+    #[test]
     fn a_service_that_cannot_be_installed_says_why() {
         let found = snapshot(Ok(report(serde_json::json!([finding("service.missing", "warning", "install_service")]))));
         let mut page = Page::new(found, Vec::new());
@@ -428,5 +502,75 @@ pub(super) mod tests {
         let job = page.ctx.data(|data| data.get_temp::<doctor::Install>(doctor::install_id())).unwrap();
         assert!(job.wait().is_err());
         assert!(page.draw(Vec::new()).iter().any(|(text, _)| text.contains("hexu CLI is not installed")));
+    }
+
+    #[test]
+    fn findings_cache_hits_across_frames_invalidates_on_host_change_and_culls_offscreen() {
+        let many: Vec<serde_json::Value> = (0..180)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("check.{i}"),
+                    "severity": "warning",
+                    "message": format!("Doctor finding number {i:03}"),
+                    "fix": null,
+                    "action": null,
+                })
+            })
+            .collect();
+        let mut page = Page::new(snapshot(Ok(report(serde_json::Value::Array(many)))), Vec::new());
+        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let draw_viewport = |page: &mut Page, height: f32| -> Vec<String> {
+            let mut action = SettingsAction::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, height))),
+                ..Default::default()
+            };
+            let out = page.ctx.clone().run_ui(input, |ui| {
+                ui.set_clip_rect(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, height)));
+                doctor::show(ui, &mut page.config, &p, &mut page.section, &mut action);
+            });
+            let texts = out
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            out.drop_without_applying_deltas();
+            texts
+        };
+
+        let painted = draw_viewport(&mut page, 400.0);
+        let shown_findings = painted.iter().filter(|t| t.starts_with("Doctor finding number")).count();
+        assert!(
+            shown_findings > 0 && shown_findings < 25,
+            "expected only visible findings to paint out of 180, got {shown_findings}"
+        );
+        let first_ptr = page
+            .ctx
+            .data(|d| d.get_temp::<doctor::FindingsCache>(doctor::findings_cache_id()))
+            .map(|c| Arc::as_ptr(&c.items))
+            .expect("findings cache populated");
+
+        // Second frame with same snapshot and hosts hits the cache (same Arc allocation).
+        let _ = draw_viewport(&mut page, 400.0);
+        let second_ptr = page
+            .ctx
+            .data(|d| d.get_temp::<doctor::FindingsCache>(doctor::findings_cache_id()))
+            .map(|c| Arc::as_ptr(&c.items))
+            .expect("findings cache retained");
+        assert_eq!(first_ptr, second_ptr, "steady Doctor frame must reuse cached findings Arc");
+
+        // Mutating hosts invalidates the cache immediately.
+        page.config.hosts.push(host(BARE, true));
+        let updated = draw_viewport(&mut page, 400.0);
+        assert!(updated.iter().any(|t| t.contains("\"Studio\"")));
+        let third_len = page
+            .ctx
+            .data(|d| d.get_temp::<doctor::FindingsCache>(doctor::findings_cache_id()))
+            .map(|c| c.items.len())
+            .expect("findings cache refreshed");
+        assert_eq!(third_len, 181);
     }
 }

@@ -35,6 +35,7 @@ pub struct Toast {
     pub until: Instant,
     /// Whether the pointer rests on it, which keeps it.
     pub held: bool,
+    pub open_alert: Option<crate::alerts::AlertTarget>,
     pub open_manager: Option<crate::manager::ManagerNoticeTarget>,
 }
 
@@ -50,6 +51,7 @@ impl Toast {
             since: now,
             until: now,
             held: false,
+            open_alert: None,
             open_manager: None,
         }
     }
@@ -78,13 +80,21 @@ impl Toast {
     pub fn detail(mut self, detail: impl std::fmt::Display) -> Self {
         let detail = tidy(&detail.to_string());
         let word = detail.split_whitespace().next().unwrap_or_default();
+        let bare = word.trim_end_matches(',');
         // A path, a name or a command such as `git:` keeps its letters.
-        let is_word = word.trim_end_matches(',').chars().all(|c| c.is_ascii_lowercase()) && !COMMANDS.contains(&word);
+        let is_word = !bare.is_empty() && bare.chars().all(|c| c.is_ascii_lowercase()) && !COMMANDS.contains(&bare);
         self.detail = if is_word { crate::display::capitalize(&detail) } else { detail };
         self
     }
 
     pub const fn share(mut self, share: f32) -> Self {
+        let share = if share.is_nan() || share < 0.0 {
+            0.0
+        } else if share > 1.0 {
+            1.0
+        } else {
+            share
+        };
         self.share = Some(share);
         self
     }
@@ -96,7 +106,13 @@ impl Toast {
 
     /// The whole message on one line.
     pub fn text(&self) -> String {
-        if self.detail.is_empty() { self.title.clone() } else { format!("{}: {}", self.title, self.detail) }
+        if self.detail.is_empty() {
+            self.title.clone()
+        } else if self.title.is_empty() {
+            self.detail.clone()
+        } else {
+            format!("{}: {}", self.title, self.detail)
+        }
     }
 
     /// Long enough to read it, and to notice that something went wrong.
@@ -113,7 +129,7 @@ impl Toast {
         (self.appeared, self.since) = (now, now);
         if let Some(shown) = shown.filter(|shown| now < shown.until || shown.held) {
             self.appeared = shown.appeared;
-            if self.kind == Kind::Working && self.title == shown.title {
+            if self.kind == Kind::Working && shown.kind == Kind::Working && self.title == shown.title {
                 self.since = shown.since;
             }
         }
@@ -125,7 +141,9 @@ impl Toast {
 /// The text as a toast shows it. A single sentence has no period at its end.
 fn tidy(text: &str) -> String {
     let text = text.trim();
-    let sentence = text.strip_suffix('.').filter(|rest| !rest.ends_with('.') && !rest.contains(". "));
+    let sentence = text
+        .strip_suffix('.')
+        .filter(|rest| !rest.is_empty() && !rest.ends_with('.') && !rest.contains(". ") && !rest.contains(".\n") && !rest.contains(".\r"));
     sentence.unwrap_or(text).to_owned()
 }
 
@@ -152,7 +170,24 @@ mod tests {
         assert_eq!(detail("/tmp/a is gone"), "/tmp/a is gone");
         assert_eq!(detail("git: not a repository"), "git: not a repository");
         assert_eq!(detail("hexu-server is not installed"), "hexu-server is not installed");
+        assert_eq!(detail("git, not found"), "git, not found");
         assert_eq!(detail("It ended. Start it again."), "It ended. Start it again.");
+        assert_eq!(detail("It ended.\nStart it again."), "It ended.\nStart it again.");
+        assert_eq!(detail("."), ".");
+    }
+
+    #[test]
+    fn detail_only_text_has_no_stray_colon() {
+        assert_eq!(Toast::note("").detail("the daemon is busy.").text(), "The daemon is busy");
+    }
+
+    #[test]
+    fn note_replaced_by_working_with_same_title_refreshes_since() {
+        let note = Toast::note("Uploading").replacing(None);
+        let working = Toast::working("Uploading").replacing(Some(note.clone()));
+        assert_eq!(working.appeared, note.appeared);
+        assert!(working.since >= note.since);
+        assert_ne!(working.kind, note.kind);
     }
 
     #[test]
@@ -174,5 +209,21 @@ mod tests {
         assert_eq!(stay(Toast::failed("Not renamed")), 7);
         assert!(stay(Toast::note("CI").detail("a few words ".repeat(12))) > 9);
         assert_eq!(stay(Toast::failed("No").detail("words ".repeat(500))), 15);
+    }
+
+    #[test]
+    fn share_is_clamped_to_unit_interval() {
+        assert_eq!(Toast::working("Sync").share(f32::NAN).share, Some(0.0));
+        assert_eq!(Toast::working("Sync").share(-0.25).share, Some(0.0));
+        assert_eq!(Toast::working("Sync").share(0.5).share, Some(0.5));
+        assert_eq!(Toast::working("Sync").share(1.75).share, Some(1.0));
+    }
+
+    #[test]
+    fn whitespace_detail_is_treated_as_empty() {
+        let toast = Toast::done("Saved.").detail("   ");
+        assert_eq!(toast.title, "Saved");
+        assert_eq!(toast.detail, "");
+        assert_eq!(toast.text(), "Saved");
     }
 }

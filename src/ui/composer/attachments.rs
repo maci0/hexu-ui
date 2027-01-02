@@ -2,11 +2,11 @@ use super::DISC;
 use crate::client::UiCommand;
 use crate::icons::Icon;
 use crate::state::AppState;
-use crate::theme::Palette;
+use crate::theme::{Palette, ui_row};
 use crate::toast::Toast;
 use crate::ui::widgets::{IconButton, MenuRow, menu_row, paint_icon, tooltip};
 use egui::{
-    Align, Color32, CornerRadius, Pos2, Rect, RectAlign, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Align, CornerRadius, Pos2, Rect, RectAlign, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 pub fn attach_button(ui: &Ui, state: &mut AppState, p: &Palette, bar: Rect, field: egui::Id) {
@@ -17,7 +17,8 @@ pub fn attach_button(ui: &Ui, state: &mut AppState, p: &Palette, bar: Rect, fiel
     let button = button.show_at(ui, p, center, field.with("attach"));
     let mut paste = false;
     egui::Popup::menu(&button).id(menu).gap(6.0).align(RectAlign::TOP_START).show(|ui| {
-        ui.set_width(210.0);
+        let max_w = (ui.ctx().viewport_rect().width() - 24.0).max(160.0);
+        ui.set_width(ui_row(210.0).min(max_w));
         ui.spacing_mut().item_spacing.y = 0.0;
         let files = MenuRow { icon: Some(Icon::File), label: "Choose files", ..Default::default() };
         if crate::file_dialog::SUPPORTED && menu_row(ui, p, files).clicked() {
@@ -46,7 +47,7 @@ pub fn show_attachments(ui: &mut Ui, images: &mut Vec<crate::clipboard::PastedIm
     }
     let mut remove = None;
     egui::ScrollArea::vertical()
-        .id_salt("composer_attachments")
+        .id_salt(field.with("attachments"))
         .max_height(2.0 * THUMBNAIL_HEIGHT + 8.0)
         .auto_shrink([false, true])
         .stick_to_bottom(true)
@@ -58,13 +59,23 @@ pub fn show_attachments(ui: &mut Ui, images: &mut Vec<crate::clipboard::PastedIm
             ui.scope_builder(egui::UiBuilder::new().max_rect(bounds).layout(layout), |ui| {
                 ui.spacing_mut().item_spacing = Vec2::splat(8.0);
                 for (idx, img) in images.iter().enumerate() {
-                    let (size, content) = thumbnail_size(img.width, img.height);
+                    let (mut size, mut content) = thumbnail_size(img.width, img.height);
+                    if width > 0.0 && size.x > width {
+                        let scale = width / size.x;
+                        size.x = width;
+                        content = (content * scale).round().max(Vec2::splat(1.0));
+                    }
                     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
                     let resp = resp.on_hover_cursor(egui::CursorIcon::ZoomIn);
-                    let active = resp.hovered() || resp.has_focus();
                     let label = format!("Preview image {} · {} × {}", idx + 1, img.width, img.height);
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
-                    let radius = CornerRadius::same(8);
+                    let radius = if p.win2k || p.macos9 || p.nextstep {
+                        CornerRadius::ZERO
+                    } else if p.winxp {
+                        CornerRadius::same(4)
+                    } else {
+                        CornerRadius::same(8)
+                    };
                     ui.painter().rect_filled(rect, radius, p.surface0);
                     egui::Image::from_bytes(
                         std::borrow::Cow::Owned(img.uri.clone()),
@@ -72,10 +83,17 @@ pub fn show_attachments(ui: &mut Ui, images: &mut Vec<crate::clipboard::PastedIm
                     )
                     .corner_radius(radius)
                     .paint_at(ui, Rect::from_center_size(rect.center(), content));
+                    let border_stroke = if resp.has_focus() {
+                        Stroke::new(2.0, p.border_focus)
+                    } else if resp.hovered() {
+                        Stroke::new(2.0, p.accent_bright)
+                    } else {
+                        Stroke::new(1.0, p.border_accent)
+                    };
                     ui.painter().rect_stroke(
                         rect,
                         radius,
-                        if active { Stroke::new(2.0, p.accent_bright) } else { Stroke::new(1.0, p.border_accent) },
+                        border_stroke,
                         StrokeKind::Inside,
                     );
                     let center = Pos2::new(rect.right() - 12.0, rect.top() + 12.0);
@@ -84,13 +102,20 @@ pub fn show_attachments(ui: &mut Ui, images: &mut Vec<crate::clipboard::PastedIm
                     let close = ui
                         .interact(close, id, Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let fill = if close.hovered() || close.has_focus() {
-                        p.destructive
+                    let close_hot = close.hovered() || close.has_focus();
+                    let (fill, icon_tint) = if close_hot {
+                        (p.destructive, p.on_accent(p.destructive))
                     } else {
-                        Color32::from_black_alpha(190)
+                        (p.surface1.gamma_multiply(0.92), p.foreground)
                     };
                     ui.painter().circle_filled(center, 9.0, fill);
-                    paint_icon(ui, Icon::X, center, 12.0, Color32::WHITE);
+                    if !close_hot {
+                        ui.painter().circle_stroke(center, 9.0, Stroke::new(1.0, p.border_accent));
+                    }
+                    if close.has_focus() {
+                        ui.painter().circle_stroke(center, 10.5, Stroke::new(1.5, p.border_focus));
+                    }
+                    paint_icon(ui, Icon::X, center, 12.0, icon_tint);
                     close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Remove image"));
                     if tooltip(close, p, "Remove image", None).clicked() {
                         remove = Some(idx);

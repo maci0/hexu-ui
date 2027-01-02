@@ -1,6 +1,8 @@
+import { subscriptions } from "./system";
+import type { PaseoApi } from "./context";
 import { expect, test } from "bun:test";
 import { tmpdir } from "node:os";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { UiBridge } from "./actions";
 import { buildManagerAgentTools } from "./agent-tools";
@@ -81,6 +83,22 @@ test("every control of hexu-ui names a real Manager action or a reason to stay w
     // The view test checks these. The manifest lists only the views that open in another way.
     if (surface === "state::ActiveView") continue;
     const [file, type] = surface.split("::") as [string, string];
+    // Navigation covers every page above. The manifest only marks pages with restricted controls.
+    if (surface === "ui/settings::SettingsSection") {
+      const sections = members(file, type);
+      const restricted = coverage.USER_ONLY_SURFACES[surface] ?? {};
+      for (const [name, reason] of Object.entries(restricted)) {
+        expect(sections).toContain(name);
+        expect(reason.trim()).not.toBe("");
+      }
+      for (const names of Object.values(routes)) {
+        for (const name of names.split(" ")) {
+          expect(sections).toContain(name);
+          expect(restricted).not.toHaveProperty(name);
+        }
+      }
+      continue;
+    }
     expect([
       ...Object.values(routes).flatMap((names) => names.split(" ")), ...Object.keys(coverage.USER_ONLY_SURFACES[surface] ?? {}),
     ].sort(), surface).toEqual(members(file, type).sort());
@@ -94,4 +112,45 @@ test("new native controls and their public action schemas stay in sync", () => {
   for (const [contract, rust] of [[builtinAction, handlers], [pluginActions, plugins], [subscriptionsAction, accounts]] as const)
     for (const action of contract.input.shape.action.options)
       expect(rust, action).toContain(JSON.stringify(action));
+});
+
+test("desktop quota fields are readable without a UI subscriber", async () => {
+  const home = mkdtempSync(resolve(tmpdir(), "manager-quota-"));
+  try {
+    const dir = resolve(home, "subscriptions/data");
+    mkdirSync(dir, { recursive: true });
+    const fetchedAt = "2027-01-02T00:00:00.000Z";
+    const now = Date.parse(fetchedAt);
+    const window = {
+      id: "weekly", label: "Weekly", usedPercent: 50, minutes: 10080,
+      resetsAt: "2027-01-03T00:00:00.000Z", history: [[now - 3600000, 40], [now, 50]],
+    };
+    const reading = {
+      fetchedAt, error: "private provider details", cached: true, windows: [window],
+      resets: { available: 1, usableNow: true, blockedReason: null, expiresAt: fetchedAt, refills: ["weekly"] },
+      credits: { balance: 12, unlimited: false },
+      extraUsage: { enabled: true, spend: 2, limit: 10, currency: "USD" },
+      agyCredits: 123, agyCreditsCached: false, fableResets: 2, checkResetsInClaude: false,
+    };
+    writeFileSync(resolve(dir, "state.json"), JSON.stringify({ accounts: [{ id: "a" }] }));
+    writeFileSync(resolve(dir, "usage.json"), JSON.stringify({ a: reading }));
+    const result = await subscriptions({} as PaseoApi, new UiBridge(), { action: "usage" }, home);
+    expect(result.ok).toBe(true);
+    const [account] = result.data!.accounts as Record<string, unknown>[];
+    const [quota] = account!.windows as Record<string, unknown>[];
+    for (const [type, value] of Object.entries({
+      AccountUsage: account, UsageWindow: quota, Credits: account!.credits,
+      ExtraUsage: account!.extraUsage, UsageResets: account!.resets,
+    })) {
+      for (const field of members("plugins", type)) {
+        // Provider errors can contain credentials. Expose only failure status.
+        const key = field === "error" ? "refreshFailed" : field.replace(/_(.)/g, (_, c) => c.toUpperCase());
+        expect(value, type + "." + field).toHaveProperty(key);
+      }
+    }
+    expect(quota).toMatchObject({ burnPerHour: 10, runsOutAt: "2027-01-02T05:00:00.000Z" });
+    expect(JSON.stringify(result)).not.toContain("private provider details");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

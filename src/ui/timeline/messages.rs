@@ -1,12 +1,11 @@
 use super::quotes::AssistantQuote;
-use super::{FOOTER_HEIGHT, RowContext, TimelineAction};
+use super::{FOOTER_HEIGHT, RowContext, TimelineAction, themed_radius};
 use crate::diff_cache::{FNV_OFFSET, fnv_bytes};
 use crate::display::{as_sentence, format_duration_secs, home_relative, model_name};
 use crate::icons::{FileIcon, Icon};
-use crate::markdown::CachedMarkdown;
 use crate::protocol::{AgentMetric, ProviderSnapshotEntry};
 use crate::state::{AppState, GoalCardKind, GoalTimelineCard, UserImage};
-use crate::theme::{Palette, ui_font, ui_row};
+use crate::theme::{Palette, icon_px, ui_font, ui_row};
 use crate::toast::Toast;
 use crate::ui::timeline_tasks::{format_cost, format_tokens};
 use crate::ui::find;
@@ -19,6 +18,8 @@ use crate::ui::widgets::{
 use egui::{Align, CornerRadius, Layout, Margin, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo};
 use fastframe_fonts::Weight;
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 
@@ -156,30 +157,87 @@ fn extract_attached_files(text: &str, cwd: Option<&str>, images: &[UserImage]) -
     out
 }
 
+const ATTACHED_FILES_CACHE_CAP: usize = 128;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AttachedFilesKey {
+    row_id: u64,
+    text_hash: u64,
+    text_len: usize,
+    images_hash: u64,
+    cwd_hash: u64,
+}
+
+impl AttachedFilesKey {
+    fn of(row_id: u64, text: &str, cwd: Option<&str>, images: &[UserImage]) -> Self {
+        let text_hash = fnv_bytes(FNV_OFFSET, text.as_bytes());
+        let mut images_hash = fnv_bytes(FNV_OFFSET, &(images.len() as u64).to_le_bytes());
+        for im in images {
+            images_hash = fnv_bytes(images_hash, im.path.as_bytes());
+            images_hash = fnv_bytes(images_hash, &[0xFF]);
+        }
+        let cwd_hash = cwd.map_or(0, |c| fnv_bytes(FNV_OFFSET, c.as_bytes()));
+        Self { row_id, text_hash, text_len: text.len(), images_hash, cwd_hash }
+    }
+}
+
+#[derive(Default)]
+struct AttachedFilesCache {
+    entries: VecDeque<(AttachedFilesKey, Arc<[AttachedFile]>)>,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+thread_local! {
+    static ATTACHED_FILES_CACHE: RefCell<AttachedFilesCache> = RefCell::new(AttachedFilesCache::default());
+}
+
 fn cached_attached_files(
-    ui: &Ui,
     row_id: u64,
     text: &str,
     cwd: Option<&str>,
     images: &[UserImage],
-) -> Vec<AttachedFile> {
+) -> Arc<[AttachedFile]> {
     if text.is_empty() || (!text.contains('@') && !text.contains('"')) {
-        return Vec::new();
+        return Arc::from([]);
     }
-    let key = ui.scope_id().with(("user_attached_files", row_id, text.len(), images.len(), cwd));
-    if let Some(cached) = ui.data(|d| d.get_temp::<Vec<AttachedFile>>(key)) {
-        return cached;
-    }
-    let parsed = extract_attached_files(text, cwd, images);
-    ui.data_mut(|d| d.insert_temp(key, parsed.clone()));
-    parsed
+    let key = AttachedFilesKey::of(row_id, text, cwd, images);
+    ATTACHED_FILES_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.entries.iter().position(|(k, _)| *k == key) {
+            #[cfg(test)]
+            {
+                cache.hits += 1;
+            }
+            if let Some(entry) = cache.entries.remove(pos) {
+                let files = Arc::clone(&entry.1);
+                cache.entries.push_back(entry);
+                return files;
+            }
+        }
+        #[cfg(test)]
+        {
+            cache.misses += 1;
+        }
+        let parsed: Arc<[AttachedFile]> = Arc::from(extract_attached_files(text, cwd, images));
+        if cache.entries.len() >= ATTACHED_FILES_CACHE_CAP {
+            cache.entries.pop_front();
+        }
+        cache.entries.push_back((key, Arc::clone(&parsed)));
+        parsed
+    })
 }
+
+/// Keeps the text readable where the share of a narrow column is only a few words wide.
+const USER_BUBBLE_MIN_WIDTH: f32 = 320.0;
 
 /// The widest the bubble of a user message gets in a conversation `column` wide.
 pub(super) fn user_bubble_width(column: f32, percent: u8) -> f32 {
-    /// Keeps the text readable where the share of a narrow column is only a few words wide.
-    const LEAST: f32 = 320.0;
-    (column * f32::from(percent) / 100.0).max(LEAST).min(column)
+    (column * f32::from(percent) / 100.0)
+        .max(USER_BUBBLE_MIN_WIDTH)
+        .min(column)
 }
 
 /// Computes the clamped user bubble width percentage from a left-edge drag position.
@@ -563,7 +621,7 @@ fn show_hexu_ui_context(
     let card_p = p.on_card();
     let well_bg = if p.win2k || markdown { card_p.surface2 } else { card_p.surface1 };
     let header_h = ui_row(26.0);
-    let radius = CornerRadius::same(if p.win2k { 0 } else { 6 });
+    let radius = themed_radius(p, 6);
     let parsed = open
         .then(|| {
             (!block.payload.is_empty()).then(|| {
@@ -595,9 +653,9 @@ fn show_hexu_ui_context(
             p.surface3
         };
         let stroke = if resp.has_focus() {
-            Stroke::new(1.5, p.accent_bright)
+            Stroke::new(1.5, p.border_focus)
         } else if resp.hovered() {
-            Stroke::new(1.0, p.accent_bright)
+            Stroke::new(1.0, p.border_accent)
         } else {
             Stroke::new(1.0, p.border)
         };
@@ -605,13 +663,19 @@ fn show_hexu_ui_context(
         let cy = rect.center().y;
         let tint = if hot || open { p.foreground } else { p.foreground_muted };
         paint_disclosure(ui, p, Pos2::new(rect.left() + 12.0, cy), open, tint);
+        let summary_font = ui_font(Weight::Medium, 12.0);
+        let summary_room = (rect.width() - 32.0).max(1.0);
+        let summary_full_w =
+            cached_no_wrap_galley(ui.painter(), summary, summary_font.clone(), tint)
+                .size()
+                .x;
         paint_truncated_text(
             ui.painter(),
             rect.left() + 24.0,
             cy,
-            (rect.width() - 32.0).max(1.0),
+            summary_room,
             summary,
-            ui_font(Weight::Medium, 12.0),
+            summary_font,
             tint,
         );
         resp.widget_info(|| {
@@ -624,7 +688,11 @@ fn show_hexu_ui_context(
         });
         ui.ctx()
             .accesskit_node_builder(resp.id, |node| node.set_expanded(open));
-        if resp.clicked() {
+        let clicked = resp.clicked();
+        if summary_full_w > summary_room + 0.5 {
+            tooltip(resp, p, summary, None);
+        }
+        if clicked {
             crate::session::remember_flag(&context_open_key(row_id), !open);
             ctx.toggled.set(true);
             ui.ctx().request_repaint();
@@ -645,7 +713,7 @@ fn show_hexu_ui_context(
         .corner_radius(radius)
         .inner_margin(Margin::symmetric(10, 8));
     well_frame.show(ui, |ui| {
-        ui.set_width((inner_w - 22.0).max(24.0));
+        ui.set_width((inner_w - 22.0).max(1.0));
         ui.spacing_mut().item_spacing.y = 0.0;
         if let Some(note) = block.note.filter(|n| !n.is_empty()) {
             let note_galley = wrapped_galley(
@@ -653,7 +721,7 @@ fn show_hexu_ui_context(
                 note,
                 ui_font(Weight::Regular, 12.0),
                 card_p.foreground_muted,
-                ui.available_width().max(24.0),
+                ui.available_width().max(1.0),
             );
             ui.add(egui::Label::new(note_galley).selectable(true));
             if !block.payload.is_empty() {
@@ -666,7 +734,7 @@ fn show_hexu_ui_context(
                 .max_height(280.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    let wrap_w = ui.available_width().floor().max(24.0);
+                    let wrap_w = ui.available_width().floor().max(1.0);
                     let (galley, cut) = crate::ui::detail_render::cached_detail_galley(
                         ui,
                         block.payload,
@@ -708,14 +776,21 @@ pub(super) fn show_user_message(
     let column = ui.available_width();
     let (user_text, context_block) = split_hexu_ui_context(text);
     let markdown = crate::markdown::may_have_code_markup(user_text);
-    let frame = egui::Frame::new()
-        .inner_margin(Margin::symmetric(PAD_X, PAD_Y))
-        .corner_radius(CornerRadius {
+    let bubble_radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius {
             nw: 16,
             ne: 5,
             sw: 16,
             se: 16,
-        })
+        }
+    };
+    let frame = egui::Frame::new()
+        .inner_margin(Margin::symmetric(PAD_X, PAD_Y))
+        .corner_radius(bubble_radius)
         .fill(if markdown { p.surface1 } else { p.surface2 })
         .stroke(Stroke::new(1.0, p.border));
     let margins = frame.total_margin().sum().x;
@@ -733,12 +808,13 @@ pub(super) fn show_user_message(
         let body = Weight::Regular.font_id(ctx.opts.content_font_size);
         wrapped_galley(ui, user_text, body, p.foreground, max_text)
     });
-    let attached_files = cached_attached_files(ui, row_id, user_text, ctx.cwd, images);
+    let attached_files = cached_attached_files(row_id, user_text, ctx.cwd, images);
     let file_galleys: Vec<_> = attached_files
         .iter()
         .map(|file| {
-            ui.painter().layout_no_wrap(
-                file.name.clone(),
+            cached_no_wrap_galley(
+                ui.painter(),
+                &file.name,
                 ui_font(Weight::Regular, 12.0),
                 p.foreground,
             )
@@ -797,21 +873,29 @@ pub(super) fn show_user_message(
     let shown = frame.show(&mut bubble, |ui| {
         ui.set_min_width(inner_w);
         ui.spacing_mut().item_spacing.y = 0.0;
+        let quote_row = AssistantQuote::row_id(ui, ctx.agent_id, row_id);
         let mut has_above = false;
         if let Some(md) = parsed.as_mut() {
+            let md_top = ui.cursor().left_top();
             if let Some(galley) = paragraph {
                 md.render_single_paragraph(ui, &text_palette, galley, ctx.cwd);
             } else {
                 md.render_with_images(ui, &text_palette, style, ctx.cwd, None, Some(ctx.images()));
             }
-            md.active_selection_text(ui, ctx.agent_id);
+            let md_sel = md.active_selection_text(ui, ctx.agent_id);
+            let md_rect = Rect::from_min_max(md_top, Pos2::new(md_top.x + inner_w, ui.cursor().top()));
+            AssistantQuote::observe_row(ui, quote_row, md_rect, ctx.agent_id);
+            if ctx.opts.quote_actions
+                && let Some(selected) = md_sel
+            {
+                AssistantQuote::set_markdown_selection(ui, quote_row, selected);
+            }
             has_above = true;
         } else if let Some(galley) = galley {
             let slot = find::slot(ui);
             let label = ui.add(egui::Label::new(Arc::clone(&galley)).selectable(true));
             find::mark(ui, slot, label.rect.min, &galley);
-            let row = AssistantQuote::row_id(ui, ctx.agent_id, row_id);
-            AssistantQuote::observe_row(ui, row, label.rect, ctx.agent_id);
+            AssistantQuote::observe_row(ui, quote_row, label.rect, ctx.agent_id);
             has_above = true;
         }
         if !images.is_empty() {
@@ -833,20 +917,23 @@ pub(super) fn show_user_message(
                 for (file, label) in attached_files.iter().zip(file_galleys) {
                     let chip_w = (label.size().x + 34.0).min(inner_w);
                     let (rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(chip_w, 26.0),
+                        Vec2::new(chip_w, ui_row(26.0)),
                         Sense::click(),
                     );
                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                     let active = resp.hovered() || resp.has_focus();
                     let fill = if active { hover_fill(p) } else { p.surface3 };
-                    let stroke = if active {
-                        Stroke::new(1.0, p.accent_bright)
+                    let stroke = if resp.has_focus() {
+                        Stroke::new(1.5, p.border_focus)
+                    } else if resp.hovered() {
+                        Stroke::new(1.0, p.border_accent)
                     } else {
                         Stroke::new(1.0, p.border)
                     };
+                    let chip_r = themed_radius(p, 8);
                     ui.painter().rect(
                         rect,
-                        CornerRadius::same(8),
+                        chip_r,
                         fill,
                         stroke,
                         StrokeKind::Inside,
@@ -887,13 +974,16 @@ pub(super) fn show_user_message(
         crate::ui::glass::paint_glass_overlay_chrome(bubble.painter(), shown.response.rect, 14.0, g, 0.72);
     }
     let column_left = right - column;
-    show_user_bubble_resize_handle(ui, row_id, shown.response.rect, column_left, right, column, ctx);
+    if column > USER_BUBBLE_MIN_WIDTH {
+        show_user_bubble_resize_handle(ui, row_id, shown.response.rect, column_left, right, column, ctx);
+    }
 
-    let row_h = shown.response.rect.bottom() - top + 4.0 + FOOTER_HEIGHT;
+    let footer_h = ui_row(FOOTER_HEIGHT);
+    let row_h = shown.response.rect.bottom() - top + 4.0 + footer_h;
     let (row, _) = ui.allocate_exact_size(Vec2::new(column, row_h), Sense::hover());
     if pointer_in(ui, row) {
         let footer = Rect::from_min_max(
-            Pos2::new(row.left(), row.bottom() - FOOTER_HEIGHT),
+            Pos2::new(row.left(), row.bottom() - footer_h),
             row.max,
         );
         let mut child = ui.new_child(
@@ -905,13 +995,19 @@ pub(super) fn show_user_message(
         let copy_source = if user_text.is_empty() { text } else { user_text };
         copy_button(&mut child, p, "Copy message", copy_source);
         copy_message_link(&mut child, p, ctx.agent_id, row_id);
-        if !copy_source.is_empty() {
-            quote_button(&mut child, ctx, copy_source);
+        let quote_row = AssistantQuote::row_id(ui, ctx.agent_id, row_id);
+        if !copy_source.is_empty()
+            && (ctx.opts.quote_actions || AssistantQuote::has_row_selection(ui, quote_row))
+            && let (_, Some(quoted)) = AssistantQuote::show_button(&mut child, p, quote_row, copy_source)
+        {
+            *ctx.action.borrow_mut() = Some(TimelineAction::Quote(quoted));
         }
         if ctx.turn_navigation && crate::ui::turn_navigation::previous_button(&mut child, p) {
             *ctx.action.borrow_mut() = Some(TimelineAction::PreviousTurn(row_id));
         }
-        child.label(time_text(p, time));
+        if !time.is_empty() {
+            child.add(egui::Label::new(time_text(p, time)).truncate());
+        }
     }
 }
 
@@ -929,10 +1025,9 @@ fn goal_card_visuals(kind: GoalCardKind) -> (Icon, Tone) {
 fn show_goal_text(ui: &mut Ui, p: &Palette, text: &str, size: f32, color: egui::Color32) {
     let width = ui.available_width();
     let Some(galley) = note_galley(ui, p, text, Weight::Regular, size, color, width, usize::MAX) else { return };
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, galley.size().y), Sense::hover());
     let slot = find::slot(ui);
-    ui.painter().galley(rect.min, galley.clone(), color);
-    find::mark(ui, slot, rect.min, &galley);
+    let resp = ui.add(egui::Label::new(Arc::clone(&galley)).selectable(true));
+    find::mark(ui, slot, resp.rect.min, &galley);
 }
 
 /// Renders a distinct goal lifecycle callout card in the chat timeline and preserves any
@@ -965,16 +1060,14 @@ pub(super) fn show_assistant_goal_card(
         p.border
     } else if p.winxp {
         crate::winxp::BORDER
+    } else if p.high_contrast {
+        if tone == Tone::Neutral { p.border_accent } else { tone.color(p) }
     } else if tone == Tone::Neutral {
         p.border_accent
     } else {
         p.surface1.blend(accent.gamma_multiply(if p.dark { 0.34 } else { 0.30 }))
     };
-    let radius = if p.macos9 || p.win2k {
-        CornerRadius::ZERO
-    } else {
-        CornerRadius::same(10)
-    };
+    let radius = themed_radius(p, 10);
     let width = ui.available_width();
     let badge_fill = tone.badge_fill(p);
     let badge_ink = p.status_text(tone.color(p), fill.blend(badge_fill));
@@ -991,30 +1084,36 @@ pub(super) fn show_assistant_goal_card(
             ui.spacing_mut().item_spacing.y = 0.0;
 
             // Header row: icon + tinted badge pill (Find-highlighted).
-            let badge_galley = cached_no_wrap_galley(
-                ui.painter(),
-                card.badge,
-                ui_font(Weight::Medium, 11.5),
-                badge_ink,
-            );
-            let pill_w = (badge_galley.size().x + 12.0).ceil();
+            let badge_font = ui_font(Weight::Medium, 11.5);
+            let full_badge =
+                cached_no_wrap_galley(ui.painter(), card.badge, badge_font.clone(), badge_ink);
             let pill_h = ui_row(20.0);
             let header_h = pill_h.max(20.0);
             let (header_rect, _) = ui.allocate_exact_size(
                 Vec2::new(ui.available_width(), header_h),
                 Sense::hover(),
             );
+            let pill_w = (full_badge.size().x + 12.0)
+                .ceil()
+                .min((header_rect.width() - 22.0).max(1.0));
+            let badge_galley = if full_badge.size().x + 12.0 <= pill_w {
+                full_badge
+            } else {
+                truncated_galley(
+                    ui.painter(),
+                    card.badge,
+                    badge_font,
+                    badge_ink,
+                    (pill_w - 12.0).max(1.0),
+                )
+            };
             let cy = header_rect.center().y;
-            paint_icon(ui, icon, Pos2::new(header_rect.left() + 8.0, cy), 15.0, icon_ink);
+            paint_icon(ui, icon, Pos2::new(header_rect.left() + 8.0, cy), 16.0, icon_ink);
             let pill_rect = Rect::from_min_size(
                 Pos2::new(header_rect.left() + 22.0, (cy - pill_h * 0.5).round()),
                 Vec2::new(pill_w, pill_h),
             );
-            let pill_r = if p.macos9 || p.win2k {
-                CornerRadius::ZERO
-            } else {
-                CornerRadius::same(5)
-            };
+            let pill_r = themed_radius(p, 5);
             ui.painter().rect_filled(pill_rect, pill_r, badge_fill);
             let badge_pos = Pos2::new(
                 pill_rect.left() + 6.0,
@@ -1046,7 +1145,7 @@ pub(super) fn show_assistant_goal_card(
         Pos2::new(card_rect.left() + 6.0, card_rect.bottom() - 5.0),
     );
     if bar.height() > 2.0 {
-        let bar_r = if p.macos9 || p.win2k { CornerRadius::ZERO } else { CornerRadius::same(2) };
+        let bar_r = themed_radius(p, 2);
         ui.painter().rect_filled(bar, bar_r, bar_color);
     }
     if let Some(g) = p.glass {
@@ -1067,17 +1166,10 @@ pub(super) fn show_assistant_goal_card(
     // Preserve any trailing assistant reply below the goal card as normal markdown.
     if let Some(rem) = card.remainder {
         ui.add_space(10.0);
-        let cache_id = ui.scope_id().with(("goal_rem_md", row_id));
-        let rem_hash = fnv_bytes(FNV_OFFSET, rem.as_bytes());
-        let mut rem_md = ui
-            .data(|d| d.get_temp::<(u64, CachedMarkdown)>(cache_id))
-            .filter(|(h, md)| *h == rem_hash && md.source == rem)
-            .map(|(_, md)| md)
-            .unwrap_or_else(|| CachedMarkdown::from_text(rem.to_owned()));
+        let doc = crate::ui::detail_render::cached_markdown_doc(rem);
+        let mut rem_md = doc.lock().unwrap_or_else(PoisonError::into_inner);
         rem_md.render_with_images(ui, p, ctx.md_style(), ctx.cwd, None, Some(ctx.images()));
-        let selection = rem_md.active_selection_text(ui, ctx.agent_id);
-        ui.data_mut(|d| d.insert_temp(cache_id, (rem_hash, rem_md)));
-        return selection;
+        return rem_md.active_selection_text(ui, ctx.agent_id);
     }
     None
 }
@@ -1086,17 +1178,7 @@ fn copy_message_link(ui: &mut Ui, p: &Palette, agent: &str, row: u64) {
     if IconButton::new(Icon::Link, "Copy message link").small().show(ui, p).clicked() {
         let link = crate::board::Reference::Conversation { agent: agent.to_owned(), row: Some(row) };
         crate::clipboard::write_clipboard_text(ui.ctx(), &link.markdown("Conversation message"));
-    }
-}
-
-fn quote_button(ui: &mut Ui, ctx: &RowContext<'_>, source: &str) {
-    if ctx.opts.quote_actions
-        && IconButton::new(Icon::Quote, "Quote in the message box")
-            .small()
-            .show(ui, ctx.p)
-            .clicked()
-    {
-        *ctx.action.borrow_mut() = Some(TimelineAction::Quote(source.to_owned()));
+        crate::browser::request_toast(ui.ctx(), Toast::done("Copied message link"));
     }
 }
 
@@ -1118,7 +1200,7 @@ pub(super) fn show_message_footer(
     message_id: Option<&str>,
 ) {
     let p = ctx.p;
-    let size = Vec2::new(ui.available_width(), FOOTER_HEIGHT);
+    let size = Vec2::new(ui.available_width(), ui_row(FOOTER_HEIGHT));
     let (row, _) = ui.allocate_exact_size(size, Sense::hover());
     // The button's padding hangs out so its icon starts at the text column.
     // It is laid out in a child that leaves the column's own bounds alone.
@@ -1154,7 +1236,10 @@ pub(super) fn show_message_footer(
     if !details && !ui.clip_rect().intersects(row.expand(160.0)) {
         return;
     }
-    let mut parts = vec![(None, time.to_owned())];
+    let mut parts = Vec::new();
+    if !time.is_empty() {
+        parts.push((None, time.to_owned()));
+    }
     if let Some(secs) = worked_secs.filter(|secs| *secs > 0)
         && !(measured && metrics.iter().any(|metric| metric.label.eq_ignore_ascii_case("Elapsed")))
     {
@@ -1177,29 +1262,32 @@ pub(super) fn show_message_footer(
     let color = p.foreground_extra_muted;
     // The icons of Windows 2000 have 16 pixels.
     let mark = if p.win2k { 16.0 } else { 12.0 };
+    let mark_px = if p.win2k { 16.0 } else { icon_px(mark) };
     let mut x = child.cursor().left();
     let line = Rect::from_x_y_ranges(x..=row.right(), row.y_range());
-    for (i, (icon, text)) in parts.into_iter().enumerate() {
+    let mut dropped = false;
+    for (i, (icon, text)) in parts.iter().enumerate() {
         let font = ui_font(Weight::Regular, 12.0);
         let dot = if i > 0 { 12.0 } else { 0.0 };
-        let galley = cached_no_wrap_galley(ui.painter(), &text, font, color);
-        let icon_w = if icon.is_some() { mark + 6.0 } else { 0.0 };
+        let galley = cached_no_wrap_galley(ui.painter(), text, font, color);
+        let icon_w = if icon.is_some() { mark_px + 6.0 } else { 0.0 };
         if x + dot + icon_w + galley.size().x > row.right() {
+            dropped = true;
             break;
         }
         if i > 0 {
             ui.painter().circle_filled(Pos2::new(x + 1.0, row.center().y), 1.0, color);
             x += dot - 2.0;
         }
-        if let Some(icon) = icon {
-            paint_icon(ui, icon, Pos2::new(x + 1.0 + mark / 2.0, row.center().y), mark, color);
+        if let Some(icon) = *icon {
+            paint_icon(ui, icon, Pos2::new(x + 1.0 + mark_px / 2.0, row.center().y), mark, color);
             x += icon_w;
         }
         let at = Pos2::new(x, row_galley_top(ui.painter(), row.center().y, &galley));
         x += galley.size().x + 9.0;
         ui.painter().galley(at, galley, color);
     }
-    if details && let Some(usage) = ctx.usage {
+    let usage_tip = if details && let Some(usage) = ctx.usage {
         let tokens = [
             ("Input", usage.input_tokens),
             ("Cached", usage.cache_read_input_tokens),
@@ -1209,10 +1297,31 @@ pub(super) fn show_message_footer(
             .into_iter()
             .filter_map(|(name, count)| Some(format!("{name} {}", format_tokens(count?))))
             .collect();
-        if !tip.is_empty() {
-            let id = ui.scope_id().with(("footer_usage", row.top() as i64));
-            let resp = ui.interact(line.with_max_x(x), id, Sense::hover());
-            tooltip(resp, p, &format!("Latest reported usage · {}", tip.join(", ")), None);
+        (!tip.is_empty()).then(|| format!("Latest reported usage · {}", tip.join(", ")))
+    } else {
+        None
+    };
+    let full_summary = dropped.then(|| {
+        parts
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    });
+    let combined_tip = match (full_summary, usage_tip) {
+        (Some(summary), Some(usage)) => Some(format!("{summary}\n{usage}")),
+        (Some(summary), None) => Some(summary),
+        (None, Some(usage)) => Some(usage),
+        (None, None) => None,
+    };
+    if let Some(tip) = combined_tip
+        && row.right() > line.left()
+    {
+        let tip_right = if dropped { row.right() } else { x.min(row.right()) };
+        if tip_right > line.left() {
+            let id = ui.scope_id().with(("footer_usage", row_id));
+            let resp = ui.interact(line.with_max_x(tip_right), id, Sense::hover());
+            tooltip(resp, p, &tip, None);
         }
     }
 }
@@ -1256,7 +1365,8 @@ pub(super) fn show_metrics_button(
 ) {
     let response = IconButton::new(Icon::Gauge, "Turn statistics").small().show(ui, ctx.p);
     egui::Popup::menu(&response).id(ui.make_persistent_id(("turn_metrics", row_id))).show(|ui| {
-        ui.set_width(260.0);
+        let max_w = (ui.ctx().content_rect().width() - 24.0).max(180.0);
+        ui.set_width(260.0_f32.min(max_w));
         ui.spacing_mut().item_spacing.y = 0.0;
         menu_caption(ui, ctx.p, "Turn statistics");
         show_metric_table(ui, ctx, metrics);
@@ -1294,17 +1404,28 @@ fn show_metric_table(ui: &mut Ui, ctx: &RowContext<'_>, metrics: &[AgentMetric])
 /// A figure with its name at the left and its value at the right.
 fn show_metric(ui: &mut Ui, p: &Palette, name: &str, value: &str, tone: Option<Tone>) {
     let size = Vec2::new(ui.available_width(), ui_row(22.0));
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let rect = rect.shrink2(Vec2::new(8.0, 0.0));
     let cy = rect.center().y;
     let font = ui_font(Weight::Regular, 12.5);
+    let name_room = rect.width() * 0.6;
+    let name_full_w = cached_no_wrap_galley(ui.painter(), name, font.clone(), p.foreground_muted)
+        .size()
+        .x;
     let name_width =
-        paint_truncated_text(ui.painter(), rect.left(), cy, rect.width() * 0.6, name, font, p.foreground_muted);
+        paint_truncated_text(ui.painter(), rect.left(), cy, name_room, name, font, p.foreground_muted);
     let color = tone.map_or(p.foreground, |tone| p.status_text(tone.color(p), p.surface1));
-    let room = rect.width() - name_width - 12.0;
-    let value = truncated_galley(ui.painter(), value, ui_font(Weight::Medium, 12.5), color, room);
-    let at = Pos2::new(rect.right() - value.size().x, row_galley_top(ui.painter(), cy, &value));
-    ui.painter().galley(at, value, color);
+    let value_font = ui_font(Weight::Medium, 12.5);
+    let value_full_w = cached_no_wrap_galley(ui.painter(), value, value_font.clone(), color)
+        .size()
+        .x;
+    let room = (rect.width() - name_width - 12.0).max(1.0);
+    let galley = truncated_galley(ui.painter(), value, value_font, color, room);
+    let at = Pos2::new(rect.right() - galley.size().x, row_galley_top(ui.painter(), cy, &galley));
+    ui.painter().galley(at, galley, color);
+    if name_full_w > name_room + 0.5 || value_full_w > room + 0.5 {
+        tooltip(resp, p, &format!("{name}: {value}"), None);
+    }
 }
 
 #[cfg(test)]
@@ -1391,6 +1512,67 @@ mod tests {
         assert_eq!(files[0].path, drop_file);
         assert_eq!(files[1].name, "main.rs");
         assert_eq!(files[1].path, rel_file);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_attached_files_hits_invalidates_on_inputs_and_bounds_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "hexu-ui-attached-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let file_a = dir.join("alpha.txt");
+        let file_b = dir.join("bravo.txt");
+        std::fs::write(&file_a, "a").unwrap();
+        std::fs::write(&file_b, "b").unwrap();
+
+        ATTACHED_FILES_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            cache.entries.clear();
+            cache.hits = 0;
+            cache.misses = 0;
+        });
+
+        let msg_a = format!("Check @{}", file_a.display());
+        let msg_b = format!("Check @{}", file_b.display());
+        assert_eq!(msg_a.len(), msg_b.len(), "same-length texts must still invalidate");
+
+        let first = cached_attached_files(1, &msg_a, dir.to_str(), &[]);
+        let second = cached_attached_files(1, &msg_a, dir.to_str(), &[]);
+        assert_eq!(first.len(), 1);
+        assert!(Arc::ptr_eq(&first, &second), "second identical lookup must hit cache");
+
+        // Same row_id and length, different text content -> cache miss & updated result.
+        let third = cached_attached_files(1, &msg_b, dir.to_str(), &[]);
+        assert_eq!(third.len(), 1);
+        assert_eq!(third[0].name, "bravo.txt");
+
+        // Same text, image path matches file_b -> excluded by images_hash key change.
+        let img = vec![UserImage::from_uploaded(crate::protocol::UploadedImage {
+            id: "img-b".into(),
+            file_name: "bravo.txt".into(),
+            mime_type: "text/plain".into(),
+            size: 1,
+            path: file_b.to_string_lossy().into_owned(),
+        })];
+        let fourth = cached_attached_files(1, &msg_b, dir.to_str(), &img);
+        assert!(fourth.is_empty());
+
+        // Inserting more than ATTACHED_FILES_CACHE_CAP entries keeps cache bounded.
+        for row in 10..(10 + ATTACHED_FILES_CACHE_CAP as u64 + 32) {
+            let _ = cached_attached_files(row, &msg_a, dir.to_str(), &[]);
+        }
+        ATTACHED_FILES_CACHE.with(|cell| {
+            let cache = cell.borrow();
+            assert!(cache.hits >= 1, "expected at least one cache hit");
+            assert!(
+                cache.entries.len() <= ATTACHED_FILES_CACHE_CAP,
+                "cache size {} exceeded cap {ATTACHED_FILES_CACHE_CAP}",
+                cache.entries.len()
+            );
+        });
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1607,6 +1789,7 @@ mod tests {
             now_secs: 0,
             opts,
             live: false,
+            can_stop: true,
             quiet_secs: None,
             toggled,
             wanted: None,
@@ -2340,5 +2523,118 @@ mod tests {
         assert!(texts.iter().any(|t| t.contains("UI note")), "context should expand: {texts:?}");
         assert_eq!(state.config.user_bubble_percent, crate::config::DEFAULT_USER_BUBBLE_PERCENT);
         crate::session::forget(&context_open_key(row_id));
+    }
+
+    #[test]
+    fn message_footer_without_timestamp_omits_leading_separator_dot() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 120.0));
+        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let agents = std::collections::HashMap::new();
+        let remote_images = std::collections::HashMap::new();
+        let toggled = std::cell::Cell::new(false);
+        let wanted_top = std::cell::Cell::new(None);
+        let first = std::cell::Cell::new(None);
+        let action = std::cell::RefCell::new(None);
+        let reqs = std::cell::RefCell::new(Vec::new());
+        let exec_sel = std::cell::Cell::new(None);
+        let exec_jump = std::cell::Cell::new(None);
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let anchor = super::super::scroll::Anchor::of(ui, egui::Id::unique("footer_empty_time"));
+                let rctx = test_row_ctx(
+                    &p,
+                    &agents,
+                    &toggled,
+                    &wanted_top,
+                    &first,
+                    &anchor,
+                    &action,
+                    &remote_images,
+                    &reqs,
+                    &exec_sel,
+                    &exec_jump,
+                );
+                show_message_footer(ui, &rctx, 7, "Reply", "", Some(15), false, &[], None);
+            },
+        );
+        out.textures_delta.clear();
+        let (texts, _) = collect_text_and_colors(&out.shapes);
+        assert!(
+            texts.iter().any(|t| t == "Worked for 15s"),
+            "expected duration text in footer: {texts:?}"
+        );
+        let dots = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Circle(c) if c.radius <= 1.5))
+            .count();
+        assert_eq!(dots, 0, "must not paint a leading dot when timestamp is empty");
+    }
+
+    #[test]
+    fn classic_square_themes_use_zero_corner_radius_for_user_bubble_and_goal_card() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 400.0));
+        let agents = std::collections::HashMap::new();
+        let remote_images = std::collections::HashMap::new();
+        for theme in [
+            crate::theme::ThemeKind::Windows2000,
+            crate::theme::ThemeKind::MacOs9,
+            crate::theme::ThemeKind::NextStep,
+        ] {
+            let p = Palette::for_theme(theme);
+            let toggled = std::cell::Cell::new(false);
+            let wanted_top = std::cell::Cell::new(None);
+            let first = std::cell::Cell::new(None);
+            let action = std::cell::RefCell::new(None);
+            let reqs = std::cell::RefCell::new(Vec::new());
+            let exec_sel = std::cell::Cell::new(None);
+            let exec_jump = std::cell::Cell::new(None);
+            let card = crate::state::parse_goal_timeline_card("Goal set: Keep corners square")
+                .expect("goal card");
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let anchor = super::super::scroll::Anchor::of(
+                        ui,
+                        egui::Id::unique(("classic_square_anchor", theme)),
+                    );
+                    let rctx = test_row_ctx(
+                        &p,
+                        &agents,
+                        &toggled,
+                        &wanted_top,
+                        &first,
+                        &anchor,
+                        &action,
+                        &remote_images,
+                        &reqs,
+                        &exec_sel,
+                        &exec_jump,
+                    );
+                    show_user_message(ui, 11, "Hello classic world", &[], "10:00", &rctx);
+                    show_assistant_goal_card(ui, 12, &card, &rctx);
+                },
+            );
+            out.textures_delta.clear();
+            for clipped in &out.shapes {
+                if let egui::Shape::Rect(rect) = &clipped.shape {
+                    assert_eq!(
+                        rect.corner_radius,
+                        CornerRadius::ZERO,
+                        "{theme:?}: expected square corners on rect {rect:?}"
+                    );
+                }
+            }
+        }
     }
 }

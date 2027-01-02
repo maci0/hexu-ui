@@ -19,8 +19,9 @@ use crate::ui::widgets::{
     ButtonKind, IconButton, MenuRow, ScrollKey, TextButton, cached_no_wrap_galley, context_menu,
     empty_state, has_open_menu, menu_row, menu_separator, middle_elided_galley,
     middle_elided_galley_italic, paint_cached_text, paint_file_icon, paint_file_icon_alpha,
-    paint_hover, paint_icon, paint_spinner, paint_vertical_rule,
-    paint_selection, row_galley_top, scroll_into_view, search_field, segmented_control, selected_fill, tooltip,
+    paint_focus_ring, paint_hover, paint_icon, paint_selection, paint_spinner,
+    paint_truncated_text, paint_vertical_rule, row_galley_top, scroll_into_view, search_field,
+    segmented_control, selected_fill, tooltip,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, Id, Key, Layout, Pos2, Rect, Response, Sense, Stroke,
@@ -36,6 +37,35 @@ const IGNORED_BADGE: &str = "ignored";
 const IGNORED_TOOLTIP: &str = "Ignored by .gitignore";
 const IGNORED_ICON_ALPHA: u8 = 128;
 const MIN_NAME_WIDTH_WITH_BADGE: f32 = 84.0;
+const MIN_NAME_WIDTH_WITH_SIZE: f32 = 40.0;
+
+fn row_radius_px(p: &Palette, modern: u8) -> u8 {
+    if p.macos9 || p.win2k || p.nextstep {
+        0
+    } else if p.winxp {
+        modern.min(2)
+    } else {
+        modern
+    }
+}
+
+fn row_radius(p: &Palette, modern: u8) -> CornerRadius {
+    CornerRadius::same(row_radius_px(p, modern))
+}
+
+fn maybe_paint_file_size(ui: &Ui, p: &Palette, left: f32, right: &mut f32, cy: f32, bytes: u64) {
+    let text = format_file_size(bytes);
+    let font = ui_font(Weight::Regular, 12.0);
+    let galley = cached_no_wrap_galley(ui.painter(), &text, font, p.foreground_extra_muted);
+    let size_w = galley.size().x;
+    if *right - size_w - 12.0 < left + MIN_NAME_WIDTH_WITH_SIZE {
+        return;
+    }
+    let top = row_galley_top(ui.painter(), cy, &galley);
+    ui.painter()
+        .galley(Pos2::new(*right - size_w, top), galley, p.foreground_extra_muted);
+    *right -= size_w + 12.0;
+}
 
 fn maybe_paint_ignored_badge(ui: &Ui, p: &Palette, left: f32, right: &mut f32, cy: f32) {
     let font = ui_font(Weight::Regular, 10.5);
@@ -204,7 +234,7 @@ enum FilesAction {
     Preview(String),
     CopyRelative(String),
     CopyFull(String),
-    OpenExternally(String),
+    OpenExternally { path: String, folder: bool },
     File(FileAction),
 }
 
@@ -501,8 +531,14 @@ fn show_files_tree_body(
     }
 
     let rows = view.file_tree_cache.rows();
+    let offers = FileOffers::of(state);
     if rows.is_empty() {
         let filtering = !view.file_filter.trim().is_empty();
+        if !filtering
+            && let Some(picked) = empty_area_menu(ui, p, offers, ui.cursor().top(), "")
+        {
+            return Some(picked);
+        }
         if filtering {
             let clear = TextButton::new(ButtonKind::Secondary, "Clear filter");
             if empty_state(
@@ -595,22 +631,21 @@ fn show_files_tree_body(
         }
     }
 
-    let selected_idx = view.selected_file_path.as_deref().and_then(|sel| {
-        rows.iter()
-            .position(|row| row.selectable_path() == Some(sel))
-    });
     let reveal_idx = if std::mem::take(&mut view.reveal_selected_file) {
-        selected_idx
+        view.selected_file_path.as_deref().and_then(|sel| {
+            rows.iter()
+                .position(|row| row.selectable_path() == Some(sel))
+        })
     } else {
         None
     };
 
-    ui.add_space(2.0);
+    ui.add_space(4.0);
     let row_h = ui_row(FILE_ROW_HEIGHT).round();
     let total_height = (rows.len() as f32 * row_h).round();
     let area = egui::ScrollArea::vertical().auto_shrink([false, false]);
     let mut clicked_select: Option<String> = None;
-    let offers = FileOffers::of(state);
+    let is_local = state.is_local_host();
 
     tab_scroll(ui, "files/tree", area, |ui, area| {
         area.show_viewport(ui, |ui, viewport| {
@@ -649,6 +684,7 @@ fn show_files_tree_body(
                     is_selected,
                     is_focused,
                     has_expanded,
+                    is_local,
                     tree_focus_id,
                     &mut clicked_select,
                     prefetch,
@@ -681,6 +717,7 @@ fn paint_file_tree_row(
     is_selected: bool,
     is_focused: bool,
     has_expanded: bool,
+    is_local: bool,
     tree_focus_id: Id,
     clicked_select: &mut Option<String>,
     prefetch: &mut FilesPrefetch<'_>,
@@ -761,6 +798,9 @@ fn paint_file_tree_row(
                     p.foreground_muted,
                     ui.input(|i| i.time),
                 );
+                if crate::motion::is_on() {
+                    ui.ctx().request_repaint();
+                }
                 right -= 18.0;
             }
             if *ignored {
@@ -901,18 +941,22 @@ fn paint_file_tree_row(
                 {
                     action = Some(FilesAction::CopyFull(path.clone()));
                 }
-                if menu_row(
-                    ui,
-                    base,
-                    MenuRow {
-                        icon: Some(Icon::ExternalLink),
-                        label: "Open externally",
-                        ..Default::default()
-                    },
-                )
-                .clicked()
+                if is_local
+                    && menu_row(
+                        ui,
+                        base,
+                        MenuRow {
+                            icon: Some(Icon::ExternalLink),
+                            label: "Open externally",
+                            ..Default::default()
+                        },
+                    )
+                    .clicked()
                 {
-                    action = Some(FilesAction::OpenExternally(path.clone()));
+                    action = Some(FilesAction::OpenExternally {
+                        path: path.clone(),
+                        folder: true,
+                    });
                 }
                 entry_rows(ui, base, offers, path, true, &mut action);
             });
@@ -923,8 +967,12 @@ fn paint_file_tree_row(
                 *clicked_select = Some(path.clone());
                 action = Some(FilesAction::ToggleTreeDir(path.clone()));
             }
-            if *ignored && !has_open_menu(ui, &resp) {
-                tooltip(resp, base, IGNORED_TOOLTIP, None);
+            if !has_open_menu(ui, &resp) {
+                if *ignored {
+                    tooltip(resp, base, &format!("{path}\n{IGNORED_TOOLTIP}"), None);
+                } else {
+                    tooltip(resp, base, path, None);
+                }
             }
         }
         FileTreeRow::File {
@@ -959,17 +1007,7 @@ fn paint_file_tree_row(
             let left = (icon_x + NAME_GAP_FROM_ICON).round();
             let mut right = (row_rect(slot).right() - 8.0).floor();
             if let Some(bytes) = *size {
-                let text = format_file_size(bytes);
-                let size_w = paint_cached_text(
-                    ui.painter(),
-                    Pos2::new(right, cy),
-                    Align2::RIGHT_CENTER,
-                    text,
-                    ui_font(Weight::Regular, 12.0),
-                    p.foreground_extra_muted,
-                )
-                .width();
-                right -= size_w + 12.0;
+                maybe_paint_file_size(ui, p, left, &mut right, cy, bytes);
             }
             if *ignored {
                 maybe_paint_ignored_badge(ui, p, left, &mut right, cy);
@@ -1010,19 +1048,6 @@ fn paint_file_tree_row(
                 {
                     action = Some(FilesAction::Preview(path.clone()));
                 }
-                if menu_row(
-                    ui,
-                    base,
-                    MenuRow {
-                        icon: Some(Icon::ExternalLink),
-                        label: "Open externally",
-                        ..Default::default()
-                    },
-                )
-                .clicked()
-                {
-                    action = Some(FilesAction::OpenExternally(path.clone()));
-                }
                 menu_separator(ui, base);
                 if menu_row(
                     ui,
@@ -1050,6 +1075,23 @@ fn paint_file_tree_row(
                 {
                     action = Some(FilesAction::CopyFull(path.clone()));
                 }
+                if is_local
+                    && menu_row(
+                        ui,
+                        base,
+                        MenuRow {
+                            icon: Some(Icon::ExternalLink),
+                            label: "Open externally",
+                            ..Default::default()
+                        },
+                    )
+                    .clicked()
+                {
+                    action = Some(FilesAction::OpenExternally {
+                        path: path.clone(),
+                        folder: false,
+                    });
+                }
                 entry_rows(ui, base, offers, path, false, &mut action);
             });
 
@@ -1076,10 +1118,16 @@ fn paint_file_tree_row(
                 p.foreground_muted,
                 ui.input(|i| i.time),
             );
-            paint_cached_text(
+            if crate::motion::is_on() {
+                ui.ctx().request_repaint();
+            }
+            let text_left = left + 12.0;
+            let text_w = (row_rect(slot).right() - 8.0 - text_left).max(0.0);
+            paint_truncated_text(
                 ui.painter(),
-                Pos2::new(left + 12.0, cy),
-                Align2::LEFT_CENTER,
+                text_left,
+                cy,
+                text_w,
                 "Loading",
                 ui_font(Weight::Regular, 12.0),
                 p.foreground_extra_muted,
@@ -1092,33 +1140,43 @@ fn paint_file_tree_row(
         } => {
             let id = ui.scope_id().with(("file_tree_err", dir_path));
             let resp = ui.interact(slot, id, Sense::click());
-            paint_hover(ui, p, id, row_rect(slot), CornerRadius::same(6), resp.hovered() || resp.has_focus());
+            let err_rect = row_rect(slot);
+            paint_hover(ui, p, id, err_rect, row_radius(p, 6), resp.hovered() || resp.has_focus());
+            if resp.has_focus() {
+                paint_row_focus(ui, p, err_rect);
+            }
             paint_file_tree_indent_guides(ui, slot, *depth, lines, p);
+            let danger = p.status_text(p.status_danger, p.surface_sidebar);
             let icon_x = chevron_x(slot, *depth) + ICON_GAP_FROM_CHEVRON;
-            paint_icon(ui, Icon::CircleAlert, Pos2::new(icon_x, cy), 14.0, p.status_danger);
+            paint_icon(ui, Icon::CircleAlert, Pos2::new(icon_x, cy), 14.0, danger);
             let left = (icon_x + NAME_GAP_FROM_ICON).round();
-            let right = (row_rect(slot).right() - 8.0).floor();
+            let right = (err_rect.right() - 8.0).floor();
             let font = ui_font(Weight::Regular, 12.0);
             let galley = middle_elided_galley(
                 ui.painter(),
                 message,
                 font,
-                p.status_danger,
+                danger,
                 (right - left).max(0.0),
             );
             let top = row_galley_top(ui.painter(), cy, &galley);
-            ui.painter().galley(Pos2::new(left, top), galley, p.status_danger);
+            ui.painter().galley(Pos2::new(left, top), galley, danger);
             resp.widget_info(|| {
                 egui::WidgetInfo::labeled(
                     egui::Role::Button,
                     ui.is_enabled(),
-                    format!("{dir_path} could not load: {message}. Load again."),
+                    format!("{dir_path} could not load: {message}. Retry loading folder."),
                 )
             });
             if resp.clicked() {
                 action = Some(FilesAction::RefreshTreeDir(dir_path.clone()));
             }
-            tooltip(resp, base, "Load the folder again", None);
+            let tip = if message.is_empty() {
+                "Retry loading folder".to_owned()
+            } else {
+                format!("{message}\nClick to retry")
+            };
+            tooltip(resp, base, &tip, None);
         }
     }
 
@@ -1151,12 +1209,13 @@ fn paint_tree_row_chrome(
         // The lines of the tree stay outside.
         rect.min.x = icon_x - 11.0;
     }
+    let radius = row_radius_px(p, RADIUS);
     if selected && (p.win2k || p.macos9 || p.nextstep) {
         ui.painter().rect_filled(rect, 0.0, selected_fill(p));
     } else if selected {
-        paint_selection(ui.painter(), p, rect, if p.winxp { 2 } else { RADIUS }, selected_fill(p));
+        paint_selection(ui.painter(), p, rect, radius, selected_fill(p));
     } else {
-        paint_hover(ui, p, id, rect, CornerRadius::same(RADIUS), hot);
+        paint_hover(ui, p, id, rect, CornerRadius::same(radius), hot);
     }
     if focused {
         paint_row_focus(ui, p, rect);
@@ -1168,8 +1227,8 @@ fn paint_row_focus(ui: &Ui, p: &Palette, rect: Rect) {
     if p.win2k {
         crate::win2k::paint_focus(ui.painter(), rect.shrink(1.0), p.foreground);
     } else {
-        let radius = CornerRadius::same(6);
-        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.border_focus), StrokeKind::Inside);
+        ui.painter()
+            .rect_stroke(rect, row_radius(p, 6), Stroke::new(1.0, p.border_focus), StrokeKind::Inside);
     }
 }
 
@@ -1226,15 +1285,33 @@ fn show_files_folder_body(
     let offers = FileOffers::of(state);
     let current_dir = normalize_explorer_dir_path(&state.explorer.current_path);
     if indices.is_empty() {
-        let (icon, title) = if state.explorer.files.is_empty() {
-            (Icon::Folder, "This folder is empty")
-        } else {
-            (Icon::Search, "No matching files")
-        };
-        if let Some(picked) = empty_area_menu(ui, p, offers, ui.cursor().top(), &current_dir) {
+        let filtering = !state.explorer.files.is_empty() && !view.file_filter.trim().is_empty();
+        if !filtering
+            && let Some(picked) = empty_area_menu(ui, p, offers, ui.cursor().top(), &current_dir)
+        {
             action = Some(picked);
         }
-        empty_state(ui, p, icon, title, "", None);
+        if filtering {
+            let clear = TextButton::new(ButtonKind::Secondary, "Clear filter");
+            if empty_state(
+                ui,
+                p,
+                Icon::Search,
+                "No matching files",
+                "Try a different name or path fragment.",
+                Some(clear),
+            ) {
+                view.file_filter.clear();
+                ui.ctx().request_repaint();
+            }
+        } else {
+            let (icon, title) = if state.explorer.files.is_empty() {
+                (Icon::Folder, "This folder is empty")
+            } else {
+                (Icon::Search, "No matching files")
+            };
+            empty_state(ui, p, icon, title, "", None);
+        }
         return action;
     }
     ui.add_space(4.0);
@@ -1242,6 +1319,7 @@ fn show_files_folder_body(
     let key = format!("files/{}", state.explorer.current_path);
     let area = egui::ScrollArea::vertical().auto_shrink([false, false]);
     let row_h = ui_row(FILE_ROW_HEIGHT).round();
+    let is_local = state.is_local_host();
     tab_scroll(ui, &key, area, |ui, area| {
         area.show_rows(ui, row_h, indices.len(), |ui, range| {
             let at_end = range.end == indices.len();
@@ -1250,7 +1328,7 @@ fn show_files_folder_body(
                 let rel_path = normalize_explorer_entry_path(&current_dir, &entry.path, &entry.name);
                 let ignored = parent_ignored
                     || state.explorer.git_ignore.is_direct_ignored(&current_dir, &rel_path);
-                if let Some(picked) = folder_file_row(ui, p, entry, row_h, ignored, prefetch, offers) {
+                if let Some(picked) = folder_file_row(ui, p, entry, row_h, ignored, is_local, prefetch, offers) {
                     action = Some(picked);
                 }
             }
@@ -1266,7 +1344,7 @@ fn show_breadcrumbs(ui: &mut Ui, state: &AppState, p: &Palette) -> Option<FilesA
     let root = state
         .explorer
         .current_cwd
-        .rsplit('/')
+        .rsplit(['/', '\\'])
         .find(|s| !s.is_empty())
         .unwrap_or("/");
     let path = state.explorer.current_path.trim_matches('/');
@@ -1288,11 +1366,13 @@ fn show_breadcrumbs(ui: &mut Ui, state: &AppState, p: &Palette) -> Option<FilesA
         })
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
                 let last = crumbs.len() - 1;
+                let row_h = ui_row(20.0).round();
                 for (i, (name, target)) in crumbs.into_iter().enumerate() {
                     if i > 0 {
                         let (slot, _) =
-                            ui.allocate_exact_size(Vec2::new(14.0, 20.0), Sense::hover());
+                            ui.allocate_exact_size(Vec2::new(14.0, row_h), Sense::hover());
                         let tint = p.foreground_extra_muted;
                         paint_icon(ui, Icon::ChevronRight, slot.center(), 12.0, tint);
                     }
@@ -1306,12 +1386,16 @@ fn show_breadcrumbs(ui: &mut Ui, state: &AppState, p: &Palette) -> Option<FilesA
 }
 
 fn crumb(ui: &mut Ui, p: &Palette, name: &str, current: bool) -> Response {
-    let galley = ui.painter().layout_no_wrap(
-        name.to_owned(),
-        ui_font(Weight::Regular, 12.0),
-        Color32::PLACEHOLDER,
-    );
-    let size = Vec2::new(galley.size().x + 8.0, ui_row(20.0).round());
+    let font = ui_font(if current { Weight::Medium } else { Weight::Regular }, 12.0);
+    let max_w = (ui.available_width() - 8.0).max(24.0);
+    let full = cached_no_wrap_galley(ui.painter(), name, font.clone(), Color32::PLACEHOLDER);
+    let elided = full.size().x > max_w;
+    let galley = if elided {
+        middle_elided_galley(ui.painter(), name, font, Color32::PLACEHOLDER, max_w)
+    } else {
+        full
+    };
+    let size = Vec2::new((galley.size().x + 8.0).ceil(), ui_row(20.0).round());
     let sense = if current {
         Sense::hover()
     } else {
@@ -1319,25 +1403,42 @@ fn crumb(ui: &mut Ui, p: &Palette, name: &str, current: bool) -> Response {
     };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
     let hovered = !current && (resp.hovered() || resp.has_focus());
-    paint_hover(ui, p, resp.id, rect, CornerRadius::same(4), hovered);
+    paint_hover(ui, p, resp.id, rect, row_radius(p, 4), hovered);
+    if !current {
+        paint_focus_ring(ui, p, rect, &resp);
+    }
     let color = if current || hovered {
         p.foreground
     } else {
         p.foreground_muted
     };
-    let at = rect.center() - galley.size() * 0.5;
+    let at = Pos2::new(
+        (rect.center().x - galley.size().x * 0.5).round(),
+        row_galley_top(ui.painter(), rect.center().y, &galley),
+    );
     ui.painter()
         .galley_with_override_text_color(at, galley, color);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !current, name));
-    resp
+    let resp = if elided {
+        tooltip(resp, p, name, None)
+    } else {
+        resp
+    };
+    if current {
+        resp
+    } else {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn folder_file_row(
     ui: &mut Ui,
     p: &Palette,
     entry: &crate::protocol::FileEntry,
     row_h: f32,
     ignored: bool,
+    is_local: bool,
     prefetch: &mut FilesPrefetch<'_>,
     offers: FileOffers,
 ) -> Option<FilesAction> {
@@ -1352,7 +1453,7 @@ fn folder_file_row(
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), spoken.clone()));
     let rect = row_rect(slot);
     let hot = resp.hovered() || resp.has_focus() || has_open_menu(ui, &resp);
-    paint_hover(ui, p, resp.id, rect, CornerRadius::same(6), hot);
+    paint_hover(ui, p, resp.id, rect, row_radius(p, 6), hot);
     if resp.has_focus() {
         paint_row_focus(ui, p, rect);
     }
@@ -1374,19 +1475,7 @@ fn folder_file_row(
     let left = (rect.left() + 32.0).round();
     let mut right = (rect.right() - 8.0).floor();
     if let Some(bytes) = entry.size.filter(|_| !is_dir) {
-        let at = Pos2::new(right, cy);
-        let font = ui_font(Weight::Regular, 12.0);
-        let text = format_file_size(bytes);
-        right -= paint_cached_text(
-            ui.painter(),
-            at,
-            Align2::RIGHT_CENTER,
-            text,
-            font,
-            p.foreground_extra_muted,
-        )
-        .width()
-            + 12.0;
+        maybe_paint_file_size(ui, p, left, &mut right, cy, bytes);
     }
     if ignored {
         maybe_paint_ignored_badge(ui, p, left, &mut right, cy);
@@ -1497,31 +1586,39 @@ fn folder_file_row(
         {
             action = Some(FilesAction::CopyFull(path_for_menu.clone()));
         }
-        if menu_row(
-            ui,
-            p,
-            MenuRow {
-                icon: Some(Icon::ExternalLink),
-                label: "Open externally",
-                ..Default::default()
-            },
-        )
-        .clicked()
+        if is_local
+            && menu_row(
+                ui,
+                p,
+                MenuRow {
+                    icon: Some(Icon::ExternalLink),
+                    label: "Open externally",
+                    ..Default::default()
+                },
+            )
+            .clicked()
         {
-            action = Some(FilesAction::OpenExternally(path_for_menu.clone()));
+            action = Some(FilesAction::OpenExternally {
+                path: path_for_menu.clone(),
+                folder: is_dir,
+            });
         }
         entry_rows(ui, p, offers, &path_for_menu, is_dir, &mut action);
     });
 
     if resp.clicked() {
         action = Some(if is_dir {
-            FilesAction::OpenFolder(Some(path_for_menu))
+            FilesAction::OpenFolder(Some(path_for_menu.clone()))
         } else {
-            FilesAction::Preview(path_for_menu)
+            FilesAction::Preview(path_for_menu.clone())
         });
     }
-    if ignored && !has_open_menu(ui, &resp) {
-        tooltip(resp, p, IGNORED_TOOLTIP, None);
+    if !has_open_menu(ui, &resp) {
+        if ignored {
+            tooltip(resp, p, &format!("{path_for_menu}\n{IGNORED_TOOLTIP}"), None);
+        } else {
+            tooltip(resp, p, &path_for_menu, None);
+        }
     }
     action
 }
@@ -1564,6 +1661,7 @@ fn empty_area_menu(ui: &mut Ui, p: &Palette, offers: FileOffers, top: f32, paren
     let mut action = None;
     context_menu(&resp, |ui| {
         action = file_menu::create_rows(ui, p, offers, parent).map(FilesAction::File);
+        menu_separator(ui, p);
         let refresh = MenuRow { icon: Some(Icon::RefreshCw), label: "Refresh folder", ..Default::default() };
         if menu_row(ui, p, refresh).clicked() {
             action = Some(FilesAction::RefreshTreeDir(parent.to_owned()));
@@ -1651,10 +1749,15 @@ fn apply_files_action(
             write_clipboard_text(ui.ctx(), &full.to_string_lossy());
             state.show_toast(Toast::done("Copied path"));
         }
-        Some(FilesAction::OpenExternally(path)) => {
+        Some(FilesAction::OpenExternally { path, folder }) => {
             let full = Path::new(cwd).join(&path);
             if let Err(err) = open_external_file(&full) {
-                state.show_toast(Toast::failed("Could not open the file").detail(err));
+                let title = if folder {
+                    "Could not open the folder"
+                } else {
+                    "Could not open the file"
+                };
+                state.show_toast(Toast::failed(title).detail(err));
             }
         }
         Some(FilesAction::File(action)) => file_menu::apply(state, cwd, action),

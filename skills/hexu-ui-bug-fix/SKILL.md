@@ -3,6 +3,8 @@ name: hexu-ui-bug-fix
 description: Fix a diagnosed crash or bug in hexu-ui or hexu with a regression test and prepare pull request text without committing or publishing. Use after `hexu-ui-bug-triage`, when hexu-ui's Bug reports page requests a fix, or to handle failing checks and review comments on that PR.
 ---
 
+Always write the product name `hexu` in lowercase, even in headings and at the start of sentences.
+
 Fix the root cause with the smallest maintainer-acceptable change; prove it. First message names diagnosis+output dir (`out-2/`). Edit `source/`, uncommitted; hexu-ui previews/commits/pushes/opens PR. No output dir: work in user's checkout, keep pre-existing edits, write no result files, report in chat.
 
 ## Rules

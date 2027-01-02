@@ -216,3 +216,95 @@ fn an_older_daemon_gets_no_file_changes() {
         assert!(!has(&labels, label), "{label:?} in {labels:?}");
     }
 }
+
+#[test]
+fn file_name_dialog_shows_parent_folder_and_validates_invalid_names() {
+    let (ctx, mut state, mut sent) = with_files();
+    asks(&mut sent);
+    let at = place(&ctx, &mut state, "source");
+    open_menu(&ctx, &mut state, at);
+    pick(&ctx, &mut state, "New file");
+    run_pass(&ctx, &mut state, Vec::new());
+
+    let visible: Vec<_> = texts(&ctx, &mut state).into_iter().map(|(text, _)| text).collect();
+    assert!(has(&visible, "In source"), "expected parent folder context in {visible:?}");
+
+    run_pass(&ctx, &mut state, vec![egui::Event::Text("bad/name".into())]);
+    run_pass(&ctx, &mut state, key_press(Key::Enter));
+    assert!(state.file_name_draft.is_some(), "invalid file name must keep dialog open");
+    assert!(asks(&mut sent).is_empty());
+    let error_visible: Vec<_> = texts(&ctx, &mut state).into_iter().map(|(text, _)| text).collect();
+    assert!(
+        has(&error_visible, "A name cannot contain a slash"),
+        "expected validation message in {error_visible:?}"
+    );
+}
+
+#[test]
+fn file_name_dialog_warns_when_submitting_empty_name_and_shows_rename_parent() {
+    let (ctx, mut state, mut sent) = with_files();
+    asks(&mut sent);
+    let at = place(&ctx, &mut state, "source");
+    open_menu(&ctx, &mut state, at);
+    pick(&ctx, &mut state, "New file");
+    run_pass(&ctx, &mut state, Vec::new());
+
+    // Initially empty does not flash an error before the user attempts to submit.
+    let initial: Vec<_> = texts(&ctx, &mut state).into_iter().map(|(text, _)| text).collect();
+    assert!(!has(&initial, "Enter a name"), "should not flash error on open: {initial:?}");
+
+    // Pressing Enter while empty shows the validation message and keeps the dialog open.
+    run_pass(&ctx, &mut state, key_press(Key::Enter));
+    assert!(state.file_name_draft.is_some());
+    assert!(asks(&mut sent).is_empty());
+    let after_enter: Vec<_> = texts(&ctx, &mut state).into_iter().map(|(text, _)| text).collect();
+    assert!(has(&after_enter, "Enter a name"), "expected empty-name error in {after_enter:?}");
+
+    // Closing and opening Rename inside a subdirectory clears prior error and shows parent folder.
+    run_pass(&ctx, &mut state, key_press(Key::Escape));
+    assert!(state.file_name_draft.is_none());
+    state.ask_for_file_name("/tmp/repo".into(), NameFor::Rename { path: "source/mod.rs".into() });
+    run_pass(&ctx, &mut state, Vec::new());
+    let rename_visible: Vec<_> = texts(&ctx, &mut state).into_iter().map(|(text, _)| text).collect();
+    assert!(has(&rename_visible, "In source"), "expected rename parent folder in {rename_visible:?}");
+    assert!(!has(&rename_visible, "Enter a name"));
+
+    // Root dot parent omits noisy "In ." subtitle.
+    state.ask_for_file_name("/tmp/repo".into(), NameFor::NewFile { parent: ".".into() });
+    run_pass(&ctx, &mut state, Vec::new());
+    let root_visible: Vec<_> = texts(&ctx, &mut state).into_iter().map(|(text, _)| text).collect();
+    assert!(!has(&root_visible, "In ."), "root dot parent should not render: {root_visible:?}");
+}
+
+#[test]
+fn discard_file_changes_requires_loss_confirmation() {
+    let (ctx, mut state, mut sent) = with_files();
+    asks(&mut sent);
+    state.explorer.active_tab = ExplorerTab::Changes;
+    state.explorer.diff_loaded = true;
+    state.explorer.diff_files = vec![serde_json::from_value(serde_json::json!({
+        "path": "notes.txt",
+        "additions": 2,
+        "deletions": 1,
+        "hunks": []
+    }))
+    .unwrap()];
+    state.explorer.rebuild_diff_index();
+    run_pass(&ctx, &mut state, Vec::new());
+
+    let at = place(&ctx, &mut state, "notes.txt");
+    let labels = open_menu(&ctx, &mut state, at);
+    assert!(has(&labels, "Discard changes"), "missing Discard changes in {labels:?}");
+    pick(&ctx, &mut state, "Discard changes");
+    assert!(state.loss_question.is_some(), "discard must ask for confirmation first");
+    assert!(asks(&mut sent).is_empty(), "must not discard before confirmation");
+
+    state.answer_loss_question(true);
+    assert_eq!(
+        asks(&mut sent),
+        [Ask::ChangeFile {
+            cwd: "/tmp/repo".into(),
+            change: FileChange::Discard { paths: vec!["notes.txt".into()] },
+        }]
+    );
+}

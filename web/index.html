@@ -2,18 +2,170 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="description" content="hexu workspace in WebAssembly" />
+  <meta name="color-scheme" content="light dark" />
+  <meta id="hexu-theme-color" name="theme-color" content="#ffffff" />
   <title>hexu</title>
+  <noscript>
+    <style>
+      #hexu-ui-boot .spinner,
+      #hexu-ui-boot-status {
+        display: none;
+      }
+    </style>
+  </noscript>
+  <script>
+    (function () {
+      try {
+        var params = new URLSearchParams(window.location.search);
+        var raw = (params.get("theme") || "").trim().toLowerCase();
+        var norm = raw
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .replace(/[\s_-]+/g, "");
+        var darkThemes = {
+          "dark": "#181b1a",
+          "paseo": "#181b1a",
+          "paseodark": "#181b1a",
+          "zinc": "#18181b",
+          "midnight": "#161820",
+          "claude": "#1f1f1e",
+          "ghostty": "#282c34",
+          "nikus": "#222222",
+          "black": "#000000",
+          "pureblack": "#000000",
+          "antigravity": "#070708",
+          "afterburner": "#101726",
+          "vista": "#0c1929",
+          "aero": "#0c1929",
+          "vistaaero": "#0c1929",
+          "windowsvistaaero": "#0c1929",
+          "frutigeraero": "#0c1929",
+          "tokyonight": "#1a1b26",
+          "catppuccinmocha": "#1e1e2e",
+          "gruvbox": "#282828",
+          "gruvboxdark": "#282828",
+          "rosepine": "#191724",
+          "highcontrast": "#000000",
+          "highcontrastdark": "#000000"
+        };
+        var lightThemes = {
+          "light": "#ffffff",
+          "antigravitylight": "#ffffff",
+          "liquidglass": "#f7faff",
+          "glass": "#f7faff",
+          "macosliquidglass": "#f7faff",
+          "tahoe": "#f7faff",
+          "win2k": "#ffffff",
+          "windows2000": "#ffffff",
+          "winxp": "#ffffff",
+          "xp": "#ffffff",
+          "windowsxp": "#ffffff",
+          "luna": "#ffffff",
+          "winxpluna": "#ffffff",
+          "windowsxpluna": "#ffffff",
+          "macos9": "#ffffff",
+          "platinum": "#ffffff",
+          "classicmac": "#ffffff",
+          "os9": "#ffffff",
+          "catppuccinlatte": "#eff1f5",
+          "gruvboxlight": "#fbf1c7",
+          "rosepinedawn": "#faf4ed",
+          "highcontrastlight": "#ffffff",
+          "nextstep": "#ffffff",
+          "next": "#ffffff",
+          "openstep": "#ffffff",
+          "eink": "#f7f5ef",
+          "paper": "#f7f5ef"
+        };
+        function applyBootTheme(isDark, bg) {
+          var mode = isDark ? "dark" : "light";
+          var root = document.documentElement;
+          root.setAttribute("data-theme", mode);
+          root.style.setProperty("--bg", bg);
+          root.style.setProperty("background-color", bg);
+          root.style.setProperty("color-scheme", mode);
+          var meta = document.getElementById("hexu-theme-color");
+          if (meta) {
+            meta.setAttribute("content", bg);
+          }
+        }
+        if (norm === "auto" || norm === "system") {
+          var mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)");
+          var isDark = Boolean(mq && mq.matches);
+          applyBootTheme(isDark, isDark ? "#181b1a" : "#ffffff");
+          if (mq && typeof mq.addEventListener === "function") {
+            window.__hexuBootMediaQuery = mq;
+            window.__hexuBootMediaListener = function (ev) {
+              applyBootTheme(ev.matches, ev.matches ? "#181b1a" : "#ffffff");
+            };
+            mq.addEventListener("change", window.__hexuBootMediaListener);
+          }
+        } else if (Object.prototype.hasOwnProperty.call(darkThemes, norm)) {
+          applyBootTheme(true, darkThemes[norm]);
+        } else if (Object.prototype.hasOwnProperty.call(lightThemes, norm)) {
+          applyBootTheme(false, lightThemes[norm]);
+        } else {
+          applyBootTheme(false, "#ffffff");
+        }
+      } catch (_) {}
+    })();
+  </script>
   <style>
+    :root {
+      color-scheme: light;
+      --bg: #ffffff;
+      --surface: #fafafa;
+      --surface-hover: #f3f3f3;
+      --surface-active: #e9e9e9;
+      --fg: #1a1a1e;
+      --fg-muted: #5c5c65;
+      --border: rgba(26, 26, 30, 0.14);
+      --border-focus: rgba(32, 116, 74, 0.55);
+      --accent: #20744a;
+      --accent-hover: #1b623e;
+      --accent-fg: #ffffff;
+      --danger: #9d433b;
+      --danger-border: rgba(157, 67, 59, 0.28);
+      --spinner-track: rgba(26, 26, 30, 0.12);
+    }
+
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #181b1a;
+      --surface: #1e2120;
+      --surface-hover: #272a29;
+      --surface-active: #2f3332;
+      --fg: #fafafa;
+      --fg-muted: #a1a5a4;
+      --border: rgba(250, 250, 250, 0.14);
+      --border-focus: rgba(124, 203, 160, 0.65);
+      --accent: #20744a;
+      --accent-hover: #258455;
+      --accent-fg: #ffffff;
+      --danger: #d8847b;
+      --danger-border: rgba(216, 132, 123, 0.32);
+      --spinner-track: rgba(250, 250, 250, 0.14);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
     html, body {
       margin: 0;
       padding: 0;
       width: 100%;
       height: 100%;
+      height: 100dvh;
       overflow: hidden;
-      background: #ffffff;
-      color: #1a1a1e;
+      overscroll-behavior: none;
+      background: var(--bg);
+      color: var(--fg);
       font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
     }
 
     #hexu-ui-stage {
@@ -21,6 +173,7 @@
       inset: 0;
       width: 100%;
       height: 100%;
+      height: 100dvh;
     }
 
     canvas#hexu_ui_canvas {
@@ -38,77 +191,356 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 10px;
-      padding: 24px;
+      gap: 14px;
+      padding: max(24px, env(safe-area-inset-top))
+               max(24px, env(safe-area-inset-right))
+               max(24px, env(safe-area-inset-bottom))
+               max(24px, env(safe-area-inset-left));
       text-align: center;
-      background: #ffffff;
-      color: #1a1a1e;
+      background: var(--bg);
+      color: var(--fg);
       z-index: 10;
+      opacity: 1;
+      transition: opacity 160ms ease-out;
+    }
+
+    #hexu-ui-boot.is-fading {
+      opacity: 0;
+      pointer-events: none;
     }
 
     #hexu-ui-boot[hidden] {
       display: none;
     }
 
+    #hexu-ui-boot .brand-row {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+    }
+
     #hexu-ui-boot .badge {
-      display: inline-block;
-      padding: 4px 10px;
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 12px;
       border-radius: 999px;
-      font-size: 12px;
+      font-size: 13px;
       font-weight: 600;
       letter-spacing: 0.01em;
-      background: #20744a;
-      color: #ffffff;
+      background: var(--accent);
+      color: var(--accent-fg);
+      user-select: none;
+    }
+
+    #hexu-ui-boot .spinner {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      border: 2px solid var(--spinner-track);
+      border-top-color: var(--accent);
+      animation: hexu-spin 0.75s linear infinite;
+      flex-shrink: 0;
+    }
+
+    #hexu-ui-boot.is-error .spinner {
+      display: none;
+    }
+
+    @keyframes hexu-spin {
+      to { transform: rotate(360deg); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      #hexu-ui-boot {
+        transition: none;
+      }
+      #hexu-ui-boot .spinner {
+        animation: none;
+        border-color: var(--accent);
+        opacity: 0.65;
+      }
     }
 
     #hexu-ui-boot .status {
       font-size: 14px;
-      color: #5c5c65;
-      max-width: 520px;
+      color: var(--fg-muted);
+      max-width: min(520px, 100%);
       line-height: 1.5;
     }
 
+    #hexu-ui-boot.is-error .status {
+      color: var(--fg);
+      font-weight: 500;
+    }
+
     #hexu-ui-boot .error {
-      color: #9d433b;
+      margin: 0;
+      color: var(--danger);
       white-space: pre-wrap;
+      word-break: break-word;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 12px;
-      max-width: 640px;
+      line-height: 1.5;
+      width: min(640px, 100%);
+      max-height: min(240px, 38dvh);
+      overflow: auto;
       text-align: left;
-      background: #fafafa;
-      border: 1px solid rgba(26, 26, 30, 0.14);
+      background: var(--surface);
+      border: 1px solid var(--danger-border);
       border-radius: 8px;
-      padding: 12px;
+      padding: 12px 14px;
+    }
+
+    #hexu-ui-boot .error:focus-visible {
+      outline: 2px solid var(--border-focus);
+      outline-offset: 2px;
+    }
+
+    #hexu-ui-boot .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      margin-top: 2px;
+      max-width: min(520px, 100%);
+    }
+
+    #hexu-ui-boot .actions[hidden] {
+      display: none;
+    }
+
+    #hexu-ui-boot .btn {
+      appearance: none;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1;
+      padding: 9px 14px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--fg);
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 36px;
+      transition: background-color 120ms ease, border-color 120ms ease, transform 80ms ease;
+    }
+
+    #hexu-ui-boot .btn:hover:not(:disabled) {
+      background: var(--surface-hover);
+    }
+
+    #hexu-ui-boot .btn:active:not(:disabled) {
+      background: var(--surface-active);
+      transform: translateY(0.5px);
+    }
+
+    #hexu-ui-boot .btn:focus-visible {
+      outline: 2px solid var(--border-focus);
+      outline-offset: 2px;
+    }
+
+    #hexu-ui-boot .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    #hexu-ui-boot .btn-primary {
+      background: var(--accent);
+      border-color: transparent;
+      color: var(--accent-fg);
+    }
+
+    #hexu-ui-boot .btn-primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+    }
+
+    #hexu-ui-boot .btn-primary:active:not(:disabled) {
+      background: var(--accent-hover);
     }
   </style>
 </head>
 <body>
-  <div id="hexu-ui-stage">
-    <canvas id="hexu_ui_canvas" aria-label="hexu Workspace"></canvas>
+  <div id="hexu-ui-stage" aria-hidden="true" inert>
+    <canvas id="hexu_ui_canvas" tabindex="-1" aria-label="hexu workspace"></canvas>
   </div>
-  <div id="hexu-ui-boot" role="status" aria-live="polite">
-    <span class="badge">hexu</span>
-    <div id="hexu-ui-boot-status" class="status">Starting workspace...</div>
-    <pre id="hexu-ui-boot-error" class="error" hidden></pre>
+  <div id="hexu-ui-boot" role="status" aria-live="polite" aria-busy="true">
+    <div class="brand-row">
+      <span class="badge">hexu</span>
+      <span class="spinner" aria-hidden="true"></span>
+    </div>
+    <div id="hexu-ui-boot-status" class="status">Loading WebAssembly runtime…</div>
+    <pre id="hexu-ui-boot-error" class="error" tabindex="0" aria-label="Error details" hidden></pre>
+    <div id="hexu-ui-boot-actions" class="actions" hidden>
+      <button id="hexu-ui-retry" type="button" class="btn btn-primary">Retry</button>
+      <button id="hexu-ui-try-webgl2" type="button" class="btn" hidden>Try WebGL2</button>
+      <button id="hexu-ui-open-demo" type="button" class="btn" hidden>Open Demo</button>
+      <button id="hexu-ui-copy-error" type="button" class="btn">Copy Details</button>
+    </div>
+    <noscript>
+      <div class="status">JavaScript and WebAssembly are required to run hexu in the browser.</div>
+    </noscript>
   </div>
   <script type="module">
     import init, { start_hexu_ui_web } from "./hexu_ui_web.js";
 
+    const stage = document.getElementById("hexu-ui-stage");
     const boot = document.getElementById("hexu-ui-boot");
+    const canvas = document.getElementById("hexu_ui_canvas");
     const statusEl = document.getElementById("hexu-ui-boot-status");
     const errorEl = document.getElementById("hexu-ui-boot-error");
+    const actionsEl = document.getElementById("hexu-ui-boot-actions");
+    const retryBtn = document.getElementById("hexu-ui-retry");
+    const webgl2Btn = document.getElementById("hexu-ui-try-webgl2");
+    const demoBtn = document.getElementById("hexu-ui-open-demo");
+    const copyBtn = document.getElementById("hexu-ui-copy-error");
+
+    const params = new URLSearchParams(window.location.search);
+    const demoValues = params.getAll("demo");
+    const lastDemoValue = demoValues.length > 0 ? demoValues[demoValues.length - 1].trim().toLowerCase() : null;
+    const isDemo = lastDemoValue !== null && !["0", "false", "no", "off"].includes(lastDemoValue);
+    const rendererParam = (params.get("renderer") || "").trim().toLowerCase();
+    let lastErrorText = "";
+    let copyTimer = 0;
+
+    function detachBootMediaListener() {
+      if (window.__hexuBootMediaQuery && window.__hexuBootMediaListener) {
+        window.__hexuBootMediaQuery.removeEventListener("change", window.__hexuBootMediaListener);
+        delete window.__hexuBootMediaQuery;
+        delete window.__hexuBootMediaListener;
+      }
+    }
+
+    function setCopyLabel(label) {
+      copyBtn.textContent = label;
+      if (copyTimer) {
+        window.clearTimeout(copyTimer);
+      }
+      copyTimer = window.setTimeout(() => {
+        copyBtn.textContent = "Copy Details";
+        copyTimer = 0;
+      }, 1800);
+    }
+
+    async function copyText(text) {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(area);
+      if (!ok) {
+        throw new Error("Clipboard copy unavailable");
+      }
+    }
+
+    retryBtn.addEventListener("click", () => {
+      window.location.reload();
+    });
+
+    webgl2Btn.addEventListener("click", () => {
+      const next = new URL(window.location.href);
+      next.searchParams.set("renderer", "webgl2");
+      window.location.assign(next.toString());
+    });
+
+    demoBtn.addEventListener("click", () => {
+      const next = new URL(window.location.href);
+      next.searchParams.set("demo", "1");
+      next.searchParams.delete("url");
+      window.location.assign(next.toString());
+    });
+
+    copyBtn.addEventListener("click", async () => {
+      if (!lastErrorText) return;
+      try {
+        await copyText(lastErrorText);
+        setCopyLabel("Copied");
+      } catch {
+        setCopyLabel("Copy Failed");
+      }
+    });
+
+    window.addEventListener(
+      "keydown",
+      (event) => {
+        if (!boot.hidden) return;
+        const primary = event.ctrlKey || event.metaKey;
+        if (!primary || event.altKey) return;
+        const key = event.key.toLowerCase();
+        if (key === "k" || key === "f" || (!event.shiftKey && (key === "b" || key === "e"))) {
+          event.preventDefault();
+        }
+      },
+      { capture: true },
+    );
 
     function showError(message) {
+      lastErrorText = message;
+      stage.setAttribute("aria-hidden", "true");
+      stage.inert = true;
+      boot.hidden = false;
+      boot.classList.remove("is-fading");
+      boot.classList.add("is-error");
+      boot.setAttribute("role", "alert");
+      boot.setAttribute("aria-live", "assertive");
+      boot.setAttribute("aria-busy", "false");
       statusEl.textContent = "hexu could not start in this browser.";
       errorEl.textContent = message;
       errorEl.hidden = false;
+      webgl2Btn.hidden = rendererParam !== "webgpu" && rendererParam !== "wgpu";
+      demoBtn.hidden = isDemo;
+      actionsEl.hidden = false;
+      retryBtn.focus();
+    }
+
+    function hideBoot() {
+      detachBootMediaListener();
+      boot.setAttribute("aria-busy", "false");
+      stage.removeAttribute("aria-hidden");
+      stage.inert = false;
+
+      const activeCanvas = document.getElementById("hexu_ui_canvas") || canvas;
+      if (activeCanvas) {
+        activeCanvas.setAttribute("tabindex", "0");
+      }
+
+      const reduceMotion =
+        window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (reduceMotion) {
+        boot.hidden = true;
+      } else {
+        boot.classList.add("is-fading");
+        window.setTimeout(() => {
+          if (!boot.classList.contains("is-error")) {
+            boot.hidden = true;
+          }
+        }, 170);
+      }
+
+      if (activeCanvas && typeof activeCanvas.focus === "function") {
+        activeCanvas.focus({ preventScroll: true });
+      }
     }
 
     async function bootApp() {
       try {
+        statusEl.textContent = "Loading WebAssembly runtime…";
         await init();
+        statusEl.textContent = isDemo ? "Starting interactive demo…" : "Starting workspace…";
         const backend = await start_hexu_ui_web("hexu_ui_canvas");
-        boot.hidden = true;
+        hideBoot();
         console.info("[hexu-ui-web] started with graphics backend:", backend);
       } catch (err) {
         const text = err instanceof Error ? (err.stack || err.message) : String(err);

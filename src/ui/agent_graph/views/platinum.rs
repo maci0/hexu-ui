@@ -8,7 +8,7 @@ const WIDTH: f32 = 248.0;
 const HEIGHT: f32 = 124.0;
 const TITLE: f32 = 26.0;
 const PITCH: f32 = WIDTH + 32.0;
-const SPEEDS: [(f64, &str); 5] = [(1.0, "1×"), (2.0, "2×"), (4.0, "4×"), (0.25, "0.25×"), (0.5, "0.5×")];
+const SPEEDS: [(f64, &str); 5] = art::SPEEDS_DECIMAL;
 
 #[derive(Default)]
 pub(in crate::ui::agent_graph) struct Desktop {
@@ -16,53 +16,28 @@ pub(in crate::ui::agent_graph) struct Desktop {
     camera: Option<Camera2d>,
     project: Option<usize>,
     layout: DesktopLayout,
+    wallpaper: Option<WallpaperCache>,
+    visible: Vec<usize>,
 }
 
-#[derive(Clone, Copy)]
-struct Clock {
-    // Use the same historical second as Scene::time for counts, and the
-    // fractional playhead for motion. Pausing freezes even a half-open window.
-    time: i64,
-    now: f64,
-    unit: f64,
-    moves: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WallpaperKey {
+    field: [u32; 4],
+    origin: [u32; 2],
+    zoom: u32,
+    desk: Color32,
+    dot: Color32,
 }
 
-impl Clock {
-    fn new(scene: &Scene<'_>) -> Self {
-        let (first, last) = scene.graph.galaxy.span;
-        let time = scene.graph.view.time;
-        Self {
-            time: scene.time(),
-            now: time.unwrap_or_else(|| jiff::Timestamp::now().as_microsecond() as f64 / 1e6),
-            unit: if time.is_some() { ((last - first) as f64 / REPLAY_SECS).max(1.0) } else { 1.0 },
-            moves: motion::effect(motion::Effect::GraphAndArena),
-        }
-    }
+struct WallpaperCache {
+    key: WallpaperKey,
+    mesh: Arc<Mesh>,
+}
 
-    fn live(self) -> bool {
-        self.time == i64::MAX
-    }
+type Clock = art::ReplayClock;
 
-    fn phase(self, at: i64, duration: f64) -> Option<f32> {
-        let age = (self.now - at as f64) / self.duration(duration);
-        (self.moves && (0.0..1.0).contains(&age)).then_some(age as f32)
-    }
-
-    fn duration(self, seconds: f64) -> f64 {
-        // Live snapshot times have second precision. Leave a full second for
-        // that rounding so even a launch at the end of a second is visible.
-        if self.live() { seconds + 1.0 } else { seconds * self.unit }
-    }
-
-    fn cycle(self, body: &Body) -> f32 {
-        if self.moves { ((self.now / self.unit + 6.0 * f64::from(chance(body.seed))) % 60.0) as f32 } else { 0.0 }
-    }
-
-    fn working(self, body: &Body) -> bool {
-        let before = self.time.saturating_sub((self.unit * 1.5).ceil() as i64);
-        body.entries_at(self.time) > body.entries_at(before)
-    }
+fn cycle(clock: Clock, body: &Body) -> f32 {
+    if clock.moves { ((clock.now / clock.unit + 6.0 * f64::from(chance(body.seed))) % 60.0) as f32 } else { 0.0 }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -201,25 +176,15 @@ impl DesktopLayout {
             if self.focus.is_none_or(|j| priority(b) > priority(&g.bodies[j])) {
                 self.focus = Some(i);
             }
-            let owner = b.provider_parent.as_ref().unwrap_or(&b.id);
-            let snapshot = scene.graph.entry(&scene.state.agents, owner).map(|a| &a.snapshot);
+            let snapshot = art::body_snapshot(scene, b);
             let workspace = snapshot.and_then(|s| s.workspace_id.as_deref());
             let zone = *groups.entry((b.system, workspace)).or_insert_with(|| {
-                let project = &g.systems[b.system].name;
-                let name = workspace
-                    .map(|id| scene.state.workspaces.get(id).map_or(id, |w| w.title.as_deref().unwrap_or(&w.name)))
-                    .filter(|s| !s.is_empty() && *s != project)
-                    .map_or_else(|| project.clone(), |name| format!("{project} / {name}"));
+                let name = art::project_workspace_label(scene, b.system, workspace);
                 let index = self.zones.len();
                 self.zones.push(Zone { name, members: Vec::new(), frame: Rect::NOTHING });
                 index
             });
-            let archive = b.archived.then(|| {
-                snapshot
-                    .and_then(|s| s.archived_at.as_deref()?.parse::<jiff::Timestamp>().ok())
-                    .map_or(b.updated, jiff::Timestamp::as_second)
-                    .max(b.created)
-            });
+            let archive = art::archived_at(b, snapshot);
             if let Some(at) = archive {
                 boundary(at as f64 + folding);
             }
@@ -381,26 +346,40 @@ impl Chrome {
     }
 }
 
-fn wallpaper(paint: &Painter, field: Rect, camera: Camera2d, p: Palette) {
+fn wallpaper(slot: &mut Option<WallpaperCache>, paint: &Painter, field: Rect, camera: Camera2d, p: Palette) {
     let blue = p.dot_running.lerp_to_gamma(p.dot_success, 0.45);
     let desk = p.surface0.to_opaque().lerp_to_gamma(blue, if p.dark { 0.26 } else { 0.36 });
     let dot = desk.lerp_to_gamma(p.foreground, 0.19);
-    let mut mesh = Mesh::default();
-    mesh.add_colored_rect(field, desk);
-    let step = (24.0 * camera.zoom).clamp(16.0, 48.0);
-    let offset = camera.origin - field.min;
-    let start = vec2(offset.x.rem_euclid(step), offset.y.rem_euclid(step));
-    let mut y = field.top() + start.y;
-    while y < field.bottom() {
-        let mut x = field.left() + start.x;
-        while x < field.right() {
-            let point = pos2(x, y).round();
-            mesh.add_colored_rect(Rect::from_min_size(point, Vec2::splat(1.0)), dot);
-            x += step;
+    let key = WallpaperKey {
+        field: [field.min.x.to_bits(), field.min.y.to_bits(), field.max.x.to_bits(), field.max.y.to_bits()],
+        origin: [camera.origin.x.to_bits(), camera.origin.y.to_bits()],
+        zoom: camera.zoom.to_bits(),
+        desk,
+        dot,
+    };
+    let mesh = if let Some(cached) = slot.as_ref().filter(|c| c.key == key) {
+        Arc::clone(&cached.mesh)
+    } else {
+        let mut mesh = Mesh::default();
+        mesh.add_colored_rect(field, desk);
+        let step = (24.0 * camera.zoom).clamp(16.0, 48.0);
+        let offset = camera.origin - field.min;
+        let start = vec2(offset.x.rem_euclid(step), offset.y.rem_euclid(step));
+        let mut y = field.top() + start.y;
+        while y < field.bottom() {
+            let mut x = field.left() + start.x;
+            while x < field.right() {
+                let point = pos2(x, y).round();
+                mesh.add_colored_rect(Rect::from_min_size(point, Vec2::splat(1.0)), dot);
+                x += step;
+            }
+            y += step;
         }
-        y += step;
-    }
-    paint.add(Shape::mesh(mesh));
+        let mesh = Arc::new(mesh);
+        *slot = Some(WallpaperCache { key, mesh: Arc::clone(&mesh) });
+        mesh
+    };
+    paint.add(Shape::Mesh(mesh));
 }
 
 fn workspace(paint: &Painter, zone: &Zone, camera: Camera2d, p: Palette) {
@@ -424,22 +403,24 @@ fn workspace(paint: &Painter, zone: &Zone, camera: Camera2d, p: Palette) {
         row.right_center(),
         Align2::RIGHT_CENTER,
         format!("{:02}", zone.members.len()),
-        ui_mono(12.0 * z),
+        ui_mono((12.0 * z).clamp(8.5, 20.0)),
         p.foreground,
     );
     paint_truncated_text(
         paint,
         folder.right() + 8.0 * z,
         row.center().y,
-        count.left() - folder.right() - 16.0 * z,
+        (count.left() - folder.right() - 16.0 * z).max(0.0),
         &zone.name,
-        ui_font(Weight::Bold, 14.0 * z),
+        ui_font(Weight::Bold, (14.0 * z).clamp(9.0, 24.0)),
         p.foreground,
     );
 }
 
 fn shade(process: &Process, clock: Clock) -> f32 {
-    let Some(at) = process.archive.filter(|&at| at <= clock.time) else { return 0.0 };
+    let Some(at) = process.archive.filter(|&at| at <= clock.time) else {
+        return 0.0;
+    };
     clock.phase(at, SHADE).map_or(1.0, smooth)
 }
 
@@ -478,15 +459,7 @@ impl Pipe {
     }
 
     fn point(&self, t: f32) -> Pos2 {
-        let mut distance = self.0.windows(2).map(|s| s[0].distance(s[1])).sum::<f32>() * t;
-        for pair in self.0.windows(2) {
-            let length = pair[0].distance(pair[1]);
-            if length > 0.0 && distance < length {
-                return pair[0].lerp(pair[1], distance / length);
-            }
-            distance -= length;
-        }
-        self.0[3]
+        art::point_along(&self.0, t)
     }
 
     fn draw(&self, paint: &Painter, color: Color32, edge: Color32) {
@@ -536,20 +509,7 @@ impl Desk<'_> {
     // Bound simultaneous envelopes per route. In replay the suffix is enough
     // to reconstruct even a direct seek from Live into the middle of a burst.
     fn packets(&self, link: &Link, count: usize) -> [Option<f32>; 3] {
-        let mut phases = [None; 3];
-        if link.kind == LinkKind::Wrote && self.clock.moves {
-            if self.clock.live() {
-                let flights = self.g.flights.iter().rev().filter(|f| f.from == link.from && f.to == link.to);
-                for (slot, flight) in phases.iter_mut().zip(flights) {
-                    *slot = Some(flight.way);
-                }
-            } else {
-                for (slot, &at) in phases.iter_mut().zip(link.times[..count].iter().rev()) {
-                    *slot = self.clock.phase(at, FLIGHT);
-                }
-            }
-        }
-        phases
+        if link.kind == LinkKind::Wrote { self.clock.link_packets(self.g, link, count, FLIGHT) } else { [None; 3] }
     }
 
     fn bus(&self, visible: &[usize]) -> Vec<Pos2> {
@@ -594,7 +554,9 @@ impl Desk<'_> {
 
     fn launch(&self, i: usize) -> bool {
         let process = self.layout.process(i);
-        let Some(t) = self.clock.phase(self.g.bodies[i].created, 0.7) else { return false };
+        let Some(t) = self.clock.phase(self.g.bodies[i].created, 0.7) else {
+            return false;
+        };
         let src = self.source(process.parent, i);
         let dest = self.rect(i);
         for offset in [0.0, 0.1, 0.2] {
@@ -635,7 +597,7 @@ impl Desk<'_> {
             let (_, tint, label) = body_status(self.p, b, self.p.foreground_muted);
             return (b.status, tint, label);
         }
-        if self.clock.working(b) {
+        if self.clock.entries_grew(b) {
             (AgentStatus::Running, self.p.dot_running, "Working")
         } else {
             (AgentStatus::Idle, self.p.foreground_muted, "Idle")
@@ -655,7 +617,7 @@ impl Desk<'_> {
         let (status, tint, label) = self.status(i);
         let work = status == AgentStatus::Running;
         let alert = status == AgentStatus::NeedsInput;
-        let cycle = self.clock.cycle(b);
+        let cycle = cycle(self.clock, b);
         let mut chrome = Chrome::new(paint, p);
         if z >= 0.3 {
             let quads = if work { 192 } else { 120 };
@@ -680,7 +642,13 @@ impl Desk<'_> {
             return moving;
         }
         chrome.fill(title.shrink(2.0), title_fill);
-        let name = truncated_galley(paint, &b.title, ui_font(Weight::Bold, 13.5 * z), p.foreground, (WIDTH - 68.0) * z);
+        let name = truncated_galley(
+            paint,
+            &b.title,
+            ui_font(Weight::Bold, (13.5 * z).clamp(9.0, 24.0)),
+            p.foreground,
+            (WIDTH - 68.0) * z,
+        );
         let gap = name.size().x * 0.5 + 7.0 * z;
         let ridges = title.shrink2(vec2(25.0 * z, 0.0));
         let edge = if focused { p.foreground } else { chrome.dark };
@@ -748,14 +716,14 @@ impl Desk<'_> {
         chrome.box_at(terminal, p.surface0.to_opaque(), true);
         chrome.finish(paint);
         paint.galley((title.center() - name.size() * 0.5).round(), name, p.foreground);
-        text(paint, status_line, label, 13.0 * z, p.foreground);
-        text(paint, row(54.0), &process.lineage, 12.0 * z, p.foreground_muted);
+        text(paint, status_line, label, (13.0 * z).clamp(9.0, 22.0), p.foreground);
+        text(paint, row(54.0), &process.lineage, (12.0 * z).clamp(8.5, 20.0), p.foreground_muted);
         let (messages, latest) = self.activity(i);
         let line = if !latest.is_empty() {
             format!("> {latest}")
         } else if b.entries.is_some() {
             let count = format_compact_count(b.entries_at(self.clock.time) as usize);
-            format!("> {count} entries  {messages} msg")
+            format!("> {count} entries · {messages} msg")
         } else {
             format!("> {}", plural(messages, "message"))
         };
@@ -764,9 +732,9 @@ impl Desk<'_> {
             paint,
             left,
             terminal.center().y,
-            terminal.width() - 22.0 * z,
+            (terminal.width() - 22.0 * z).max(0.0),
             &line,
-            ui_mono(11.5 * z),
+            ui_mono((11.5 * z).clamp(8.5, 20.0)),
             p.foreground,
         );
         if work && cycle.fract() < 0.6 {
@@ -784,14 +752,7 @@ fn strip(ui: &mut Ui, p: Palette, r: Rect, contents: impl FnOnce(&mut Ui)) {
     let mut chrome = Chrome::new(ui.painter(), p);
     chrome.box_at(r, chrome.face, false);
     chrome.finish(ui.painter());
-    let inner = r.shrink2(vec2(10.0, 0.0));
-    ui.scope_builder(
-        egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::right_to_left(egui::Align::Center)),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            contents(ui);
-        },
-    );
+    art::rtl_bar(ui, r, 10.0, 4.0, contents);
 }
 
 impl Desktop {
@@ -800,14 +761,7 @@ impl Desktop {
         let mut fit = false;
         strip(ui, p, r, |ui| {
             scene.mode_menu(ui);
-            let view = &mut scene.graph.view;
-            let tip = if view.archived { "Hide archived agents" } else { "Show archived agents" };
-            if IconButton::new(Icon::Archive, tip).active(view.archived).show(ui, &p).clicked() {
-                view.archived = !view.archived;
-                if !view.archived && view.selected.as_ref().is_some_and(|id| scene.graph.archived.contains_key(id)) {
-                    view.selected = None;
-                    view.follows = false;
-                }
+            if art::archive_toggle(scene, ui, &p, true) {
                 self.camera = None;
             }
             scene.show_project_filter(ui, now);
@@ -817,18 +771,7 @@ impl Desktop {
             }
             fit = IconButton::new(Icon::Maximize2, "Show everything").shortcut("F").show(ui, &p).clicked();
             let speed = TextButton::new(ButtonKind::Secondary, SPEEDS[self.speed].1).show(ui, &p);
-            let speed = widgets::tooltip(speed, &p, "Replay speed", None);
-            egui::Popup::menu(&speed).align(egui::RectAlign::BOTTOM_END).gap(4.0).show(|ui| {
-                ui.set_width(ui_row(140.0));
-                menu_caption(ui, &p, "Replay speed");
-                for i in [3, 4, 0, 1, 2] {
-                    let row = MenuRow { label: SPEEDS[i].1, selected: self.speed == i, ..Default::default() };
-                    if menu_row(ui, &p, row).clicked() {
-                        self.speed = i;
-                        ui.close();
-                    }
-                }
-            });
+            art::speed_menu(&p, speed, &SPEEDS, &mut self.speed, 140.0, Some(4.0));
             let space = ui.available_rect_before_wrap();
             let mut chrome = Chrome::new(ui.painter(), p);
             if space.width() > 36.0 {
@@ -836,23 +779,19 @@ impl Desktop {
                 chrome.computer(face, p.dot_running, AgentStatus::Idle, false);
                 chrome.finish(ui.painter());
             }
-            let brand = space.with_min_x(space.left() + 38.0);
-            text(ui.painter(), brand, "Platinum", 16.0, p.foreground);
-            if brand.width() > ui_row(310.0) {
-                let state = if scene.graph.view.playing {
-                    "Playing"
-                } else if scene.graph.view.time.is_some() {
-                    "Paused"
-                } else {
-                    "Live"
-                };
-                let project = scene.graph.galaxy.only().map_or("All projects", |i| &scene.graph.galaxy.systems[i].name);
-                detail(
-                    ui.painter(),
-                    brand.with_min_x(brand.left() + ui_row(94.0)),
-                    &format!("{state}   /   {project}"),
-                    p.foreground_muted,
-                );
+            let brand = space.with_min_x(space.left() + 38.0).with_max_x((space.right() - 8.0).max(space.left() + 38.0));
+            if brand.width() > 8.0 {
+                let show_status = brand.width() > ui_row(310.0);
+                let title_box = if show_status { brand.with_max_x(brand.left() + ui_row(88.0)) } else { brand };
+                text(ui.painter(), title_box, "Platinum", 16.0, p.foreground);
+                if show_status {
+                    detail(
+                        ui.painter(),
+                        brand.with_min_x(brand.left() + ui_row(94.0)),
+                        &art::playback_status(scene),
+                        p.foreground_muted,
+                    );
+                }
             }
         });
         fit
@@ -860,14 +799,14 @@ impl Desktop {
 }
 
 impl Desk<'_> {
-    fn inspector(&self, ui: &mut Ui, r: Rect, choose: &mut Option<usize>, open: &mut bool) {
+    fn inspector(&self, ui: &mut Ui, r: Rect, choose: &mut Option<usize>, open: &mut bool, close: &mut bool) {
         let p = self.p;
         strip(ui, p, r, |ui| {
             let Some(i) = self.selected else {
                 let mut space = ui.available_rect_before_wrap();
                 if space.width() > ui_row(460.0) {
                     let info = format!(
-                        "{}   /   {:.0}%",
+                        "{} · {:.0}%",
                         plural(self.layout.order.len(), "process"),
                         self.camera.zoom * 100.0
                     );
@@ -881,18 +820,27 @@ impl Desk<'_> {
                     );
                     space.set_right(info.left() - 12.0);
                 }
-                let hint = if space.width() >= ui_row(440.0) {
-                    "Drag to pan   ·   Scroll to zoom   ·   Double-click to open an agent"
+                let hint = if space.width() >= ui_row(420.0) {
+                    "Drag to pan · Scroll to zoom · Double-click to open"
                 } else {
-                    "Drag to pan   ·   Scroll to zoom"
+                    "Drag to pan · Scroll to zoom"
                 };
-                detail(ui.painter(), space, hint, p.foreground);
+                detail(ui.painter(), space, hint, p.foreground_muted);
                 return;
             };
             let b = &self.g.bodies[i];
             let process = self.layout.process(i);
-            if TextButton::new(ButtonKind::Primary, "Open agent").enabled(!b.archived).show(ui, &p).clicked() {
+            if IconButton::new(Icon::X, "Close").shortcut("Esc").show(ui, &p).clicked() {
+                *close = true;
+            }
+            let open_btn = TextButton::new(ButtonKind::Primary, "Open agent").enabled(!b.archived).show(ui, &p);
+            if open_btn.clicked() {
                 *open = true;
+            }
+            if b.archived {
+                open_btn.on_disabled_hover_ui(|ui| {
+                    widgets::tooltip_text(ui, &p, "Archived agents cannot be opened", None);
+                });
             }
             if let Some(parent) = process.parent
                 && IconButton::new(Icon::ChevronUp, "Go to parent").show(ui, &p).clicked()
@@ -900,93 +848,51 @@ impl Desk<'_> {
                 *choose = Some(parent);
             }
             let space = ui.available_rect_before_wrap().shrink2(vec2(4.0, 1.0));
-            let (_, tint, label) = self.status(i);
-            let title = format!("{}   /   {label}", b.title);
-            ui.painter().rect_filled(Rect::from_center_size(space.left_center(), Vec2::splat(8.0)), 0, tint);
-            let space = space.with_min_x(space.left() + 12.0);
-            text(ui.painter(), half(space, false), &title, 13.0, p.foreground);
-            let zone = &self.layout.zones[process.zone];
-            let count = format_compact_count(b.entries_at(self.clock.time) as usize);
-            let messages = plural(self.activity(i).0, "message");
-            let mut info = format!("{}   ·   {}   ·   {count} entries   ·   {messages}", zone.name, process.lineage);
-            if let Some(context) = b.context.filter(|_| self.clock.live()) {
-                info.push_str(&format!("   ·   {:.0}% context", context * 100.0));
+            if space.width() > 20.0 {
+                let (_, tint, label) = self.status(i);
+                let title = format!("{} · {label}", b.title);
+                ui.painter().rect_filled(Rect::from_center_size(space.left_center() + vec2(4.0, 0.0), Vec2::splat(8.0)), 0, tint);
+                let space = space.with_min_x(space.left() + 16.0);
+                text(ui.painter(), half(space, false), &title, 13.0, p.foreground);
+                let zone = &self.layout.zones[process.zone];
+                let history = b.entries.map_or_else(
+                    || "Reading history".to_owned(),
+                    |_| format!("{} entries", format_compact_count(b.entries_at(self.clock.time) as usize)),
+                );
+                let messages = plural(self.activity(i).0, "message");
+                let mut info = format!("{} · {} · {history} · {messages}", zone.name, process.lineage);
+                if let Some(context) = b.context.filter(|_| self.clock.live()) {
+                    info.push_str(&format!(" · {:.0}% context", context * 100.0));
+                }
+                detail(ui.painter(), half(space, true), &info, p.foreground_muted);
             }
-            detail(ui.painter(), half(space, true), &info, p.foreground_muted);
         });
     }
-}
-
-fn navigation(ui: &Ui, layout: &DesktopLayout, selected: Option<usize>, open: &mut bool) -> Option<usize> {
-    if egui::Popup::is_any_open(ui.ctx()) {
-        return None;
-    }
-    let n = layout.order.len() as isize;
-    let delta = if let Some(key) = ScrollKey::pending(ui.ctx()) {
-        ScrollKey::clear(ui.ctx());
-        match key {
-            ScrollKey::Line(by) => by as isize,
-            ScrollKey::Page(by) => by as isize * layout.columns as isize,
-            ScrollKey::End(by) => by as isize * n,
-        }
-    } else if ui.memory(|m| m.focused().is_none()) {
-        let key = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-        *open |= key(Key::Enter);
-        isize::from(key(Key::ArrowRight)) - isize::from(key(Key::ArrowLeft))
-    } else {
-        0
-    };
-    if delta == 0 || n == 0 {
-        return None;
-    }
-    let pos = selected.and_then(|i| layout.order.iter().position(|&j| i == j)).unwrap_or(0);
-    Some(layout.order[pos.saturating_add_signed(delta).min(n as usize - 1)])
 }
 
 pub(in crate::ui::agent_graph) fn show(ui: &mut Ui, scene: &mut Scene<'_>) -> Option<String> {
     let mut desktop = std::mem::take(&mut scene.graph.view.platinum);
     let view = scene.view;
-    let now = ui.input(|input| input.time);
-    let dt = (now - scene.graph.view.drawn).clamp(0.0, 0.1);
-    scene.graph.view.drawn = now;
-    scene.graph.view.rect = view;
-    scene.graph.view.card = Rect::NOTHING;
-    let free = ui.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(ui.ctx());
-    let pressed = |key| free && ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+    let tick = art::begin_frame(scene, ui, false, true);
     let p = scene.state.palette;
     ui.painter().rect_filled(view, 0, p.surface2);
     let top = view.with_max_y(view.top() + ui_row(48.0));
     let transport = scene.time_line_rect();
-    let bottom = view.with_min_y(transport.top() - ui_row(52.0)).with_max_y(transport.top() - 5.0);
+    let show_timeline = !scene.graph.galaxy.bodies.is_empty()
+        && transport.width() > 160.0
+        && view.height() > top.height() + ui_row(110.0);
+    let footer_bottom = if show_timeline { transport.top() - 5.0 } else { view.bottom() };
+    let bottom = view.with_min_y(footer_bottom - ui_row(48.0)).with_max_y(footer_bottom);
     let field = view.with_min_y(top.bottom()).with_max_y(bottom.top());
-    if !scene.graph.galaxy.bodies.is_empty() {
-        if pressed(Key::Space) {
-            scene.start_replay();
-        }
-        scene.play(dt * SPEEDS[desktop.speed].0);
-        if transport.width() > 160.0 {
-            scene.show_time_line(ui);
-        }
-    }
-    let fit_key = pressed(Key::F);
-    scene.p = p;
-    ui.visuals_mut().override_text_color = Some(p.foreground);
-    let fit = desktop.menu(ui, scene, top, now) || fit_key;
+    tick.step_replay(scene, ui, SPEEDS[desktop.speed].0, show_timeline);
+    let fit_key = tick.key(ui, Key::F);
+    let fit = desktop.menu(ui, scene, top, tick.now) || fit_key;
     let clock = Clock::new(scene);
     let graph = &mut *scene.graph;
     graph.galaxy.hide_archived = !graph.view.archived;
-    if !clock.live() || !clock.moves {
-        // Historical packets come directly from the timestamped links, so a
-        // pause or a backwards seek never leaves a later flight in motion.
-        graph.galaxy.flights.clear();
-    } else {
-        // Advance the graph's bounded live queue without running the offscreen
-        // galaxy's collision solver or touching the positions of its bodies.
-        graph.galaxy.flights.retain_mut(|flight| {
-            flight.way += (dt / FLIGHT) as f32;
-            flight.way < 1.0
-        });
-    }
+    // Historical packets come directly from timestamped links; live flights
+    // advance without running the offscreen galaxy's collision solver.
+    art::retain_live_flights(&mut graph.galaxy, tick.dt, FLIGHT, clock.live(), clock.moves);
     let mut roster = std::mem::take(&mut graph.view.roster);
     roster.sync(scene.state, graph);
     desktop.layout.sync(scene, &roster, clock, field);
@@ -1006,8 +912,8 @@ pub(in crate::ui::agent_graph) fn show(ui: &mut Ui, scene: &mut Scene<'_>) -> Op
         camera = Camera2d::fit(field, layout.extent, true);
         desktop.camera = Some(camera);
     }
-    let mut open = false;
-    let mut jump = navigation(ui, layout, selected, &mut open);
+    let mut open = tick.key(ui, Key::Enter);
+    let mut jump = art::step_selection(ui, &layout.order, |_| true, selected, layout.columns, tick.free);
     let mut choose = None;
     let mut animate = false;
     if field.is_positive() {
@@ -1022,23 +928,26 @@ pub(in crate::ui::agent_graph) fn show(ui: &mut Ui, scene: &mut Scene<'_>) -> Op
             && !egui::Popup::is_any_open(ui.ctx())
             && let Some(at) = ui.input(|i| i.pointer.hover_pos())
         {
-            let factor = ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta.y * 0.0024).exp());
+            let factor = art::zoom_input(ui, 0.0024);
             if factor != 1.0 {
                 camera.zoom_at(at, factor);
                 desktop.camera = Some(camera);
             }
         }
         let paint = ui.painter().with_clip_rect(ui.clip_rect().intersect(field));
-        wallpaper(&paint, field, camera, p);
+        wallpaper(&mut desktop.wallpaper, &paint, field, camera, p);
         if layout.order.is_empty() {
             let hint = if clock.live() { "No agents in view" } else { "Waiting for the first process" };
-            center(&paint, field, hint, 14.0, p.foreground);
+            let note = (clock.live() && g.only().is_some()).then_some("Clear the project filter to show all agents");
+            art::empty_state(&paint, field, p, hint, note);
         }
         let desk = Desk { g, layout, camera, clock, paint, p, selected };
         for zone in layout.visible_zones(camera, field) {
             workspace(&desk.paint, zone, camera, p);
         }
-        let visible: Vec<_> = layout.visible(camera, field).collect();
+        let mut visible = std::mem::take(&mut desktop.visible);
+        visible.clear();
+        visible.extend(layout.visible(camera, field));
         let packets = desk.bus(&visible);
         for &i in &visible {
             let b = &g.bodies[i];
@@ -1055,28 +964,34 @@ pub(in crate::ui::agent_graph) fn show(ui: &mut Ui, scene: &mut Scene<'_>) -> Op
                     format!("{} · {} · {}", b.title, desk.status(i).2, layout.process(i).lineage),
                 )
             });
-            if resp.clicked() {
+            if resp.clicked() || resp.double_clicked() {
                 desktop.camera = Some(camera);
                 choose = Some(i);
                 open |= resp.double_clicked() || !resp.clicked_by(PointerButton::Primary);
             }
             let hot = resp.hovered() || resp.has_focus();
+            paint_focus_ring(ui, &p, r, &resp);
             if !canvas.dragged() {
                 resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
             animate |= desk.window(i, hot);
         }
-        for i in visible {
+        for &i in &visible {
             animate |= desk.launch(i);
         }
+        desktop.visible = visible;
         for point in packets {
             envelope(&desk.paint, point, p);
         }
+        let mut close = false;
         if canvas.clicked() {
+            close = true;
+        }
+        desk.inspector(ui, bottom, &mut jump, &mut open, &mut close);
+        if close {
             graph.view.selected = None;
             graph.view.follows = false;
         }
-        desk.inspector(ui, bottom, &mut jump, &mut open);
     }
     if let Some(i) = jump {
         camera.reveal(field, layout.process(i).frame);
@@ -1098,135 +1013,76 @@ pub(in crate::ui::agent_graph) fn show(ui: &mut Ui, scene: &mut Scene<'_>) -> Op
 mod tests {
     use super::*;
     use crate::agent_graph::{HistoryRead, Speaker, Talk};
-    use crate::config::AppConfig;
     use crate::protocol::AgentSnapshot;
     use crate::state::{ActiveView, AgentEntry};
     use crate::ui::shader::offscreen;
+    use art::{ViewHarness, primary_button as button, text_at};
     use egui::Event;
 
     const START: i64 = 1_767_225_600;
     const SIZE: Vec2 = vec2(1120.0, 740.0);
 
-    struct Fixture {
-        ctx: egui::Context,
-        state: AppState,
-        tick: f64,
-    }
-
-    fn text_at(out: &egui::FullOutput, title: &str) -> Option<Pos2> {
-        out.shapes.iter().find_map(|s| match &s.shape {
-            Shape::Text(t) if t.galley.text() == title => Some(t.pos + t.galley.size() * 0.5),
-            _ => None,
-        })
-    }
-
-    fn button(pos: Pos2, pressed: bool) -> Event {
-        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
-    }
-
-    impl Fixture {
-        fn new(theme: ThemeKind) -> Self {
-            let ctx = egui::Context::default();
-            egui_extras::install_image_loaders(&ctx);
-            fastframe_icons::install::<Icon>(&ctx);
-            let rendering = fastframe_text::detect();
-            let mut fonts = fastframe_fonts::FontSetup::default()
-                .primary(fastframe_fonts::Primary::Inter)
-                .system_fallbacks(false)
-                .definitions();
-            rendering.apply_to(&mut fonts);
-            ctx.set_fonts(fonts);
-            crate::theme::apply_theme(&ctx, theme, &rendering);
-            let config = AppConfig { agent_graph_mode: GraphMode::Platinum, ..Default::default() };
-            let mut state = AppState::new(String::new(), None, theme, rendering, None, config);
-            let at = |n| jiff::Timestamp::from_second(START + n).unwrap().to_string();
-            for (id, label, born, parent, workspace) in [
-                ("a", "Build coordinator", 0, None, "Engine"),
-                ("b", "Compiler", 10, Some("a"), "Engine"),
-                ("c", "Test runner", 20, Some("a"), "Engine"),
-                ("d", "Release notes", 30, None, "Manual"),
-                ("e", "Copy editor", 40, Some("d"), "Manual"),
-                ("f", "Old build", 50, Some("a"), "Engine"),
-            ] {
-                let snapshot = AgentSnapshot {
-                    id: id.into(),
-                    title: Some(label.into()),
-                    provider: "Local".into(),
-                    cwd: "/work/Studio".into(),
-                    workspace_id: Some(workspace.into()),
-                    created_at: Some(at(born)),
-                    updated_at: Some(at(69)),
-                    status: if matches!(id, "a" | "b" | "e") { "running" } else { "idle" }.into(),
-                    pending_permissions: (id == "c").then(|| vec![Default::default()]),
-                    archived_at: (id == "f").then(|| at(80)),
-                    labels: parent.map(|p: &str| [("paseo.parent-agent-id".to_owned(), p.to_owned())].into()),
-                    ..Default::default()
-                };
-                let entry = AgentEntry::from_snapshot(snapshot, None);
-                if id == "f" {
-                    state.graph.add_archived([entry]);
-                } else {
-                    state.agents.insert(id.into(), entry);
-                }
-                let talks = match id {
-                    "b" => vec![Talk { from: Speaker::Agent("a".into()), at: START + 60, text: "Build ready".into() }],
-                    "d" => vec![Talk { from: Speaker::You, at: START + 61, text: "Check links".into() }],
-                    _ => vec![],
-                };
-                state.graph.learn(
-                    id.into(),
-                    Some(HistoryRead {
-                        entries: 162,
-                        growth: vec![(START + born, 1), (START + 60, 55), (START + 69, 162)],
-                        talks,
-                        ..Default::default()
-                    }),
-                );
-            }
-            state.rebuild_sorted_agents();
-            state.open_view(ActiveView::AgentGraph);
-            state.graph.sync_when_due(&state.agents, |e| e.identity().0);
-            state.graph.galaxy.measure_activity(START + 120);
-            Self { ctx, state, tick: 0.0 }
-        }
-
-        fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
-            let mut out = self.draw(events);
-            out.textures_delta.clear();
-            out
-        }
-
-        fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
-            self.tick += 1.0 / 60.0;
-            motion::tick(self.tick, true);
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SIZE)),
-                time: Some(self.tick),
-                events,
+    fn fixture(theme: ThemeKind) -> ViewHarness {
+        let mut h = ViewHarness::new(theme, GraphMode::Platinum, "", SIZE, 1.0 / 60.0);
+        let state = &mut h.state;
+        let at = |n| jiff::Timestamp::from_second(START + n).unwrap().to_string();
+        for (id, label, born, parent, workspace) in [
+            ("a", "Build coordinator", 0, None, "Engine"),
+            ("b", "Compiler", 10, Some("a"), "Engine"),
+            ("c", "Test runner", 20, Some("a"), "Engine"),
+            ("d", "Release notes", 30, None, "Manual"),
+            ("e", "Copy editor", 40, Some("d"), "Manual"),
+            ("f", "Old build", 50, Some("a"), "Engine"),
+        ] {
+            let snapshot = AgentSnapshot {
+                id: id.into(),
+                title: Some(label.into()),
+                provider: "Local".into(),
+                cwd: "/work/Studio".into(),
+                workspace_id: Some(workspace.into()),
+                created_at: Some(at(born)),
+                updated_at: Some(at(69)),
+                status: if matches!(id, "a" | "b" | "e") { "running" } else { "idle" }.into(),
+                pending_permissions: (id == "c").then(|| vec![Default::default()]),
+                archived_at: (id == "f").then(|| at(80)),
+                labels: parent.map(|p: &str| [("paseo.parent-agent-id".to_owned(), p.to_owned())].into()),
                 ..Default::default()
             };
-            self.ctx.run_ui(input, |ui| show_agent_graph(ui, &mut self.state))
+            let entry = AgentEntry::from_snapshot(snapshot, None);
+            if id == "f" {
+                state.graph.add_archived([entry]);
+            } else {
+                state.agents.insert(id.into(), entry);
+            }
+            let talks = match id {
+                "b" => vec![Talk { from: Speaker::Agent("a".into()), at: START + 60, text: "Build ready".into() }],
+                "d" => vec![Talk { from: Speaker::You, at: START + 61, text: "Check links".into() }],
+                _ => vec![],
+            };
+            state.graph.learn(
+                id.into(),
+                Some(HistoryRead {
+                    entries: 162,
+                    growth: vec![(START + born, 1), (START + 60, 55), (START + 69, 162)],
+                    talks,
+                    ..Default::default()
+                }),
+            );
         }
-
-        fn click(&mut self, at: Pos2) -> egui::FullOutput {
-            self.frame(vec![Event::PointerMoved(at)]);
-            self.frame(vec![button(at, true)]);
-            self.frame(vec![button(at, false)])
-        }
-
-        fn seek(&mut self, seconds: f64) -> egui::FullOutput {
-            self.state.graph.view.time = Some(START as f64 + seconds);
-            self.frame(vec![])
-        }
+        state.rebuild_sorted_agents();
+        state.open_view(ActiveView::AgentGraph);
+        state.graph.sync_when_due(&state.agents, |e| e.identity().0);
+        state.graph.galaxy.measure_activity(START + 120);
+        h
     }
 
     #[test]
     fn historical_windows_shade_rewind_and_reuse_the_layout_between_events() {
-        let mut app = Fixture::new(ThemeKind::PaseoDark);
-        assert!(text_at(&app.seek(9.9), "Compiler").is_none());
-        assert!(text_at(&app.seek(10.0), "Compiler").is_some());
-        assert!(text_at(&app.seek(59.9), "> Build ready").is_none());
-        let out = app.seek(60.0);
+        let mut app = fixture(ThemeKind::PaseoDark);
+        assert!(text_at(&app.seek(START, 9.9), "Compiler").is_none());
+        assert!(text_at(&app.seek(START, 10.0), "Compiler").is_some());
+        assert!(text_at(&app.seek(START, 59.9), "> Build ready").is_none());
+        let out = app.seek(START, 60.0);
         assert!(text_at(&out, "> Build ready").is_some());
         assert!(text_at(&out, "Waiting for you").is_none());
         let layout = || &app.state.graph.view.platinum.layout;
@@ -1234,15 +1090,15 @@ mod tests {
         let builds = layout().builds;
         let old = app.state.graph.galaxy.find("f").unwrap();
         assert_eq!(layout().process(old).frame.height(), HEIGHT);
-        app.seek(81.0);
+        app.seek(START, 81.0);
         let desk = &app.state.graph.view.platinum.layout;
         assert_eq!(desk.builds, builds);
         let clock = Clock { time: START + 81, now: START as f64 + 81.0, unit: 4.0, moves: true };
         assert!((0.1..0.9).contains(&shade(desk.process(old), clock)));
-        app.seek(82.0);
+        app.seek(START, 82.0);
         assert_eq!(app.state.graph.view.platinum.layout.process(old).frame.height(), TITLE);
         assert_eq!(app.state.graph.view.platinum.layout.builds, builds + 1);
-        let rewind = app.seek(15.0);
+        let rewind = app.seek(START, 15.0);
         assert!(text_at(&rewind, "> Build ready").is_none());
         assert_eq!(app.state.graph.view.platinum.layout.order.len(), 2);
         assert!(app.state.graph.view.platinum.layout.processes[old].is_none());
@@ -1250,8 +1106,8 @@ mod tests {
 
     #[test]
     fn ipc_respects_direction_and_message_time_on_a_paused_or_reversed_clock() {
-        let mut app = Fixture::new(ThemeKind::PaseoDark);
-        app.seek(63.0);
+        let mut app = fixture(ThemeKind::PaseoDark);
+        app.seek(START, 63.0);
         let g = &app.state.graph.galaxy;
         let to = g.find("b").unwrap();
         let link = g.links.iter().find(|l| l.kind == LinkKind::Wrote && l.to == to).unwrap();
@@ -1289,7 +1145,7 @@ mod tests {
 
     #[test]
     fn shared_transport_plays_pauses_scrubs_and_returns_to_live() {
-        let mut app = Fixture::new(ThemeKind::Light);
+        let mut app = fixture(ThemeKind::Light);
         let out = app.frame(vec![]);
         assert!(text_at(&out, "Live").is_some());
         let view = app.state.graph.view.rect;
@@ -1317,7 +1173,7 @@ mod tests {
 
     #[test]
     fn drag_and_pointer_zoom_move_the_hit_target_and_double_click_opens_it() {
-        let mut app = Fixture::new(ThemeKind::PaseoDark);
+        let mut app = fixture(ThemeKind::PaseoDark);
         let at = text_at(&app.frame(vec![]), "Compiler").unwrap();
         let origin = pos2(25.0, 72.0);
         let delta = vec2(50.0, 36.0);
@@ -1341,7 +1197,7 @@ mod tests {
 
     #[test]
     fn large_desktops_only_visit_the_rows_under_the_camera() {
-        let mut app = Fixture::new(ThemeKind::Light);
+        let mut app = fixture(ThemeKind::Light);
         for i in 0..320 {
             let id = format!("job-{i}");
             let snapshot = AgentSnapshot {
@@ -1377,7 +1233,7 @@ mod tests {
 
     #[test]
     fn speed_picker_and_live_packets_do_not_move_galaxy_bodies() {
-        let mut app = Fixture::new(ThemeKind::Light);
+        let mut app = fixture(ThemeKind::Light);
         let out = app.frame(vec![]);
         app.click(text_at(&out, "1×").unwrap());
         let menu = app.frame(vec![]);
@@ -1390,32 +1246,66 @@ mod tests {
         app.frame(vec![]);
         assert!(app.state.graph.galaxy.flights[0].way > 0.0);
         assert_eq!(before, app.state.graph.galaxy.bodies.iter().map(|b| b.at).collect::<Vec<_>>());
-        app.seek(20.0);
+        app.seek(START, 20.0);
         assert!(app.state.graph.galaxy.flights.is_empty());
     }
 
     #[test]
     fn archived_titles_are_inspectable_but_do_not_open_a_conversation() {
-        let mut app = Fixture::new(ThemeKind::Light);
+        let mut app = fixture(ThemeKind::Light);
         let at = text_at(&app.frame(vec![]), "Old build").unwrap();
         app.click(at);
         app.click(at);
         assert_eq!(app.state.graph.view.selected.as_deref(), Some("f"));
         assert_eq!(app.state.active_view, ActiveView::AgentGraph);
-        let out = app.seek(30.0);
+        let out = app.seek(START, 30.0);
         assert!(text_at(&out, "Open agent").is_none());
         assert!(text_at(&out, "Old build").is_none());
     }
 
     #[test]
+    fn wallpaper_cache_reuses_mesh_until_viewport_camera_or_theme_changes() {
+        let ctx = egui::Context::default();
+        let dark = Palette::for_theme(ThemeKind::PaseoDark);
+        let light = Palette::for_theme(ThemeKind::Light);
+        let mut field = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
+        let mut cam = Camera2d { origin: pos2(12.0, 20.0), zoom: 1.0 };
+        let mut p = dark;
+        let mut slot = None;
+        ctx.run_ui(Default::default(), |ui| {
+            let paint = ui.painter();
+            wallpaper(&mut slot, paint, field, cam, p);
+            let mut mesh = Arc::clone(&slot.as_ref().unwrap().mesh);
+            wallpaper(&mut slot, paint, field, cam, p);
+            assert!(Arc::ptr_eq(&mesh, &slot.as_ref().unwrap().mesh));
+            for step in 0..4 {
+                match step {
+                    0 => field.max.x += 10.0,
+                    1 => cam.origin.x += 5.0,
+                    2 => cam.zoom = 1.5,
+                    _ => p = light,
+                }
+                wallpaper(&mut slot, paint, field, cam, p);
+                let next = Arc::clone(&slot.as_ref().unwrap().mesh);
+                assert!(!Arc::ptr_eq(&mesh, &next), "step {step}");
+                mesh = next;
+            }
+        })
+        .textures_delta
+        .clear();
+    }
+
+    #[test]
     fn live_and_replay_render_across_classic_glass_light_and_dark_themes() {
-        let Some(render) = offscreen::render_state() else { return };
+        let Some(render) = offscreen::render_state() else {
+            return;
+        };
         for kind in
             [ThemeKind::PaseoDark, ThemeKind::Light, ThemeKind::MacOs9, ThemeKind::VistaAero, ThemeKind::LiquidGlass]
         {
-            let mut app = Fixture::new(kind);
+            let mut app = fixture(kind);
             app.state.graph.view.selected = Some("b".into());
-            let live = app.draw(vec![]);
+            let live = app.render(vec![]);
             let waiting = text_at(&live, "Waiting for you").is_some();
             let live = offscreen::pixels(&app.ctx, &render, live, SIZE, eframe::wgpu::Color::default());
             assert!(waiting, "{kind:?}");
@@ -1424,7 +1314,7 @@ mod tests {
             let brightness = desktop.iter().copied().map(u16::from).sum::<u16>();
             assert_eq!(brightness < 3 * 128, p.dark, "{kind:?} desktop {desktop:?}");
             app.state.graph.view.time = Some(START as f64 + 63.0);
-            let frame = app.draw(vec![]);
+            let frame = app.render(vec![]);
             let replay = offscreen::pixels(&app.ctx, &render, frame, SIZE, eframe::wgpu::Color::default());
             let (_, changes) = offscreen::compare(&format!("platinum-{kind:?}"), &live, &replay, SIZE);
             assert!(changes > 10_000, "{kind:?}");

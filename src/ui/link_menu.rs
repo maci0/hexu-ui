@@ -11,8 +11,11 @@ use crate::icons::{FileIcon, Icon};
 use crate::markdown::InlineSpan;
 use crate::theme::Palette;
 use crate::toast::Toast;
-use crate::ui::widgets::{MenuRow, context_menu, menu_row, menu_separator, submenu_row};
+use crate::ui::widgets::{
+    FxHasher, MenuRow, context_menu, menu_note, menu_row, menu_separator, submenu_row,
+};
 use egui::{Id, Pos2, Response, Ui};
+use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 
 const LINK_MENU_MIN_WIDTH: f32 = 150.0;
@@ -47,7 +50,12 @@ impl LinkMenuKind {
             });
         }
         if lower.starts_with("mailto:") {
-            return Some(Self::Mailto(trimmed.to_owned()));
+            let has_recipient = !trimmed["mailto:".len()..].trim().is_empty();
+            return Some(if has_recipient {
+                Self::Mailto(trimmed.to_owned())
+            } else {
+                Self::CopyOnly(trimmed.to_owned())
+            });
         }
         if lower.starts_with("file://") {
             return Some(match linked_file_if(trimmed, cwd, |_| false) {
@@ -108,6 +116,7 @@ pub(crate) fn show_link_menu_rows(ui: &mut Ui, p: &Palette, raw: &str, cwd: Opti
                 label: target.label(),
                 detail: if target == default_target { "Default" } else { "" },
                 detail_at_edge: true,
+                announce_detail: true,
                 ..Default::default()
             };
             submenu_row(ui, p, Icon::ExternalLink, "Open in", |ui| {
@@ -167,11 +176,17 @@ pub(crate) fn show_link_menu_rows(ui: &mut Ui, p: &Palette, raw: &str, cwd: Opti
         }
         LinkMenuKind::File { path, raw, is_html } => {
             let anchor = parse_line_anchor(&raw);
-            if is_html {
+            let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+            if browser::is_remote_host(ui.ctx()) {
+                menu_note(ui, p, "Remote host file");
+            } else if is_html {
                 submenu_row(ui, p, Icon::ExternalLink, "Open in", |ui| {
                     let built_in = MenuRow {
                         icon: Some(Icon::Globe),
-                        label: "Built-in browser",
+                        label: LinkOpenTarget::BuiltInBrowser.label(),
+                        detail: "Default",
+                        detail_at_edge: true,
+                        announce_detail: true,
                         ..Default::default()
                     };
                     if menu_row(ui, p, built_in).clicked() {
@@ -179,7 +194,7 @@ pub(crate) fn show_link_menu_rows(ui: &mut Ui, p: &Palette, raw: &str, cwd: Opti
                     }
                     let external = MenuRow {
                         icon: Some(Icon::ExternalLink),
-                        label: "External browser",
+                        label: LinkOpenTarget::ExternalBrowser.label(),
                         ..Default::default()
                     };
                     if menu_row(ui, p, external).clicked()
@@ -196,21 +211,20 @@ pub(crate) fn show_link_menu_rows(ui: &mut Ui, p: &Palette, raw: &str, cwd: Opti
                     if menu_row(ui, p, preview).clicked() {
                         crate::markdown::request_file_preview_at(ui.ctx(), path.clone(), anchor);
                     }
-                    if let Some(parent) = path.parent() {
-                        menu_separator(ui, p);
-                        let folder = MenuRow {
-                            icon: Some(Icon::FolderOpen),
-                            label: "Folder",
-                            ..Default::default()
-                        };
-                        if menu_row(ui, p, folder).clicked()
-                            && let Err(err) = open_external_file(parent)
-                        {
-                            log::warn!("failed to open folder {}: {err}", parent.display());
-                            browser::request_toast(ui.ctx(), Toast::failed("Could not open the folder").detail(err));
-                        }
-                    }
                 });
+                if let Some(parent) = parent {
+                    let folder = MenuRow {
+                        icon: Some(Icon::FolderOpen),
+                        label: "Open folder",
+                        ..Default::default()
+                    };
+                    if menu_row(ui, p, folder).clicked()
+                        && let Err(err) = open_external_file(parent)
+                    {
+                        log::warn!("failed to open folder {}: {err}", parent.display());
+                        browser::request_toast(ui.ctx(), Toast::failed("Could not open the folder").detail(err));
+                    }
+                }
             } else {
                 let is_img = is_image_file_path(&path);
                 let is_browser = is_browser_file_path(&path);
@@ -243,7 +257,7 @@ pub(crate) fn show_link_menu_rows(ui: &mut Ui, p: &Palette, raw: &str, cwd: Opti
                     log::warn!("failed to open file externally {}: {err}", path.display());
                     browser::request_toast(ui.ctx(), Toast::failed("Could not open the file").detail(err));
                 }
-                if let Some(parent) = path.parent() {
+                if let Some(parent) = parent {
                     let folder = MenuRow {
                         icon: Some(Icon::FolderOpen),
                         label: "Open folder",
@@ -317,12 +331,42 @@ pub(crate) fn show_link_context_menu(resp: &Response, p: &Palette, url: &str, cw
 struct ActiveInlineLinkMenu {
     label_id: Id,
     span_idx: usize,
+    url_hash: u64,
     popup_id: Id,
     anchor: Pos2,
 }
 
+fn hash_url(url: &str) -> u64 {
+    let mut h = FxHasher::default();
+    url.hash(&mut h);
+    h.finish()
+}
+
 fn active_inline_menu_id() -> Id {
     Id::unique("hexu_ui_active_inline_link_menu")
+}
+
+fn show_inline_popup(
+    resp: &Response,
+    popup_id: Id,
+    anchor: Pos2,
+    open_command: Option<egui::SetOpenCommand>,
+    p: &Palette,
+    url: &str,
+    cwd: Option<&str>,
+) {
+    egui::Popup::menu(resp)
+        .id(popup_id)
+        .open_memory(open_command)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .at_position(anchor)
+        .show(|ui| {
+            let max_w = (ui.ctx().content_rect().width() - 16.0).max(1.0);
+            ui.set_min_width(LINK_MENU_MIN_WIDTH.min(max_w));
+            ui.set_max_width(max_w);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            show_link_menu_rows(ui, p, url, cwd);
+        });
 }
 
 /// Manages the right-click context menu for inline Markdown links inside a shared `Label`.
@@ -347,18 +391,13 @@ pub(crate) fn show_inline_link_context_menu(
     let was_open_here = active.is_some_and(|a| a.label_id == resp.id && egui::Popup::is_id_open(ctx, a.popup_id));
 
     if secondary_clicked {
-        let Some((span_idx, url)) = target else {
-            if let Some(prev) = active
-                && prev.label_id == resp.id
-            {
+        let Some((span_idx, url)) = target.filter(|(_, url)| !url.trim().is_empty()) else {
+            if let Some(prev) = active {
                 egui::Popup::close_id(ctx, prev.popup_id);
                 ctx.data_mut(|d| d.remove::<ActiveInlineLinkMenu>(active_inline_menu_id()));
             }
             return was_open_here;
         };
-        if url.trim().is_empty() {
-            return was_open_here;
-        }
         let popup_id = resp.id.with(("link_ctx", span_idx));
         let anchor = resp
             .interact_pointer_pos()
@@ -372,19 +411,20 @@ pub(crate) fn show_inline_link_context_menu(
         let next = ActiveInlineLinkMenu {
             label_id: resp.id,
             span_idx,
+            url_hash: hash_url(url),
             popup_id,
             anchor,
         };
         ctx.data_mut(|d| d.insert_temp(active_inline_menu_id(), next));
-        egui::Popup::menu(resp)
-            .id(popup_id)
-            .open_memory(Some(egui::SetOpenCommand::Bool(true)))
-            .at_position(anchor)
-            .show(|ui| {
-                ui.set_min_width(LINK_MENU_MIN_WIDTH);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                show_link_menu_rows(ui, p, url, cwd);
-            });
+        show_inline_popup(
+            resp,
+            popup_id,
+            anchor,
+            Some(egui::SetOpenCommand::Bool(true)),
+            p,
+            url,
+            cwd,
+        );
         return true;
     }
 
@@ -400,20 +440,25 @@ pub(crate) fn show_inline_link_context_menu(
         ctx.data_mut(|d| d.remove::<ActiveInlineLinkMenu>(active_inline_menu_id()));
         return true;
     };
+    if hash_url(url) != active.url_hash {
+        egui::Popup::close_id(ctx, active.popup_id);
+        ctx.data_mut(|d| d.remove::<ActiveInlineLinkMenu>(active_inline_menu_id()));
+        return true;
+    }
 
-    egui::Popup::menu(resp)
-        .id(active.popup_id)
-        .open_memory(if resp.clicked() {
+    show_inline_popup(
+        resp,
+        active.popup_id,
+        active.anchor,
+        if resp.clicked() {
             Some(egui::SetOpenCommand::Bool(false))
         } else {
             None
-        })
-        .at_position(active.anchor)
-        .show(|ui| {
-            ui.set_min_width(LINK_MENU_MIN_WIDTH);
-            ui.spacing_mut().item_spacing.y = 0.0;
-            show_link_menu_rows(ui, p, url, cwd);
-        });
+        },
+        p,
+        url,
+        cwd,
+    );
     if !egui::Popup::is_id_open(ctx, active.popup_id) {
         ctx.data_mut(|d| d.remove::<ActiveInlineLinkMenu>(active_inline_menu_id()));
     }
@@ -660,6 +705,7 @@ mod tests {
             "vbscript:msgbox(1)",
             "custom://evil.example/path",
             "https://example.com/a\nb",
+            "mailto:",
             "#section-1",
         ] {
             assert_eq!(
@@ -1128,5 +1174,178 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn remote_host_file_menu_omits_local_open_actions_and_keeps_copy_actions() {
+        let ctx = egui::Context::default();
+        browser::set_remote_host(&ctx, true);
+        let p = Palette::for_theme(ThemeKind::Light);
+        let style = MdStyle {
+            font_size: 14.0,
+            code_font_size: 12.0,
+            muted: false,
+        };
+        let mut md = CachedMarkdown::from_text("See [Bench](scripts/bench.py).".into());
+        let mut time = 0.0;
+
+        let out = run_frame(&ctx, &mut time, vec![], |ui| {
+            md.render(ui, &p, style, Some("/repo"));
+        });
+        let pos = find_text_containing(&out, "Bench").expect("link painted");
+        let out = pointer_click(&ctx, &mut time, pos, PointerButton::Secondary, |ui| {
+            md.render(ui, &p, style, Some("/repo"));
+        });
+        assert!(find_painted_text(&out, "Remote host file").is_some());
+        assert!(find_painted_text(&out, "Open preview").is_none());
+        assert!(find_painted_text(&out, "Open externally").is_none());
+        assert!(find_painted_text(&out, "Open folder").is_none());
+        assert!(find_painted_text(&out, "Copy path").is_some());
+        assert!(find_painted_text(&out, "Copy relative path").is_some());
+    }
+
+    #[test]
+    fn bare_relative_file_menu_omits_open_folder_when_parent_is_empty() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::Light);
+        let mut time = 0.0;
+        let out = run_frame(&ctx, &mut time, vec![], |ui| {
+            show_link_menu_rows(ui, &p, "README.md", None);
+        });
+        assert!(find_painted_text(&out, "Open preview").is_some());
+        assert!(find_painted_text(&out, "Open folder").is_none());
+        assert!(find_painted_text(&out, "Copy path").is_some());
+    }
+
+    #[test]
+    fn inline_link_menu_closes_if_span_url_changes_while_open() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::Light);
+        let style = MdStyle {
+            font_size: 14.0,
+            code_font_size: 12.0,
+            muted: false,
+        };
+        let mut md = CachedMarkdown::from_text("Visit [Docs](https://example.com/a).".into());
+        let mut time = 0.0;
+        let out = run_frame(&ctx, &mut time, vec![], |ui| md.render(ui, &p, style, None));
+        let pos = find_text_containing(&out, "Docs").expect("link painted");
+        let out = pointer_click(&ctx, &mut time, pos, PointerButton::Secondary, |ui| {
+            md.render(ui, &p, style, None);
+        });
+        assert!(find_painted_text(&out, "Copy link").is_some());
+
+        // Replace link target while the menu is open; stale menu must close instead of acting on new URL.
+        md = CachedMarkdown::from_text("Visit [Docs](https://example.com/b).".into());
+        let out = run_frame(&ctx, &mut time, vec![], |ui| md.render(ui, &p, style, None));
+        assert!(find_painted_text(&out, "Copy link").is_none());
+        assert!(!egui::Popup::is_any_open(&ctx));
+    }
+
+    #[test]
+    fn clicking_submenu_trigger_or_note_in_inline_menu_keeps_menu_open() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::Light);
+        let style = MdStyle {
+            font_size: 14.0,
+            code_font_size: 12.0,
+            muted: false,
+        };
+        let mut md = CachedMarkdown::from_text("Visit [Site](docs/index.html).".into());
+        let mut time = 0.0;
+
+        let out = run_frame(&ctx, &mut time, vec![], |ui| md.render(ui, &p, style, Some("/repo")));
+        let pos = find_text_containing(&out, "Site").expect("html link painted");
+        let out = pointer_click(&ctx, &mut time, pos, PointerButton::Secondary, |ui| {
+            md.render(ui, &p, style, Some("/repo"));
+        });
+        let open_in = find_painted_text(&out, "Open in").expect("Open in row");
+
+        // Clicking the Open in submenu parent row keeps the menu open rather than dismissing it.
+        let out = pointer_click(&ctx, &mut time, open_in, PointerButton::Primary, |ui| {
+            md.render(ui, &p, style, Some("/repo"));
+        });
+        assert!(find_painted_text(&out, "Open in").is_some());
+        let built_in = find_painted_text(&out, "Built-in browser").expect("Built-in browser row");
+        let default = find_painted_text(&out, "Default").expect("HTML submenu marks Built-in browser as Default");
+        assert!((default.y - built_in.y).abs() < 3.0);
+        assert!(find_painted_text(&out, "External browser").is_some());
+        assert!(find_painted_text(&out, "Preview").is_some());
+        assert!(find_painted_text(&out, "Folder").is_none(), "Folder belongs at top level as Open folder");
+        assert!(find_painted_text(&out, "Open folder").is_some());
+    }
+
+    #[test]
+    fn bare_html_file_menu_omits_open_folder_when_parent_is_empty() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::Light);
+        let mut time = 0.0;
+        let out = run_frame(&ctx, &mut time, vec![], |ui| {
+            show_link_menu_rows(ui, &p, "index.html", None);
+        });
+        assert!(find_painted_text(&out, "Open in").is_some());
+        assert!(find_painted_text(&out, "Open folder").is_none());
+        assert!(find_painted_text(&out, "Copy path").is_some());
+    }
+
+    #[test]
+    fn narrow_viewport_clamps_inline_link_menu_width() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::Light);
+        let style = MdStyle {
+            font_size: 14.0,
+            code_font_size: 12.0,
+            muted: false,
+        };
+        let mut md = CachedMarkdown::from_text("Visit [Docs](https://example.com/a).".into());
+        let mut time = 0.0;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(140.0, 320.0));
+        let mut run = |events: Vec<Event>| {
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    md.render(ui, &p, style, None);
+                });
+            });
+            out.textures_delta.clear();
+            out
+        };
+        let out = run(vec![]);
+        let pos = find_text_containing(&out, "Docs").expect("link painted");
+        run(vec![Event::PointerMoved(pos)]);
+        run(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        run(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let out = run(vec![Event::PointerMoved(pos)]);
+        assert!(find_painted_text(&out, "Copy link").is_some());
+        let active = ctx
+            .data(|d| d.get_temp::<ActiveInlineLinkMenu>(active_inline_menu_id()))
+            .expect("inline menu active");
+        let popup_rect = ctx.memory(|m| m.area_rect(active.popup_id)).expect("popup rect");
+        assert!(
+            popup_rect.width() <= screen.width(),
+            "narrow popup should stay within screen width: {popup_rect:?}"
+        );
     }
 }

@@ -168,14 +168,26 @@ fn notification_settings_select_each_mode() {
     }
 }
 
+fn footer_button_center(ctx: &egui::Context, state: &mut AppState, prefix: &str) -> Pos2 {
+    ctx.enable_accesskit();
+    let mut out = ctx.run_ui(raw_input(Vec::new()), |ui| render_app(ui, state));
+    out.textures_delta.clear();
+    let update = out.platform_output.accesskit_update.take().expect("accessible names");
+    update.nodes.iter().find_map(|(_, node)| {
+        let rect = node.bounds()?;
+        (rect.y0 > 700.0 && node.label()?.starts_with(prefix)).then(|| {
+            Pos2::new((rect.x0 + rect.x1) as f32 * 0.5, (rect.y0 + rect.y1) as f32 * 0.5)
+        })
+    }).unwrap_or_else(|| panic!("no footer button {prefix:?}"))
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn sidebar_bell_cycles_notification_modes() {
     use crate::config::AlertMode;
 
     let (ctx, mut state) = test_ctx_and_state();
-    run_pass(&ctx, &mut state, Vec::new());
-    let bell = Pos2::new(state.left_sidebar_width - 23.0, 820.0 - 57.0);
+    let bell = footer_button_center(&ctx, &mut state, "Notifications");
     for mode in [AlertMode::NeedsInput, AlertMode::Quiet, AlertMode::Standard] {
         click_at(&ctx, &mut state, bell);
         assert_eq!(state.config.alert_mode(), mode);
@@ -185,11 +197,7 @@ fn sidebar_bell_cycles_notification_modes() {
 #[test]
 fn sidebar_yolo_button_opens_warning_and_disables_directly_when_on() {
     let (ctx, mut state) = test_ctx_and_state();
-    run_pass(&ctx, &mut state, Vec::new());
-
-    // Footer button left of restart/self-update (sixth from right edge of sidebar).
-    let sidebar_w = state.left_sidebar_width - 1.0;
-    let yolo_center = Pos2::new(sidebar_w - 8.0 - 14.0 - 4.0 * 26.0 - 33.0, 820.0 - 22.0);
+    let yolo_center = footer_button_center(&ctx, &mut state, "YOLO mode");
 
     click_at(&ctx, &mut state, yolo_center);
     assert!(state.yolo_confirm_open, "clicking the bottom-left YOLO button should show the warning");
@@ -533,4 +541,161 @@ fn a_preview_follows_colors_that_change_under_the_same_name() {
         assert_eq!(painted, 0);
         assert!(replay == fresh);
     }
+}
+
+#[test]
+fn settings_left_nav_cache_hits_when_steady_and_invalidates_on_category_fold() {
+    let (ctx, mut state) = test_ctx_and_state();
+    state.config.animate_interface = false;
+    state.open_view(ActiveView::Settings);
+    let mut step = || {
+        crate::pane::take_counts();
+        let mut out = ctx.run_ui(raw_input(Vec::new()), |ui| render_app(ui, &mut state));
+        out.textures_delta.clear();
+        crate::pane::take_counts().get("Page painted").copied().unwrap_or(0)
+    };
+    // Warm up until steady state caches the Page parts (header + left nav).
+    for _ in 0..6 {
+        step();
+    }
+    assert_eq!(step(), 0, "steady Settings frame should reuse cached Page parts");
+
+    // Folding a category must invalidate the left nav cache immediately.
+    crate::session::remember_flag("settings/hosts/closed", true);
+    assert!(step() > 0, "folding a nav category must repaint the left nav");
+    for _ in 0..6 {
+        step();
+    }
+    assert_eq!(step(), 0, "folded left nav must settle back into cache hits");
+    crate::session::remember_flag("settings/hosts/closed", false);
+}
+
+#[test]
+fn settings_appearance_cache_hits_when_steady_and_invalidates_on_auto_pair_change() {
+    let (ctx, mut state) = test_ctx_and_state();
+    state.config.animate_interface = false;
+    state.config.theme = ThemeKind::PaseoDark;
+    state.config.auto_dark_theme = "dark".into();
+    state.open_view(ActiveView::Settings);
+    let mut step = || {
+        crate::pane::take_counts();
+        let mut out = ctx.run_ui(raw_input(Vec::new()), |ui| render_app(ui, &mut state));
+        out.textures_delta.clear();
+        crate::pane::take_counts().get("Page painted").copied().unwrap_or(0)
+    };
+    for _ in 0..6 {
+        step();
+    }
+    assert_eq!(step(), 0, "steady Appearance page should hit cached Page parts");
+
+    state.config.auto_dark_theme = "zinc".into();
+    assert!(
+        step() > 0,
+        "changing the Auto theme pair must invalidate the Appearance theme gallery cache"
+    );
+    for _ in 0..6 {
+        step();
+    }
+    assert_eq!(step(), 0, "updated Appearance page should settle back into cache hits");
+}
+
+#[test]
+fn settings_search_stays_live_while_paginating_and_caches_again_when_cleared() {
+    let (ctx, mut state) = test_ctx_and_state();
+    ctx.enable_accesskit();
+    state.config.animate_interface = false;
+    state.open_view(ActiveView::Settings);
+
+    let mut run = |events: Vec<egui::Event>| {
+        crate::pane::take_counts();
+        let mut out = ctx.run_ui(raw_input(events), |ui| render_app(ui, &mut state));
+        let mut texts = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        out.shapes.iter().for_each(|s| collect(&s.shape, &mut texts));
+        let next_pos = out
+            .platform_output
+            .accesskit_update
+            .take()
+            .and_then(|tree| {
+                tree.nodes.into_iter().find_map(|(_, node)| {
+                    (node.label() == Some("Next matches")).then(|| {
+                        let b = node.bounds()?;
+                        Some(Pos2::new(
+                            ((b.x0 + b.x1) * 0.5) as f32,
+                            ((b.y0 + b.y1) * 0.5) as f32,
+                        ))
+                    })?
+                })
+            });
+        out.textures_delta.clear();
+        let painted = crate::pane::take_counts().get("Page painted").copied().unwrap_or(0);
+        (painted, texts, next_pos)
+    };
+
+    for _ in 0..6 {
+        run(Vec::new());
+    }
+    assert_eq!(run(Vec::new()).0, 0, "idle settings header must hit Page cache");
+
+    // Open search with Ctrl+F and type a broad query that yields > 5 matches.
+    let key = |key, modifiers, pressed| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers,
+    };
+    run(vec![
+        key(egui::Key::F, Modifiers::COMMAND, true),
+        key(egui::Key::F, Modifiers::COMMAND, false),
+    ]);
+    run(vec![egui::Event::Text("a".into())]);
+    let (_, texts, next_pos) = run(Vec::new());
+    assert!(
+        texts.iter().any(|t| t.starts_with("1 to 5 of ")),
+        "expected first page of search matches, got {texts:?}"
+    );
+    let next_pos = next_pos.expect("Next matches button present");
+
+    // Click "Next matches", moving focus off the text field, then settle several frames and click again.
+    let click = |pos| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    };
+    run(click(next_pos));
+    for _ in 0..3 {
+        run(Vec::new());
+    }
+    let (_, page2, next_pos) = run(Vec::new());
+    assert!(
+        page2.iter().any(|t| t.starts_with("6 to 10 of ")),
+        "expected second page of search matches, got {page2:?}"
+    );
+    // Second click after focus has already left the search field must still advance the page.
+    let next_pos = next_pos.expect("Next matches button still present");
+    run(click(next_pos));
+    let (_, page3, _) = run(Vec::new());
+    assert!(
+        page3.iter().any(|t| t.starts_with("11 to 15 of ")),
+        "expected third page of search matches even when search field is unfocused, got {page3:?}"
+    );
 }

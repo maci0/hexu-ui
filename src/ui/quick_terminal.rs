@@ -195,10 +195,24 @@ pub fn handle_shortcut(ctx: &egui::Context, state: &mut AppState) {
     if !usable
         || state.keybinding_recorder.is_some()
         || state.command_center.open
+        || state.add_project.open
+        || state.switcher.is_some()
+        || state.account_dialog.is_some()
         || state.yolo_confirm_open
+        || state.detach_confirm_agent.is_some()
+        || state.goal_clear_confirm.is_some()
+        || !state.drop_workspace_confirm.is_empty()
         || state.is_asking()
+        || state.daemon_control.has_modal()
+        || state.manager.resources.confirming()
+        || state.lan.confirm_remove_host.is_some()
         || crate::ui::bug_reports::is_question_open(state)
         || crate::ui::browser::is_dialog_open(state)
+        || crate::media::is_lightbox_open(ctx)
+        || crate::mermaid::is_fullscreen_open(ctx)
+        || crate::markdown::is_file_preview_open(ctx)
+        || crate::plugin_aot::is_dialog_open(ctx)
+        || crate::ui::stroll::is_open(ctx)
         || egui::Popup::is_any_open(ctx)
     {
         return;
@@ -273,9 +287,13 @@ pub fn toggle(ctx: &egui::Context, state: &mut AppState) {
     };
     if state.quick_terminal.open.is_some() {
         let focus = state.quick_terminal.previous_focus;
+        let find_input = state.quick_terminal.dock.find.input_id;
         state.quick_terminal.hide();
         ctx.memory_mut(|memory| {
             if let Some(id) = state.quick_terminal.dock.focus {
+                memory.surrender_focus(id);
+            }
+            if let Some(id) = find_input {
                 memory.surrender_focus(id);
             }
             if let Some(id) = focus {
@@ -317,23 +335,32 @@ pub fn toggle(ctx: &egui::Context, state: &mut AppState) {
             .iter()
             .any(|terminal| terminal.id == target.id);
     if !exists && state.quick_terminal.pending.insert(target.workspace.clone()) {
-        let colors = crate::protocol::TerminalColors::from(&state.terminal_palette());
-        // The shell starts in its final size: one that is resized under its first prompt draws it twice.
-        let (rows, cols) = first_size(ctx, state).unwrap_or((24, 80));
-        let workspace = state
-            .selected_workspace_id
-            .clone()
-            .filter(|id| state.workspaces.contains_key(id));
-        state.send_cmd(crate::client::UiCommand::CreateTerminal {
-            cwd,
-            workspace,
-            rows,
-            cols,
-            colors,
-            quick: Some(target),
-            install: None,
-        });
+        request_create(ctx, state, cwd, target);
     }
+}
+
+fn request_create(
+    ctx: &egui::Context,
+    state: &mut AppState,
+    cwd: String,
+    target: QuickTerminalTarget,
+) {
+    let colors = crate::protocol::TerminalColors::from(&state.terminal_palette());
+    // The shell starts in its final size: one that is resized under its first prompt draws it twice.
+    let (rows, cols) = first_size(ctx, state).unwrap_or((24, 80));
+    let workspace = state
+        .selected_workspace_id
+        .clone()
+        .filter(|id| state.workspaces.contains_key(id));
+    state.send_cmd(crate::client::UiCommand::CreateTerminal {
+        cwd,
+        workspace,
+        rows,
+        cols,
+        colors,
+        quick: Some(target),
+        install: None,
+    });
 }
 
 /// Where it is on `page` once it is all the way down. Its lower edge is on a pixel, like the text.
@@ -375,26 +402,39 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, page: egui::Rect, shown: 
     let up = ((1.0 - part) * down.height() * scale).round() / scale;
     let pane = down.translate(egui::vec2(0.0, -up));
     let view = pane.intersect(shown);
-    let win2k = state.palette.win2k;
-    let radius = if win2k { 0 } else { super::CARD_RADIUS as u8 };
+    let p = state.palette;
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        super::CARD_RADIUS as u8
+    };
     let term = state.terminal_palette();
     let look = Look {
         terminal: term,
-        opacity: if win2k { 1.0 } else { OPACITY },
+        opacity: if p.classic_controls() || p.high_contrast || p.eink {
+            1.0
+        } else {
+            OPACITY
+        },
         corners: egui::CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 },
     };
     let layer = layer_id();
+    let mut retry_target: Option<QuickTerminalTarget> = None;
     egui::Area::new(layer.id)
         .order(layer.order)
         .fixed_pos(view.min)
         .constrain(false)
         .fade_in(false)
         .show(ctx, |ui| {
-            ui.allocate_rect(view, egui::Sense::hover());
-            if !win2k {
-                let below = egui::Rect::from_x_y_ranges(view.x_range(), view.bottom()..=shown.bottom());
-                let shadow = egui::Shadow { offset: [0, 4], blur: 20, spread: 0, color: egui::Color32::from_black_alpha(90) };
-                ui.painter().with_clip_rect(below).add(state.palette.shadow(shadow).as_shape(view, 0.0));
+            ui.allocate_rect(view, egui::Sense::click());
+            if !p.win2k {
+                let shadow = p.shadow(ui.visuals().popup_shadow);
+                if shadow != egui::Shadow::NONE {
+                    let below = egui::Rect::from_x_y_ranges(view.x_range(), view.bottom()..=shown.bottom());
+                    ui.painter().with_clip_rect(below).add(shadow.as_shape(view, 0.0));
+                }
             }
 
             let mut ui = ui.new_child(egui::UiBuilder::new().id_salt("console").max_rect(pane));
@@ -404,20 +444,120 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, page: egui::Rect, shown: 
                 Some(target) if exists(&target.id) => {
                     terminal::show_session(&mut ui, state, true, target.id, look);
                 }
-                Some(_) => {
+                Some(target) => {
                     look.fill(ui.painter(), pane, term.background);
                     // At the place of the prompt, which slides in last.
-                    let (text, color) = match &state.quick_terminal.error {
-                        Some(error) => (
-                            error.as_str(),
-                            state.palette.status_text(state.palette.status_danger, term.background),
-                        ),
-                        None => ("Starting a shell", term.muted_foreground()),
-                    };
                     let area = terminal::cell_area(ctx, pane);
                     let font = CodeMetrics::new(ctx, state.config.terminal_font_size).font;
-                    let galley = ui.painter().layout(text.to_owned(), font, color, area.width());
-                    ui.painter().galley(area.min, galley, color);
+                    match state.quick_terminal.error.clone() {
+                        Some(error) => {
+                            use egui::emath::GuiRounding as _;
+                            let color = p.status_text(p.status_danger, term.background);
+                            let icon_size = crate::theme::icon_px(14.0);
+                            let text_x = area.left() + icon_size + 6.0;
+                            let wrap_w = (area.right() - text_x).max(40.0);
+                            let galley = ui.painter().layout(error.clone(), font, color, wrap_w);
+                            let text_h = galley.size().y;
+                            let first_line_h = galley
+                                .rows
+                                .first()
+                                .map_or(text_h, |row| row.height());
+                            let icon_center = egui::Pos2::new(
+                                area.left() + icon_size * 0.5,
+                                area.top() + first_line_h * 0.5,
+                            )
+                            .round_to_pixels(scale);
+                            crate::ui::widgets::paint_icon(
+                                &ui,
+                                crate::icons::Icon::CircleAlert,
+                                icon_center,
+                                icon_size,
+                                color,
+                            );
+                            let text_pos = egui::Pos2::new(text_x, area.top()).round_to_pixels(scale);
+                            let status_rect = egui::Rect::from_min_size(
+                                area.min,
+                                egui::Vec2::new(area.width(), text_h.max(icon_size)),
+                            );
+                            let status_resp = ui.interact(
+                                status_rect,
+                                ui.scope_id().with("quick_terminal_error"),
+                                egui::Sense::hover(),
+                            );
+                            status_resp.widget_info(move || {
+                                egui::WidgetInfo::labeled(egui::Role::Label, true, error.clone())
+                            });
+                            ui.painter().galley(text_pos, galley, color);
+                            let btn_top = (area.top() + text_h + 10.0).min(area.bottom());
+                            let btn_h = crate::theme::ui_row(crate::ui::widgets::CONTROL_HEIGHT);
+                            if btn_top + btn_h <= area.bottom() {
+                                let btn_rect = egui::Rect::from_min_max(
+                                    egui::Pos2::new(area.left(), btn_top),
+                                    area.max,
+                                );
+                                let mut btn_ui = ui.new_child(
+                                    egui::UiBuilder::new().id_salt("quick_retry").max_rect(btn_rect),
+                                );
+                                let retry = crate::ui::widgets::TextButton::new(
+                                    crate::ui::widgets::ButtonKind::Secondary,
+                                    "Retry",
+                                )
+                                .icon(crate::icons::Icon::RefreshCw)
+                                .show(&mut btn_ui, &p);
+                                if retry.clicked() {
+                                    retry_target = Some(target);
+                                }
+                            }
+                        }
+                        None => {
+                            use egui::emath::GuiRounding as _;
+                            let color = term.muted_foreground();
+                            let galley = ui.painter().layout(
+                                "Starting a shell".to_owned(),
+                                font,
+                                color,
+                                (area.width() - 20.0).max(40.0),
+                            );
+                            let first_line_h = galley
+                                .rows
+                                .first()
+                                .map_or(galley.size().y, |row| row.height());
+                            let center = egui::Pos2::new(
+                                area.left() + 6.0,
+                                area.top() + first_line_h * 0.5,
+                            )
+                            .round_to_pixels(scale);
+                            crate::ui::widgets::paint_spinner(
+                                ui.painter(),
+                                center,
+                                5.0,
+                                color,
+                                state.anim_time(),
+                            );
+                            if motion::effect(motion::Effect::StatusMotion) {
+                                ui.ctx().request_repaint();
+                            }
+                            let text_pos = egui::Pos2::new(area.left() + 18.0, area.top())
+                                .round_to_pixels(scale);
+                            let status_rect = egui::Rect::from_min_size(
+                                area.min,
+                                egui::Vec2::new(area.width(), galley.size().y.max(14.0)),
+                            );
+                            let status_resp = ui.interact(
+                                status_rect,
+                                ui.scope_id().with("quick_terminal_starting"),
+                                egui::Sense::hover(),
+                            );
+                            status_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Label,
+                                    true,
+                                    "Starting a shell",
+                                )
+                            });
+                            ui.painter().galley(text_pos, galley, color);
+                        }
+                    }
                 }
                 None => {
                     if state.quick_terminal.dock.ime_preedit.take().is_some() {
@@ -426,13 +566,34 @@ pub fn show(ctx: &egui::Context, state: &mut AppState, page: egui::Rect, shown: 
                     terminal::show_leaving(&ui, state, pane, look);
                 }
             }
-            if win2k {
+            if p.win2k {
                 crate::win2k::paint_bevel(ui.painter(), view, egui::Color32::TRANSPARENT, crate::win2k::Edge::Window);
+            } else if p.winxp {
+                let edge = egui::Stroke::new(1.0, crate::winxp::BORDER);
+                ui.painter().hline(view.x_range(), view.bottom() - 0.5, edge);
+            } else if p.macos9 || p.nextstep {
+                let edge = egui::Stroke::new(1.0, p.border_accent);
+                ui.painter().hline(view.x_range(), view.bottom() - 0.5, edge);
+            } else if p.high_contrast {
+                let edge = egui::Stroke::new(2.0, p.border_focus);
+                ui.painter().hline(view.x_range(), view.bottom() - 1.0, edge);
             } else {
-                let edge = egui::Stroke::new(1.0, state.palette.border_focus);
+                if let Some(g) = p.glass {
+                    let rim = egui::Stroke::new(1.0, g.rim_bottom);
+                    ui.painter().hline(view.x_range(), view.bottom() - 1.5, rim);
+                }
+                let edge = egui::Stroke::new(1.0, p.border_focus);
                 ui.painter().hline(view.x_range(), view.bottom() - 0.5, edge);
             }
         });
+    if let Some(target) = retry_target
+        && let Some((_, cwd)) = current_scope(state)
+    {
+        state.quick_terminal.error = None;
+        if state.quick_terminal.pending.insert(target.workspace.clone()) {
+            request_create(ctx, state, cwd, target);
+        }
+    }
 }
 
 #[cfg(not(hexu_ui_ghostty))]
@@ -921,5 +1082,85 @@ mod tests {
         assert!(window.state.quick_terminal.dock.ime_preedit.is_some());
         window.state.quick_terminal.hide();
         assert!(window.state.quick_terminal.dock.ime_preedit.is_none());
+    }
+
+    #[test]
+    fn quick_terminal_error_state_shows_error_and_retry_control() {
+        let mut window = Window::new();
+        window.state.config.animate_interface = false;
+        window.state.terminal_tabs.entries.clear();
+        window.toggle();
+        let target = window.state.quick_terminal.open.clone().expect("open target");
+        // Drain the initial CreateTerminal request.
+        while window.commands.try_recv().is_ok() {}
+        window.state.quick_terminal.created(&target, &Err("shell failed to start".into()));
+
+        window.now += 1.0 / 60.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 820.0))),
+            time: Some(window.now),
+            ..Default::default()
+        };
+        let mut out = window
+            .ctx
+            .run_ui(input, |ui| super::super::render_app(ui, &mut window.state));
+        out.textures_delta.clear();
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("shell failed to start")), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Retry"), "{texts:?}");
+    }
+
+    #[test]
+    fn shortcut_ignores_backtick_while_modal_is_open_and_toggle_restores_focus_from_find() {
+        let mut window = Window::new();
+        window.state.config.animate_interface = false;
+
+        // Backtick is suppressed when a confirmation modal is open.
+        window.state.lan.confirm_remove_host = Some(("host-1".into(), "Dev Box".into()));
+        let backtick = egui::RawInput {
+            events: vec![
+                egui::Event::Key {
+                    key: egui::Key::Backtick,
+                    physical_key: Some(egui::Key::Backtick),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Text("`".into()),
+            ],
+            ..Default::default()
+        };
+        window
+            .ctx
+            .run_pass(backtick, |ctx| {
+                handle_shortcut(ctx, &mut window.state);
+            })
+            .textures_delta
+            .clear();
+        assert_eq!(window.state.quick_terminal.open_id(), None);
+        window.state.lan.confirm_remove_host = None;
+
+        // Closing Quick Terminal while its find input is focused surrenders find focus
+        // and restores previous focus.
+        let prev_focus = egui::Id::unique("prev_focus_target");
+        window.ctx.memory_mut(|m| m.request_focus(prev_focus));
+        toggle(&window.ctx, &mut window.state);
+        let find_id = egui::Id::unique("quick_find_input");
+        window.state.quick_terminal.dock.find.open();
+        window.state.quick_terminal.dock.find.input_id = Some(find_id);
+        window.ctx.memory_mut(|m| m.request_focus(find_id));
+        assert!(window.ctx.memory(|m| m.has_focus(find_id)));
+
+        toggle(&window.ctx, &mut window.state);
+        assert_eq!(window.state.quick_terminal.open_id(), None);
+        assert!(!window.ctx.memory(|m| m.has_focus(find_id)));
+        assert!(window.ctx.memory(|m| m.has_focus(prev_focus)));
     }
 }

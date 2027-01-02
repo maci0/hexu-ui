@@ -524,3 +524,187 @@ fn split_pane_maximize_shortcut_toggles_non_destructively_and_preserves_ratios()
     assert!(!state.is_split_pane_maximized());
     assert!(state.is_split());
 }
+
+#[test]
+fn clicking_open_popup_over_inactive_split_pane_does_not_steal_pane_focus() {
+    let (ctx, mut state) = state_with_tabs(2);
+    state.config.animate_interface = false;
+    state.select_agent("tab-0".into());
+    state.split_active(crate::tabs_layout::SplitAxis::Horizontal, Some("tab-1".into()));
+    let panes = state.split_layout.as_ref().unwrap().pane_ids();
+    state.focus_split_pane(panes[0]);
+    for _ in 0..4 {
+        run_pass(&ctx, &mut state, Vec::new());
+    }
+    let (_, page) = shapes_and_page(&mut state, &ctx);
+    // Open a popup via the left pane's context menu, then press inside the right pane while a popup is open.
+    let left_hdr = Pos2::new(page.left() + 80.0, page.top() + 15.0);
+    run_pass(&ctx, &mut state, vec![egui::Event::PointerMoved(left_hdr)]);
+    for pressed in [true, false] {
+        run_pass(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerButton {
+                pos: left_hdr,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+    run_pass(&ctx, &mut state, Vec::new());
+    assert!(egui::Popup::is_any_open(&ctx), "context menu popup should be open");
+
+    let right_pane_pt = Pos2::new(page.right() - 80.0, page.top() + 120.0);
+    run_pass(
+        &ctx,
+        &mut state,
+        vec![egui::Event::PointerButton {
+            pos: right_pane_pt,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert_eq!(
+        state.split_layout.as_ref().unwrap().active_pane,
+        panes[0],
+        "clicking while a popup is open must not steal focus to an underlying inactive pane"
+    );
+}
+
+#[test]
+fn split_divider_keyboard_arrows_adjust_ratio_and_enter_resets_to_center() {
+    let (ctx, mut state) = state_with_tabs(2);
+    state.config.animate_interface = false;
+    state.select_agent("tab-0".into());
+    state.split_active(crate::tabs_layout::SplitAxis::Horizontal, Some("tab-1".into()));
+    ctx.enable_accesskit();
+
+    let mut divider_found = false;
+    let out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))),
+            ..Default::default()
+        },
+        |ui| crate::ui::render_app(ui, &mut state),
+    );
+    if let Some(update) = out.platform_output.accesskit_update {
+        for (_node_id, node) in update.nodes {
+            if node.label() == Some("Resize side-by-side panes") {
+                divider_found = true;
+                break;
+            }
+        }
+    }
+    assert!(divider_found, "AccessKit tree should expose Resize side-by-side panes slider");
+
+    // Click the divider center to focus it, then step right with ArrowRight and reset with Enter.
+    let (_, page) = shapes_and_page(&mut state, &ctx);
+    let div_pos = Pos2::new(page.center().x, page.center().y);
+    run_pass(&ctx, &mut state, vec![egui::Event::PointerMoved(div_pos)]);
+    for pressed in [true, false] {
+        run_pass(
+            &ctx,
+            &mut state,
+            vec![egui::Event::PointerButton {
+                pos: div_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+    let ratio = |s: &AppState| match s.split_layout.as_ref().unwrap().root {
+        crate::tabs_layout::SplitNode::Split { ratio, .. } => ratio,
+        _ => panic!("expected split root"),
+    };
+    let start = ratio(&state);
+    assert!((start - 0.5).abs() < 0.001);
+
+    // Focus the divider widget via memory and adjust via ArrowRight + Shift+ArrowRight, then Enter.
+    let focused_id = ctx.memory(|m| m.focused());
+    if focused_id.is_none() {
+        // Tab until the divider slider receives focus (or locate via AccessKit id).
+        for _ in 0..40 {
+            run_pass(&ctx, &mut state, press_with(Key::Tab, Modifiers::NONE));
+            let is_slider = ctx
+                .run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 820.0))),
+                        ..Default::default()
+                    },
+                    |ui| crate::ui::render_app(ui, &mut state),
+                )
+                .platform_output
+                .accesskit_update
+                .is_some_and(|u| {
+                    let focus = u.focus;
+                    u.nodes.iter().any(|(id, n)| *id == focus && n.label() == Some("Resize side-by-side panes"))
+                });
+            if is_slider {
+                break;
+            }
+        }
+    }
+    run_pass(&ctx, &mut state, press_with(Key::ArrowRight, Modifiers::NONE));
+    assert!(ratio(&state) > start + 0.015, "ArrowRight should widen first pane: {}", ratio(&state));
+
+    let after_small = ratio(&state);
+    run_pass(&ctx, &mut state, press_with(Key::ArrowRight, Modifiers::SHIFT));
+    assert!(ratio(&state) > after_small + 0.06, "Shift+ArrowRight should take a larger step");
+
+    run_pass(&ctx, &mut state, press_with(Key::Enter, Modifiers::NONE));
+    assert!((ratio(&state) - 0.5).abs() < 0.001, "Enter should reset split divider to 50%, got {}", ratio(&state));
+}
+
+#[test]
+fn empty_split_pane_hides_internal_tailremote_browser_tab_and_keeps_actions_visible() {
+    use crate::browser::BrowserTabSummary;
+
+    let (ctx, mut state) = state_with_tabs(1);
+    state.config.animate_interface = false;
+    state.show_left_sidebar = false;
+    state.agents.retain(|id, _| id == "tab-0");
+    state.open_tabs = vec!["tab-0".into()];
+    state.rebuild_sorted_agents();
+    state.select_agent("tab-0".into());
+    state.cua.tailremote_tab_id = Some("br-internal".into());
+    state.browser.tabs = vec![BrowserTabSummary {
+        browser_id: "br-internal".into(),
+        workspace_id: "w1".into(),
+        url: "http://127.0.0.1:9999/".into(),
+        title: "Internal Tailremote".into(),
+        ..BrowserTabSummary::default()
+    }];
+    state.split_active(crate::tabs_layout::SplitAxis::Horizontal, None);
+    // Force the second pane to be empty so render_empty_pane draws.
+    let panes = state.split_layout.as_ref().unwrap().pane_ids();
+    assert_eq!(panes.len(), 2);
+    state
+        .split_layout
+        .as_mut()
+        .unwrap()
+        .set_pane_content(panes[1], None);
+
+    let (shapes, _) = shapes_and_page(&mut state, &ctx);
+    let labels: Vec<&str> = shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !labels.contains(&"Internal Tailremote"),
+        "internal CUA tailremote browser tab must not appear in empty split pane picker: {labels:?}"
+    );
+    assert!(
+        labels.contains(&"Start a new tab in this pane."),
+        "empty split pane with no candidates should show concise start copy: {labels:?}"
+    );
+    assert!(
+        labels.contains(&"Close pane"),
+        "empty split pane should keep Close pane button visible: {labels:?}"
+    );
+}

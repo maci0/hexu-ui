@@ -90,18 +90,61 @@ pub(crate) fn workspace_project_icon<'a>(
 }
 
 fn push_truncated_chars(out: &mut String, text: &str, max_chars: usize) {
-    let mut chars = text.chars();
-    for _ in 0..max_chars {
-        let Some(ch) = chars.next() else {
-            return;
-        };
-        out.push(ch);
-    }
-    if chars.next().is_some() {
-        if let Some((idx, _)) = out.char_indices().next_back() {
-            out.truncate(idx);
+    let start = out.len();
+    let mut written = 0usize;
+    let mut pending_space = false;
+    let mut overflow = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if written > 0 {
+                pending_space = true;
+            }
+            continue;
         }
+        if pending_space {
+            if written >= max_chars {
+                overflow = true;
+                break;
+            }
+            out.push(' ');
+            written += 1;
+            pending_space = false;
+        }
+        if written >= max_chars {
+            overflow = true;
+            break;
+        }
+        out.push(ch);
+        written += 1;
+    }
+    if overflow {
+        if let Some((idx, _)) = out[start..].char_indices().next_back() {
+            out.truncate(start + idx);
+        }
+        let trimmed = out[start..].trim_end().len();
+        out.truncate(start + trimmed);
         out.push('…');
+    }
+}
+
+fn push_clean_single_line(out: &mut String, text: &str) {
+    push_truncated_chars(out, text, usize::MAX);
+}
+
+fn push_sep_workspace(
+    state: &AppState,
+    ws: &crate::protocol::WorkspaceDescriptor,
+    out: &mut String,
+    start_len: usize,
+) {
+    let before = out.len();
+    if before > start_len {
+        out.push_str(" · ");
+    }
+    let after_sep = out.len();
+    write_workspace_short_label(state, ws, out);
+    if out.len() == after_sep {
+        out.truncate(before);
     }
 }
 
@@ -114,6 +157,19 @@ pub(super) fn write_workspace_short_label(
     let ws_name = ws.sidebar_name(state.config.workspace_names).trim();
     let branch = ws.branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let slug = ws.worktree_slug.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let push_pair = |out: &mut String, first: &str, second: &str| {
+        let before = out.len();
+        push_clean_single_line(out, first);
+        let after_first = out.len();
+        if after_first > before {
+            out.push('/');
+        }
+        let before_second = out.len();
+        push_clean_single_line(out, second);
+        if out.len() == before_second && after_first > before {
+            out.truncate(after_first);
+        }
+    };
     if ws.is_worktree() {
         let wt_name = if !ws_name.is_empty() && !ws_name.eq_ignore_ascii_case(project) {
             ws_name
@@ -121,32 +177,28 @@ pub(super) fn write_workspace_short_label(
             branch.or(slug).unwrap_or(ws_name)
         };
         if !project.is_empty() && !wt_name.is_empty() && !wt_name.eq_ignore_ascii_case(project) {
-            out.push_str(project);
-            out.push('/');
-            out.push_str(wt_name);
+            push_pair(out, project, wt_name);
         } else if !wt_name.is_empty() {
-            out.push_str(wt_name);
+            push_clean_single_line(out, wt_name);
         } else {
-            out.push_str(project);
+            push_clean_single_line(out, project);
         }
     } else if crate::protocol::is_main_name(ws_name) {
         if !project.is_empty() {
-            out.push_str(project);
             if let Some(b) = ws.telling_branch() {
-                out.push('/');
-                out.push_str(b);
+                push_pair(out, project, b);
+            } else {
+                push_clean_single_line(out, project);
             }
         } else {
-            out.push_str(ws_name);
+            push_clean_single_line(out, ws_name);
         }
     } else if !project.is_empty() && !ws_name.is_empty() && !ws_name.eq_ignore_ascii_case(project) {
-        out.push_str(project);
-        out.push('/');
-        out.push_str(ws_name);
+        push_pair(out, project, ws_name);
     } else if !ws_name.is_empty() {
-        out.push_str(ws_name);
+        push_clean_single_line(out, ws_name);
     } else {
-        out.push_str(project);
+        push_clean_single_line(out, project);
     }
 }
 
@@ -203,58 +255,75 @@ pub fn write_window_title(state: &AppState, out: &mut String) {
             } else {
                 None
             };
-            let has_ws_part = ws.is_some() || fallback_project.is_some();
+            let ws_has_label = ws.is_some_and(|w| {
+                !workspace_project_name(state, w).trim().is_empty()
+                    || !w.sidebar_name(state.config.workspace_names).trim().is_empty()
+                    || w.branch.as_deref().is_some_and(|b| !b.trim().is_empty())
+                    || w.worktree_slug.as_deref().is_some_and(|s| !s.trim().is_empty())
+            });
+            let has_ws_part = ws_has_label || fallback_project.is_some();
             if let Some(title) = agent_title
                 && (!has_ws_part || !ws_matches_agent(title))
             {
                 push_truncated_chars(out, title, MAX_WINDOW_TITLE_AGENT_CHARS);
-                if has_ws_part {
-                    out.push_str(" · ");
-                }
             }
             if let Some(ws) = ws {
-                write_workspace_short_label(state, ws, out);
+                push_sep_workspace(state, ws, out, start_len);
             } else if let Some(project) = fallback_project {
-                out.push_str(project);
+                let before = out.len();
+                if before > start_len {
+                    out.push_str(" · ");
+                }
+                let after_sep = out.len();
+                push_clean_single_line(out, project);
+                if out.len() == after_sep {
+                    out.truncate(before);
+                }
             }
         }
         ActiveView::Terminal | ActiveView::Browser => {
             if let Some(label) = view_label(state) {
-                out.push_str(label);
+                push_clean_single_line(out, label);
             }
             if let Some(ws) = active_workspace(state) {
-                out.push_str(" · ");
-                write_workspace_short_label(state, ws, out);
+                push_sep_workspace(state, ws, out, start_len);
             }
         }
         ActiveView::Cua => {
             if let Some(label) = view_label(state) {
-                out.push_str(label);
+                push_clean_single_line(out, label);
             }
-            if let Some(host) = state.cua_remote_host_label() {
-                out.push_str(" · ");
-                out.push_str(&host);
+            if let Some(host) = state.cua_remote_host_label()
+                && !host.trim().is_empty()
+            {
+                let before = out.len();
+                if before > start_len {
+                    out.push_str(" · ");
+                }
+                let after_sep = out.len();
+                push_clean_single_line(out, host.trim());
+                if out.len() == after_sep {
+                    out.truncate(before);
+                }
             } else if let Some(ws) = active_workspace(state) {
-                out.push_str(" · ");
-                write_workspace_short_label(state, ws, out);
+                push_sep_workspace(state, ws, out, start_len);
             }
         }
         ActiveView::NewWorkspace => {
             if let Some(label) = view_label(state) {
-                out.push_str(label);
+                push_clean_single_line(out, label);
             }
             if state.starts_agent_in().is_some()
                 && let Some(ws) = active_workspace(state)
             {
-                out.push_str(" · ");
-                write_workspace_short_label(state, ws, out);
+                push_sep_workspace(state, ws, out, start_len);
             }
         }
         _ => {
             if let Some(label) = view_label(state)
                 && !label.is_empty()
             {
-                out.push_str(label);
+                push_clean_single_line(out, label);
             }
         }
     }

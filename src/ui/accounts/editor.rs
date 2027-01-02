@@ -7,8 +7,8 @@ use crate::plugins::SubscriptionsStateView;
 use crate::theme::ui_row;
 use crate::ui::settings::setting_row;
 use crate::ui::widgets::{
-    CONTROL_HEIGHT, Tone, checkbox, fact_row, hairline, notice, paint_cached_text, paint_focus_ring, paint_hover,
-    paint_icon, paint_truncated_text, segmented_control, stepper_in_words, tooltip,
+    CONTROL_HEIGHT, MENU_ROW_HEIGHT, Tone, checkbox, fact_row, hairline, notice, paint_cached_text, paint_focus_ring,
+    paint_hover, paint_icon, paint_truncated_text, segmented_control, stepper_in_words, tooltip,
 };
 use egui::{Align, Align2, CornerRadius, Layout, Sense, Stroke, StrokeKind, Vec2};
 use serde_json::{Value, json};
@@ -88,11 +88,13 @@ fn field(ui: &mut Ui, p: &Palette, data: &mut Value, key: &str, label: &str) {
 
 /// Two short fields beside each other.
 fn field_pair(ui: &mut Ui, p: &Palette, data: &mut Value, fields: [(&str, &str); 2]) {
-    ui.spacing_mut().item_spacing.x = 12.0;
-    ui.columns(2, |sides| {
-        for (ui, (key, label)) in sides.iter_mut().zip(fields) {
-            field(ui, p, data, key, label);
-        }
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.columns(2, |sides| {
+            for (ui, (key, label)) in sides.iter_mut().zip(fields) {
+                field(ui, p, data, key, label);
+            }
+        });
     });
 }
 
@@ -145,18 +147,43 @@ fn secondary(ui: &mut Ui, p: &Palette, label: &str) -> bool {
     TextButton::new(ButtonKind::Secondary, label).show(ui, p).clicked()
 }
 
+fn visible_rows(ui: &mut Ui, count: usize, row_h: f32, mut draw: impl FnMut(&mut Ui, usize)) {
+    let top = ui.cursor().top();
+    let first = (((ui.clip_rect().top() - top) / row_h).floor() as usize).min(count);
+    let end = (((ui.clip_rect().bottom() - top) / row_h).ceil() as usize).clamp(first, count);
+    if first > 0 {
+        ui.add_space(first as f32 * row_h);
+    }
+    for i in first..end {
+        draw(ui, i);
+    }
+    if end < count {
+        ui.add_space((count - end) as f32 * row_h);
+    }
+}
+
 /// A way to go on, such as a kind of account to add.
 fn way(ui: &mut Ui, p: &Palette, icon: Icon, title: &str, detail: &str) -> bool {
     let size = Vec2::new(ui.available_width(), ui_row(50.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let radius = CornerRadius::same(if p.win2k { 0 } else { 8 });
-    paint_hover(ui, p, resp.id, rect, radius, resp.hovered() || resp.has_focus());
-    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.border), StrokeKind::Inside);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hot = resp.hovered() || resp.has_focus();
+    let radius = CornerRadius::same(if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        8
+    });
+    paint_hover(ui, p, resp.id, rect, radius, hot);
+    let border = if hot { p.hover_border() } else { p.border };
+    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
     paint_focus_ring(ui, p, rect, &resp);
     let cy = rect.center().y;
-    paint_icon(ui, icon, rect.left_center() + Vec2::new(22.0, 0.0), 16.0, p.foreground_muted);
-    paint_icon(ui, Icon::ChevronRight, rect.right_center() - Vec2::new(18.0, 0.0), 14.0, p.foreground_muted);
-    let (left, room) = (rect.left() + 42.0, rect.width() - 42.0 - 32.0);
+    let tint = if hot { p.foreground } else { p.foreground_muted };
+    paint_icon(ui, icon, rect.left_center() + Vec2::new(22.0, 0.0), 16.0, tint);
+    paint_icon(ui, Icon::ChevronRight, rect.right_center() - Vec2::new(18.0, 0.0), 14.0, tint);
+    let (left, room) = (rect.left() + 42.0, (rect.width() - 42.0 - 32.0).max(0.0));
     let title_font = ui_font(Weight::Medium, 13.0);
     paint_truncated_text(ui.painter(), left, cy - ui_row(9.0), room, title, title_font, p.foreground);
     let detail_font = ui_font(Weight::Regular, 12.0);
@@ -250,9 +277,10 @@ fn settings(ui: &mut Ui, p: &Palette, v: &mut Value, subs: &SubscriptionsStateVi
     note(ui, p, "Accounts follow this value until you change theirs.");
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for a in &subs.accounts {
+        visible_rows(ui, subs.accounts.len(), ui_row(CONTROL_HEIGHT), |ui, i| {
+            let a = &subs.accounts[i];
             ui.push_id(&a.id, |ui| account_alert(ui, p, v, a));
-        }
+        });
     });
 }
 
@@ -289,14 +317,21 @@ fn fallback_rules(ui: &mut Ui, p: &Palette, v: &mut Value) {
     let mut remove = None;
     for (i, rule) in rules.iter_mut().enumerate() {
         let frame = egui::Frame::new()
+            .fill(p.surface0)
             .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(if p.win2k { 0 } else { 8 }))
+            .corner_radius(CornerRadius::same(if p.win2k || p.macos9 || p.nextstep {
+                0
+            } else if p.winxp {
+                4
+            } else {
+                8
+            }))
             .inner_margin(egui::Margin::same(12));
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.push_id(("rule", i), |ui| {
                 row(ui, p, &format!("Rule {}", i + 1), |ui| {
-                    if IconButton::new(Icon::Trash, "Remove the rule").danger().small().show(ui, p).clicked() {
+                    if IconButton::new(Icon::Trash, "Remove rule").danger().small().show(ui, p).clicked() {
                         remove = Some(i);
                     }
                     let choices = [("claude", "Claude"), ("codex", "Codex"), ("antigravity", "Antigravity")];
@@ -480,9 +515,15 @@ pub(super) fn editor(
                 }
                 step = Some(Step::Query("subscriptions.vertex", input));
             }
-            for item in f.result.as_array().into_iter().flatten() {
-                let traffic = format!("{} · {}% of the traffic", string(&item["endpoint"]), item["traffic"]);
-                fact_row(ui, p, string(&item["name"]), &traffic);
+            if let Some(items) = f.result.as_array() {
+                if items.is_empty() {
+                    note(ui, p, "No endpoints found.");
+                } else {
+                    for item in items {
+                        let traffic = format!("{} · {}% of the traffic", string(&item["endpoint"]), item["traffic"]);
+                        fact_row(ui, p, string(&item["name"]), &traffic);
+                    }
+                }
             }
         }
         Import => {
@@ -491,7 +532,8 @@ pub(super) fn editor(
             if let Some(found) = found {
                 named(ui, p, "Folders found on the host", |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    for path in found {
+                    visible_rows(ui, found.len(), ui_row(MENU_ROW_HEIGHT), |ui, i| {
+                        let path = &found[i];
                         let row = MenuRow {
                             icon: Some(Icon::Folder),
                             label: string(path),
@@ -501,7 +543,7 @@ pub(super) fn editor(
                         if menu_row(ui, p, row).clicked() {
                             v["path"] = path.clone();
                         }
-                    }
+                    });
                 });
             }
         }
@@ -556,20 +598,24 @@ pub(super) fn editor(
             }
         }
         Ceiling => {
-            named(ui, p, "Usage window", |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let mut windows: Vec<_> = a.and_then(|a| a.usage.as_ref()).into_iter().flat_map(|u| &u.windows).collect();
-                windows.sort_by_key(|w| w.rank());
-                for w in windows {
-                    let selected = v["windowId"] == w.id;
-                    let detail = format!("{:.0}% used", w.used_percent);
-                    let row = MenuRow { label: &w.label, detail: &detail, selected, ..Default::default() };
-                    if menu_row(ui, p, row).clicked() {
-                        v["windowId"] = json!(w.id);
-                        v["percent"] = json!(a.map_or(100.0, |a| a.ceiling(w)) as u8);
+            let mut windows: Vec<_> = a.and_then(|a| a.usage.as_ref()).into_iter().flat_map(|u| &u.windows).collect();
+            windows.sort_by_key(|w| w.rank());
+            if windows.is_empty() {
+                note(ui, p, "No usage windows available yet.");
+            } else {
+                named(ui, p, "Usage window", |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for w in windows {
+                        let selected = v["windowId"] == w.id;
+                        let detail = format!("{:.0}% used", w.used_percent);
+                        let row = MenuRow { label: &w.label, detail: &detail, selected, ..Default::default() };
+                        if menu_row(ui, p, row).clicked() {
+                            v["windowId"] = json!(w.id);
+                            v["percent"] = json!(a.map_or(100.0, |a| a.ceiling(w)) as u8);
+                        }
                     }
-                }
-            });
+                });
+            }
             if v["windowId"].is_string() {
                 let limit: Words = |n| if n >= 100 { "No limit".into() } else { format!("{n}%") };
                 number(ui, p, &mut v["percent"], "Stop using the account at", 1, 100, limit);
@@ -586,15 +632,21 @@ pub(super) fn editor(
         Activity => activity(ui, p, &f.result),
         Preview => {
             hinted_field(ui, p, v, "model", "Model ID", "Any model");
-            named(ui, p, "Pretend that an account is unavailable", |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for account in subs.accounts.iter().filter(|a| a.family == family) {
-                    let selected = v["unavailable"] == account.id;
-                    if menu_row(ui, p, MenuRow { label: &account.label, selected, ..Default::default() }).clicked() {
-                        v["unavailable"] = json!(if selected { "" } else { &account.id });
-                    }
-                }
-            });
+            let family_accounts: Vec<_> = subs.accounts.iter().filter(|a| a.family == family).collect();
+            if family_accounts.is_empty() {
+                note(ui, p, "No accounts in this provider yet.");
+            } else {
+                named(ui, p, "Pretend that an account is unavailable", |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    visible_rows(ui, family_accounts.len(), ui_row(MENU_ROW_HEIGHT), |ui, i| {
+                        let account = family_accounts[i];
+                        let selected = v["unavailable"] == account.id;
+                        if menu_row(ui, p, MenuRow { label: &account.label, selected, ..Default::default() }).clicked() {
+                            v["unavailable"] = json!(if selected { "" } else { &account.id });
+                        }
+                    });
+                });
+            }
             if f.loaded {
                 part(ui, p, "The next agent");
                 let selected = f.result["selected"].as_str().filter(|s| !s.is_empty()).unwrap_or("None");
@@ -649,36 +701,49 @@ pub(super) fn editor(
         }
         Order => {
             let mut ids = v[family].as_array().cloned().unwrap_or_default();
-            let accounts = || subs.accounts.iter().filter(|a| a.family == family);
-            ids.retain(|id| accounts().any(|a| a.id == string(id)));
-            for a in accounts() {
-                if !ids.iter().any(|id| id == &a.id) {
+            let by_id: std::collections::HashMap<&str, &SubscriptionAccount> = subs
+                .accounts
+                .iter()
+                .filter(|a| a.family == family)
+                .map(|a| (a.id.as_str(), a))
+                .collect();
+            let mut seen = std::collections::HashSet::with_capacity(by_id.len());
+            ids.retain(|id| {
+                let key = string(id);
+                by_id.contains_key(key) && seen.insert(key.to_owned())
+            });
+            for a in subs.accounts.iter().filter(|a| a.family == family) {
+                if seen.insert(a.id.clone()) {
                     ids.push(json!(a.id));
                 }
             }
-            let mut swap = None;
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for (i, id) in ids.iter().enumerate() {
-                    let Some(a) = accounts().find(|a| a.id == string(id)) else { continue };
-                    ui.push_id(&a.id, |ui| {
-                        row(ui, p, &a.label, |ui| {
-                            for (icon, name, can, to) in [
-                                (Icon::ChevronDown, "down", i + 1 < ids.len(), i + 1),
-                                (Icon::ChevronUp, "up", i > 0, i.saturating_sub(1)),
-                            ] {
-                                let tip = format!("Move {} {name}", a.label);
-                                let button = IconButton::new(icon, &tip).small();
-                                if ui.add_enabled_ui(can, |ui| button.show(ui, p)).inner.clicked() {
-                                    swap = Some((i, to));
+            if ids.is_empty() {
+                note(ui, p, "No accounts in this group yet.");
+            } else {
+                let mut swap = None;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    visible_rows(ui, ids.len(), ui_row(CONTROL_HEIGHT), |ui, i| {
+                        let Some(a) = by_id.get(string(&ids[i])).copied() else { return };
+                        ui.push_id(&a.id, |ui| {
+                            row(ui, p, &a.label, |ui| {
+                                for (icon, name, can, to) in [
+                                    (Icon::ChevronDown, "down", i + 1 < ids.len(), i + 1),
+                                    (Icon::ChevronUp, "up", i > 0, i.saturating_sub(1)),
+                                ] {
+                                    let tip = format!("Move {} {name}", a.label);
+                                    let button = IconButton::new(icon, &tip).small();
+                                    if ui.add_enabled_ui(can, |ui| button.show(ui, p)).inner.clicked() {
+                                        swap = Some((i, to));
+                                    }
                                 }
-                            }
+                            });
                         });
                     });
+                });
+                if let Some((i, to)) = swap {
+                    ids.swap(i, to);
                 }
-            });
-            if let Some((i, to)) = swap {
-                ids.swap(i, to);
             }
             v[family] = Value::Array(ids);
         }
@@ -835,7 +900,8 @@ fn backups(ui: &mut Ui, p: &Palette, result: &Value, choice: &mut String) {
     note(ui, p, "The accounts as they are now are saved before a backup is restored.");
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        for b in list {
+        visible_rows(ui, list.len(), ui_row(MENU_ROW_HEIGHT), |ui, i| {
+            let b = &list[i];
             let name = string(&b["name"]);
             let time = b["at"].as_str().map(clock_time).filter(|time| !time.is_empty());
             let count = plural(b["accountCount"].as_u64().unwrap_or_default() as usize, "account");
@@ -849,7 +915,7 @@ fn backups(ui: &mut Ui, p: &Palette, result: &Value, choice: &mut String) {
             if menu_row(ui, p, row).clicked() {
                 *choice = name.into();
             }
-        }
+        });
     });
     let Some(picked) = list.iter().find(|b| !choice.is_empty() && string(&b["name"]) == choice) else { return };
     part(ui, p, "What this backup holds");
@@ -877,12 +943,11 @@ fn activity(ui: &mut Ui, p: &Palette, result: &Value) {
         return;
     }
     ui.spacing_mut().item_spacing.y = 0.0;
-    for (i, event) in events.iter().enumerate() {
-        let size = Vec2::new(ui.available_width(), ui_row(48.0));
+    let row_h = ui_row(48.0);
+    visible_rows(ui, events.len(), row_h, |ui, i| {
+        let event = &events[i];
+        let size = Vec2::new(ui.available_width(), row_h);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
-        if !ui.is_rect_visible(rect) {
-            continue;
-        }
         if i > 0 {
             ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, p.border));
         }
@@ -896,7 +961,11 @@ fn activity(ui: &mut Ui, p: &Palette, result: &Value) {
         let reason = string(&event["reason"]);
         let time = clock_time(string(&event["at"]));
         let (top, bottom) = (rect.center().y - ui_row(9.0), rect.center().y + ui_row(9.0));
-        let color = if tone == Tone::Neutral { p.foreground_muted } else { tone.color(p) };
+        let color = if tone == Tone::Neutral {
+            p.foreground_muted
+        } else {
+            p.status_text(tone.color(p), p.surface1)
+        };
         paint_icon(ui, icon, egui::pos2(rect.left() + 8.0, top), 16.0, color);
         let small = ui_font(Weight::Regular, 12.0);
         let at = egui::pos2(rect.right(), top);
@@ -904,12 +973,28 @@ fn activity(ui: &mut Ui, p: &Palette, result: &Value) {
             paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, &time, small.clone(), p.foreground_muted);
         let left = rect.left() + 26.0;
         let font = ui_font(Weight::Medium, 13.0);
-        paint_truncated_text(ui.painter(), left, top, time_rect.left() - 12.0 - left, &title, font, p.foreground);
-        paint_truncated_text(ui.painter(), left, bottom, rect.right() - left, reason, small, p.foreground_muted);
-        let whole = format!("{title}\n{reason}");
+        paint_truncated_text(
+            ui.painter(),
+            left,
+            top,
+            (time_rect.left() - 12.0 - left).max(0.0),
+            &title,
+            font,
+            p.foreground,
+        );
+        paint_truncated_text(
+            ui.painter(),
+            left,
+            bottom,
+            (rect.right() - left).max(0.0),
+            reason,
+            small,
+            p.foreground_muted,
+        );
+        let whole = if reason.is_empty() { title } else { format!("{title}\n{reason}") };
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{whole}, {time}")));
         tooltip(resp, p, &whole, None);
-    }
+    });
 }
 
 fn rates(ui: &mut Ui, p: &Palette, v: &mut Value) {
@@ -932,8 +1017,19 @@ fn prices(ui: &mut Ui, p: &Palette, v: &mut Value, model: &mut String) {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let name = model.trim().to_owned();
                 let button = TextButton::new(ButtonKind::Secondary, "Add price").enabled(!name.is_empty());
-                let add = button.show(ui, p).clicked();
-                text_field(ui, p, "model_price", model, "", ui.available_width(), FieldStyle::default());
+                let mut add = button.show(ui, p).clicked();
+                let field = text_field(
+                    ui,
+                    p,
+                    "model_price",
+                    model,
+                    "Model name",
+                    ui.available_width(),
+                    FieldStyle::default(),
+                );
+                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    add = true;
+                }
                 if add && !name.is_empty() {
                     if v["prices"].get(&name).is_none() {
                         v["prices"][&name] = json!({});
@@ -944,11 +1040,16 @@ fn prices(ui: &mut Ui, p: &Palette, v: &mut Value, model: &mut String) {
         );
     });
     if let Some(prices) = v["prices"].as_object_mut() {
+        let mut first = true;
         prices.retain(|name, price| {
+            if !first {
+                ui.add_space(6.0);
+            }
+            first = false;
             let mut keep = true;
             ui.push_id(name, |ui| {
                 row(ui, p, name, |ui| {
-                    let tip = format!("Remove the prices of {name}");
+                    let tip = format!("Remove prices for {name}");
                     keep = !IconButton::new(Icon::Trash, &tip).danger().small().show(ui, p).clicked();
                 });
                 rates(ui, p, price);
@@ -982,18 +1083,20 @@ fn plan(ui: &mut Ui, p: &Palette, v: &mut Value, api: bool) {
         }
         field(ui, p, plan, "usd", "Monthly budget in USD");
         number(ui, p, &mut plan["day"], "Day of the month it starts again", 1, 31, |n| n.to_string());
-        ui.spacing_mut().item_spacing.x = 12.0;
-        ui.columns(2, |sides| {
-            hinted_field(&mut sides[0], p, plan, "time", "Time of that day", "00:00");
-            hinted_field(&mut sides[1], p, plan, "zone", "Time zone", "UTC");
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.columns(2, |sides| {
+                hinted_field(&mut sides[0], p, plan, "time", "Time of that day", "00:00");
+                hinted_field(&mut sides[1], p, plan, "zone", "Time zone", "UTC");
+            });
         });
         part(ui, p, "Prices in USD per million tokens");
         rates(ui, p, plan);
-        "Remove the budget"
+        "Remove budget"
     } else {
         hinted_field(ui, p, plan, "date", "Renewal date", "2027-01-31");
         checks(ui, p, plan, &[("estimated", "The date is an estimate")]);
-        "Remove the date"
+        "Remove renewal date"
     };
     if TextButton::new(ButtonKind::Secondary, button).icon(Icon::Trash).show(ui, p).clicked() {
         *plan = Value::Null;

@@ -16,7 +16,7 @@ use crate::icons::Icon;
 use crate::motion;
 use crate::pane::{self, Pane, Part};
 use crate::session::{recall, recall_context_open, recall_turn_open, remember, remember_flag};
-use crate::state::{TimelineRow, TimelineRowKind, open_key};
+use crate::state::{TimelineRow, TimelineRowKind, is_tool_running_status, open_key};
 use crate::theme::ui_row;
 use crate::ui::widgets::{Tone, notice};
 use crate::ui::{execution_timeline, find};
@@ -112,6 +112,7 @@ pub(super) fn show_rows(
     // Rows before these indices belong to a turn whose header is closed or open.
     let (mut hidden_until, mut nested_until) = (0, 0);
     let mut rail_top = 0.0;
+    let mut rail_open = false;
     let mut turn_start_secs: Option<i64> = None;
     let mut last = None;
     let sent = last_user.filter(|_| motion::has_sent(ctx.agent_id));
@@ -156,6 +157,12 @@ pub(super) fn show_rows(
     let mut cold_skipped = false;
 
     while i < rows.len() {
+        if rail_open && i >= nested_until {
+            let x = (ui.max_rect().left() + ICON_X).floor() + 0.5;
+            let rail = Stroke::new(1.0, ctx.p.tree_guide);
+            ui.painter().vline(x, rail_top..=cur_y, rail);
+            rail_open = false;
+        }
         if matches!(rows[i].kind, TimelineRowKind::User { .. }) {
             turn_start_secs = rows[i].ts_secs;
         } else if turn_start_secs.is_none() {
@@ -208,6 +215,7 @@ pub(super) fn show_rows(
             if open {
                 nested_until = reply;
                 rail_top = cur_y;
+                rail_open = true;
             } else {
                 hidden_until = reply;
                 if ctx.wanted.is_some_and(|id| rows[i..reply].iter().any(|row| row.id == id)) {
@@ -341,16 +349,17 @@ pub(super) fn show_rows(
         let mut row_key = u64::from(turn.is_latest)
             | (u64::from(nested) << 1)
             | (u64::from(ctx.live) << 2)
-            | ((img_gen & ((1u64 << 52) - 1)) << 3)
-            | (bubble_pct << 55)
-            | (u64::from(ctx_open) << 63);
+            | ((img_gen & ((1u64 << 45) - 1)) << 3)
+            | (bubble_pct << 48)
+            | (u64::from(ctx_open) << 57)
+            | (u64::from(selected) << 58);
         if ctx.find_key != 0 {
             row_key ^= ctx.find_key.rotate_left(17);
         }
         if is_user && ctx.turn_navigation {
-            row_key ^= 1 << 61;
+            row_key |= 1 << 55;
         } else if ctx.fork_turn && matches!(rows[i].kind, TimelineRowKind::Assistant { .. }) {
-            row_key ^= 1 << 62;
+            row_key |= 1 << 56;
         }
         let part = Part {
             live: live || ctx.find_key != 0 || matches!(rows[i].kind, TimelineRowKind::Compaction { .. }),
@@ -387,11 +396,17 @@ pub(super) fn show_rows(
         }
         ctx.anchor.note(rows[i].id, top);
         i += shown;
-        if nested && i >= nested_until {
+        if rail_open && i >= nested_until {
             let x = (ui.max_rect().left() + ICON_X).floor() + 0.5;
             let rail = Stroke::new(1.0, ctx.p.tree_guide);
             ui.painter().vline(x, rail_top..=cur_y, rail);
+            rail_open = false;
         }
+    }
+    if rail_open {
+        let x = (ui.max_rect().left() + ICON_X).floor() + 0.5;
+        let rail = Stroke::new(1.0, ctx.p.tree_guide);
+        ui.painter().vline(x, rail_top..=cur_y, rail);
     }
     if skipped_space > 0.0 {
         ui.add_space(skipped_space);
@@ -429,7 +444,11 @@ pub(super) fn show_rows(
         if !rows.is_empty() {
             ui.add_space(ctx.opts.message_gap);
         }
-        let now_secs = jiff::Timestamp::now().as_second();
+        let now_secs = if ctx.now_secs > 0 {
+            ctx.now_secs
+        } else {
+            jiff::Timestamp::now().as_second()
+        };
         let elapsed_secs = turn_start_secs.map(|start| now_secs.saturating_sub(start).max(0));
         let quiet_secs = ctx.quiet_secs.or_else(|| {
             let last_ts = rows.last().and_then(|r| r.ts_secs).or(turn_start_secs)?;
@@ -518,7 +537,7 @@ impl Estimates {
                     let img_rows = images.len().div_ceil(per_row);
                     img_rows as f32 * 96.0 + if user_text.is_empty() { 0.0 } else { 8.0 }
                 };
-                body + ctx_h + img_h + 26.0 + FOOTER_HEIGHT
+                body + ctx_h + img_h + 26.0 + ui_row(FOOTER_HEIGHT)
             }
             TimelineRowKind::Assistant { md, .. } => {
                 if let Some(card) = crate::state::parse_goal_timeline_card(&md.source) {
@@ -533,10 +552,10 @@ impl Estimates {
                         h += 10.0 + self.text(rem, self.chars);
                     }
                     let img_h = md.image_block_count().min(4) as f32 * 360.0;
-                    (h + img_h + FOOTER_HEIGHT + 8.0).max(52.0)
+                    (h + img_h + ui_row(FOOTER_HEIGHT) + 8.0).max(52.0)
                 } else {
                     let img_h = md.image_block_count().min(4) as f32 * 360.0;
-                    (self.text(&md.source, self.chars) + img_h + FOOTER_HEIGHT + 8.0).max(44.0)
+                    (self.text(&md.source, self.chars) + img_h + ui_row(FOOTER_HEIGHT) + 8.0).max(44.0)
                 }
             }
             TimelineRowKind::Reasoning { md, expanded } => {
@@ -735,7 +754,7 @@ fn show_turn_header(
     ctx: &RowContext<'_>,
 ) -> bool {
     let key = turn_key(user_row);
-    let (mut calls, mut failed, mut messages) = (0, 0, 0);
+    let (mut calls, mut failed, mut unfinished, mut messages) = (0, 0, 0, 0);
     let mut reading = false;
     for row in folded {
         match &row.kind {
@@ -746,7 +765,12 @@ fn show_turn_header(
                 ..
             } => {
                 calls += 1;
-                failed += usize::from(status == "failed" || error.is_some());
+                let is_failed =
+                    status == "failed" || error.as_deref().is_some_and(|s| !s.trim().is_empty());
+                failed += usize::from(is_failed);
+                if !is_failed && is_tool_running_status(status) {
+                    unfinished += 1;
+                }
                 reading |= expanded;
             }
             TimelineRowKind::Assistant { .. } => messages += 1,
@@ -763,7 +787,7 @@ fn show_turn_header(
     let header = RowHeader {
         icon: Icon::Summary,
         label: &label,
-        note: &tool_counts(0, failed, 0),
+        note: &tool_counts(0, failed, unfinished),
         summary: "",
         is_path: false,
         diff_stats: (0, 0),
@@ -873,9 +897,10 @@ fn show_row(
     if ctx.opts.rich_turn_footer && !row.turn_metrics.is_empty()
         && !matches!(row.kind, TimelineRowKind::Assistant { .. })
     {
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             show_metrics_button(ui, ctx, row.id, &row.turn_metrics, latest && !ctx.live);
-            ui.label(time_text(ctx.p, &metric_summary(ctx, &row.turn_metrics)));
+            ui.add(egui::Label::new(time_text(ctx.p, &metric_summary(ctx, &row.turn_metrics))).truncate());
         });
     }
 }
@@ -962,5 +987,75 @@ mod tests {
         opts.agent_steps = Some(AgentStepsLevel::Simple);
         assert_eq!(gap_below_steps(&rows, &opts), 10.0);
         assert_eq!(gap_below_steps(&[], &opts), 0.0);
+    }
+
+    #[test]
+    fn open_folded_turn_still_draws_tree_guide_rail_when_trailing_row_is_hidden() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        let mut tl = crate::state::AgentTimeline::new("agent-0");
+        tl.loaded = true;
+        tl.push_item(
+            serde_json::from_value(json!({"type": "user_message", "text": "Inspect"})).unwrap(),
+            "2026-12-31T01:00:00Z",
+            Some(1),
+        );
+        let user_id = tl.rows[0].id;
+        tl.push_item(
+            serde_json::from_value(json!({"type": "tool_call", "callId": "c1", "name": "Read", "status": "completed"})).unwrap(),
+            "2026-12-31T01:00:01Z",
+            Some(2),
+        );
+        tl.push_item(
+            serde_json::from_value(json!({"type": "reasoning", "text": "Thinking through details"})).unwrap(),
+            "2026-12-31T01:00:02Z",
+            Some(3),
+        );
+        tl.push_item(
+            serde_json::from_value(json!({"type": "assistant_message", "text": "All done", "messageId": "m1"})).unwrap(),
+            "2026-12-31T01:00:03Z",
+            Some(4),
+        );
+        let key = turn_key(user_id);
+        remember(&key, true);
+        state.timelines.insert("agent-0".into(), tl);
+
+        let opts = TimelineOpts {
+            content_width: ContentWidthPreset::Default,
+            user_bubble_percent: 75,
+            content_font_size: 14.0,
+            code_font_size: 12.0,
+            auto_expand_reasoning: false,
+            display: ChatDisplay::CollapseTurns,
+            message_gap: 12.0,
+            tool_gap: 4.0,
+            agent_steps: Some(AgentStepsLevel::Standard),
+            tool_icons: true,
+            open_failed_calls: false,
+            block_details_panel: false,
+            rich_turn_footer: false,
+            quote_actions: false,
+        };
+        let p = state.palette;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+                ..Default::default()
+            },
+            |ui| {
+                super::super::show_timeline_for(ui, &mut state, opts, "agent-0".into(), None, true);
+            },
+        );
+        out.textures_delta.clear();
+        crate::session::forget(&key);
+
+        let has_rail = out.shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::LineSegment { points, stroke } => {
+                stroke.color == p.tree_guide
+                    && (points[0].x - points[1].x).abs() < 0.5
+                    && (points[1].y - points[0].y).abs() > 8.0
+            }
+            _ => false,
+        });
+        assert!(has_rail, "expected tree_guide rail to be painted when trailing reasoning row is hidden");
     }
 }

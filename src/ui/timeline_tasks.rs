@@ -29,12 +29,14 @@ use crate::ui::timeline::{
 };
 use crate::ui::frame_stats;
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, IconButton, MenuRow, TextButton, Tone, cached_no_wrap_galley,
-    clear_of_fades, context_menu, copy_button, elided_galley, first_baseline,
-    empty_state, hairline, hover_fill, key_hints, neutral_fill, label_at, menu_row, menu_separator, notice, page_header, paint_cached_text,
-    paint_file_icon, paint_hover, paint_icon, paint_meter_mark, paint_status_indicator, paint_truncated_text, painted_fill,
-    pointer_in, row_galley_top, search_field_with_key, segmented_control, show_with_end_fades,
-    name_button, tooltip, truncated_galley, ui_text, wrapped_galley, menu_caption,
+    ButtonKind, CONTROL_HEIGHT, CONTROL_RADIUS, IconButton, MenuRow, TextButton, Tone,
+    cached_no_wrap_galley, clear_of_fades, confirm_dialog, context_menu, copy_button,
+    elided_galley, empty_state, first_baseline, frame_render_metrics, hairline, has_open_menu,
+    hover_fill, key_hints, label_at, menu_caption, menu_row, menu_separator, muted, neutral_fill,
+    notice, page_header, paint_cached_text, paint_file_icon, paint_focus_ring, paint_hover,
+    paint_icon, paint_meter, paint_meter_mark, paint_status_indicator, paint_truncated_text,
+    painted_fill, pointer_in, row_galley_top, search_field_with_key, segmented_control,
+    show_with_end_fades, tooltip, truncated_galley, ui_text, wrapped_galley,
 };
 use crate::win2k;
 use egui::{
@@ -185,7 +187,7 @@ fn shell_program_icon(command: &str) -> Option<Icon> {
             Icon::Server
         }
         "open" | "xdg-open" => Icon::ExternalLink,
-        "paseo" => Icon::Sparkles,
+        "hexu" | "paseo" => Icon::Sparkles,
         "pytest" | "vitest" | "jest" | "mocha" | "cargo" | "make" | "cmake" => Icon::Play,
         _ => return None,
     };
@@ -229,7 +231,7 @@ fn mcp_service_icon(label: &str) -> Option<Icon> {
         || norm.contains("teams")
     {
         Some(Icon::MessageSquare)
-    } else if norm.contains("paseo") {
+    } else if norm.contains("hexu") || norm.contains("paseo") {
         Some(Icon::Sparkles)
     } else {
         Some(Icon::Plug)
@@ -289,7 +291,7 @@ impl WorkFilter {
             Self::Edit => matches!(kind, "edit" | "write"),
             Self::Shell => matches!(kind, "shell" | "worktree_setup" | "git"),
             Self::Search => matches!(kind, "search" | "fetch"),
-            Self::Failed => status == "failed" || error.is_some(),
+            Self::Failed => is_tool_failed(status, error.as_deref()),
         }
     }
 }
@@ -351,6 +353,8 @@ struct DetailsHeader<'a> {
     back: Option<&'a BlockDetailsTarget>,
     /// Index among navigable rows and `(prev, next)` neighbors.
     step: Option<(usize, usize, Option<BlockDetailsTarget>, Option<BlockDetailsTarget>)>,
+    /// Whether keyboard step shortcuts (`Left` / `Right`) may fire.
+    nav_free: bool,
 }
 
 const DETAILS_WRAP_KEY: &str = "timeline_tasks/details/wrap";
@@ -369,18 +373,39 @@ pub fn show_block_details_panel(ui: &mut Ui, state: &mut AppState) {
     let p = state.palette;
     let mut event = None;
     let mut wrap = recall::<bool>(DETAILS_WRAP_KEY).unwrap_or(true);
-    if !ui.ctx().egui_wants_keyboard_input() {
+    let (can_zoom, can_wrap) = match &target {
+        BlockDetailsTarget::Row { agent_id, row_id, .. } => {
+            let is_todo = state
+                .timelines
+                .get(agent_id)
+                .and_then(|tl| tl.rows.iter().find(|r| r.id == *row_id))
+                .is_some_and(|r| matches!(r.kind, TimelineRowKind::Todo { .. }));
+            (!is_todo, !is_todo)
+        }
+        BlockDetailsTarget::WorkCard { .. } => (false, false),
+        BlockDetailsTarget::EditedFile { show_full_file, .. } => (true, !show_full_file),
+    };
+    if !ui.ctx().egui_wants_keyboard_input()
+        && !egui::Popup::is_any_open(ui.ctx())
+        && state.loss_question.is_none()
+        && !state.command_center.open
+    {
         ui.ctx().input_mut(|i| {
             let mut pressed = |key| i.consume_key(Modifiers::NONE, key);
             if pressed(Key::Escape) {
                 event = Some(DetailsEvent::Close);
-            } else if pressed(Key::Plus) || pressed(Key::Equals) {
+            } else if can_zoom
+                && (pressed(Key::Plus)
+                    || i.consume_key(Modifiers::SHIFT, Key::Plus)
+                    || pressed(Key::Equals)
+                    || i.consume_key(Modifiers::SHIFT, Key::Equals))
+            {
                 event = Some(DetailsEvent::Zoom(10));
-            } else if pressed(Key::Minus) {
+            } else if can_zoom && pressed(Key::Minus) {
                 event = Some(DetailsEvent::Zoom(-10));
-            } else if pressed(Key::Num0) {
+            } else if can_zoom && pressed(Key::Num0) {
                 event = Some(DetailsEvent::ResetZoom);
-            } else if pressed(Key::W) {
+            } else if can_wrap && pressed(Key::W) {
                 wrap = !wrap;
                 remember(DETAILS_WRAP_KEY, wrap);
             }
@@ -388,7 +413,9 @@ pub fn show_block_details_panel(ui: &mut Ui, state: &mut AppState) {
     }
 
     let avail = ui.available_width();
-    let usual = (avail * 0.4).clamp(340.0, 520.0);
+    let min_w = 320.0_f32.min((avail * 0.6).max(220.0_f32.min(avail)));
+    let max_w = (avail * 0.55).max(min_w);
+    let usual = (avail * 0.4).clamp(min_w.min(340.0), 520.0).min(max_w);
     let id = "timeline_tasks_block_details";
     let panel = egui::Panel::right(id)
         .default_size(usual)
@@ -397,7 +424,7 @@ pub fn show_block_details_panel(ui: &mut Ui, state: &mut AppState) {
             ..Margin::ZERO
         }))
         .show_separator_line(true);
-    FitPanel { id, panel, widths: Rangef::new(320.0, (avail * 0.55).max(320.0)) }
+    FitPanel { id, panel, widths: Rangef::new(min_w, max_w) }
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             // Prose fills any width. The rule beside the panel is part of it.
@@ -459,12 +486,19 @@ fn show_row_details(
     let by_program = state.config.timeline_tasks.use_tool_icons();
     let quotes = state.config.timeline_tasks.use_quote_actions();
     let cwd = state.agents.get(agent_id).map(|a| a.snapshot.cwd.clone());
+    let agent_live = state
+        .agents
+        .get(agent_id)
+        .is_some_and(|a| a.snapshot.is_running());
+    let nav_free = state.loss_question.is_none() && !state.command_center.open;
     let anim_time = state.anim_time();
     let provider_subagents = state
         .provider_subagents
         .get(agent_id)
         .map_or(&[][..], Vec::as_slice);
-    let rows = state.timelines.get_mut(agent_id).map(|tl| &mut tl.rows)?;
+    let Some(rows) = state.timelines.get_mut(agent_id).map(|tl| &mut tl.rows) else {
+        return Some(DetailsEvent::Close);
+    };
 
     let steps: Vec<u64> = match from {
         Some(BlockDetailsTarget::WorkCard { row_ids, .. }) => row_ids.clone(),
@@ -486,11 +520,13 @@ fn show_row_details(
         let (before, after) = (neighbour(at.checked_sub(1)), neighbour(Some(at + 1)));
         (at + 1, steps.len(), before, after)
     });
-    let row = rows.iter_mut().find(|row| row.id == row_id)?;
+    let Some(row) = rows.iter_mut().find(|row| row.id == row_id) else {
+        return Some(DetailsEvent::Close);
+    };
     let mut call = (false, false);
     let (icon, title, copied) = match &row.kind {
         TimelineRowKind::ToolCall { call_id, name, status, detail, error, .. } => {
-            call = call_state(status, error.as_deref());
+            call = call_state_for_agent(status, error.as_deref(), agent_live);
             let detail = detail.as_deref();
             let icon = tool_row_icon(name, detail, by_program);
             let mut copy = tool_copy_text(detail, error.as_deref());
@@ -515,31 +551,47 @@ fn show_row_details(
         row.kind,
         TimelineRowKind::ToolCall { .. } | TimelineRowKind::Reasoning { .. }
     );
+    let supports_wrap = supports_raw_toggle;
+    let supports_zoom = supports_raw_toggle;
+    let has_copy = !copied.trim().is_empty();
     let mut raw = recall::<bool>(DETAILS_RAW_KEY).unwrap_or(false);
-    let header = DetailsHeader { icon: Some(icon), call, title: &title, note: "", back: from, step };
+    let header = DetailsHeader {
+        icon: Some(icon),
+        call,
+        title: &title,
+        note: "",
+        back: from,
+        step,
+        nav_free,
+    };
     let mut event = details_header(ui, p, header, anim_time);
-    let tools = details_tools(
-        ui,
-        p,
-        zoom,
-        Some(wrap),
-        |ui| {
-            if supports_raw_toggle
-                && let Some(picked) =
-                    segmented_control(ui, p, &[(false, "Formatted"), (true, "Raw")], raw)
-            {
-                raw = picked;
-                remember(DETAILS_RAW_KEY, raw);
-            }
-        },
-        |ui| {
-            copy_button(ui, p, "Copy", &copied);
-            let quote = IconButton::new(Icon::Quote, "Quote in the message box").small();
-            (quotes && !copied.trim().is_empty() && quote.show(ui, p).clicked())
-                .then(|| DetailsEvent::Quote(copied.into_owned()))
-        },
-    );
-    event = event.or(tools);
+    if supports_raw_toggle || supports_zoom || supports_wrap || has_copy {
+        let tools = details_tools(
+            ui,
+            p,
+            supports_zoom.then_some(zoom),
+            supports_wrap.then_some(wrap),
+            supports_raw_toggle,
+            |ui| {
+                if supports_raw_toggle
+                    && let Some(picked) =
+                        segmented_control(ui, p, &[(false, "Formatted"), (true, "Raw")], raw)
+                {
+                    raw = picked;
+                    remember(DETAILS_RAW_KEY, raw);
+                }
+            },
+            |ui| {
+                if has_copy {
+                    copy_button(ui, p, "Copy", &copied);
+                }
+                let quote = IconButton::new(Icon::Quote, "Quote in the message box").small();
+                (quotes && has_copy && quote.show(ui, p).clicked())
+                    .then(|| DetailsEvent::Quote(copied.into_owned()))
+            },
+        );
+        event = event.or(tools);
+    }
     let mut open_subagent = None;
     let requests = Default::default();
     let images = Some(crate::media::DaemonImages { cache: &state.remote_images, requests: &requests });
@@ -591,9 +643,17 @@ fn show_row_details(
             }
         }
         TimelineRowKind::Todo { items } => {
-            egui::Frame::new()
-                .inner_margin(Margin::symmetric(12, 7))
-                .show(ui, |ui| show_todo_items(ui, p, items, 16.0));
+            if items.is_empty() {
+                egui::Frame::new()
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        notice(ui, p, Icon::ListChecks, Tone::Neutral, "No tasks in this list.");
+                    });
+            } else {
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(12, 7))
+                    .show(ui, |ui| show_todo_items(ui, p, items, 16.0));
+            }
         }
         _ => {}
     });
@@ -606,9 +666,35 @@ fn show_row_details(
     event
 }
 
+fn is_tool_failed(status: &str, error: Option<&str>) -> bool {
+    crate::core_services::activity_presentation().classify_tool_phase(status)
+        == hexu_activity_api::ToolPhase::Failed
+        || error.is_some()
+}
+
 /// `(running, failed)` call state.
 fn call_state(status: &str, error: Option<&str>) -> (bool, bool) {
-    (status == "running", status == "failed" || error.is_some())
+    (
+        crate::state::is_tool_running_status(status),
+        is_tool_failed(status, error),
+    )
+}
+
+/// `(running, failed)` call state gated on whether the owning agent is currently running.
+fn call_state_for_agent(status: &str, error: Option<&str>, live: bool) -> (bool, bool) {
+    let (running, failed) = call_state(status, error);
+    (live && running, failed)
+}
+
+/// Selects timeline rows whose ids appear in `row_ids`, using a hash set for large lists.
+fn matching_rows<'a>(rows: &'a [TimelineRow], row_ids: &[u64]) -> Vec<&'a TimelineRow> {
+    if row_ids.len() > 16 {
+        let wanted: std::collections::HashSet<u64, crate::ui::widgets::FxBuildHasher> =
+            row_ids.iter().copied().collect();
+        rows.iter().filter(|row| wanted.contains(&row.id)).collect()
+    } else {
+        rows.iter().filter(|row| row_ids.contains(&row.id)).collect()
+    }
 }
 
 /// Whether a row can be opened in the details panel.
@@ -633,27 +719,49 @@ fn show_card_details(
 ) -> Option<DetailsEvent> {
     let agent_id = target.agent_id();
     let cwd = state.agents.get(agent_id).map(|a| a.snapshot.cwd.as_str());
+    let agent_live = state
+        .agents
+        .get(agent_id)
+        .is_some_and(|a| a.snapshot.is_running());
     let by_program = state.config.timeline_tasks.use_tool_icons();
     let code_size = state.config.code_font_size;
-    let rows = &state.timelines.get(agent_id)?.rows;
-    let calls: Vec<&TimelineRow> = rows.iter().filter(|row| row_ids.contains(&row.id)).collect();
+    let rows = state
+        .timelines
+        .get(agent_id)
+        .map_or(&[][..], |tl| tl.rows.as_slice());
+    let calls: Vec<&TimelineRow> = matching_rows(rows, row_ids)
+        .into_iter()
+        .filter(|row| matches!(row.kind, TimelineRowKind::ToolCall { .. }))
+        .collect();
 
+    let filtered: Vec<&TimelineRow> = calls
+        .iter()
+        .copied()
+        .filter(|row| filter.matches(row))
+        .collect();
     let mut title = plural(calls.len(), "tool call");
-    let shown = calls.iter().filter(|row| filter.matches(row)).count();
-    if shown < calls.len() {
-        title = format!("{shown} of {title}");
+    if filtered.len() < calls.len() {
+        title = format!("{} of {title}", filtered.len());
     }
     let header = DetailsHeader { icon: Some(Icon::Summary), title: &title, ..Default::default() };
     let mut event = details_header(ui, p, header, 0.0);
 
     // Kinds that would show nothing, or the same as all of them, are left out.
+    let mut counts = [0usize; WorkFilter::ALL.len()];
+    for row in &calls {
+        for (idx, kind) in WorkFilter::ALL.into_iter().enumerate() {
+            if kind.matches(row) {
+                counts[idx] += 1;
+            }
+        }
+    }
     let choices: Vec<_> = WorkFilter::ALL
         .into_iter()
-        .filter(|kind| {
-            let count = calls.iter().filter(|row| kind.matches(row)).count();
-            *kind == WorkFilter::All || *kind == filter || (count > 0 && count < calls.len())
+        .enumerate()
+        .filter(|&(idx, kind)| {
+            kind == WorkFilter::All || kind == filter || (counts[idx] > 0 && counts[idx] < calls.len())
         })
-        .map(|kind| (kind, kind.label()))
+        .map(|(_, kind)| (kind, kind.label()))
         .collect();
     if choices.len() > 1 {
         egui::Frame::new().inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
@@ -668,57 +776,126 @@ fn show_card_details(
         hairline(ui, p);
     }
 
+    if filtered.is_empty() {
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(12, 16))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(muted(p, "No matching tool calls."));
+                    if filter != WorkFilter::All && !calls.is_empty() {
+                        ui.add_space(8.0);
+                        if TextButton::new(ButtonKind::Secondary, "Show all").show(ui, p).clicked() {
+                            event = Some(DetailsEvent::Open(BlockDetailsTarget::WorkCard {
+                                agent_id: agent_id.to_owned(),
+                                row_ids: row_ids.to_vec(),
+                                filter: WorkFilter::All,
+                            }));
+                        }
+                    }
+                });
+            });
+        return event;
+    }
+
     let id = ("timeline_tasks_details_card", row_ids.first().copied().unwrap_or(0));
-    egui::ScrollArea::vertical().id_salt(id).auto_shrink([false, false]).show(ui, |ui| {
-        ui.add_space(4.0);
-        for row in calls.iter().filter(|row| filter.matches(row)) {
-            let TimelineRowKind::ToolCall { name, status, summary, detail, error, diff_stats, .. } =
-                &row.kind
-            else {
-                continue;
-            };
-            let size = Vec2::new(ui.available_width(), ui_row(28.0));
-            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-            if !ui.is_rect_visible(rect) {
-                continue;
-            }
-            let hot = resp.hovered() || resp.has_focus();
-            paint_hover(ui, p, resp.id, rect.shrink2(Vec2::new(4.0, 0.0)), CornerRadius::same(6), hot);
-            let p = &p.in_row_on(hot, ui.stack().bg_color().blend(super::widgets::hover_fill(p)));
-            let cy = rect.center().y;
-            let slot = Pos2::new(rect.left() + 20.0, cy);
-            let icon = tool_row_icon(name, detail.as_deref(), by_program);
-            let state_of_call = call_state(status, error.as_deref());
-            paint_call_icon(ui, p, slot, icon, state_of_call, state.anim_time());
-            let mut right = rect.right() - 12.0;
-            right -= paint_diff_stats(ui, p, right, cy, *diff_stats);
-            let left = rect.left() + 36.0;
-            let font = ui_font(Weight::Medium, 13.0);
-            let color = if hot { p.foreground } else { p.foreground_muted };
-            let (text, is_path) = tool_target(summary, detail.as_deref(), cwd);
-            let mono = FontId::monospace(code_size);
-            fit::lacks(ui.painter(), |width| width(name, &font) + 10.0 + width(&text, &mono) - (right - left));
-            let after = left + paint_truncated_text(ui.painter(), left, cy, right - left, name, font, color) + 10.0;
-            let font = mono;
-            let column = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
-            let text = if is_path {
-                shorten_path(&text, ((right - after) / column).max(0.0) as usize)
-            } else {
-                text
-            };
-            let color = p.foreground_extra_muted;
-            paint_truncated_text(ui.painter(), after, cy, right - after, &text, font, color);
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                event = Some(DetailsEvent::Open(BlockDetailsTarget::Row {
-                    agent_id: agent_id.to_owned(),
-                    row_id: row.id,
-                    from: Some(Box::new(target.clone())),
-                }));
-            }
-        }
-        ui.add_space(4.0);
-    });
+    let row_h = ui_row(28.0).max((code_size + 10.0).ceil());
+    let mono = FontId::monospace(code_size);
+    let mono_col = ui.fonts_mut(|f| f.glyph_width(&mono, '0')).max(1.0);
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(0, 4))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(id)
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, filtered.len(), |ui, range| {
+                    for row in &filtered[range] {
+                        let TimelineRowKind::ToolCall {
+                            name,
+                            status,
+                            summary,
+                            detail,
+                            error,
+                            diff_stats,
+                            ..
+                        } = &row.kind
+                        else {
+                            continue;
+                        };
+                        let size = Vec2::new(ui.available_width(), row_h);
+                        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+                        crate::render_cache::record_widget(&resp);
+                        let hot = resp.hovered() || resp.has_focus();
+                        let row_rect = rect.shrink2(Vec2::new(4.0, 0.0));
+                        paint_hover(ui, p, resp.id, row_rect, CONTROL_RADIUS, hot);
+                        paint_focus_ring(ui, p, row_rect, &resp);
+                        let p = &p.in_row_on(hot, ui.stack().bg_color().blend(hover_fill(p)));
+                        let cy = rect.center().y;
+                        let slot = Pos2::new(rect.left() + 20.0, cy);
+                        let icon = tool_row_icon(name, detail.as_deref(), by_program);
+                        let state_of_call = call_state_for_agent(status, error.as_deref(), agent_live);
+                        paint_call_icon(ui, p, slot, icon, state_of_call, state.anim_time());
+                        let mut right = rect.right() - 12.0;
+                        right -= paint_diff_stats(ui, p, right, cy, *diff_stats);
+                        let left = rect.left() + 36.0;
+                        let font = ui_font(Weight::Medium, 13.0);
+                        let color = if hot { p.foreground } else { p.foreground_muted };
+                        let (raw_text, is_path) = tool_target(summary, detail.as_deref(), cwd);
+                        fit::lacks(ui.painter(), |width| {
+                            width(name, &font) + 10.0 + width(&raw_text, &mono) - (right - left)
+                        });
+                        let name_room = (right - left).max(0.0);
+                        let name_galley = truncated_galley(ui.painter(), name, font, color, name_room);
+                        let name_cut = name_galley.elided;
+                        let name_w = name_galley.size().x;
+                        let name_top = row_galley_top(ui.painter(), cy, &name_galley);
+                        ui.painter().galley(Pos2::new(left, name_top), name_galley, color);
+                        let after = left + name_w + 10.0;
+                        let mut target_cut = false;
+                        if right > after && !raw_text.is_empty() {
+                            let shown_text = if is_path {
+                                shorten_path(&raw_text, ((right - after) / mono_col).max(0.0) as usize)
+                            } else {
+                                raw_text.clone()
+                            };
+                            let target_room = right - after;
+                            let galley = truncated_galley(
+                                ui.painter(),
+                                &shown_text,
+                                mono.clone(),
+                                p.foreground_extra_muted,
+                                target_room,
+                            );
+                            target_cut = galley.elided || shown_text != raw_text;
+                            let top = row_galley_top(ui.painter(), cy, &galley);
+                            ui.painter().galley(
+                                Pos2::new(after, top),
+                                galley,
+                                p.foreground_extra_muted,
+                            );
+                        } else if !raw_text.is_empty() {
+                            target_cut = true;
+                        }
+                        let a11y = if raw_text.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{name}: {raw_text}")
+                        };
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y));
+                        let resp = if name_cut || target_cut {
+                            tooltip(resp, p, &a11y, None)
+                        } else {
+                            resp
+                        };
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            event = Some(DetailsEvent::Open(BlockDetailsTarget::Row {
+                                agent_id: agent_id.to_owned(),
+                                row_id: row.id,
+                                from: Some(Box::new(target.clone())),
+                            }));
+                        }
+                    }
+                });
+        });
     event
 }
 
@@ -740,49 +917,60 @@ fn show_file_details(
     let header = DetailsHeader { title: name, note: dir, ..Default::default() };
     let mut event = details_header(ui, p, header, 0.0);
 
-    let rows_for_stats = state.timelines.get(agent_id).map(|tl| &tl.rows);
-    let file_stats = rows_for_stats.map_or((0, 0), |rows| {
-        rows.iter()
-            .filter(|row| row_ids.contains(&row.id))
-            .fold((0, 0), |acc, row| match &row.kind {
-                TimelineRowKind::ToolCall { diff_stats, .. } => {
-                    (acc.0 + diff_stats.0, acc.1 + diff_stats.1)
-                }
-                _ => acc,
-            })
+    let rows = state
+        .timelines
+        .get(agent_id)
+        .map_or(&[][..], |tl| tl.rows.as_slice());
+    let edits = matching_rows(rows, row_ids);
+    let file_stats = edits.iter().fold((0, 0), |acc, row| match &row.kind {
+        TimelineRowKind::ToolCall { diff_stats, .. } => {
+            (acc.0 + diff_stats.0, acc.1 + diff_stats.1)
+        }
+        _ => acc,
     });
 
     let mut picked = None;
     let tools = details_tools(
         ui,
         p,
-        zoom,
+        Some(zoom),
         (!full).then_some(wrap),
+        true,
         |ui| {
             picked = segmented_control(ui, p, &[(false, "Changes"), (true, "Whole file")], full);
-            if file_stats != (0, 0) && ui.available_width() >= 72.0 {
-                ui.add_space(10.0);
-                let rect = ui.available_rect_before_wrap();
-                let cy = rect.center().y;
-                let mut x = rect.left();
+            if file_stats != (0, 0) {
                 let font = ui_font(Weight::Medium, 11.5);
+                let add_color = p.status_text(p.diff_add_text, p.surface1);
+                let del_color = p.status_text(p.diff_del_text, p.surface1);
+                let mut parts = Vec::with_capacity(2);
                 for (count, prefix, color) in [
-                    (file_stats.0, "+", p.diff_add_text),
-                    (file_stats.1, "−", p.diff_del_text),
+                    (file_stats.0, "+", add_color),
+                    (file_stats.1, "−", del_color),
                 ] {
                     if count == 0 {
                         continue;
                     }
                     let text = format!("{prefix}{count}");
-                    let painted = paint_cached_text(
-                        ui.painter(),
-                        Pos2::new(x, cy),
-                        Align2::LEFT_CENTER,
-                        text,
-                        font.clone(),
-                        color,
+                    let galley = cached_no_wrap_galley(ui.painter(), &text, font.clone(), color);
+                    parts.push((galley, color));
+                }
+                let gap = 6.0;
+                let total_w: f32 = parts.iter().map(|(g, _)| g.size().x).sum::<f32>()
+                    + gap * parts.len().saturating_sub(1) as f32;
+                if total_w > 0.0 && ui.available_width() >= total_w + 10.0 {
+                    ui.add_space(10.0);
+                    let (rect, _) = ui.allocate_exact_size(
+                        Vec2::new(total_w, ui_row(CONTROL_HEIGHT)),
+                        Sense::hover(),
                     );
-                    x = painted.right() + 6.0;
+                    let cy = rect.center().y;
+                    let mut x = rect.left();
+                    for (galley, color) in parts {
+                        let w = galley.size().x;
+                        let top = row_galley_top(ui.painter(), cy, &galley);
+                        ui.painter().galley(Pos2::new(x, top), galley, color);
+                        x += w + gap;
+                    }
                 }
             }
         },
@@ -816,11 +1004,15 @@ fn show_file_details(
         }
         return event;
     }
-    let rows = &state.timelines.get(agent_id)?.rows;
-    let edits = rows.iter().filter(|row| row_ids.contains(&row.id));
+    if edits.is_empty() {
+        egui::Frame::new()
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| notice(ui, p, Icon::Info, Tone::Neutral, "No recorded edits for this file."));
+        return event;
+    }
     details_body(ui, ("timeline_tasks_details_edits", path), wrap, |ui| {
         let style = DetailStyle { images: None, p, cwd, font_size: prose_size, code_font_size: code_size, wrap, raw: false };
-        for (i, row) in edits.enumerate() {
+        for (i, row) in edits.into_iter().enumerate() {
             if i > 0 {
                 show_rule(ui, style);
             }
@@ -866,6 +1058,10 @@ fn details_header(
         event = Some(DetailsEvent::Close);
     }
     if let Some((at, count, before, after)) = header.step {
+        let nav_free = header.nav_free
+            && buttons.memory(|m| m.focused().is_none())
+            && !buttons.ctx().egui_wants_keyboard_input()
+            && !egui::Popup::is_any_open(buttons.ctx());
         for (icon, tip, keys, key, to) in [
             (Icon::ChevronRight, "Next", "Right", Key::ArrowRight, after),
             (Icon::ChevronLeft, "Previous", "Left", Key::ArrowLeft, before),
@@ -873,21 +1069,24 @@ fn details_header(
             let usable = to.is_some();
             let button = IconButton::new(icon, tip).shortcut(keys).small();
             let clicked = buttons.add_enabled_ui(usable, |ui| button.show(ui, p).clicked()).inner;
-            let free = buttons.memory(|m| m.focused().is_none());
-            let pressed = free && buttons.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-            if clicked || pressed {
-                event = to.map(DetailsEvent::Open);
+            let pressed =
+                usable && nav_free && buttons.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+            if (clicked || pressed)
+                && let Some(target) = to
+            {
+                event = Some(DetailsEvent::Open(target));
             }
         }
         buttons.add_space(4.0);
         let text = format!("{at} of {count}");
-        buttons.label(ui_text(text, 12.0, p.foreground_extra_muted));
+        let step_color = p.status_text(p.foreground_extra_muted, p.surface1);
+        buttons.label(ui_text(text, 12.0, step_color));
     }
     let right = buttons.min_rect().left() - 10.0;
 
     let mut left = bar.left() + 12.0;
     if let Some(back) = header.back {
-        let button = IconButton::new(Icon::ArrowLeft, "Back to the list").small();
+        let button = IconButton::new(Icon::ArrowLeft, "Back to tool calls").small();
         let id = ui.scope_id().with("details_back");
         if button.show_at(ui, p, Pos2::new(left + 8.0, cy), id).clicked() {
             event = Some(DetailsEvent::Open(back.clone()));
@@ -900,36 +1099,90 @@ fn details_header(
         None => paint_file_icon(ui, FileIcon::for_name(header.title), icon_at, 16.0),
     }
     left += 24.0;
-    let font = ui_font(Weight::Medium, 13.0);
+    let title_start = left;
+    let title_font = ui_font(Weight::Medium, 13.0);
+    let note_font = ui_font(Weight::Regular, 12.0);
     fit::lacks(ui.painter(), |width| {
-        let note = ui_font(Weight::Regular, 12.0);
-        width(header.title, &font) + 8.0 + width(header.note, &note) - (right - left)
+        let extra = if header.note.is_empty() {
+            0.0
+        } else {
+            8.0 + width(header.note, &note_font)
+        };
+        width(header.title, &title_font) + extra - (right - left)
     });
-    let title_w = paint_truncated_text(ui.painter(), left, cy, right - left, header.title, font, p.foreground);
-    left += title_w + 8.0;
-    let font = ui_font(Weight::Regular, 12.0);
-    let color = p.foreground_extra_muted;
-    paint_truncated_text(ui.painter(), left, cy, right - left, header.note, font, color);
+    let title_room = (right - left).max(0.0);
+    let mut header_cut = false;
+    if title_room > 8.0 && !header.title.is_empty() {
+        let galley = truncated_galley(ui.painter(), header.title, title_font, p.foreground, title_room);
+        header_cut |= galley.elided;
+        let top = row_galley_top(ui.painter(), cy, &galley);
+        let w = galley.size().x;
+        ui.painter().galley(Pos2::new(left, top), galley, p.foreground);
+        left += w + 8.0;
+    } else if !header.title.is_empty() {
+        header_cut = true;
+    }
+    if !header.note.is_empty() {
+        let note_room = (right - left).max(0.0);
+        if note_room > 8.0 {
+            let color = p.status_text(p.foreground_extra_muted, p.surface1);
+            let galley = truncated_galley(ui.painter(), header.note, note_font, color, note_room);
+            header_cut |= galley.elided;
+            let top = row_galley_top(ui.painter(), cy, &galley);
+            ui.painter().galley(Pos2::new(left, top), galley, color);
+        } else {
+            header_cut = true;
+        }
+    }
+    if header_cut && right > title_start {
+        let tip_rect = Rect::from_x_y_ranges(title_start..=right, bar.y_range());
+        let tip_resp = ui.interact(tip_rect, ui.scope_id().with("details_header_tip"), Sense::hover());
+        let full = if header.note.is_empty() {
+            header.title.to_owned()
+        } else if header.icon.is_none() {
+            if header.note.ends_with('/') {
+                format!("{}{}", header.note, header.title)
+            } else {
+                format!("{}/{}", header.note, header.title)
+            }
+        } else {
+            format!("{} · {}", header.title, header.note)
+        };
+        tooltip(tip_resp, p, &full, None);
+    }
     hairline(ui, p);
     event
 }
 
 /// The bar below the header: `left` at the left edge, and at the right the text size, line wrapping
-/// where it applies, and `right`.
+/// where it applies, and `right`. Stacks cleanly into two rows when the panel is narrow.
 fn details_tools(
     ui: &mut Ui,
     p: &Palette,
-    zoom: f32,
+    zoom: Option<f32>,
     wrap: Option<bool>,
+    has_left: bool,
     left: impl FnOnce(&mut Ui),
     right: impl FnOnce(&mut Ui) -> Option<DetailsEvent>,
 ) -> Option<DetailsEvent> {
-    let size = Vec2::new(ui.available_width(), ui_row(40.0));
-    let (bar, _) = ui.allocate_exact_size(size, Sense::hover());
+    let avail_w = ui.available_width();
+    let stacked = has_left && zoom.is_some() && avail_w < ui_row(350.0);
+    let row_h = ui_row(40.0);
+    let sub_h = ui_row(34.0);
+    let total_h = if stacked { sub_h * 2.0 + 4.0 } else { row_h };
+    let (bar, _) = ui.allocate_exact_size(Vec2::new(avail_w, total_h), Sense::hover());
     let bar = bar.shrink2(Vec2::new(8.0, 0.0));
+    let right_rect = if stacked {
+        Rect::from_min_max(
+            Pos2::new(bar.left(), bar.top() + 2.0 + sub_h),
+            Pos2::new(bar.right(), bar.bottom() - 2.0),
+        )
+    } else {
+        bar
+    };
 
     let builder = egui::UiBuilder::new()
-        .max_rect(bar)
+        .max_rect(right_rect)
         .layout(Layout::right_to_left(Align::Center));
     let mut ui_right = ui.new_child(builder);
     ui_right.spacing_mut().item_spacing.x = 2.0;
@@ -941,32 +1194,63 @@ fn details_tools(
             remember(DETAILS_WRAP_KEY, !wrap);
         }
     }
-    ui_right.add_space(6.0);
-    let larger = IconButton::new(Icon::Plus, "Larger text").shortcut("+").small();
-    if larger.show(&mut ui_right, p).clicked() {
-        event = Some(DetailsEvent::Zoom(10));
-    }
-    let percent = format!("{:.0}%", zoom * 100.0);
-    let size = Vec2::new(36.0, ui_row(24.0));
-    let (rect, resp) = ui_right.allocate_exact_size(size, Sense::click());
-    let color = if resp.hovered() { p.foreground } else { p.foreground_muted };
-    let font = ui_font(Weight::Regular, 12.0);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &percent));
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, percent, font, color);
-    if tooltip(resp, p, "Reset the text size", Some("0")).clicked() {
-        event = Some(DetailsEvent::ResetZoom);
-    }
-    let smaller = IconButton::new(Icon::Minus, "Smaller text").shortcut("-").small();
-    if smaller.show(&mut ui_right, p).clicked() {
-        event = Some(DetailsEvent::Zoom(-10));
+    if let Some(zoom) = zoom {
+        ui_right.add_space(6.0);
+        let can_zoom_in = zoom < 1.895;
+        let larger = IconButton::new(Icon::Plus, "Larger text").shortcut("+").small();
+        if ui_right
+            .add_enabled_ui(can_zoom_in, |ui| larger.show(ui, p).clicked())
+            .inner
+        {
+            event = Some(DetailsEvent::Zoom(10));
+        }
+        let percent = format!("{:.0}%", zoom * 100.0);
+        let size = Vec2::new(ui_row(40.0), ui_row(24.0));
+        let (rect, resp) = ui_right.allocate_exact_size(size, Sense::click());
+        crate::render_cache::record_widget(&resp);
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let hot = resp.hovered() || resp.has_focus();
+        paint_hover(ui, p, resp.id, rect, CONTROL_RADIUS, hot);
+        paint_focus_ring(ui, p, rect, &resp);
+        let row_p = p.in_row_on(hot, p.surface1.blend(hover_fill(p)));
+        let color = if hot { row_p.foreground } else { row_p.foreground_muted };
+        let font = ui_font(Weight::Regular, 12.0);
+        let accessible = format!("Reset text size, {percent}");
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &accessible)
+        });
+        paint_cached_text(ui.painter(), rect.center(), Align2::CENTER_CENTER, percent, font, color);
+        if tooltip(resp, p, "Reset text size", Some("0")).clicked() {
+            event = Some(DetailsEvent::ResetZoom);
+        }
+        let can_zoom_out = zoom > 0.605;
+        let smaller = IconButton::new(Icon::Minus, "Smaller text").shortcut("-").small();
+        if ui_right
+            .add_enabled_ui(can_zoom_out, |ui| smaller.show(ui, p).clicked())
+            .inner
+        {
+            event = Some(DetailsEvent::Zoom(-10));
+        }
     }
 
-    let left_min = bar.left() + 4.0;
-    let left_max = (ui_right.min_rect().left() - 8.0).max(left_min);
-    let builder = egui::UiBuilder::new()
-        .max_rect(bar.with_min_x(left_min).with_max_x(left_max))
-        .layout(Layout::left_to_right(Align::Center));
-    left(&mut ui.new_child(builder));
+    if has_left {
+        let left_rect = if stacked {
+            Rect::from_min_max(
+                Pos2::new(bar.left() + 4.0, bar.top() + 2.0),
+                Pos2::new((bar.right() - 4.0).max(bar.left() + 4.0), bar.top() + 2.0 + sub_h),
+            )
+        } else {
+            let left_min = bar.left() + 4.0;
+            let left_max = (ui_right.min_rect().left() - 8.0).max(left_min);
+            bar.with_min_x(left_min).with_max_x(left_max)
+        };
+        let builder = egui::UiBuilder::new()
+            .max_rect(left_rect)
+            .layout(Layout::left_to_right(Align::Center));
+        let mut ui_left = ui.new_child(builder);
+        ui_left.shrink_clip_rect(left_rect);
+        left(&mut ui_left);
+    }
 
     hairline(ui, p);
     event
@@ -991,17 +1275,20 @@ pub fn tool_copy_text<'a>(detail: Option<&'a ToolCallDetail>, error: Option<&'a 
     text.map_or(error.unwrap_or_default(), String::as_str)
 }
 
-/// File contents cached until file changes.
+/// File contents cached until file metadata (mtime or length) changes.
 fn read_file(ui: &Ui, path: &Path) -> Result<Arc<str>, String> {
-    type Read = (std::path::PathBuf, Option<std::time::SystemTime>, Result<Arc<str>, String>);
-    let changed = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    type Stamp = Option<(Option<std::time::SystemTime>, u64)>;
+    type Read = (std::path::PathBuf, Stamp, Result<Arc<str>, String>);
+    let stamp: Stamp = std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.modified().ok(), m.len()));
     let id = egui::Id::unique("timeline_tasks_details_file_text");
     let kept = ui.data(|d| d.get_temp::<Read>(id));
-    if let Some((_, _, text)) = kept.filter(|(at, when, _)| at == path && *when == changed) {
+    if let Some((_, _, text)) = kept.filter(|(at, when, _)| at == path && *when == stamp) {
         return text;
     }
     let text = read_text_preview(path).map(Arc::from);
-    let read: Read = (path.to_path_buf(), changed, text.clone());
+    let read: Read = (path.to_path_buf(), stamp, text.clone());
     ui.data_mut(|d| d.insert_temp(id, read));
     text
 }
@@ -1164,16 +1451,28 @@ enum TaskEvent {
     Close,
 }
 
+const MAX_CARD_HEIGHTS: usize = 2048;
+
 #[derive(Default)]
 struct KanbanCache {
     fingerprint: u64,
+    /// UI font size, display scale, font atlas generation, and theme flags that affect card layout.
+    layout_key: (u32, u32, u32, bool, bool, bool, bool, bool, bool),
     lanes: std::sync::Arc<[Vec<String>; 5]>,
     /// Live agent revision and subtotal in lane order. Replaced with the lanes.
     active_cost: Option<(u64, f64)>,
     #[cfg(test)]
     cost_lookups: usize,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
     all_providers: std::sync::Arc<BTreeMap<String, String>>,
-    card_heights: std::collections::HashMap<String, f32, crate::ui::widgets::FxBuildHasher>,
+    /// Cached `(width_key, shape_key, height)` per card id so width or geometry-affecting content
+    /// changes never reuse stale heights.
+    card_heights: std::collections::HashMap<String, (u32, u64, f32), crate::ui::widgets::FxBuildHasher>,
+    /// Quantized card width per lane for `lane_heights`/`lane_tops` invalidation on resize.
+    lane_card_widths: [u32; 5],
     /// Parallel height array per lane (`0.0` = unmeasured) to avoid per-card HashMap lookups.
     lane_heights: [std::sync::Arc<Vec<f32>>; 5],
     /// Cumulative prefix sums (`len == lane_heights[l].len() + 1`) when all card heights in the
@@ -1181,7 +1480,69 @@ struct KanbanCache {
     lane_tops: [std::sync::Arc<Vec<f32>>; 5],
 }
 
+/// Content signature covering every field that can change a task card's height.
+fn card_shape_key(state: &AppState, id: &str, lane: KanbanLane) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = crate::ui::widgets::FxHasher::default();
+    (lane as u8).hash(&mut h);
+    let Some(entry) = state.graph.entry(&state.agents, id) else {
+        return h.finish();
+    };
+    let snap = &entry.snapshot;
+    snap.display_title().hash(&mut h);
+    snap.last_usage
+        .as_ref()
+        .and_then(context_window_ratio)
+        .is_some()
+        .hash(&mut h);
+    let archived = lane == KanbanLane::Archived || !state.agents.contains_key(id);
+    if !archived {
+        let status = state.agent_status(id);
+        let request = (lane == KanbanLane::Waiting)
+            .then(|| snap.pending_permissions.as_deref().and_then(<[_]>::first))
+            .flatten();
+        if let Some(req) = request {
+            true.hash(&mut h);
+            req.id.hash(&mut h);
+            req.kind.hash(&mut h);
+            req.title.hash(&mut h);
+            req.actions.as_ref().map(|a| a.len()).hash(&mut h);
+            if !matches!(req.kind.as_str(), "question" | "plan") {
+                subject(req).hash(&mut h);
+            }
+        } else {
+            false.hash(&mut h);
+            if matches!(status, AgentStatus::Failed | AgentStatus::RateLimited) {
+                snap.last_error.hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
 impl KanbanCache {
+    fn bound_card_heights(&mut self) {
+        if self.card_heights.len() <= MAX_CARD_HEIGHTS {
+            return;
+        }
+        let active: std::collections::HashSet<&str, crate::ui::widgets::FxBuildHasher> =
+            self.lanes.iter().flatten().map(String::as_str).collect();
+        self.card_heights.retain(|id, _| active.contains(id.as_str()));
+        if self.card_heights.len() > MAX_CARD_HEIGHTS {
+            self.card_heights.clear();
+        }
+    }
+
+    fn reset_all_heights(&mut self) {
+        self.card_heights.clear();
+        self.lane_card_widths = [0; 5];
+        for lane_idx in 0..5 {
+            self.lane_heights[lane_idx] =
+                std::sync::Arc::new(vec![0.0; self.lanes[lane_idx].len()]);
+            self.lane_tops[lane_idx] = std::sync::Arc::new(Vec::new());
+        }
+    }
+
     fn total_cost(&mut self, state: &AppState) -> f64 {
         let revision = state.agents.revision();
         let (active, archived) = self.lanes.split_at(KanbanLane::Archived as usize);
@@ -1253,7 +1614,9 @@ impl TaskCounts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TaskCountsKey {
     agents_version: u64,
+    agents_revision: u64,
     agents_len: usize,
+    provider_subagents_version: u64,
     graph_revision: u64,
     archived_len: usize,
     lists_subagents: bool,
@@ -1310,7 +1673,9 @@ fn compute_task_counts(state: &AppState, show_subagents: bool) -> TaskCounts {
 fn cached_task_counts(state: &AppState, show_subagents: bool) -> TaskCounts {
     let key = TaskCountsKey {
         agents_version: state.agents_version,
+        agents_revision: state.agents.revision(),
         agents_len: state.agents.len(),
+        provider_subagents_version: state.provider_subagents_version,
         graph_revision: state.graph.revision(),
         archived_len: state.graph.archived.len(),
         lists_subagents: state.lists_subagents(),
@@ -1355,10 +1720,24 @@ fn kanban_fingerprint(
         h = h.wrapping_mul(0x100000001b3);
     };
     mix(state.agents_version);
+    mix(state.agents.revision());
     mix(state.workspaces_version);
     mix(state.agents.len() as u64);
     mix(state.workspaces.len() as u64);
+    mix(state.provider_subagents_version);
     mix(state.providers.len() as u64);
+    for entry in &state.providers {
+        for b in entry.provider.as_bytes() {
+            mix(u64::from(*b));
+        }
+        mix(0xfe);
+        if let Some(label) = entry.label.as_deref() {
+            for b in label.as_bytes() {
+                mix(u64::from(*b));
+            }
+        }
+        mix(0xfd);
+    }
     mix(state.graph.revision());
     mix(state.graph.archived.len() as u64);
     mix(u64::from(state.lists_subagents()));
@@ -1409,9 +1788,11 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
     if scroll_to_lane == Some(KanbanLane::Archived) {
         show_archived = true;
     }
-    if show_archived {
-        state.ensure_archived_agents_listed(ui.ctx());
-    }
+    let archived_ready = if show_archived {
+        state.ensure_archived_agents_listed(ui.ctx())
+    } else {
+        true
+    };
     let mut action: Option<KanbanAction> = None;
 
     let query = filter.trim().to_ascii_lowercase();
@@ -1424,9 +1805,29 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
         sort,
     );
 
+    let (ppp_bits, atlas_gen) = frame_render_metrics(ui.ctx());
+    let layout_key = (
+        state.config.ui_font_size.to_bits(),
+        ppp_bits,
+        atlas_gen,
+        p.win2k,
+        p.winxp,
+        p.macos9,
+        p.nextstep,
+        p.high_contrast,
+        p.eink,
+    );
     let (lanes, all_providers, total_cost) = KANBAN_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
+        if cache.layout_key != layout_key {
+            cache.layout_key = layout_key;
+            cache.reset_all_heights();
+        }
         if cache.fingerprint != fp {
+            #[cfg(test)]
+            {
+                cache.misses += 1;
+            }
             let mut lanes: [Vec<String>; 5] = Default::default();
             let mut all_providers: BTreeMap<String, String> = BTreeMap::new();
             let matches_query = |entry: &AgentEntry, prov_label: &str| {
@@ -1508,10 +1909,19 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
                 });
             }
             let lane_heights: [std::sync::Arc<Vec<f32>>; 5] = std::array::from_fn(|lane_idx| {
+                let lane = KanbanLane::ALL[lane_idx];
+                let expected_w = cache.lane_card_widths[lane_idx];
                 std::sync::Arc::new(
                     lanes[lane_idx]
                         .iter()
-                        .map(|id| cache.card_heights.get(id).copied().unwrap_or(0.0))
+                        .map(|id| {
+                            let shape = card_shape_key(state, id, lane);
+                            cache
+                                .card_heights
+                                .get(id)
+                                .filter(|&&(w, s, _)| (expected_w == 0 || w == expected_w) && s == shape)
+                                .map_or(0.0, |&(_, _, h)| h)
+                        })
                         .collect(),
                 )
             });
@@ -1524,6 +1934,12 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
             cache.all_providers = std::sync::Arc::new(all_providers);
             cache.lane_heights = lane_heights;
             cache.lane_tops = lane_tops;
+            cache.bound_card_heights();
+        } else {
+            #[cfg(test)]
+            {
+                cache.hits += 1;
+            }
         }
         (
             std::sync::Arc::clone(&cache.lanes),
@@ -1550,24 +1966,58 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
             .any(|&lane| lanes[lane as usize].iter().any(|other| other == id))
     });
 
-    if !ui.ctx().egui_wants_keyboard_input() {
+    let stop_confirm_id = egui::Id::unique("timeline_tasks_stop_confirm");
+    let mut pending_stop: Option<String> = ui
+        .data(|d| d.get_temp::<Option<String>>(stop_confirm_id))
+        .flatten()
+        .filter(|id| state.agents.get(id).is_some_and(|a| a.snapshot.is_running()));
+
+    let keys_free = !ui.ctx().egui_wants_keyboard_input()
+        && !egui::Popup::is_any_open(ui.ctx())
+        && pending_stop.is_none()
+        && state.loss_question.is_none()
+        && !state.command_center.open;
+    if keys_free {
         focus_search = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Slash));
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
-            show_details = !show_details;
+            if selected_id.is_some() {
+                show_details = !show_details;
+            } else if let Some((lane, first_id)) = visible_lanes
+                .iter()
+                .find_map(|&lane| lanes[lane as usize].first().cloned().map(|id| (lane, id)))
+            {
+                remember(&lane.fold_key(), false);
+                show_details = true;
+                selected_id = Some(first_id);
+                scroll_to_card = true;
+            } else {
+                show_details = !show_details;
+            }
         }
-        if let Some(id) = board_step(ui, &lanes, visible_lanes, selected_id.as_deref()) {
+        if let Some((lane, id)) = board_step(ui, &lanes, visible_lanes, selected_id.as_deref()) {
+            remember(&lane.fold_key(), false);
             selected_id = Some(id);
             scroll_to_card = true;
+        }
+        if selected_id.is_some()
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            selected_id = None;
         }
         if let Some(id) = &selected_id
             && let Some(entry) = state.agents.get(id)
         {
+            let status = state.agent_status(id);
+            let can_mark_read = matches!(
+                status,
+                AgentStatus::Unread | AgentStatus::Failed | AgentStatus::RateLimited
+            );
             let pressed = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
             action = if pressed(Key::Enter) {
                 Some(KanbanAction::OpenAgent(id.clone()))
-            } else if pressed(Key::S) && entry.snapshot.is_running() {
+            } else if entry.snapshot.is_running() && pressed(Key::S) {
                 Some(KanbanAction::StopAgent(id.clone()))
-            } else if pressed(Key::U) {
+            } else if can_mark_read && pressed(Key::U) {
                 Some(KanbanAction::MarkRead(id.clone()))
             } else if pressed(Key::A) {
                 Some(KanbanAction::ArchiveAgent(id.clone()))
@@ -1582,7 +2032,10 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
         let panel_id = "timeline_tasks_board_details_panel";
         let panel = egui::Panel::right(panel_id)
             .default_size(320.0)
-            .frame(egui::Frame::new().fill(p.surface1))
+            .frame(egui::Frame::new().fill(p.surface1).inner_margin(Margin {
+                bottom: frame_stats::strip(state) as i8,
+                ..Margin::ZERO
+            }))
             .show_separator_line(true);
         FitPanel { id: panel_id, panel, widths: Rangef::new(280.0, 460.0) }
             .show(ui, |ui| match show_task_details(ui, state, &p, &id) {
@@ -1598,16 +2051,26 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
     let bottom = if empty { 32 } else { 16 };
     let margin = Margin { left: margin, right: margin, top: 24, bottom };
     egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-        let subtitle = match all_providers.get(&provider_filter) {
-            Some(name) => format!("{name} agents grouped by status."),
-            None => "Agents grouped by status.".to_owned(),
+        let subtitle = if provider_filter.is_empty() {
+            "Agents grouped by status.".to_owned()
+        } else {
+            let name = all_providers
+                .get(&provider_filter)
+                .cloned()
+                .unwrap_or_else(|| provider_name(&state.providers, &provider_filter));
+            format!("{name} agents grouped by status.")
         };
         page_header(ui, &p, "Tasks", &subtitle, |ui| {
             let options = IconButton::new(Icon::ListFilter, "Sort and filter")
-                .active(!provider_filter.is_empty() || show_archived)
+                .active(
+                    !provider_filter.is_empty()
+                        || show_archived
+                        || show_subagents
+                        || sort != BoardSort::Updated,
+                )
                 .show(ui, &p);
             egui::Popup::menu(&options).align(egui::RectAlign::BOTTOM_END).gap(4.0).show(|ui| {
-                ui.set_width(180.0);
+                ui.set_width(ui_row(196.0));
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let row = |ui: &mut Ui, label: &str, selected: bool| {
                     let row = MenuRow { label, selected, ..Default::default() };
@@ -1623,6 +2086,10 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
                 menu_caption(ui, &p, "Provider");
                 if row(ui, "All", provider_filter.is_empty()) {
                     provider_filter.clear();
+                }
+                if !provider_filter.is_empty() && !all_providers.contains_key(&provider_filter) {
+                    let name = provider_name(&state.providers, &provider_filter);
+                    let _ = row(ui, &name, true);
                 }
                 for (id, name) in &*all_providers {
                     if row(ui, name, *id == provider_filter) {
@@ -1645,7 +2112,7 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
                     state.config.save();
                 }
             });
-            let width = ui.available_width().min(220.0);
+            let width = ui.available_width().clamp(0.0, 220.0);
             let (hint, key) = ("Filter tasks", Some("/"));
             let search = search_field_with_key(ui, &p, "board_filter", &mut filter, hint, width, key);
             if focus_search {
@@ -1658,12 +2125,19 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
             if unfiltered && show_unconnected(ui, state, &p) {
                 return;
             }
-            let (title, detail) = if unfiltered {
-                ("No tasks yet", "Agents you start show up here.")
+            let (title, detail, clear_btn) = if unfiltered {
+                ("No tasks yet", "Agents you start show up here.", None)
             } else {
-                ("No matching tasks", "Try a title, a project or a provider.")
+                (
+                    "No matching tasks",
+                    "Try a title, a project or a provider.",
+                    Some(TextButton::new(ButtonKind::Secondary, "Clear filter")),
+                )
             };
-            empty_state(ui, &p, Icon::SquareKanban, title, detail, None);
+            if empty_state(ui, &p, Icon::SquareKanban, title, detail, clear_btn) {
+                filter.clear();
+                provider_filter.clear();
+            }
             return;
         }
 
@@ -1694,8 +2168,9 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
         let shortcuts_h = if show_shortcuts { ui_row(CONTROL_HEIGHT) } else { 0.0 };
         let lanes_height = (area.height() - shortcuts_h).max(120.0);
         let open = visible_lanes.iter().filter(|&&lane| !folded[lane as usize]).count();
+        let folded_w = ui_row(FOLDED_LANE);
         let gaps = LANE_GAP * visible_lanes.len().saturating_sub(1) as f32;
-        let taken = gaps + FOLDED_LANE * (visible_lanes.len() - open) as f32;
+        let taken = gaps + folded_w * (visible_lanes.len() - open) as f32;
         let share = (area.width() - taken) / open.max(1) as f32;
         let lane_w = share.clamp(LANE_WIDTH.0, LANE_WIDTH.1);
         let total = taken + lane_w * open as f32;
@@ -1711,7 +2186,7 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
                 let mut left = row.left();
                 for &lane in visible_lanes {
                     let folded = folded[lane as usize];
-                    let width = if folded { FOLDED_LANE } else { lane_w };
+                    let width = if folded { folded_w } else { lane_w };
                     let rect = Rect::from_x_y_ranges(left.round()..=(left + width).round(), row.y_range());
                     left += width + LANE_GAP;
                     let ids = &lanes[lane as usize];
@@ -1725,10 +2200,26 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
                         continue;
                     }
                     if ids.is_empty() {
-                        let text = if filter.is_empty() && provider_filter.is_empty() { lane.empty_text() } else { "No matches" };
-                        let at = Pos2::new(rect.center().x, rect.top() + ui_row(LANE_HEADER + 20.0));
+                        let text = if query.is_empty() && provider_filter.is_empty() {
+                            if lane == KanbanLane::Archived
+                                && !archived_ready
+                                && matches!(state.connection, crate::state::ConnectionState::Connected(_))
+                            {
+                                "Loading archived tasks…"
+                            } else {
+                                lane.empty_text()
+                            }
+                        } else {
+                            "No matches"
+                        };
+                        let cy = rect.top() + ui_row(LANE_HEADER + 20.0);
                         let font = ui_font(Weight::Regular, 12.0);
-                        paint_cached_text(ui.painter(), at, Align2::CENTER_CENTER, text, font, p.foreground_extra_muted);
+                        let color = p.status_text(p.foreground_extra_muted, p.surface1);
+                        let room = (rect.width() - 24.0).max(0.0);
+                        let galley = truncated_galley(ui.painter(), text, font, color, room);
+                        let left = rect.center().x - galley.size().x * 0.5;
+                        let top = row_galley_top(ui.painter(), cy, &galley);
+                        ui.painter().galley(Pos2::new(left, top), galley, color);
                         continue;
                     }
                     let scroll_to = selected_id.clone().filter(|_| scroll_to_card);
@@ -1782,7 +2273,11 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
 
     match action {
         Some(KanbanAction::OpenAgent(id)) => state.select_agent(id),
-        Some(KanbanAction::StopAgent(id)) => state.stop_agent(id),
+        Some(KanbanAction::StopAgent(id)) => {
+            if state.agents.get(&id).is_some_and(|a| a.snapshot.is_running()) {
+                pending_stop = Some(id);
+            }
+        }
         Some(KanbanAction::MarkRead(id)) => {
             if !state.clear_agent_attention(&id) {
                 state.send_cmd(UiCommand::ClearAttention { agent_id: id });
@@ -1798,6 +2293,43 @@ pub fn show_kanban_tasks_board(ui: &mut Ui, state: &mut AppState) {
         }
         Some(KanbanAction::Select(_)) | None => {}
     }
+
+    if let Some(stop_id) = pending_stop.clone() {
+        let name = state
+            .agents
+            .get(&stop_id)
+            .map(|entry| single_line_summary(entry.snapshot.display_title(), 80))
+            .unwrap_or_default();
+        let title = if name.is_empty() {
+            "Stop this agent?".to_owned()
+        } else {
+            format!("Stop “{name}”?")
+        };
+        let answer = confirm_dialog(
+            ui.ctx(),
+            &p,
+            "kanban_stop_agent_confirm",
+            400.0,
+            &title,
+            |ui| {
+                ui.add(
+                    egui::Label::new(muted(
+                        &p,
+                        "The running agent will be interrupted and its current turn will stop.",
+                    ))
+                    .wrap(),
+                );
+            },
+            TextButton::new(ButtonKind::Danger, "Stop"),
+        );
+        if let Some(confirmed) = answer {
+            pending_stop = None;
+            if confirmed {
+                state.stop_agent(stop_id);
+            }
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(stop_confirm_id, pending_stop));
 }
 
 /// The card that an arrow, Home, End or H, J, K or L leads to from the selected one.
@@ -1806,7 +2338,7 @@ fn board_step(
     lanes: &[Vec<String>; 5],
     visible_lanes: &[KanbanLane],
     selected: Option<&str>,
-) -> Option<String> {
+) -> Option<(KanbanLane, String)> {
     let pressed = |a, b| {
         ui.input_mut(|i| i.consume_key(Modifiers::NONE, a) || i.consume_key(Modifiers::NONE, b))
     };
@@ -1824,14 +2356,17 @@ fn board_step(
     let Some((pos, card)) = at else {
         return visible_lanes
             .iter()
-            .find_map(|&lane| lanes[lane as usize].first().cloned());
+            .find_map(|&lane| lanes[lane as usize].first().cloned().map(|id| (lane, id)));
     };
-    let current = &lanes[visible_lanes[pos] as usize];
+    let current_lane = visible_lanes[pos];
+    let current = &lanes[current_lane as usize];
     if end != 0 {
-        return if end > 0 { current.last() } else { current.first() }.cloned();
+        let picked = if end > 0 { current.last() } else { current.first() }?.clone();
+        return Some((current_lane, picked));
     }
     if down != 0 {
-        return current.get(card.checked_add_signed(down as isize)?).cloned();
+        let picked = current.get(card.checked_add_signed(down as isize)?)?.clone();
+        return Some((current_lane, picked));
     }
     let mut next = pos;
     loop {
@@ -1839,7 +2374,7 @@ fn board_step(
         let &lane = visible_lanes.get(next)?;
         let ids = &lanes[lane as usize];
         if !ids.is_empty() {
-            return Some(ids[card.min(ids.len() - 1)].clone());
+            return Some((lane, ids[card.min(ids.len() - 1)].clone()));
         }
     }
 }
@@ -1866,39 +2401,80 @@ fn lane_header(ui: &Ui, p: &Palette, lane: KanbanLane, rect: Rect, count: usize,
     let resp = ui.interact(header, ui.scope_id().with(("timeline_tasks_lane", lane.key())), Sense::click());
     crate::render_cache::record_widget(&resp);
     let hot = resp.hovered() || resp.has_focus();
-    let tint = if hot { p.foreground } else { p.foreground_muted };
+    let row_p = p.in_row_on(hot, p.surface1.blend(hover_fill(p)));
+    let tint = if hot { row_p.foreground } else { row_p.foreground_muted };
     let count_font = ui_font(Weight::Regular, 12.0);
     if folded {
-        paint_hover(ui, p, resp.id, rect, radius, hot);
+        paint_hover(ui, p, resp.id, rect.shrink(1.0), radius, hot);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, p.border_focus),
+                StrokeKind::Inside,
+            );
+        }
         let x = rect.center().x;
         let y = rect.top() + ui_row(LANE_HEADER) * 0.5;
-        ui.painter().circle_filled(Pos2::new(x, y), 3.5, lane.accent(p));
-        let at = Pos2::new(x, y + 22.0);
-        let count = count.to_string();
-        ui.painter().text(at, Align2::CENTER_CENTER, count, count_font, p.foreground_muted);
-        paint_icon(ui, Icon::ChevronRight, Pos2::new(x, y + 44.0), 12.0, tint);
-    } else {
-        let cy = header.center().y;
-        ui.painter().circle_filled(Pos2::new(rect.left() + 16.0, cy), 3.5, lane.accent(p));
-        let left = rect.left() + 28.0;
-        let font = ui_font(Weight::SemiBold, 13.0);
-        let title_w = paint_truncated_text(ui.painter(), left, cy, 120.0, lane.title(), font, p.foreground);
-        let at = Pos2::new(left + title_w + 6.0, cy);
-        let count = count.to_string();
-        let count = paint_cached_text(
+        ui.painter().circle_filled(Pos2::new(x, y), 3.5, lane.accent(&row_p));
+        let count_text = count.to_string();
+        let count_room = (rect.width() - 6.0).max(0.0);
+        let count_galley = truncated_galley(
             ui.painter(),
-            at,
-            Align2::LEFT_CENTER,
-            count,
+            &count_text,
             count_font,
-            p.foreground_muted,
+            row_p.foreground_muted,
+            count_room,
         );
-        paint_icon(ui, Icon::ChevronDown, Pos2::new(count.right() + 12.0, cy), 12.0, tint);
+        let count_left = x - count_galley.size().x * 0.5;
+        let count_top = row_galley_top(ui.painter(), y + ui_row(22.0), &count_galley);
+        ui.painter()
+            .galley(Pos2::new(count_left, count_top), count_galley, row_p.foreground_muted);
+        paint_icon(ui, Icon::ChevronRight, Pos2::new(x, y + ui_row(44.0)), 12.0, tint);
+    } else {
+        let header_radius = CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 };
+        let header_inner = header.shrink(1.0);
+        paint_hover(ui, p, resp.id, header_inner, header_radius, hot);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                header,
+                header_radius,
+                Stroke::new(1.0, p.border_focus),
+                StrokeKind::Inside,
+            );
+        }
+        let cy = header.center().y;
+        ui.painter().circle_filled(Pos2::new(rect.left() + 16.0, cy), 3.5, lane.accent(&row_p));
+        let left = rect.left() + 28.0;
+        let count_text = count.to_string();
+        let count_galley =
+            cached_no_wrap_galley(ui.painter(), &count_text, count_font, row_p.foreground_muted);
+        let max_title_w = (rect.right() - left - count_galley.size().x - 32.0).max(0.0);
+        let font = ui_font(Weight::SemiBold, 13.0);
+        let title_w = paint_truncated_text(
+            ui.painter(),
+            left,
+            cy,
+            max_title_w,
+            lane.title(),
+            font,
+            row_p.foreground,
+        );
+        let count_x = left + title_w + 6.0;
+        let count_top = row_galley_top(ui.painter(), cy, &count_galley);
+        let count_right = count_x + count_galley.size().x;
+        ui.painter().galley(Pos2::new(count_x, count_top), count_galley, row_p.foreground_muted);
+        paint_icon(ui, Icon::ChevronDown, Pos2::new(count_right + 12.0, cy), 12.0, tint);
     }
     let title = lane.title();
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, true, title));
+    let accessible = format!("{title}, {count}");
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, true, !folded, &accessible)
+    });
     let tip = if folded { format!("Open {title}") } else { format!("Fold {title}") };
-    tooltip(resp, p, &tip, None).clicked()
+    tooltip(resp, p, &tip, None)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 /// Scrollable card list below an open lane's header.
@@ -1942,16 +2518,35 @@ fn show_lane_cards(
             let cull_top = clip.top() - 120.0;
             let cull_bottom = clip.bottom() + 120.0;
             // Read cached heights/tops once per lane instead of a TLS HashMap lookup per card,
-            // and binary-search visible range when all card heights in the lane are known.
+            // invalidating cached heights for this lane if its card width changed.
+            let width_key = card_w.round().max(0.0) as u32;
             let (heights, tops) = KANBAN_CACHE.with(|c| {
-                let cache = c.borrow();
+                let mut cache = c.borrow_mut();
+                let prev_w = cache.lane_card_widths[lane_idx];
+                if prev_w != width_key {
+                    cache.lane_card_widths[lane_idx] = width_key;
+                    let rebuilt: Vec<f32> = ids
+                        .iter()
+                        .map(|id| {
+                            let shape = card_shape_key(state, id, lane);
+                            cache
+                                .card_heights
+                                .get(id)
+                                .filter(|&&(w, s, _)| w == width_key && s == shape)
+                                .map_or(0.0, |&(_, _, h)| h)
+                        })
+                        .collect();
+                    cache.lane_tops[lane_idx] = std::sync::Arc::new(build_lane_tops(&rebuilt));
+                    cache.lane_heights[lane_idx] = std::sync::Arc::new(rebuilt);
+                }
                 (
                     std::sync::Arc::clone(&cache.lane_heights[lane_idx]),
                     std::sync::Arc::clone(&cache.lane_tops[lane_idx]),
                 )
             });
             let mut updates: Vec<(usize, f32)> = Vec::new();
-            if scroll_to.is_none() && tops.len() == ids.len() + 1 && !ids.is_empty() {
+            if tops.len() == ids.len() + 1 && !ids.is_empty() {
+                let origin_x = ui.cursor().min.x;
                 let origin_y = ui.cursor().min.y;
                 let rel_top = cull_top - origin_y;
                 let rel_bottom = cull_bottom - origin_y;
@@ -1959,15 +2554,24 @@ fn show_lane_cards(
                 let last = tops[..ids.len()]
                     .partition_point(|&top| top <= rel_bottom)
                     .max(first);
+                let wanted_idx = scroll_to
+                    .as_deref()
+                    .and_then(|target| ids.iter().position(|id| id == target));
                 if first > 0 {
                     ui.add_space(tops[first]);
                 }
+                let mut scrolled = false;
                 for (offset, id) in ids[first..last].iter().enumerate() {
                     let idx = first + offset;
                     let known = heights[idx];
                     let is_selected = selected == Some(id.as_str());
                     let (rect, picked) =
                         task_card(ui, state, p, id, lane, card_w, is_selected, now_secs);
+                    if wanted_idx == Some(idx) {
+                        let top = (rect.top() - CARD_GAP).max(ui.min_rect().top());
+                        ui.scroll_to_rect(clear_of_fades(ui, rect).with_min_y(top), None);
+                        scrolled = true;
+                    }
                     ui.add_space(CARD_GAP);
                     let h = rect.height();
                     if (h - known).abs() > 0.01 {
@@ -1977,6 +2581,14 @@ fn show_lane_cards(
                 }
                 if last < ids.len() {
                     ui.add_space(tops[ids.len()] - tops[last]);
+                }
+                if let Some(idx) = wanted_idx.filter(|_| !scrolled) {
+                    let rect = Rect::from_min_size(
+                        Pos2::new(origin_x, origin_y + tops[idx]),
+                        Vec2::new(card_w, heights[idx]),
+                    );
+                    let top = (rect.top() - CARD_GAP).max(origin_y);
+                    ui.scroll_to_rect(clear_of_fades(ui, rect).with_min_y(top), None);
                 }
             } else {
                 let mut pending_space = 0.0_f32;
@@ -2044,10 +2656,12 @@ fn show_lane_cards(
                             *slot = h;
                         }
                         if let Some(id) = ids.get(idx) {
-                            cache.card_heights.insert(id.clone(), h);
+                            let shape = card_shape_key(state, id, lane);
+                            cache.card_heights.insert(id.clone(), (width_key, shape, h));
                         }
                     }
                     cache.lane_tops[lane_idx] = std::sync::Arc::new(build_lane_tops(lane_h));
+                    cache.bound_card_heights();
                 });
             }
         });
@@ -2109,11 +2723,14 @@ fn task_card(
         state.agent_status(id)
     };
     let text_x = PAD + 18.0;
-    let text_w = width - text_x - PAD;
+    let text_w = (width - text_x - PAD).max(1.0);
 
+    let fill = card_fill(p);
+    let faint = card_faint(p);
+    let title_font = ui_font(Weight::Medium, 13.0);
     let mut job = egui::text::LayoutJob::simple(
         snap.display_title().to_owned(),
-        ui_font(Weight::Medium, 13.0),
+        title_font.clone(),
         p.foreground,
         text_w,
     );
@@ -2121,8 +2738,7 @@ fn task_card(
     let mut title = elided_galley(ui.painter(), job);
     // Long path/URL would leave first line mostly blank if unsplit.
     let too_long = |word: &str| {
-        let galley = ui.painter().layout_no_wrap(word.to_owned(), ui_font(Weight::Medium, 13.0), p.foreground);
-        galley.size().x > text_w
+        cached_no_wrap_galley(ui.painter(), word, title_font.clone(), p.foreground).size().x > text_w
     };
     if title.rows.len() > 1
         && title.rows[0].size.x < text_w * 0.5
@@ -2143,10 +2759,10 @@ fn task_card(
     let note = match (request, &snap.last_error) {
         (Some(request), _) => {
             let asks = if command.is_some() { short_title(request) } else { asked(request) };
-            Some((single_line_summary(&asks, 120), p.status_warning))
+            Some((single_line_summary(&asks, 120), p.status_text(p.status_warning, fill)))
         }
         (None, Some(error)) if matches!(status, AgentStatus::Failed | AgentStatus::RateLimited) && !error.is_empty() => {
-            Some((single_line_summary(error, 400), p.status_danger))
+            Some((single_line_summary(error, 400), p.status_text(p.status_danger, fill)))
         }
         _ => None,
     };
@@ -2157,7 +2773,14 @@ fn task_card(
     let command = command.map(|command| {
         // A very long command is cut before it is laid out.
         let text = head(command, 400);
-        lines_galley(ui, &text, ui_mono(11.5), p.foreground, text_w - 2.0 * COMMAND_PAD, 3)
+        lines_galley(
+            ui,
+            &text,
+            ui_mono(11.5),
+            p.foreground,
+            (text_w - 2.0 * COMMAND_PAD).max(1.0),
+            3,
+        )
     });
 
     let context_fill = snap.last_usage.as_ref().and_then(context_window_ratio);
@@ -2175,11 +2798,14 @@ fn task_card(
     }
     let answers = request.map_or_else(Vec::new, card_answers);
     // Buttons too wide for the text column start at the edge of the card, or stand one below the other.
-    let widths = answers.iter().map(|(kind, label, _)| TextButton::new(*kind, label).width(ui) + BUTTON_GAP);
-    let answers_w = widths.sum::<f32>() - BUTTON_GAP;
-    let is_stacked = answers_w > width - 2.0 * PAD;
+    let max_btn_w = (width - 2.0 * PAD).max(1.0);
+    let widths = answers
+        .iter()
+        .map(|(kind, label, _)| TextButton::new(*kind, label).width(ui).min(max_btn_w) + BUTTON_GAP);
+    let answers_w = if answers.is_empty() { 0.0 } else { widths.sum::<f32>() - BUTTON_GAP };
+    let is_stacked = answers.len() > 1 && answers_w > max_btn_w;
     let button_rows = if is_stacked { answers.len() as f32 } else { 1.0 };
-    if request.is_some() {
+    if !answers.is_empty() {
         height += 6.0 + button_rows * (ui_row(CONTROL_HEIGHT) + BUTTON_GAP) - BUTTON_GAP + 4.0;
     }
     if context_fill.is_some() {
@@ -2190,17 +2816,22 @@ fn task_card(
         return (rect, None);
     }
     let card_id = ui.scope_id().with(("timeline_tasks_card", id));
-    let resp = ui.interact(rect, card_id, Sense::click());
+    let resp = ui
+        .interact(rect, card_id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
     crate::render_cache::record_widget(&resp);
-    let hovered = resp.has_focus() || pointer_in(ui, rect);
-    let border = match (selected, hovered) {
-        (true, _) => p.accent_bright,
-        (false, true) => p.border_accent,
-        (false, false) => p.border,
+    let focused = resp.has_focus();
+    let hovered = focused || pointer_in(ui, rect) || has_open_menu(ui, &resp);
+    let border = if focused {
+        p.border_focus
+    } else if selected {
+        p.accent_bright
+    } else if hovered {
+        p.border_accent
+    } else {
+        p.border
     };
-    let fill = card_fill(p);
-    let faint = card_faint(p);
-    let stroke = Stroke::new(1.0, border);
+    let stroke = Stroke::new(if selected || focused { 1.5 } else { 1.0 }, border);
     ui.painter().rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
     if !archived
         && let Some(accent) = card_accent_color(status, p, state.anim_time())
@@ -2213,6 +2844,70 @@ fn task_card(
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, snap.display_title()));
     let mut action = None;
+    context_menu(&resp, |ui| {
+        if archived {
+            let show = MenuRow {
+                icon: Some(Icon::Info),
+                label: "Show details",
+                ..Default::default()
+            };
+            if menu_row(ui, p, show).clicked() {
+                action = Some(KanbanAction::Select(id.to_owned()));
+            }
+            return;
+        }
+        let open = MenuRow {
+            icon: Some(Icon::MessageSquare),
+            label: "Open conversation",
+            shortcut: "Enter",
+            ..Default::default()
+        };
+        if menu_row(ui, p, open).clicked() {
+            action = Some(KanbanAction::OpenAgent(id.to_owned()));
+        }
+        let term = MenuRow {
+            icon: Some(Icon::SquareTerminal),
+            label: "Open terminals",
+            ..Default::default()
+        };
+        if menu_row(ui, p, term).clicked() {
+            action = Some(KanbanAction::OpenTerminals(id.to_owned()));
+        }
+        if matches!(status, AgentStatus::Unread | AgentStatus::Failed | AgentStatus::RateLimited) {
+            let read = MenuRow {
+                icon: Some(Icon::Check),
+                label: "Mark as read",
+                shortcut: "U",
+                ..Default::default()
+            };
+            if menu_row(ui, p, read).clicked() {
+                action = Some(KanbanAction::MarkRead(id.to_owned()));
+            }
+        }
+        menu_separator(ui, p);
+        if snap.is_running() {
+            let stop = MenuRow {
+                icon: Some(Icon::CircleStop),
+                label: "Stop agent",
+                shortcut: "S",
+                danger: true,
+                ..Default::default()
+            };
+            if menu_row(ui, p, stop).clicked() {
+                action = Some(KanbanAction::StopAgent(id.to_owned()));
+            }
+        }
+        let archive = MenuRow {
+            icon: Some(Icon::Archive),
+            label: "Archive",
+            shortcut: "A",
+            danger: true,
+            ..Default::default()
+        };
+        if menu_row(ui, p, archive).clicked() {
+            action = Some(KanbanAction::ArchiveAgent(id.to_owned()));
+        }
+    });
     if resp.double_clicked() && !archived {
         action = Some(KanbanAction::OpenAgent(id.to_owned()));
     } else if resp.clicked() {
@@ -2233,7 +2928,8 @@ fn task_card(
     let small = ui_font(Weight::Regular, 12.0);
     let place = task_place(state, entry);
     let cy = y + line * 0.5;
-    paint_truncated_text(ui.painter(), left, cy, text_w, &place, small.clone(), p.foreground_muted);
+    let place_color = p.status_text(p.foreground_muted, fill);
+    paint_truncated_text(ui.painter(), left, cy, text_w, &place, small.clone(), place_color);
     y += line;
     if let Some(note) = note {
         let lead = note_lead(&note);
@@ -2250,13 +2946,15 @@ fn task_card(
         ui.painter().galley(well.min + Vec2::splat(COMMAND_PAD), command, p.foreground);
         y += size.y;
     }
-    if let Some(request) = request {
+    if let Some(request) = request
+        && !answers.is_empty()
+    {
         y += 6.0;
         let row_h = ui_row(CONTROL_HEIGHT);
         let mut at = Pos2::new(if answers_w > text_w { rect.left() + PAD } else { left }, y);
         for (kind, label, answer) in answers {
             let button = TextButton::new(kind, label);
-            let size = Vec2::new(button.width(ui), row_h);
+            let size = Vec2::new(button.width(ui).min(max_btn_w), row_h);
             let mut place = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(at, size)));
             if button.show(&mut place, p).clicked() {
                 action = Some(match answer {
@@ -2304,21 +3002,27 @@ fn task_card(
             right -= paint_cpu_use(ui, p, right, cy, *cpu, state.processes.snapshot.cores) + 10.0;
         }
     }
-    let icon_at = Pos2::new(left + 7.0, cy);
-    paint_icon(ui, Icon::for_provider(&snap.provider), icon_at, 14.0, faint);
+    if right > left + 16.0 {
+        let icon_at = Pos2::new(left + 7.0, cy);
+        paint_icon(ui, Icon::for_provider(&snap.provider), icon_at, 14.0, faint);
+    }
     let provider = provider_name(&state.providers, &snap.provider);
     let model = snap.model.as_deref().map(|m| model_name(&state.providers, &snap.provider, m));
     let model = model.as_deref().unwrap_or(&provider);
     let color = faint;
     let from = left + 20.0;
-    let room = right - from;
+    let room = (right - from).max(0.0);
     // What the bar at the bottom of the card shows.
     let filled = context_fill.map(|ratio| {
         let text = format!("{:.0}% context", ratio * 100.0);
         cached_no_wrap_galley(ui.painter(), &text, small.clone(), color)
     });
-    let drawn = paint_truncated_text(ui.painter(), from, cy, room, model, small, color);
-    let beside = filled.as_ref().filter(|filled| drawn + 10.0 + filled.size().x <= room);
+    let drawn = if room > 8.0 {
+        paint_truncated_text(ui.painter(), from, cy, room, model, small, color)
+    } else {
+        0.0
+    };
+    let beside = filled.as_ref().filter(|filled| drawn > 0.0 && drawn + 10.0 + filled.size().x <= room);
     if let Some(filled) = beside {
         let at = Pos2::new(from + drawn + 10.0, row_galley_top(ui.painter(), cy, filled));
         ui.painter().galley(at, filled.clone(), color);
@@ -2328,15 +3032,32 @@ fn task_card(
             Pos2::new(rect.left() + PAD, rect.bottom() - 6.0),
             Pos2::new(rect.right() - PAD, rect.bottom() - 4.0),
         );
-        ui.painter().rect_filled(track, 1.0, p.foreground.gamma_multiply(0.07));
+        ui.painter().rect_filled(track, 1.0, neutral_fill(p));
         if beside.is_none() && let Some(filled) = &filled {
             let hit = ui.interact(track.expand2(Vec2::new(0.0, 3.0)), card_id.with("context"), Sense::hover());
-            tooltip(hit, p, filled.text(), None);
+            let tip = snap
+                .last_usage
+                .as_ref()
+                .and_then(|u| u.context_window_used_tokens.zip(u.context_window_max_tokens.filter(|&m| m > 0)))
+                .map_or_else(
+                    || filled.text().to_owned(),
+                    |(used, max)| {
+                        format!(
+                            "Context window: {} of {} ({:.0}%)",
+                            format_tokens(used),
+                            format_tokens(max),
+                            ratio * 100.0
+                        )
+                    },
+                );
+            tooltip(hit, p, &tip, None);
         }
-        let fill_w = (track.width() * ratio).clamp(2.0, track.width());
-        let bar = Rect::from_min_size(track.min, Vec2::new(fill_w, track.height()));
-        let full = compaction::fullness(snap).unwrap_or(ratio);
-        ui.painter().rect_filled(bar, 1.0, context_bar_color(full, p));
+        if ratio > 0.0 {
+            let fill_w = (track.width() * ratio).clamp(2.0, track.width());
+            let bar = Rect::from_min_size(track.min, Vec2::new(fill_w, track.height()));
+            let full = compaction::fullness(snap).unwrap_or(ratio);
+            ui.painter().rect_filled(bar, 1.0, context_bar_color(full, p));
+        }
         if let Some(at) = compaction::mark(snap) {
             paint_meter_mark(ui.painter(), p, track, at);
         }
@@ -2378,7 +3099,7 @@ fn task_buttons(
         buttons.push((button, KanbanAction::MarkRead(id.to_owned())));
     }
     if snap.is_running() {
-        let button = IconButton::new(Icon::CircleStop, "Stop the agent").shortcut("S");
+        let button = IconButton::new(Icon::CircleStop, "Stop agent").shortcut("S").danger();
         buttons.push((button, KanbanAction::StopAgent(id.to_owned())));
     }
     buttons
@@ -2403,18 +3124,30 @@ fn show_task_details(ui: &mut Ui, state: &AppState, p: &Palette, id: &str) -> Op
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
                 let width = ui.available_width();
                 let font = ui_font(Weight::SemiBold, 14.0);
-                let title = wrapped_galley(ui, snap.display_title(), font, p.foreground, width - 50.0);
+                let title = wrapped_galley(ui, snap.display_title(), font, p.foreground, (width - 50.0).max(40.0));
                 let row_h = title.rows.first().map_or(20.0, |row| row.size.y);
-                let size = Vec2::new(width, title.size().y);
+                let min_header_h = ui_row(24.0);
+                let title_h = title.size().y;
+                let header_h = title_h.max(min_header_h);
+                let size = Vec2::new(width, header_h);
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                let cy = rect.top() + row_h * 0.5;
+                let title_y = if title.rows.len() <= 1 && title_h < header_h {
+                    rect.top() + (header_h - title_h) * 0.5
+                } else {
+                    rect.top()
+                };
+                let cy = if title.rows.len() <= 1 {
+                    rect.center().y
+                } else {
+                    rect.top() + row_h * 0.5
+                };
                 let dot_at = Pos2::new(rect.left() + 6.0, cy);
                 if archived {
                     paint_icon(ui, Icon::Archive, dot_at, 13.0, p.foreground_extra_muted);
                 } else {
                     paint_status_indicator(ui.painter(), dot_at, status, p, state.anim_time());
                 }
-                label_at(ui, rect.min + Vec2::new(20.0, 0.0), title);
+                label_at(ui, Pos2::new(rect.left() + 20.0, title_y), title);
                 let close = IconButton::new(Icon::X, "Close").shortcut("Esc").small();
                 let close_id = ui.scope_id().with("close_details");
                 if close.show_at(ui, p, Pos2::new(rect.right() - 12.0, cy), close_id).clicked() {
@@ -2425,22 +3158,55 @@ fn show_task_details(ui: &mut Ui, state: &AppState, p: &Palette, id: &str) -> Op
                 if archived {
                     notice(ui, p, Icon::Archive, Tone::Neutral, "Archived task");
                 } else {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let open = TextButton::new(ButtonKind::Primary, "Open conversation");
+                    let open = TextButton::new(ButtonKind::Primary, "Open conversation");
+                    let buttons = task_buttons(snap, status, id);
+                    let btn_size = ui_row(CONTROL_HEIGHT);
+                    let btn_step = btn_size + 4.0;
+                    let buttons_w = buttons.len() as f32 * btn_step;
+                    let fits_inline = open.width(ui) + buttons_w + 8.0 <= width;
+                    if fits_inline {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if open.show(ui, p).clicked() {
+                                event = Some(TaskEvent::Act(KanbanAction::OpenAgent(id.to_owned())));
+                            }
+                            let mut at = Pos2::new(rect.right() - btn_size * 0.5, ui.min_rect().center().y);
+                            for (i, (button, on_click)) in buttons.into_iter().enumerate() {
+                                let button_id = ui.scope_id().with(("task_button", i));
+                                if button.show_at(ui, p, at, button_id).clicked() {
+                                    event = Some(TaskEvent::Act(on_click));
+                                }
+                                at.x -= btn_step;
+                            }
+                        });
+                    } else {
                         if open.show(ui, p).clicked() {
                             event = Some(TaskEvent::Act(KanbanAction::OpenAgent(id.to_owned())));
                         }
-                        // In line with the Close and Copy buttons.
-                        let mut at = Pos2::new(rect.right() - 12.0, ui.min_rect().center().y);
-                        for (i, (button, on_click)) in task_buttons(snap, status, id).into_iter().enumerate() {
-                            let button_id = ui.scope_id().with(("task_button", i));
-                            if button.show_at(ui, p, at, button_id).clicked() {
-                                event = Some(TaskEvent::Act(on_click));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (button, on_click) in buttons.into_iter().rev() {
+                                if button.show(ui, p).clicked() {
+                                    event = Some(TaskEvent::Act(on_click));
+                                }
                             }
-                            at.x -= 30.0;
-                        }
-                    });
+                        });
+                    }
+                }
+                if !archived
+                    && let Some(request) = snap.pending_permissions.as_deref().and_then(<[_]>::first)
+                {
+                    let asks = single_line_summary(&asked(request), 200);
+                    let waiting = if asks.is_empty() {
+                        single_line_summary(&short_title(request), 200)
+                    } else {
+                        asks
+                    };
+                    if !waiting.is_empty() {
+                        ui.add_space(12.0);
+                        notice(ui, p, Icon::CircleAlert, Tone::Warning, &waiting);
+                    }
                 }
                 if let Some(error) = snap.last_error.as_deref().filter(|error| !error.is_empty()) {
                     ui.add_space(12.0);
@@ -2498,9 +3264,13 @@ fn show_task_details(ui: &mut Ui, state: &AppState, p: &Palette, id: &str) -> Op
                     })
                 });
                 let excerpt = reply.map(|md| {
+                    use std::hash::{Hash as _, Hasher as _};
+                    let mut hasher = crate::ui::widgets::FxHasher::default();
+                    md.source.hash(&mut hasher);
+                    let hash = hasher.finish();
                     let key = egui::Id::unique("timeline_tasks_reply_excerpt");
-                    let known = (id.to_owned(), md.source.len());
-                    let cached = ui.data(|d| d.get_temp::<((String, usize), Arc<str>)>(key));
+                    let known = (id.to_owned(), md.source.len(), hash);
+                    let cached = ui.data(|d| d.get_temp::<((String, usize, u64), Arc<str>)>(key));
                     cached.filter(|(of, _)| *of == known).map_or_else(
                         || {
                             let text: Arc<str> = md.excerpt(400).into();
@@ -2527,7 +3297,7 @@ fn details_heading(ui: &mut Ui, p: &Palette, title: &str, action: impl FnOnce(&m
     hairline(ui, p);
     ui.add_space(8.0);
     ui.horizontal(|ui| {
-        ui.set_min_height(24.0);
+        ui.set_min_height(ui_row(24.0));
         ui.label(ui_text(title, 13.0, p.foreground).font(ui_font(Weight::Medium, 13.0)));
         ui.with_layout(Layout::right_to_left(Align::Center), action);
     });
@@ -2536,7 +3306,7 @@ fn details_heading(ui: &mut Ui, p: &Palette, title: &str, action: impl FnOnce(&m
 
 /// Two-column key-value table omitting empty entries.
 fn show_facts<const N: usize>(ui: &mut Ui, p: &Palette, facts: [(&str, Option<String>); N]) {
-    let column = ui_row(84.0);
+    let column = ui_row(84.0).min(ui.available_width() * 0.42);
     for (name, value) in facts {
         let Some(value) = value.filter(|value| !value.is_empty()) else {
             continue;
@@ -2546,9 +3316,9 @@ fn show_facts<const N: usize>(ui: &mut Ui, p: &Palette, facts: [(&str, Option<St
         let cy = rect.center().y;
         let font = ui_font(Weight::Regular, 13.0);
         let color = p.foreground_muted;
-        paint_truncated_text(ui.painter(), rect.left(), cy, column - 8.0, name, font.clone(), color);
+        paint_truncated_text(ui.painter(), rect.left(), cy, (column - 8.0).max(0.0), name, font.clone(), color);
         let left = rect.left() + column;
-        let room = rect.right() - left;
+        let room = (rect.right() - left).max(0.0);
         fit::lacks(ui.painter(), |width| width(&value, &font) - room);
         let cut_to_room = |text: &str| truncated_galley(ui.painter(), text, font.clone(), p.foreground, room);
         let mut galley = cut_to_room(&value);
@@ -2655,8 +3425,11 @@ fn show_board_telemetry(
             let pill_w = (galley.size().x + 26.0).ceil();
             let size = Vec2::new(pill_w, ui_row(22.0));
             let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+            crate::render_cache::record_widget(&resp);
             let hot = resp.hovered() || resp.has_focus();
-            let fill = if lane == KanbanLane::Waiting {
+            let fill = if p.high_contrast {
+                if hot { p.surface2 } else { p.surface1 }
+            } else if lane == KanbanLane::Waiting {
                 p.dot_warning.gamma_multiply(if hot { 0.22 } else { 0.13 })
             } else if hot {
                 p.surface2
@@ -2665,8 +3438,16 @@ fn show_board_telemetry(
             };
             let stroke = Stroke::new(
                 1.0,
-                if lane == KanbanLane::Waiting {
-                    p.dot_warning.gamma_multiply(0.35)
+                if resp.has_focus() {
+                    p.border_focus
+                } else if lane == KanbanLane::Waiting {
+                    if p.high_contrast {
+                        p.dot_warning
+                    } else {
+                        p.dot_warning.gamma_multiply(0.35)
+                    }
+                } else if hot {
+                    p.border_accent
                 } else {
                     p.border
                 },
@@ -2677,12 +3458,13 @@ fn show_board_telemetry(
             let color = if hot || lane == KanbanLane::Waiting {
                 p.foreground
             } else {
-                p.foreground_muted
+                p.status_text(p.foreground_muted, fill)
             };
             let top = row_galley_top(ui.painter(), cy, &galley);
             ui.painter().galley(Pos2::new(rect.left() + 18.0, top), galley, color);
             let tip = format!("Jump to {}", lane.title());
-            name_button(ui, p, &resp, &format!("{}, {count}", lane.title()));
+            let accessible = format!("{}, {count}", lane.title());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &accessible));
             if tooltip(resp, p, &tip, None).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 jump = Some(lane);
             }
@@ -2690,15 +3472,24 @@ fn show_board_telemetry(
 
         if filtered {
             let clear_font = ui_font(Weight::Regular, 11.5);
-            let galley = cached_no_wrap_galley(ui.painter(), "Clear filter", clear_font, p.accent_text());
+            let galley = cached_no_wrap_galley(ui.painter(), "Clear filter", clear_font, Color32::PLACEHOLDER);
             let size = Vec2::new((galley.size().x + 16.0).ceil(), ui_row(22.0));
             let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(rect, CornerRadius::same(11), p.surface2);
+            crate::render_cache::record_widget(&resp);
+            let hot = resp.hovered() || resp.has_focus();
+            paint_hover(ui, p, resp.id, rect, CornerRadius::same(11), hot);
+            if resp.has_focus() {
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(11),
+                    Stroke::new(1.0, p.border_focus),
+                    StrokeKind::Inside,
+                );
             }
+            let clear_color = p.in_row_on(hot, p.surface0.blend(hover_fill(p))).accent_text();
             let top = row_galley_top(ui.painter(), rect.center().y, &galley);
-            ui.painter().galley(Pos2::new(rect.left() + 8.0, top), galley, p.accent_text());
-            name_button(ui, p, &resp, "Clear filter");
+            ui.painter().galley(Pos2::new(rect.left() + 8.0, top), galley, clear_color);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Clear filter"));
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 filter.clear();
                 provider_filter.clear();
@@ -2706,14 +3497,21 @@ fn show_board_telemetry(
         }
 
         let room = ui.available_size_before_wrap().x;
-        if total_cost > 0.0 && room >= 90.0 {
+        if total_cost > 0.0 {
             let text = format!("{} total", format_cost(total_cost));
             let font = ui_font(Weight::Regular, 11.5);
-            let galley = cached_no_wrap_galley(ui.painter(), &text, font, p.foreground_extra_muted);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(room, ui_row(22.0)), Sense::hover());
+            let cost_color = p.status_text(p.foreground_extra_muted, p.surface0);
+            let galley = cached_no_wrap_galley(ui.painter(), &text, font, cost_color);
+            let fits_same_row = room >= galley.size().x + 8.0;
+            let slot_w = if fits_same_row { room } else { galley.size().x };
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(slot_w, ui_row(22.0)), Sense::hover());
             let top = row_galley_top(ui.painter(), rect.center().y, &galley);
-            let left = rect.right() - galley.size().x;
-            ui.painter().galley(Pos2::new(left, top), galley, p.foreground_extra_muted);
+            let left = if fits_same_row {
+                rect.right() - galley.size().x
+            } else {
+                rect.left()
+            };
+            ui.painter().galley(Pos2::new(left, top), galley, cost_color);
         }
     });
 
@@ -2721,7 +3519,7 @@ fn show_board_telemetry(
     let width = ui.available_width();
     let (slot, resp) = ui.allocate_exact_size(Vec2::new(width, 6.0), Sense::hover());
     let track = Rect::from_center_size(slot.center(), Vec2::new(width, 4.0));
-    ui.painter().rect_filled(track, 2.0, p.foreground.gamma_multiply(0.06));
+    ui.painter().rect_filled(track, 2.0, neutral_fill(p));
     let segments: Vec<(f64, Color32)> = visible_lanes
         .iter()
         .map(|&lane| (lanes[lane as usize].len() as f64, lane.accent(p)))
@@ -2742,7 +3540,7 @@ fn show_board_telemetry(
 
 /// The keys of the board, below it.
 fn show_board_shortcuts(ui: &mut Ui, p: &Palette) {
-    const HINTS: [(&str, &str); 7] = [
+    const HINTS: [(&str, &str); 8] = [
         ("↑↓←→", "move"),
         ("Enter", "open"),
         ("Space", "details"),
@@ -2750,6 +3548,7 @@ fn show_board_shortcuts(ui: &mut Ui, p: &Palette) {
         ("S", "stop"),
         ("U", "mark read"),
         ("A", "archive"),
+        ("Esc", "deselect"),
     ];
     let size = Vec2::new(ui.available_width(), ui_row(CONTROL_HEIGHT));
     ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| key_hints(ui, p, &HINTS));
@@ -2767,22 +3566,46 @@ fn show_token_meters(
         return;
     }
     let small = ui_font(Weight::Regular, 11.5);
+    let label_h = ui_row(16.0);
     if let (Some(used), Some(max)) = (usage.context_window_used_tokens, usage.context_window_max_tokens.filter(|&m| m > 0)) {
         let ratio = (used as f64 / max as f64).clamp(0.0, 1.0) as f32;
         let pct = format!("{:.0}% context", ratio * 100.0);
-        let (slot, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
-        let label_y = slot.top() + 7.0;
-        paint_cached_text(ui.painter(), Pos2::new(slot.left(), label_y), Align2::LEFT_CENTER, pct, small.clone(), p.foreground_muted);
         let right_text = format!("{} / {}", format_tokens(used), format_tokens(max));
-        paint_cached_text(ui.painter(), Pos2::new(slot.right(), label_y), Align2::RIGHT_CENTER, right_text, small.clone(), p.foreground_extra_muted);
-        let track = Rect::from_min_max(Pos2::new(slot.left(), slot.top() + 16.0), Pos2::new(slot.right(), slot.top() + 21.0));
-        ui.painter().rect_filled(track, 2.5, p.foreground.gamma_multiply(0.08));
-        if ratio > 0.0 {
-            let fill_w = (track.width() * ratio).clamp(3.0, track.width());
-            let bar = Rect::from_min_size(track.min, Vec2::new(fill_w, track.height()));
-            let full = compaction::fullness(agent).unwrap_or(ratio);
-            ui.painter().rect_filled(bar, 2.5, context_bar_color(full, p));
+        let bar_h = 5.0;
+        let slot_h = label_h + 2.0 + bar_h + 1.0;
+        let (slot, resp) = ui.allocate_exact_size(Vec2::new(width, slot_h), Sense::hover());
+        let label_y = slot.top() + label_h * 0.5;
+        let left_color = p.status_text(p.foreground_muted, p.surface1);
+        let muted_color = p.status_text(p.foreground_extra_muted, p.surface1);
+        let left_galley = cached_no_wrap_galley(ui.painter(), &pct, small.clone(), left_color);
+        let right_galley =
+            cached_no_wrap_galley(ui.painter(), &right_text, small.clone(), muted_color);
+        let show_right = left_galley.size().x + right_galley.size().x + 8.0 <= width;
+        if left_galley.size().x <= width {
+            let left_top = row_galley_top(ui.painter(), label_y, &left_galley);
+            ui.painter().galley(Pos2::new(slot.left(), left_top), left_galley, left_color);
+        } else {
+            paint_truncated_text(
+                ui.painter(),
+                slot.left(),
+                label_y,
+                width,
+                &pct,
+                small.clone(),
+                left_color,
+            );
         }
+        if show_right {
+            let right_top = row_galley_top(ui.painter(), label_y, &right_galley);
+            let right_x = slot.right() - right_galley.size().x;
+            ui.painter().galley(Pos2::new(right_x, right_top), right_galley, muted_color);
+        }
+        let track = Rect::from_min_max(
+            Pos2::new(slot.left(), slot.top() + label_h + 2.0),
+            Pos2::new(slot.right(), slot.top() + label_h + 2.0 + bar_h),
+        );
+        let full = compaction::fullness(agent).unwrap_or(ratio);
+        paint_meter(ui, p, track, ratio, context_bar_color(full, p));
         let mut tip = format!("Context window: {} of {} tokens", format_tokens(used), format_tokens(max));
         if let Some(at) = compaction::mark(agent) {
             paint_meter_mark(ui.painter(), p, track, at);
@@ -2802,12 +3625,26 @@ fn show_token_meters(
     if total > 0 && cached > 0 {
         let input_total = cached.saturating_add(input);
         let cache_pct = 100.0 * cached as f64 / input_total.max(1) as f64;
-        let (slot, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
-        let label_y = slot.top() + 6.0;
+        let bar_h = 4.0;
+        let slot_h = label_h + 2.0 + bar_h;
+        let (slot, resp) = ui.allocate_exact_size(Vec2::new(width, slot_h), Sense::hover());
+        let label_y = slot.top() + label_h * 0.5;
         let caption = format!("{cache_pct:.0}% prompt cache hit");
-        paint_cached_text(ui.painter(), Pos2::new(slot.left(), label_y), Align2::LEFT_CENTER, caption, small, p.foreground_extra_muted);
-        let track = Rect::from_min_max(Pos2::new(slot.left(), slot.top() + 15.0), Pos2::new(slot.right(), slot.top() + 19.0));
-        ui.painter().rect_filled(track, 2.0, p.foreground.gamma_multiply(0.08));
+        let caption_color = p.status_text(p.foreground_extra_muted, p.surface1);
+        paint_truncated_text(
+            ui.painter(),
+            slot.left(),
+            label_y,
+            width,
+            &caption,
+            small,
+            caption_color,
+        );
+        let track = Rect::from_min_max(
+            Pos2::new(slot.left(), slot.top() + label_h + 2.0),
+            Pos2::new(slot.right(), slot.top() + label_h + 2.0 + bar_h),
+        );
+        ui.painter().rect_filled(track, 2.0, neutral_fill(p));
         paint_segmented_bar(
             ui.painter(),
             track,
@@ -2830,17 +3667,9 @@ fn show_token_meters(
 }
 
 pub fn format_tokens(n: u64) -> String {
-    let scaled = |by: f64, unit: &str| {
-        let value = n as f64 / by;
-        let text = if value < 100.0 { format!("{value:.1}") } else { format!("{value:.0}") };
-        format!("{}{unit}", text.trim_end_matches(".0"))
-    };
-    match n {
-        // Rounds to a thousand thousands.
-        999_500.. => scaled(1e6, "M"),
-        1_000.. => scaled(1e3, "k"),
-        _ => n.to_string(),
-    }
+    let mut out = String::with_capacity(16);
+    let _ = crate::core_services::provider_account().format_tokens(Some(n), &mut out);
+    out
 }
 
 /// Dollars with as many decimals as say something.
@@ -2929,11 +3758,26 @@ pub(crate) fn show_sidebar_tasks_card(ui: &mut Ui, state: &mut AppState, p: &Pal
     let card_w = ui.available_width();
     let (card_rect, card_resp) =
         ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+    let card_resp = card_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     crate::render_cache::record_widget(&card_resp);
 
     let on_tasks = state.active_view == crate::state::ActiveView::Tasks;
     let fill = if p.dark { p.surface1 } else { p.surface0 };
-    let border = if on_tasks { p.border_accent } else { p.border };
+    let border = if card_resp.has_focus() {
+        p.border_focus
+    } else if on_tasks || card_resp.hovered() {
+        p.border_accent
+    } else {
+        p.border
+    };
+    let card_title_text = plural(counts.total(), "task");
+    card_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            format!("{card_title_text}, open Tasks board"),
+        )
+    });
     ui.painter().rect(
         card_rect,
         CornerRadius::same(10),
@@ -2961,7 +3805,7 @@ pub(crate) fn show_sidebar_tasks_card(ui: &mut Ui, state: &mut AppState, p: &Pal
     let sub_btn = IconButton::new(Icon::Network, sub_tip)
         .small()
         .active(show_subagents)
-        .show_at(ui, p, Pos2::new(inner.right() - 10.0, header_cy), id.with("subagents"));
+        .show_at(ui, p, Pos2::new(inner.right() - 12.0, header_cy), id.with("subagents"));
     attach_card_menu(&sub_btn, p, show_subagents, &mut menu_action);
     if sub_btn.clicked() {
         toggle_subagents = true;
@@ -2969,12 +3813,13 @@ pub(crate) fn show_sidebar_tasks_card(ui: &mut Ui, state: &mut AppState, p: &Pal
 
     let title_rect = Rect::from_min_max(
         Pos2::new(inner.left(), inner.top()),
-        Pos2::new((inner.right() - 26.0).max(inner.left()), inner.top() + header_h),
+        Pos2::new((inner.right() - 28.0).max(inner.left()), inner.top() + header_h),
     );
     let title_resp = ui.interact(title_rect, id.with("title"), Sense::click());
     crate::render_cache::record_widget(&title_resp);
     attach_card_menu(&title_resp, p, show_subagents, &mut menu_action);
     let title_hot = title_resp.hovered() || title_resp.has_focus();
+    paint_focus_ring(ui, p, title_rect.expand2(Vec2::new(3.0, 1.0)), &title_resp);
     let title_text = plural(counts.total(), "task");
     let title_font = ui_font(Weight::SemiBold, if compact { 13.5 } else { 14.5 });
     let title_color = if title_hot { p.accent_text() } else { p.foreground };
@@ -3025,19 +3870,13 @@ pub(crate) fn show_sidebar_tasks_card(ui: &mut Ui, state: &mut AppState, p: &Pal
         crate::render_cache::record_widget(&col_resp);
         attach_card_menu(&col_resp, p, show_subagents, &mut menu_action);
         let hot = col_resp.hovered() || col_resp.has_focus();
-        paint_hover(ui, p, col_resp.id, col_rect, CornerRadius::same(6), hot);
-        if col_resp.has_focus() {
-            ui.painter().rect_stroke(
-                col_rect,
-                CornerRadius::same(6),
-                Stroke::new(1.0, p.border_focus),
-                StrokeKind::Inside,
-            );
-        }
+        paint_hover(ui, p, col_resp.id, col_rect, CONTROL_RADIUS, hot);
+        paint_focus_ring(ui, p, col_rect, &col_resp);
+        let row_p = p.in_row_on(hot, fill.blend(hover_fill(p)));
 
         let y1 = col_rect.top() + col_rect.height() * 0.28;
         let y2 = col_rect.top() + col_rect.height() * 0.72;
-        let label_color = if hot { p.foreground } else { p.foreground_muted };
+        let label_color = if hot { row_p.foreground } else { row_p.foreground_muted };
         let galley = truncated_galley(ui.painter(), label, label_font.clone(), label_color, max_label_w + 1.0);
         let group_w = glyph_w + gap + galley.size().x;
         let start_x = col_rect.center().x - group_w * 0.5;
@@ -3045,18 +3884,18 @@ pub(crate) fn show_sidebar_tasks_card(ui: &mut Ui, state: &mut AppState, p: &Pal
         let glyph_c = Pos2::new(start_x + glyph_w * 0.5, capital_middle(label_top, &galley, label_font.size));
         match lane {
             KanbanLane::Waiting => {
-                ui.painter().circle_stroke(glyph_c, 3.8, Stroke::new(1.5, p.dot_warning));
+                ui.painter().circle_stroke(glyph_c, 3.8, Stroke::new(1.5, row_p.dot_warning));
             }
             KanbanLane::Running => {
                 ui.painter().circle_stroke(
                     glyph_c,
                     4.3,
-                    Stroke::new(1.2, p.dot_running.gamma_multiply(0.55)),
+                    Stroke::new(1.2, row_p.dot_running.gamma_multiply(0.55)),
                 );
-                ui.painter().circle_filled(glyph_c, 2.2, p.dot_running);
+                ui.painter().circle_filled(glyph_c, 2.2, row_p.dot_running);
             }
             KanbanLane::Review => {
-                ui.painter().circle_filled(glyph_c, 3.2, p.dot_success);
+                ui.painter().circle_filled(glyph_c, 3.2, row_p.dot_success);
             }
             KanbanLane::Done | KanbanLane::Archived => {}
         }
@@ -3069,7 +3908,7 @@ pub(crate) fn show_sidebar_tasks_card(ui: &mut Ui, state: &mut AppState, p: &Pal
             Align2::CENTER_CENTER,
             count.to_string(),
             num_font.clone(),
-            p.foreground,
+            row_p.foreground,
         );
         col_resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label}, {count}"))
@@ -3091,10 +3930,10 @@ pub(crate) fn show_sidebar_tasks_card(ui: &mut Ui, state: &mut AppState, p: &Pal
     let pill_num_font = ui_font(Weight::SemiBold, if compact { 12.0 } else { 12.5 });
     let pill_fill = if p.high_contrast { neutral_fill(p) } else if p.dark { p.surface2 } else { p.surface1 };
     let pills = [
-        (KanbanLane::Done, Icon::CircleCheck, p.dot_success, "Done", counts.done),
-        (KanbanLane::Archived, Icon::Archive, p.foreground_muted, "Archived", counts.archived),
+        (KanbanLane::Done, Icon::CircleCheck, "Done", counts.done),
+        (KanbanLane::Archived, Icon::Archive, "Archived", counts.archived),
     ];
-    for (idx, (lane, icon, icon_tint, label, count)) in pills.into_iter().enumerate() {
+    for (idx, (lane, icon, label, count)) in pills.into_iter().enumerate() {
         let left = inner.left() + idx as f32 * (pill_w + pill_gap);
         let pill_rect = Rect::from_min_size(Pos2::new(left, pills_top), Vec2::new(pill_w, pills_h));
         let pill_resp = ui.interact(pill_rect, id.with(("pill", lane.key())), Sense::click());
@@ -3102,18 +3941,27 @@ pub(crate) fn show_sidebar_tasks_card(ui: &mut Ui, state: &mut AppState, p: &Pal
         attach_card_menu(&pill_resp, p, show_subagents, &mut menu_action);
         let hot = pill_resp.hovered() || pill_resp.has_focus();
         let pill_radius = CornerRadius::same(8);
-        ui.painter().rect_filled(pill_rect, pill_radius, pill_fill);
-        if hot {
-            ui.painter().rect_filled(pill_rect, pill_radius, hover_fill(p));
-        }
-        if pill_resp.has_focus() {
-            ui.painter().rect_stroke(
-                pill_rect,
-                pill_radius,
-                Stroke::new(1.0, p.border_focus),
-                StrokeKind::Inside,
-            );
-        }
+        let pill_border = if pill_resp.has_focus() {
+            p.border_focus
+        } else if hot {
+            p.border_accent
+        } else {
+            p.border
+        };
+        ui.painter().rect(
+            pill_rect,
+            pill_radius,
+            pill_fill,
+            Stroke::new(1.0, pill_border),
+            StrokeKind::Inside,
+        );
+        paint_hover(ui, p, pill_resp.id, pill_rect.shrink(1.0), pill_radius, hot);
+        let row_p = p.in_row_on(hot, pill_fill.blend(hover_fill(p)));
+        let pill_icon_tint = if lane == KanbanLane::Done {
+            row_p.dot_success
+        } else {
+            row_p.foreground_muted
+        };
 
         let cy = pill_rect.center().y;
         let icon_size = if compact { 12.0 } else { 13.0 };
@@ -3121,25 +3969,26 @@ pub(crate) fn show_sidebar_tasks_card(ui: &mut Ui, state: &mut AppState, p: &Pal
         let gap_b = 5.0;
         let count_text = count.to_string();
         let count_galley =
-            cached_no_wrap_galley(ui.painter(), &count_text, pill_num_font.clone(), p.foreground);
+            cached_no_wrap_galley(ui.painter(), &count_text, pill_num_font.clone(), row_p.foreground);
         let count_w = count_galley.size().x;
         let max_label_w = (pill_w - 10.0 - icon_size - gap_a - gap_b - count_w).max(0.0);
-        let label_color = if hot { p.foreground } else { p.foreground_muted };
-        let label_galley =
-            truncated_galley(ui.painter(), label, pill_label_font.clone(), label_color, max_label_w);
-        let label_w = label_galley.size().x;
+        let label_color = if hot { row_p.foreground } else { row_p.foreground_muted };
+        let label_galley = (max_label_w >= 18.0).then(|| {
+            truncated_galley(ui.painter(), label, pill_label_font.clone(), label_color, max_label_w)
+        });
+        let label_w = label_galley.as_ref().map_or(0.0, |g| g.size().x);
         let show_label = label_w > 0.0;
         let total_w = if show_label {
             icon_size + gap_a + label_w + gap_b + count_w
         } else {
             icon_size + gap_b + count_w
         };
-        let mut x = pill_rect.center().x - total_w * 0.5;
+        let mut x = (pill_rect.center().x - total_w * 0.5).max(pill_rect.left() + 4.0);
         let count_top = row_galley_top(ui.painter(), cy, &count_galley);
         let middle = capital_middle(count_top, &count_galley, pill_num_font.size);
-        paint_icon(ui, icon, Pos2::new(x + icon_size * 0.5, middle), icon_size, icon_tint);
+        paint_icon(ui, icon, Pos2::new(x + icon_size * 0.5, middle), icon_size, pill_icon_tint);
         x += icon_size;
-        if show_label {
+        if let Some(label_galley) = label_galley.filter(|_| show_label) {
             x += gap_a;
             let top = row_galley_top(ui.painter(), cy, &label_galley);
             ui.painter().galley(Pos2::new(x, top), label_galley, label_color);
@@ -3147,7 +3996,7 @@ pub(crate) fn show_sidebar_tasks_card(ui: &mut Ui, state: &mut AppState, p: &Pal
         } else {
             x += gap_b;
         }
-        ui.painter().galley(Pos2::new(x, count_top), count_galley, p.foreground);
+        ui.painter().galley(Pos2::new(x, count_top), count_galley, row_p.foreground);
 
         pill_resp.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label}, {count}"))
@@ -3180,6 +4029,8 @@ pub(crate) fn show_sidebar_tasks_card(ui: &mut Ui, state: &mut AppState, p: &Pal
 
     if toggle_subagents {
         remember_flag("timeline_tasks/board/subagents", !show_subagents);
+        state.changes.pane(crate::pane::Pane::Sidebar);
+        ui.ctx().request_repaint();
     } else if let Some(lane) = open_lane {
         open_board_lane(state, lane);
     } else if open_board || card_resp.clicked() {
@@ -3737,5 +4588,603 @@ mod tests {
         assert!(texts.contains(&"Input"), "{texts:?}");
         assert!(texts.contains(&"Output"), "{texts:?}");
         assert!(texts.contains(&"JSON"), "{texts:?}");
+    }
+
+    #[test]
+    fn hexu_and_paseo_tool_icons_resolve_for_shell_and_mcp() {
+        let hexu_shell = ToolCallDetail {
+            kind: "shell".into(),
+            command: Some("hexu status".into()),
+            ..Default::default()
+        };
+        let paseo_shell = ToolCallDetail {
+            kind: "shell".into(),
+            command: Some("paseo status".into()),
+            ..Default::default()
+        };
+        assert_eq!(resolve_tool_icon("Bash", Some(&hexu_shell)), Some(Icon::Sparkles));
+        assert_eq!(resolve_tool_icon("Bash", Some(&paseo_shell)), Some(Icon::Sparkles));
+        assert_eq!(resolve_tool_icon("mcp__hexu__list_agents", None), Some(Icon::Sparkles));
+        assert_eq!(resolve_tool_icon("mcp__paseo__list_agents", None), Some(Icon::Sparkles));
+    }
+
+    #[test]
+    fn kanban_cache_hits_invalidates_all_keys_and_bounds_card_heights() {
+        let (ctx, mut state) = test_ctx_and_state();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+            ..Default::default()
+        };
+        let run = |state: &mut AppState| {
+            ctx.run_ui(input.clone(), |ui| show_kanban_tasks_board(ui, state))
+                .textures_delta
+                .clear();
+            KANBAN_CACHE.with_borrow(|cache| (cache.hits, cache.misses, cache.card_heights.len()))
+        };
+
+        let (_, misses_1, _) = run(&mut state);
+        let (hits_2, misses_2, _) = run(&mut state);
+        assert!(hits_2 >= 1 && misses_2 == misses_1, "second frame should hit KanbanCache");
+
+        // In-place snapshot mutation bumps agents.revision() and must invalidate KanbanCache.
+        state.agents.get_mut("agent-0").unwrap().snapshot.status = "running".into();
+        let (_, misses_3, _) = run(&mut state);
+        assert!(misses_3 > misses_2, "agents.revision() must invalidate KanbanCache");
+
+        // Provider subagent updates bump provider_subagents_version and must invalidate both caches.
+        let counts_hits_before = TASK_COUNTS_CACHE.with_borrow(|c| c.misses);
+        let _ = cached_task_counts(&state, false);
+        state.provider_subagents_version = state.provider_subagents_version.wrapping_add(1);
+        let _ = cached_task_counts(&state, false);
+        assert!(
+            TASK_COUNTS_CACHE.with_borrow(|c| c.misses) > counts_hits_before,
+            "provider_subagents_version must invalidate TaskCountsCache"
+        );
+        let (_, misses_4, _) = run(&mut state);
+        assert!(misses_4 > misses_3, "provider_subagents_version must invalidate KanbanCache");
+
+        // Card height cache stays bounded even after many stale entries accumulate.
+        KANBAN_CACHE.with_borrow_mut(|cache| {
+            for i in 0..(MAX_CARD_HEIGHTS + 128) {
+                cache.card_heights.insert(format!("stale-{i}"), (260, 0, 96.0));
+            }
+            cache.bound_card_heights();
+            assert!(cache.card_heights.len() <= MAX_CARD_HEIGHTS);
+        });
+    }
+
+    #[test]
+    fn stop_agent_shortcut_asks_confirmation_before_cancelling() {
+        let (ctx, mut state) = test_ctx_and_state();
+        egui_extras::install_image_loaders(&ctx);
+        fastframe_icons::install::<Icon>(&ctx);
+        state.agents.get_mut("agent-0").unwrap().snapshot.status = "running".into();
+        state.rebuild_sorted_agents();
+        remember(SELECTED_KEY, Some("agent-0".to_owned()));
+
+        let press_s = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+            events: vec![egui::Event::Key {
+                key: Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(press_s, |ui| show_kanban_tasks_board(ui, &mut state));
+        out.textures_delta.clear();
+        let texts: Vec<&str> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.starts_with("Stop “") && t.ends_with("”?")),
+            "expected stop confirmation dialog, got {texts:?}"
+        );
+        assert!(texts.contains(&"Cancel"), "expected Cancel button in stop dialog");
+
+        // Escape dismisses the stop confirmation dialog cleanly.
+        let press_esc = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(press_esc, |ui| show_kanban_tasks_board(ui, &mut state));
+        out.textures_delta.clear();
+        let still_open = out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Text(t) if t.galley.text().starts_with("Stop “")
+        ));
+        assert!(!still_open, "Escape should dismiss stop confirmation dialog");
+        remember(SELECTED_KEY, None::<String>);
+    }
+
+    #[test]
+    fn narrow_task_details_stacks_actions_without_overflowing_width() {
+        let (ctx, mut state) = test_ctx_and_state();
+        egui_extras::install_image_loaders(&ctx);
+        fastframe_icons::install::<Icon>(&ctx);
+        let entry = state.agents.get_mut("agent-0").unwrap();
+        entry.snapshot.status = "running".into();
+        entry.snapshot.requires_attention = Some(true);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.set_max_width(280.0);
+            show_task_details(ui, &state, &state.palette, "agent-0");
+            assert_eq!(ui.min_rect().width(), 280.0);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Text(t) if t.galley.text() == "Open conversation"
+        )));
+    }
+
+    #[test]
+    fn work_card_details_virtualizes_long_list_and_shows_empty_filter_state() {
+        let (ctx, mut state) = test_ctx_and_state();
+        egui_extras::install_image_loaders(&ctx);
+        fastframe_icons::install::<Icon>(&ctx);
+        let mut row_ids = Vec::with_capacity(120);
+        let tl = state
+            .timelines
+            .entry("agent-0".into())
+            .or_insert_with(|| crate::state::AgentTimeline::new("agent-0"));
+        for i in 1..=120u64 {
+            row_ids.push(i);
+            tl.rows.push(TimelineRow {
+                id: i,
+                time: "12:00".into(),
+                ts_secs: Some(1_700_000_000 + i as i64),
+                turn_id: None,
+                turn_metrics: Vec::new(),
+                last_height: 0.0,
+                kind: TimelineRowKind::ToolCall {
+                    call_id: format!("call-{i}"),
+                    name: format!("Read #{i}"),
+                    status: "completed".into(),
+                    summary: format!("src/file_{i}.rs"),
+                    detail: Some(Box::new(ToolCallDetail {
+                        kind: "read".into(),
+                        file_path: Some(format!("src/file_{i}.rs")),
+                        ..Default::default()
+                    })),
+                    error: None,
+                    timing: Default::default(),
+                    diff_stats: (0, 0),
+                    expanded: false,
+                },
+            });
+        }
+        let target = BlockDetailsTarget::WorkCard {
+            agent_id: "agent-0".into(),
+            row_ids: row_ids.clone(),
+            filter: WorkFilter::All,
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 320.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input.clone(), |ui| {
+            let p = state.palette;
+            show_card_details(ui, &state, &p, &target, &row_ids, WorkFilter::All);
+        });
+        out.textures_delta.clear();
+        let rendered_rows = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().starts_with("Read #")))
+            .count();
+        assert!(
+            rendered_rows > 0 && rendered_rows < 30,
+            "expected virtualized rows, got {rendered_rows}"
+        );
+
+        let empty_target = BlockDetailsTarget::WorkCard {
+            agent_id: "agent-0".into(),
+            row_ids: row_ids.clone(),
+            filter: WorkFilter::Failed,
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let p = state.palette;
+            show_card_details(ui, &state, &p, &empty_target, &row_ids, WorkFilter::Failed);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Text(t) if t.galley.text() == "No matching tool calls."
+        )));
+    }
+
+    #[test]
+    fn block_details_narrow_toolbar_stacks_and_gates_shortcuts() {
+        let (ctx, mut state) = test_ctx_and_state();
+        egui_extras::install_image_loaders(&ctx);
+        fastframe_icons::install::<Icon>(&ctx);
+        state.selected_agent_id = Some("agent-0".into());
+        state.config.builtin_plugin_uis.enabled = true;
+        state.config.timeline_tasks.enabled = true;
+        state.config.timeline_tasks.block_details_panel = true;
+        state.config.timeline_tasks.details_zoom_percent = 100;
+
+        // Running tool call on an idle agent must not spin; on a live agent it does.
+        assert_eq!(call_state_for_agent("in_progress", None, false), (false, false));
+        assert_eq!(call_state_for_agent("in_progress", None, true), (true, false));
+        let error_row = TimelineRow {
+            id: 7,
+            time: "12:00".into(),
+            ts_secs: Some(1_700_000_000),
+            turn_id: None,
+            turn_metrics: Vec::new(),
+            last_height: 0.0,
+            kind: TimelineRowKind::ToolCall {
+                call_id: "c7".into(),
+                name: "Shell".into(),
+                status: "error".into(),
+                summary: "cargo check".into(),
+                detail: Some(Box::new(ToolCallDetail {
+                    kind: "shell".into(),
+                    command: Some("cargo check".into()),
+                    ..Default::default()
+                })),
+                error: None,
+                timing: Default::default(),
+                diff_stats: (0, 0),
+                expanded: false,
+            },
+        };
+        assert!(WorkFilter::Failed.matches(&error_row));
+
+        // WorkCard must ignore zoom shortcuts (it has no zoom controls).
+        state.block_details = Some(BlockDetailsTarget::WorkCard {
+            agent_id: "agent-0".into(),
+            row_ids: vec![7],
+            filter: WorkFilter::All,
+        });
+        let shift_plus = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 500.0))),
+            events: vec![egui::Event::Key {
+                key: Key::Plus,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(shift_plus.clone(), |ui| show_block_details_panel(ui, &mut state))
+            .textures_delta
+            .clear();
+        assert_eq!(state.config.timeline_tasks.details_zoom_percent, 100);
+
+        // Missing row closes the details panel cleanly instead of leaving a blank pane.
+        state.block_details = Some(BlockDetailsTarget::Row {
+            agent_id: "agent-0".into(),
+            row_id: 9999,
+            from: None,
+        });
+        ctx.run_ui(Default::default(), |ui| show_block_details_panel(ui, &mut state))
+            .textures_delta
+            .clear();
+        assert!(state.block_details.is_none());
+
+        // Shift+Plus zooms in on an open Row target, and narrow details_tools stacks cleanly.
+        state
+            .timelines
+            .entry("agent-0".into())
+            .or_insert_with(|| crate::state::AgentTimeline::new("agent-0"))
+            .rows
+            .push(error_row);
+        state.block_details = Some(BlockDetailsTarget::Row {
+            agent_id: "agent-0".into(),
+            row_id: 7,
+            from: None,
+        });
+        ctx.run_ui(shift_plus, |ui| show_block_details_panel(ui, &mut state))
+            .textures_delta
+            .clear();
+        assert_eq!(state.config.timeline_tasks.details_zoom_percent, 110);
+
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let slot = Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 200.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
+                let p = state.palette;
+                details_tools(
+                    ui,
+                    &p,
+                    Some(1.0),
+                    Some(true),
+                    true,
+                    |ui| {
+                        let _ = segmented_control(ui, &p, &[(false, "Formatted"), (true, "Raw")], false);
+                    },
+                    |_| None,
+                );
+            });
+        });
+        out.textures_delta.clear();
+        let rect_of = |label: &str| {
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        };
+        let raw_rect = rect_of("Raw").expect("Raw segment should render");
+        let pct_rect = rect_of("100%").expect("zoom percent should render");
+        assert!(raw_rect.right() <= 260.0, "Raw clipped: {raw_rect:?}");
+        assert!(pct_rect.top() > raw_rect.bottom(), "expected stacked rows: {raw_rect:?} vs {pct_rect:?}");
+    }
+
+    #[test]
+    fn kanban_filtered_empty_state_shows_clear_filter_and_narrow_telemetry_wraps_cost() {
+        let (ctx, mut state) = test_ctx_and_state();
+        egui_extras::install_image_loaders(&ctx);
+        fastframe_icons::install::<Icon>(&ctx);
+        remember("timeline_tasks/board/filter", "definitely-no-agent-matches-this");
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| show_kanban_tasks_board(ui, &mut state));
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Text(t) if t.galley.text() == "No matching tasks"
+        )));
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Text(t) if t.galley.text() == "Clear filter"
+        )));
+        remember("timeline_tasks/board/filter", "");
+
+        // Narrow telemetry strip wraps cost onto the next row instead of dropping it.
+        let lanes = std::array::from_fn(|_| vec!["agent".to_owned(); 3]);
+        let mut taken = Rect::NOTHING;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let column = Rect::from_min_size(ui.max_rect().min, Vec2::new(220.0, 400.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+                show_board_telemetry(
+                    ui,
+                    1.5,
+                    &state.palette,
+                    &lanes,
+                    &KanbanLane::ACTIVE,
+                    &mut String::new(),
+                    &mut String::new(),
+                );
+                taken = ui.min_rect();
+            });
+        });
+        out.textures_delta.clear();
+        assert!(taken.width() <= 220.0, "{taken:?}");
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Text(t) if t.galley.text() == "$1.50 total"
+        )));
+
+        // Space with nothing selected selects the first visible card and opens details.
+        remember(SELECTED_KEY, None::<String>);
+        remember("timeline_tasks/board/show_details", false);
+        let press_space = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0))),
+            events: vec![egui::Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(press_space, |ui| show_kanban_tasks_board(ui, &mut state))
+            .textures_delta
+            .clear();
+        assert!(recall::<Option<String>>(SELECTED_KEY).flatten().is_some());
+        assert_eq!(recall::<bool>("timeline_tasks/board/show_details"), Some(true));
+        remember(SELECTED_KEY, None::<String>);
+    }
+
+    #[test]
+    fn sidebar_tasks_card_narrow_pills_avoid_lone_ellipsis() {
+        let (ctx, mut state) = test_ctx_and_state();
+        egui_extras::install_image_loaders(&ctx);
+        fastframe_icons::install::<Icon>(&ctx);
+        let archived: Vec<AgentEntry> = (0..1200)
+            .map(|i| {
+                AgentEntry::from_snapshot(
+                    AgentSnapshot {
+                        id: format!("arch-{i}"),
+                        title: Some(format!("Archived {i}")),
+                        status: "idle".into(),
+                        archived_at: Some("2026-12-28T00:00:00Z".into()),
+                        ..Default::default()
+                    },
+                    None,
+                )
+            })
+            .collect();
+        state.graph.add_archived(archived);
+
+        let mut taken = Rect::NOTHING;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let slot = Rect::from_min_size(ui.max_rect().min, Vec2::new(172.0, 300.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
+                let p = state.palette;
+                show_sidebar_tasks_card(ui, &mut state, &p);
+                taken = ui.min_rect();
+            });
+        });
+        out.textures_delta.clear();
+        assert!(taken.width() <= 172.5, "{taken:?}");
+        assert!(
+            !out.shapes.iter().any(|s| matches!(
+                &s.shape,
+                egui::Shape::Text(t) if t.galley.text().trim() == "…"
+            )),
+            "narrow pills should hide label instead of showing a lone ellipsis"
+        );
+    }
+
+    #[test]
+    fn todo_row_details_omits_zoom_controls_and_shows_empty_list_state() {
+        let (ctx, mut state) = test_ctx_and_state();
+        egui_extras::install_image_loaders(&ctx);
+        fastframe_icons::install::<Icon>(&ctx);
+        state.selected_agent_id = Some("agent-0".into());
+        state.config.builtin_plugin_uis.enabled = true;
+        state.config.timeline_tasks.enabled = true;
+        state.config.timeline_tasks.block_details_panel = true;
+        state.config.timeline_tasks.details_zoom_percent = 100;
+        state
+            .timelines
+            .entry("agent-0".into())
+            .or_insert_with(|| crate::state::AgentTimeline::new("agent-0"))
+            .rows
+            .push(TimelineRow {
+                id: 99,
+                time: "12:00".into(),
+                ts_secs: Some(1_700_000_000),
+                turn_id: None,
+                turn_metrics: Vec::new(),
+                last_height: 0.0,
+                kind: TimelineRowKind::Todo { items: Vec::new() },
+            });
+        state.block_details = Some(BlockDetailsTarget::Row {
+            agent_id: "agent-0".into(),
+            row_id: 99,
+            from: None,
+        });
+
+        let press_plus = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+            events: vec![egui::Event::Key {
+                key: Key::Plus,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(press_plus, |ui| show_block_details_panel(ui, &mut state));
+        out.textures_delta.clear();
+        assert_eq!(
+            state.config.timeline_tasks.details_zoom_percent, 100,
+            "Todo row should not respond to zoom shortcuts"
+        );
+        let texts: Vec<&str> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"No tasks in this list."), "{texts:?}");
+        assert!(!texts.contains(&"100%"), "Todo row should not show zoom controls: {texts:?}");
+    }
+
+    #[test]
+    fn kanban_card_shape_key_invalidates_cached_height_when_permission_arrives() {
+        let (ctx, mut state) = test_ctx_and_state();
+        egui_extras::install_image_loaders(&ctx);
+        fastframe_icons::install::<Icon>(&ctx);
+        state.agents.get_mut("agent-0").unwrap().snapshot.status = "running".into();
+        state.rebuild_sorted_agents();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(input.clone(), |ui| show_kanban_tasks_board(ui, &mut state))
+            .textures_delta
+            .clear();
+        let initial_h = KANBAN_CACHE.with_borrow(|c| c.card_heights.get("agent-0").map(|&(_, _, h)| h));
+        assert!(initial_h.is_some_and(|h| h > 0.0), "initial height should be cached");
+
+        // Adding a pending permission moves the card to Waiting and changes its geometry;
+        // lane_heights must invalidate the stale height instead of reusing the shorter one.
+        state.agents.get_mut("agent-0").unwrap().snapshot.pending_permissions = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "perm-1",
+                "name": "Bash",
+                "kind": "tool",
+                "title": "Run migration",
+                "detail": { "type": "shell", "command": "cargo test --locked" },
+                "actions": [{ "id": "allow", "label": "Allow once", "behavior": "allow" }],
+            }))
+            .expect("permission"),
+        ]);
+        ctx.run_ui(input, |ui| show_kanban_tasks_board(ui, &mut state))
+            .textures_delta
+            .clear();
+        let waiting_h = KANBAN_CACHE.with_borrow(|c| c.card_heights.get("agent-0").map(|&(_, _, h)| h));
+        assert!(
+            waiting_h.unwrap_or(0.0) > initial_h.unwrap_or(0.0) + 20.0,
+            "expected taller Waiting card height after permission arrived: {initial_h:?} -> {waiting_h:?}"
+        );
+    }
+
+    #[test]
+    fn task_details_shows_pending_permission_notice_and_escape_deselects_board_card() {
+        let (ctx, mut state) = test_ctx_and_state();
+        egui_extras::install_image_loaders(&ctx);
+        fastframe_icons::install::<Icon>(&ctx);
+        state.agents.get_mut("agent-0").unwrap().snapshot.pending_permissions = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "perm-2",
+                "name": "Bash",
+                "kind": "tool",
+                "title": "Approve deployment script",
+                "detail": { "type": "shell", "command": "./deploy.sh" },
+            }))
+            .expect("permission"),
+        ]);
+        state.rebuild_sorted_agents();
+
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            ui.set_max_width(320.0);
+            show_task_details(ui, &state, &state.palette, "agent-0");
+            assert_eq!(ui.min_rect().width(), 320.0);
+        });
+        out.textures_delta.clear();
+        assert!(
+            out.shapes.iter().any(|s| matches!(
+                &s.shape,
+                egui::Shape::Text(t) if t.galley.text().contains("Approve deployment script")
+            )),
+            "expected pending permission notice in task details"
+        );
+
+        // Escape deselects the currently selected card on the Kanban board.
+        remember(SELECTED_KEY, Some("agent-0".to_owned()));
+        let press_esc = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(press_esc, |ui| show_kanban_tasks_board(ui, &mut state))
+            .textures_delta
+            .clear();
+        assert!(
+            recall::<Option<String>>(SELECTED_KEY).flatten().is_none(),
+            "Escape should deselect the selected board card"
+        );
     }
 }

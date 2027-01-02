@@ -35,12 +35,12 @@ struct Middle {
 
 impl Middle {
     fn new(across: f32, line: f32) -> Self {
-        let light = ((across - line) * 0.5).floor();
-        let heavy = ((across - 2.0 * line) * 0.5).floor();
+        let light = ((across - line) * 0.5).floor().clamp(0.0, across);
+        let heavy = ((across - 2.0 * line) * 0.5).floor().clamp(0.0, across);
         Self {
-            light: (light, light + line),
-            heavy: (heavy, heavy + 2.0 * line),
-            double: (light - line, light + 2.0 * line),
+            light: (light, (light + line).min(across)),
+            heavy: (heavy, (heavy + 2.0 * line).min(across)),
+            double: ((light - line).max(0.0), (light + 2.0 * line).min(across)),
         }
     }
 
@@ -133,6 +133,9 @@ impl Cell<'_> {
     }
 
     fn shade(&mut self, x: Range<f32>, y: Range<f32>, share: f32) {
+        if x.end <= x.start || y.end <= y.start || share <= 0.0 {
+            return;
+        }
         let rect = Rect::from_min_max(self.at(x.start, y.start), self.at(x.end, y.end));
         self.fills.add_colored_rect(rect, self.color.gamma_multiply(share));
     }
@@ -197,8 +200,8 @@ impl Cell<'_> {
         let step = length / count as f32;
         let gap = (step / 3.0).round().max(1.0);
         for i in 0..count {
-            let start = (i as f32 * step).round();
-            let end = (((i + 1) as f32 * step).round() - gap).max(start + 1.0);
+            let start = (i as f32 * step).round().clamp(0.0, length);
+            let end = (((i + 1) as f32 * step).round() - gap).max(start + 1.0).min(length);
             if is_vertical {
                 self.fill(across.0..across.1, start..end);
             } else {
@@ -211,15 +214,18 @@ impl Cell<'_> {
     fn arc(&mut self, sx: f32, sy: f32) {
         let (w, h) = (self.width, self.height);
         let (x, y) = (Middle::new(w, self.line), Middle::new(h, self.line));
-        let half = self.line * 0.5;
-        let (cx, cy) = (x.light.0 + half, y.light.0 + half);
-        let radius = cx.min(w - cx).min(cy).min(h - cy);
-        const STEPS: u8 = 8;
-        let points = (0..=STEPS).map(|i| {
-            let (sin, cos) = (f32::from(i) / f32::from(STEPS) * FRAC_PI_2).sin_cos();
-            self.at(cx + sx * radius * (1.0 - cos), cy + sy * radius * (1.0 - sin))
-        });
-        self.stroke(points.collect());
+        let (cx, cy) = ((x.light.0 + x.light.1) * 0.5, (y.light.0 + y.light.1) * 0.5);
+        let radius = cx.min(w - cx).min(cy).min(h - cy).max(0.0);
+        if radius > 0.0 {
+            const STEPS: u8 = 8;
+            let points = (0..=STEPS).map(|i| {
+                let (sin, cos) = (f32::from(i) / f32::from(STEPS) * FRAC_PI_2).sin_cos();
+                self.at(cx + sx * radius * (1.0 - cos), cy + sy * radius * (1.0 - sin))
+            });
+            self.stroke(points.collect());
+        } else {
+            self.fill(x.light.0..x.light.1, y.light.0..y.light.1);
+        }
         let rest = |middle: f32, side: f32, length: f32| {
             if side > 0.0 { middle + radius..length } else { 0.0..middle - radius }
         };
@@ -267,11 +273,13 @@ impl Cell<'_> {
         const PLACES: [(f32, f32); 8] =
             [(0.0, 0.0), (0.0, 1.0), (0.0, 2.0), (1.0, 0.0), (1.0, 1.0), (1.0, 2.0), (0.0, 3.0), (1.0, 3.0)];
         let step = Vec2::new(self.width * 0.5, self.height * 0.25);
-        let size = (step.min_elem() * 0.55).round().max(1.0);
+        let size = (step.min_elem() * 0.55).round().clamp(1.0, self.width.min(self.height));
+        let max_x = (self.width - size).max(0.0);
+        let max_y = (self.height - size).max(0.0);
         for (bit, (column, row)) in PLACES.into_iter().enumerate() {
             if dots >> bit & 1 != 0 {
-                let x = ((column + 0.5) * step.x - size * 0.5).round();
-                let y = ((row + 0.5) * step.y - size * 0.5).round();
+                let x = ((column + 0.5) * step.x - size * 0.5).round().clamp(0.0, max_x);
+                let y = ((row + 0.5) * step.y - size * 0.5).round().clamp(0.0, max_y);
                 self.fill(x..x + size, y..y + size);
             }
         }
@@ -288,9 +296,10 @@ impl Cell<'_> {
         // Row by row, so that no soft edge parts the arrow from the cell that it continues.
         for row in 0..h as u32 {
             let y = row as f32;
-            let length = w * (1.0 - ((2.0 * y + 1.0) / h - 1.0).abs());
+            let length = (w * (1.0 - ((2.0 * y + 1.0) / h - 1.0).abs())).clamp(0.0, w);
             let full = length.floor();
-            for (x, share) in [(0.0..full, 1.0), (full..full + 1.0, length - full)] {
+            let tip_end = (full + 1.0).min(w);
+            for (x, share) in [(0.0..full, 1.0), (full..tip_end, length - full)] {
                 if x.end > x.start && share > 0.0 {
                     let x = if kind == 0 { x } else { w - x.end..w - x.start };
                     self.shade(x, y..y + 1.0, share);
@@ -463,6 +472,29 @@ mod tests {
             }
             // Horizontal extension meets ─ when wider than radius.
             let _ = h_span;
+        }
+    }
+
+    #[test]
+    fn tiny_and_narrow_cells_stay_inside_bounds_without_degenerate_rects() {
+        for size in [
+            Vec2::new(1.0, 1.0),
+            Vec2::new(1.0, 48.0),
+            Vec2::new(2.0, 32.0),
+            Vec2::new(3.0, 6.0),
+            Vec2::new(4.0, 16.0),
+            Vec2::new(5.0, 32.0),
+        ] {
+            let bounds = Rect::from_min_size(Pos2::ZERO, size);
+            for code in (0x2500..=0x259f).chain(0x2800..=0x28ff).chain(0xe0b0..=0xe0b3) {
+                let ch = char::from_u32(code).unwrap();
+                for rect in filled(ch, size, 1.0) {
+                    assert!(
+                        bounds.contains_rect(rect) && rect.is_positive(),
+                        "U+{code:04X} ({ch}) in {size:?} produced out-of-bounds or empty rect {rect:?}"
+                    );
+                }
+            }
         }
     }
 }

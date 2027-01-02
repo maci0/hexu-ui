@@ -122,7 +122,8 @@ impl AppState {
         let Some(rx) = self.client.as_ref().map(|c| c.event_rx.clone()) else {
             return had_local;
         };
-        let Ok(first) = rx.try_recv() else {
+        self.local_slot.drain(ctx);
+        let Some(first) = self.local_slot.restored.take().or_else(|| rx.try_recv().ok()) else {
             return self.poll_manager_bundle() || had_local;
         };
         let pending_manager = self.manager.bundle.is_some();

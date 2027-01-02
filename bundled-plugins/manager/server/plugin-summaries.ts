@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -21,7 +22,6 @@ import {
   type PluginSummaryResult,
   type PluginSummarySource,
 } from "../shared/plugin-summary";
-import { listSortieSessions, type CommandRunner } from "./sortie-bridge";
 
 export type PluginRpcCaller = (
   pluginId: string,
@@ -35,7 +35,6 @@ export interface PluginSummaryOptions {
   dataDir?: string;
   paseoHome?: string;
   rpcCaller?: PluginRpcCaller;
-  sortieRunner?: CommandRunner;
   timeoutMs?: number;
   maxBytes?: number;
   signal?: AbortSignal;
@@ -55,8 +54,6 @@ interface AdapterContext {
   paseoHome: string;
   rpcCaller: PluginRpcCaller | null;
   rpcPluginId: string;
-  sortieRunner?: CommandRunner;
-  timeoutMs: number;
   signal: AbortSignal;
   now: Date;
 }
@@ -480,7 +477,7 @@ function isFutureIso(value: unknown, nowMs: number): boolean {
   return Number.isFinite(ms) && ms > nowMs;
 }
 
-// --- Built-in read-only adapters for the 7 core plugins ---
+// --- Built-in read-only adapters ---
 
 async function readYoloAdapter(ctx: AdapterContext): Promise<AdapterResult> {
   if (ctx.rpcCaller) {
@@ -748,47 +745,82 @@ async function readCuaAdapter(ctx: AdapterContext): Promise<AdapterResult> {
   };
 }
 
-async function readSortieAdapter(ctx: AdapterContext): Promise<AdapterResult> {
-  const res = await listSortieSessions({
-    runner: ctx.sortieRunner,
-    timeoutMs: ctx.timeoutMs,
-    signal: ctx.signal,
-  });
-  if (res.error) {
-    return {
-      status: "unavailable",
-      reason: res.error,
-    };
-  }
-  return {
-    status: "ok",
-    source: "read_only_state",
-    dataAt: normalizeIsoTimestamp(res.updatedAt),
-    summary: {
-      available: res.available,
-      sessionCount: res.sessions.length,
-      machines: countBy(res.sessions.map((s) => s.machine || "unknown")),
-      backends: countBy(res.sessions.map((s) => s.backend || "unknown")),
-      profiles: countBy(res.sessions.map((s) => s.profile || "unknown")),
-      warningCount: res.warning ? res.warning.split("\n").filter(Boolean).length : 0,
-      sessions: res.sessions.slice(0, 10).map((s) => ({
-        id: s.id,
-        name: s.name,
-        machine: s.machine,
-        backend: s.backend,
-        profile: s.profile,
-        branch: s.branch,
-        created: s.created,
-      })),
-    },
-    ...(res.warning ? { warnings: [res.warning] } : {}),
-  };
-}
-
 function sanitizeAccountLabel(label: unknown, autoLabel: unknown): string {
   if (typeof label !== "string") return "";
   if (autoLabel === true && label.includes("@")) return "[account]";
   return redactUntrustedText(label, 48);
+}
+
+const usageText = z.string().transform((v) => redactUntrustedText(v, 100));
+const timestamp = z.string().transform(normalizeIsoTimestamp).nullish();
+const optionalNumber = z.number().nullish();
+const point = z.tuple([z.number(), z.number()]);
+
+function pace(history: [number, number][], reset?: string | null) {
+  const last = history.at(-1);
+  if (!last) return {};
+  const hour = 3_600_000;
+  const cutoff = last[0] - 3 * hour;
+  const i = history.findIndex(([time]) => time >= cutoff);
+  const first = history[i];
+  if (!first) return {};
+  const span = last[0] - (history[i - 1]?.[1] === first[1] ? cutoff : first[0]);
+  if (span < hour / 4) return {};
+  const rate = (last[1] - first[1]) * hour / span;
+  if (!Number.isFinite(rate) || rate < 0) return {};
+  const out = last[0] + (100 - last[1]) * hour / rate;
+  return {
+    burnPerHour: Math.round(rate * 10) / 10,
+    runsOutAt: out > last[0] && out < (reset ? Date.parse(reset) : 8.64e15)
+      ? new Date(out).toISOString() : null,
+  };
+}
+
+const quotaWindow = z.object({
+  id: usageText.optional(), label: usageText, usedPercent: z.number(), resetsAt: timestamp,
+  minutes: optionalNumber, burnPerHour: optionalNumber, runsOutAt: timestamp,
+  history: z.array(point).catch([]),
+}).transform(({ history, ...window }) => ({ ...pace(history, window.resetsAt), ...window }));
+
+const quotaReading = z.object({
+  fetchedAt: timestamp,
+  windows: z.array(quotaWindow.nullable().catch(null)).transform((ws) => ws.filter((w) => w !== null)),
+  cached: z.boolean().optional(),
+  resets: z.object({
+    available: z.number(), usableNow: z.boolean(), blockedReason: usageText.nullish(),
+    expiresAt: timestamp, refills: z.array(usageText).optional(),
+  }).nullish().catch(null),
+  credits: z.object({ balance: optionalNumber, unlimited: z.boolean().optional() }).nullish().catch(null),
+  extraUsage: z.object({
+    enabled: z.boolean(), spend: optionalNumber, limit: optionalNumber, currency: usageText.nullish(),
+  }).nullish().catch(null),
+  agyCredits: optionalNumber, agyCreditsCached: z.boolean().optional(),
+  fableResets: optionalNumber, checkResetsInClaude: z.boolean().optional(),
+});
+
+export async function readHostUsage(home: string, accountId?: string) {
+  for (const root of ["subscriptions", "paseo-subscriptions"]) {
+    const dir = path.join(home, root, "data");
+    const state = asRecord(await readBoundedJson(path.join(dir, "state.json")));
+    if (!state) continue;
+    const usage = asRecord(await readBoundedJson(path.join(dir, "usage.json")));
+    if (!usage || !Array.isArray(state.accounts)) return null;
+    const accounts = state.accounts.flatMap((item) => {
+      const a = asRecord(item);
+      if (!a || typeof a.id !== "string" || (accountId && a.id !== accountId)) return [];
+      const reading = asRecord(usage[a.id]);
+      const parsed = quotaReading.safeParse(reading);
+      return [{
+        id: redactUntrustedText(a.id, 80),
+        family: typeof a.family === "string" ? redactUntrustedText(a.family, 32) : "unknown",
+        disabled: a.disabled === true,
+        refreshFailed: Boolean(reading?.error),
+        ...(parsed.success ? parsed.data : { windows: [], fetchedAt: null }),
+      }];
+    });
+    return accounts.some((a) => a.windows.length) ? accounts : null;
+  }
+  return null;
 }
 
 async function readSubscriptionsAdapter(ctx: AdapterContext): Promise<AdapterResult> {
@@ -976,12 +1008,6 @@ export const BUILTIN_PLUGIN_SUMMARIES: readonly BuiltinSummarySpec[] = [
     adapter: readCuaAdapter,
   },
   {
-    id: "sortie",
-    name: "Sortie",
-    description: "Sortie VM session counts by machine, backend, and profile.",
-    adapter: readSortieAdapter,
-  },
-  {
     id: "subscriptions",
     legacyId: "paseo-subscriptions",
     name: "Subscriptions",
@@ -1157,7 +1183,6 @@ async function readSinglePluginSummary(
     paseo?: PaseoApi;
     paseoHome: string;
     rpcCaller: PluginRpcCaller | null;
-    sortieRunner?: CommandRunner;
     timeoutMs: number;
     maxBytes: number;
     signal?: AbortSignal;
@@ -1188,8 +1213,6 @@ async function readSinglePluginSummary(
           paseoHome: options.paseoHome,
           rpcCaller: options.rpcCaller,
           rpcPluginId: activeId,
-          sortieRunner: options.sortieRunner,
-          timeoutMs: options.timeoutMs,
           signal,
           now: options.now,
         });
@@ -1303,7 +1326,6 @@ export async function runPluginSummariesAction(
         paseo: options.paseo,
         paseoHome,
         rpcCaller,
-        sortieRunner: options.sortieRunner,
         timeoutMs,
         maxBytes,
         signal: options.signal,

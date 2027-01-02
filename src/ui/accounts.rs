@@ -3,15 +3,16 @@
 mod editor;
 
 use crate::accounts::{AccountDialog, AccountTask, Editor, LONGEST_NAME, SIGN_IN_FAMILIES};
-use crate::display::{clock_time, provider_label};
+use crate::display::{clock_time, home_relative, provider_label};
 use crate::icons::{BrandIcon, Icon};
 use crate::plugins::{LoginView, SubscriptionAccount, UsageResets};
 use crate::state::AppState;
-use crate::theme::{Palette, ui_font};
+use crate::theme::{Palette, ui_font, ui_row};
 use crate::ui::plugins::time_until;
 use crate::ui::widgets::{
-    ButtonKind, FieldStyle, IconButton, MenuRow, TextButton, checkbox, clicked_alone, confirm_removal, copy_button,
-    dialog_scroll, dialog_with_actions, menu_row, menu_separator, muted, paint_spinner, text_field,
+    ButtonKind, FieldStyle, IconButton, MenuRow, TextButton, Tone, busy_button, checkbox, clicked_alone,
+    confirm_removal, copy_button, dialog_scroll, dialog_with_actions, loading_row, menu_row, menu_separator, muted,
+    notice, text_field,
 };
 use egui::{Label, RichText, Ui};
 use fastframe_fonts::Weight;
@@ -85,27 +86,40 @@ pub(super) fn account_menu(
 ) -> Option<super::plugins::AccountAction> {
     use super::plugins::AccountAction;
     let tip = format!("More actions for {}", account.label);
-    let button = IconButton::new(Icon::Ellipsis, &tip).show(ui, p);
+    let button = IconButton::new(Icon::Ellipsis, &tip).small().show(ui, p);
     let mut picked = None;
     egui::Popup::menu(&button).gap(4.0).align(egui::RectAlign::BOTTOM_END).show(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         if tight {
+            let mut had_quick = false;
             for (label, task) in super::plugins::account_actions(account) {
-                if !matches!(task, AccountAction::Ask(_))
-                    && menu_row(ui, p, MenuRow { label, ..Default::default() }).clicked()
-                {
+                let icon = match task {
+                    AccountAction::SetDefault => Some(Icon::Star),
+                    AccountAction::SetNext(true) => Some(Icon::SquarePlus),
+                    AccountAction::SetNext(false) => Some(Icon::SquareMinus),
+                    AccountAction::ClearLimit => Some(Icon::CircleCheck),
+                    AccountAction::Ask(_) => continue,
+                    _ => None,
+                };
+                had_quick = true;
+                if menu_row(ui, p, MenuRow { icon, label, ..Default::default() }).clicked() {
                     picked = Some(task);
                 }
             }
-            if !account.is_api()
-                && menu_row(
+            if !account.is_api() && account.status != "signed_out" {
+                had_quick = true;
+                if menu_row(
                     ui,
                     p,
                     MenuRow { label: "Refresh usage", icon: Some(Icon::RefreshCw), ..Default::default() },
                 )
                 .clicked()
-            {
-                picked = Some(AccountAction::Refresh);
+                {
+                    picked = Some(AccountAction::Refresh);
+                }
+            }
+            if had_quick {
+                menu_separator(ui, p);
             }
         }
         for (action, icon, label) in menu_tasks(account, isolated_browser_profiles) {
@@ -154,11 +168,7 @@ fn wrapped(ui: &mut Ui, text: RichText) {
 }
 
 fn show_loading(ui: &mut Ui, p: &Palette) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-        paint_spinner(ui.painter(), rect.center(), 6.0, p.foreground_muted, ui.input(|i| i.time));
-        ui.label(muted(p, "Loading"));
-    });
+    loading_row(ui, p, "Loading");
 }
 
 /// The text field of the dialog. Returns whether Enter was pressed in it.
@@ -184,9 +194,10 @@ fn sign_in_steps(ui: &mut Ui, p: &Palette, login: &LoginView, code: &mut String)
     let step = |text: String| RichText::new(text).font(ui_font(Weight::Medium, 13.0)).color(p.foreground);
     wrapped(ui, step(format!("1. Open the {service} sign-in page")));
     if let Some(profile_dir) = isolated_profile {
+        let shown_dir = home_relative(std::path::Path::new(profile_dir));
         wrapped(
             ui,
-            RichText::new(format!("Isolated in-app browser profile: {profile_dir}"))
+            RichText::new(format!("Isolated in-app browser profile: {shown_dir}"))
                 .font(ui_font(Weight::Regular, 12.0))
                 .color(p.accent_text()),
         );
@@ -200,8 +211,9 @@ fn sign_in_steps(ui: &mut Ui, p: &Palette, login: &LoginView, code: &mut String)
     }
     if let Some(link) = link {
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             copy_button(ui, p, "Copy the link", link);
-            ui.label(muted(p, "Copy the link to use another browser."));
+            wrapped(ui, muted(p, "Copy the link to use another browser."));
         });
         if isolated_profile.is_none() {
             wrapped(
@@ -224,15 +236,20 @@ fn sign_in_steps(ui: &mut Ui, p: &Palette, login: &LoginView, code: &mut String)
             ),
         );
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             copy_button(ui, p, "Copy the code", user_code);
             ui.add(
                 Label::new(RichText::new(user_code).font(crate::theme::ui_mono(16.0)).color(p.foreground))
                     .selectable(true),
             );
         });
+        if pastes {
+            ui.add_space(6.0);
+        }
     }
     if pastes {
-        wrapped(ui, step("2. Paste the code shown after you sign in".to_owned()));
+        let step_num = if login.user_code.is_some() { 3 } else { 2 };
+        wrapped(ui, step(format!("{step_num}. Paste the code shown after you sign in")));
         return dialog_field(ui, p, code, "Sign-in code");
     }
     ui.add_space(4.0);
@@ -286,6 +303,7 @@ fn question(dialog: &AccountDialog) -> (String, ButtonKind, &'static str, bool) 
             };
             let look = match kind {
                 Editor::Backups if button == "Restore" => ButtonKind::Danger,
+                Editor::Proxy if button == "Remove proxy" => ButtonKind::Danger,
                 // The ways to add an account are what this dialog is for.
                 Editor::Add => ButtonKind::Secondary,
                 _ => ButtonKind::Primary,
@@ -368,8 +386,7 @@ pub fn show_account_dialog(ctx: &egui::Context, state: &mut AppState) {
     let account = state.subscriptions.accounts.iter().find(|account| Some(&account.id) == dialog.account_id.as_ref());
     let (title, kind, label, is_ready) = question(&dialog);
     let waits = dialog.busy || dialog.login.as_ref().is_some_and(|login| login.is_open() && login.step != "waiting");
-    let confirm = TextButton::new(kind, label).enabled(is_ready && !waits);
-    let confirm = if waits { confirm.busy() } else { confirm };
+    let confirm = busy_button(TextButton::new(kind, label).enabled(is_ready && !waits), waits);
     let mut other_method = None;
     let mut enter = false;
     let mut step = None;
@@ -397,7 +414,9 @@ pub fn show_account_dialog(ctx: &egui::Context, state: &mut AppState) {
                         if dialog.text.trim().encode_utf16().count() > LONGEST_NAME {
                             wrapped(
                                 ui,
-                                RichText::new(format!("At most {LONGEST_NAME} characters")).color(p.status_danger),
+                                RichText::new(format!("At most {LONGEST_NAME} characters"))
+                                    .font(ui_font(Weight::Regular, 12.0))
+                                    .color(p.status_text(p.status_danger, p.surface1)),
                             );
                         }
                     }
@@ -429,15 +448,19 @@ pub fn show_account_dialog(ctx: &egui::Context, state: &mut AppState) {
                             }
                         }
                         if let Some(held) = dialog.form.result["conversations"].as_array().filter(|v| !v.is_empty()) {
-                            wrapped(ui, muted(&p, "These conversations cannot move to another account."));
+                            notice(
+                                ui,
+                                &p,
+                                Icon::TriangleAlert,
+                                Tone::Warning,
+                                "These conversations cannot move to another account.",
+                            );
                             for item in held {
-                                wrapped(
-                                    ui,
-                                    muted(
-                                        &p,
-                                        item["title"].as_str().or(item["agentId"].as_str()).unwrap_or("Conversation"),
-                                    ),
-                                );
+                                let name = item["title"]
+                                    .as_str()
+                                    .or(item["agentId"].as_str())
+                                    .unwrap_or("Conversation");
+                                wrapped(ui, muted(&p, format!("• {name}")));
                             }
                             checkbox(ui, &p, &mut dialog.form.archive, "Archive these conversations before removal");
                         } else {
@@ -454,14 +477,19 @@ pub fn show_account_dialog(ctx: &egui::Context, state: &mut AppState) {
                                 wrapped(ui, muted(&p, format!("It refills: {}", resets.refills.join(", "))));
                             }
                         }
-                        wrapped(ui, RichText::new("A used reset cannot be undone.").color(p.foreground));
+                        wrapped(
+                            ui,
+                            RichText::new("A used reset cannot be undone.")
+                                .font(ui_font(Weight::Medium, 13.0))
+                                .color(p.foreground),
+                        );
                     }
                     AccountTask::ResetBrowserProfile => {
                         wrapped(
                             ui,
                             muted(
                                 &p,
-                                "Deletes this account's isolated in-app browser cookies and profile folder. Your CLI login stays signed in.",
+                                "Deletes this account’s isolated in-app browser cookies and profile folder. Your CLI login stays signed in.",
                             ),
                         );
                         if let Some(dir) = account
@@ -469,7 +497,12 @@ pub fn show_account_dialog(ctx: &egui::Context, state: &mut AppState) {
                             .map(|bp| bp.profile_dir.as_str())
                             .filter(|d| !d.is_empty())
                         {
-                            wrapped(ui, muted(&p, dir));
+                            wrapped(
+                                ui,
+                                RichText::new(dir)
+                                    .font(crate::theme::ui_mono(12.0))
+                                    .color(p.foreground_muted),
+                            );
                         }
                     }
                     AccountTask::SignIn => match &dialog.login {
@@ -492,29 +525,30 @@ pub fn show_account_dialog(ctx: &egui::Context, state: &mut AppState) {
                                 }
                             }
                         }
-                        Some(login) if login.is_open() => wrapped(
+                        Some(login) if login.is_open() => loading_row(
                             ui,
-                            muted(
-                                &p,
-                                if login.step == "verifying" {
-                                    "Checking the account"
-                                } else {
-                                    "Preparing the sign-in"
-                                },
-                            ),
+                            &p,
+                            if login.step == "verifying" {
+                                "Checking the account"
+                            } else {
+                                "Preparing the sign-in"
+                            },
                         ),
-                        Some(_) => wrapped(
+                        Some(_) => notice(
                             ui,
-                            RichText::new("Sign-in didn’t finish. Try again or cancel to skip.")
-                                .color(p.status_danger),
+                            &p,
+                            Icon::CircleAlert,
+                            Tone::Danger,
+                            "Sign-in didn’t finish. Try again or cancel to skip.",
                         ),
-                        None if dialog.busy => wrapped(ui, muted(&p, "Preparing the sign-in")),
+                        None if dialog.busy => loading_row(ui, &p, "Preparing the sign-in"),
                         None => {}
                     },
                 }
             }
             if let Some(error) = &dialog.error {
-                wrapped(ui, RichText::new(error).color(p.status_danger));
+                ui.add_space(4.0);
+                notice(ui, &p, Icon::CircleAlert, Tone::Danger, error);
             }
         };
         if scroll {
@@ -523,8 +557,14 @@ pub fn show_account_dialog(ctx: &egui::Context, state: &mut AppState) {
             draw(ui);
         }
     };
-    let answer =
-        dialog_with_actions(ctx, &p, "account_dialog", if scroll { 540.0 } else { WIDTH }, &title, content, |ui| {
+    let answer = dialog_with_actions(
+        ctx,
+        &p,
+        "account_dialog",
+        if scroll { ui_row(540.0) } else { ui_row(WIDTH) },
+        &title,
+        content,
+        |ui| {
             if removal && !waits {
                 if is_ready {
                     return confirm_removal(ui, &p, removal_verb);

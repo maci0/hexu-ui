@@ -3,13 +3,13 @@
 mod dump;
 
 use super::{BANK_SIZE, Colors, Groove, bank_picker, bank_start, change_volume, fade_out, grooves, next_mood, set_sound, show_label};
-use crate::band::{TURN, Touch};
+use crate::band::{MAX_VOLUME, TURN, Touch};
 use crate::motion;
 use crate::protocol::AgentStatus;
 use crate::state::AppState;
-use crate::theme::{ui_font, ui_mono};
+use crate::theme::{Palette, ui_font, ui_px, ui_row};
 use crate::ui::widgets::{tooltip, truncated_galley};
-use egui::{Align2, Color32, CursorIcon, Id, Mesh, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, FontId, Id, Mesh, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use fastframe_fonts::Weight;
 
 const PAPER: Color32 = Color32::from_rgb(238, 232, 213);
@@ -92,15 +92,34 @@ fn rocker(p: &Painter, at: Pos2, height: f32, on: bool) {
     }
 }
 
+pub(super) fn toggle_width(ui: &Ui) -> f32 {
+    let text_w = ui.painter().layout_no_wrap("Potato".to_owned(), ui_font(Weight::Medium, 12.5), Color32::PLACEHOLDER).size().x;
+    (text_w + 54.0).max(94.0)
+}
+
 pub(super) fn toggle(ui: &mut Ui, state: &AppState, rect: Rect, colors: &Colors) -> bool {
     let resp = ui.interact(rect, Id::unique("vibe_potato"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     let on = state.vibe.is_potato();
+    let hot = resp.hovered() || resp.has_focus();
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "Potato mode"));
-    let color = if on || resp.hovered() { colors.text } else { colors.muted };
-    ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, "Potato", ui_font(Weight::Medium, 12.5), color);
+    let color = if on || hot { colors.text } else { colors.muted };
+    crate::ui::widgets::paint_hover(ui, &state.palette, resp.id, rect, egui::CornerRadius::same(6), hot);
+    crate::ui::widgets::paint_focus_ring(ui, &state.palette, rect, &resp);
+    ui.painter().text(
+        rect.left_center() + vec2(6.0, 0.0),
+        Align2::LEFT_CENTER,
+        "Potato",
+        ui_font(Weight::Medium, 12.5),
+        color,
+    );
     rocker(ui.painter(), rect.right_center() - vec2(23.0, 0.0), 18.0, on);
-    let tip =
-        if on { "Turn off Potato mode" } else { "Potato mode. Use a low-power front panel instead of the record." };
+    let tip = if motion::is_calm() {
+        "Potato mode is kept on in Zen Mode."
+    } else if on {
+        "Turn off Potato mode"
+    } else {
+        "Potato mode. Use a low-power front panel instead of the record."
+    };
     tooltip(resp, &state.palette, tip, Some("P")).clicked()
 }
 
@@ -261,29 +280,47 @@ fn header(p: &Painter, mesh: &mut Mesh, rect: Rect, state: &AppState, c: &Colors
     let y = rect.center().y;
     let cell = (rect.height() * 0.57).min(rect.width() * 0.028);
     let boundary = rect.left() + rect.width() * 0.182;
-    let left = (rect.left() + boundary - cell * 5.0) * 0.5;
+    let brand = "hexu";
+    let left = (rect.left() + boundary - cell * brand.len() as f32) * 0.5;
     let texture = state.vibe.panel.as_ref().unwrap().trim.id();
     p.image(texture, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 0.227)), Color32::WHITE);
-    for (i, letter) in "paseo".chars().enumerate() {
+    let letter_font = Weight::Medium.font_id(ui_px(cell * 0.85).min(cell * 0.88));
+    for (i, letter) in brand.chars().enumerate() {
         let at = pos2(left + cell * (i as f32 + 0.5), y);
         p.rect_stroke(Rect::from_center_size(at, vec2(cell, cell)), 0, Stroke::new(1.0, PAPER), StrokeKind::Middle);
-        p.text(at - vec2(0.0, 1.0), Align2::CENTER_CENTER, letter, ui_font(Weight::Medium, cell * 0.85), PAPER);
+        p.text(at - vec2(0.0, 1.0), Align2::CENTER_CENTER, letter, letter_font.clone(), PAPER);
     }
+    let mut content_left = boundary + 0.51 * cell;
     if !banks || rect.width() >= 640.0 {
-        p.text(pos2(boundary + 0.51 * cell, y), Align2::LEFT_CENTER, "vibe/11", ui_font(Weight::Bold, cell * 1.03), PAPER);
+        let title_font = Weight::Bold.font_id(ui_px(cell * 1.03).min(rect.height() * 0.68));
+        let title_galley = p.layout_no_wrap("vibe/11".to_owned(), title_font, PAPER);
+        let title_w = title_galley.size().x;
+        p.galley(pos2(content_left, y - title_galley.size().y * 0.5), title_galley, PAPER);
+        content_left += title_w + 14.0;
+    }
+    if banks {
+        let x = if rect.width() < 640.0 { 0.42 } else { 0.49 };
+        content_left = content_left.max(rect.left() + rect.width() * x + ui_row(72.0));
     }
     let input = state.dictation.is_recording();
     let level = if input { state.dictation.energy } else { state.vibe.band.level() };
     let step = (rect.width() * 0.015).min(16.0);
     let meter = rect.right() - step * 13.0;
-    p.text(pos2(meter - step, y), Align2::RIGHT_CENTER, if input { "MIC" } else { "OUT" }, ui_mono(11.0), PAPER);
+    let meter_font = FontId::monospace(ui_px(11.0).min(rect.height() * 0.48));
+    let meter_label = if input { "MIC" } else { "OUT" };
+    let meter_galley = p.layout_no_wrap(meter_label.to_owned(), meter_font, PAPER);
+    let meter_label_left = meter - step - meter_galley.size().x;
+    p.galley(pos2(meter_label_left, y - meter_galley.size().y * 0.5), meter_galley, PAPER);
     for i in 0..12 {
         lamp(mesh, pos2(meter + i as f32 * step, y), step * 0.61, (level.sqrt() * 12.0 - i as f32).clamp(0.0, 1.0));
     }
-    if !banks || rect.width() >= 780.0 {
-        let bpm = c.mood.key_for(state.vibe.band.style()).bpm;
-        let mood = format!("{}   {bpm} BPM", c.mood.label().to_uppercase());
-        p.text(pos2(meter - step - 58.0, y), Align2::RIGHT_CENTER, mood, ui_mono(12.0), PAPER);
+    let bpm = c.mood.key_for(state.vibe.band.style()).bpm;
+    let mood = format!("{}   {bpm} BPM", c.mood.label().to_uppercase());
+    let mood_font = FontId::monospace(ui_px(12.0).min(rect.height() * 0.52));
+    let mood_galley = p.layout_no_wrap(mood, mood_font, PAPER);
+    let mood_right = meter_label_left - 18.0;
+    if mood_right - mood_galley.size().x >= content_left {
+        p.galley(pos2(mood_right - mood_galley.size().x, y - mood_galley.size().y * 0.5), mood_galley, PAPER);
     }
 }
 
@@ -296,25 +333,29 @@ fn registers(ui: &mut Ui, mesh: &mut Mesh, rect: Rect, state: &AppState) {
     for (i, (name, n)) in counts.into_iter().enumerate() {
         let area = rect.with_min_x(rect.left() + i as f32 * width).with_max_x(rect.left() + (i + 1) as f32 * width);
         let y = rect.center().y;
-        let size = (width / 16.0).clamp(10.0, 13.0);
-        p.text(area.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, name, ui_mono(size), plate.ink);
+        let size = ui_px((width / 16.0).clamp(10.0, 13.0)).min(rect.height() * 0.52);
+        p.text(area.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, name, FontId::monospace(size), plate.ink);
         p.text(
             area.right_center() - vec2(8.0, 0.0),
             Align2::RIGHT_CENTER,
             format!("{n:03}"),
-            ui_mono(size + 1.0),
+            FontId::monospace(size + 1.0),
             plate.ink,
         );
         let step = (width - 7.8 * size) / 8.5;
-        for b in 0..8 {
-            let x = area.center().x + (b as f32 - 3.5) * step + size * 0.45;
-            lamp(mesh, pos2(x, y), (step * 0.62).min(11.0), ((n >> (7 - b)) & 1) as f32);
+        if step >= 4.5 {
+            for b in 0..8 {
+                let x = area.center().x + (b as f32 - 3.5) * step + size * 0.45;
+                lamp(mesh, pos2(x, y), (step * 0.62).min(11.0), ((n >> (7 - b)) & 1) as f32);
+            }
         }
         if i > 0 {
             p.vline(area.left(), area.shrink(7.0).y_range(), Stroke::new(1.0, plate.line));
         }
-        let resp = ui.interact(area, Id::unique(("vibe_register", name)), Sense::hover());
-        tooltip(resp, &state.palette, "The lamps show the low eight bits of the count.", None);
+        if step >= 4.5 {
+            let resp = ui.interact(area, Id::unique(("vibe_register", name)), Sense::hover());
+            tooltip(resp, &state.palette, "The lamps show the low eight bits of the count.", None);
+        }
     }
     p.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, plate.line));
 }
@@ -323,13 +364,18 @@ fn controls(ui: &mut Ui, state: &mut AppState, mesh: &mut Mesh, area: Rect, c: &
     let plate = Plate::new(state.palette.dark);
     let button = area.width() / 5.0;
     let size = (area.height() * 0.75).min(button * 0.88).min(57.0);
-    let label = (button * 0.22).clamp(9.0, 11.5);
+    let label = ui_px((button * 0.22).clamp(9.0, 11.5)).min(button * 0.28).min(area.height() * 0.24);
     let sound = state.vibe.is_sound_on();
+    let volume = state.vibe.band.volume();
+    let vol_down = format!("Lower volume ({volume}/{MAX_VOLUME})");
+    let vol_up = format!("Raise volume ({volume}/{MAX_VOLUME})");
+    let sound_tip = if sound { "Mute music" } else { "Unmute music" };
+    let mood_tip = format!("Mood: {}", c.mood.label());
     let keys = [
-        ("VOL−", "Lower volume", "↓"),
-        ("VOL+", "Raise volume", "↑"),
-        ("SOUND", "Toggle music", "M"),
-        ("MOOD", "Change mood", "V"),
+        ("VOL−", vol_down.as_str(), "↓"),
+        ("VOL+", vol_up.as_str(), "↑"),
+        ("SOUND", sound_tip, "M"),
+        ("MOOD", mood_tip.as_str(), "V"),
     ];
     for (i, (name, tip, key)) in keys.into_iter().enumerate() {
         let x = area.left() + button * (i as f32 + 0.5);
@@ -337,9 +383,16 @@ fn controls(ui: &mut Ui, state: &mut AppState, mesh: &mut Mesh, area: Rect, c: &
         let resp = ui
             .interact(hit, Id::unique(("vibe_lever", name)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+        resp.widget_info(|| {
+            if i == 2 {
+                egui::WidgetInfo::selected(egui::Role::Button, true, sound, tip)
+            } else {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, tip)
+            }
+        });
+        crate::ui::widgets::paint_focus_ring(ui, &state.palette, hit.shrink(2.0), &resp);
         let color = if resp.hovered() || resp.has_focus() { plate.alert } else { plate.ink };
-        ui.painter().text(pos2(x, area.top() + label), Align2::CENTER_CENTER, name, ui_mono(label), color);
+        ui.painter().text(pos2(x, area.top() + label), Align2::CENTER_CENTER, name, FontId::monospace(label), color);
         let on = if i == 2 { sound } else { resp.is_pointer_button_down_on() };
         let at = pos2(x, area.center().y + label * 0.65);
         let rect = Rect::from_center_size(at, vec2(size, size));
@@ -396,7 +449,8 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, stage: Rect, c: &Colors, n
     let grid = inner.with_min_y(inner.top() + register_h).with_max_y(inner.bottom() - foot);
     let split = grid.left() + grid.width() * 0.635;
     let pitch = (grid.height() - 8.0) / (ACTIVITIES.len() + 2) as f32;
-    let font = (pitch * 0.63).clamp(9.0, 12.5);
+    let font = ui_px((pitch * 0.63).clamp(9.0, 12.5)).min(pitch * 0.78);
+    let mono_font = FontId::monospace(font);
     let start = grid.left() + font * 4.6;
     let step = (split - start - 6.0) / BANK_SIZE as f32;
     let y = |i: usize| grid.top() + 4.0 + pitch * (i as f32 + 0.5);
@@ -409,7 +463,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, stage: Rect, c: &Colors, n
     }
     let labels = ["SEL", "BUSY"].into_iter().chain(ACTIVITIES.map(|(_, name)| name));
     for (i, label) in labels.enumerate() {
-        p.text(pos2(grid.left() + 5.0, y(i)), Align2::LEFT_CENTER, label, ui_mono(font), plate.ink);
+        p.text(pos2(grid.left() + 5.0, y(i)), Align2::LEFT_CENTER, label, mono_font.clone(), plate.ink);
     }
     for i in 0..BANK_SIZE {
         let channel = channels.get(i);
@@ -423,6 +477,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, stage: Rect, c: &Colors, n
             // The key does the same as the name and takes no keyboard focus of its own.
             let key = ui.interact(col, Id::unique(("vibe_paddle", &g.id)), Sense::CLICK);
             name.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &g.title));
+            let focus_resp = name.clone();
             for resp in [name, key] {
                 hover |= resp.hovered() || resp.has_focus();
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -435,6 +490,14 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, stage: Rect, c: &Colors, n
             levels[2..].copy_from_slice(&lights(g, clock));
             if selected || hover {
                 p.rect_filled(row, 0, if selected { WINE } else { plate.hover });
+            }
+            if focus_resp.has_focus() {
+                let focus_p = if selected {
+                    Palette { border_focus: PAPER, ..state.palette }
+                } else {
+                    state.palette
+                };
+                crate::ui::widgets::paint_focus_ring(ui, &focus_p, row, &focus_resp);
             }
             let left = row.left() + font * 2.85;
             let ink = match (g.status == AgentStatus::NeedsInput, selected) {
@@ -449,7 +512,7 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, stage: Rect, c: &Colors, n
                 &g.title,
                 g.font((pitch * 0.7).clamp(10.0, 14.0), selected),
                 ink,
-                row.right() - left - 3.0,
+                (row.right() - left - 3.0).max(10.0),
             );
             p.galley(pos2(left, y(i) - text.size().y * 0.5), text, ink);
         }
@@ -462,8 +525,8 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, stage: Rect, c: &Colors, n
         };
         let on_row = if selected { Color32::WHITE } else { ink };
         let number = format!("{:02}", offset + i + 1);
-        p.text(row.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, &number, ui_mono(font), on_row);
-        p.text(pos2(x(i), grid.bottom() + font), Align2::CENTER_CENTER, number, ui_mono(font), ink);
+        p.text(row.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, &number, mono_font.clone(), on_row);
+        p.text(pos2(x(i), grid.bottom() + font), Align2::CENTER_CENTER, number, mono_font.clone(), ink);
         for (j, level) in levels.into_iter().enumerate() {
             lamp(&mut mesh, pos2(x(i), y(j)), (pitch * 0.69).min(step * 0.60), level);
         }
@@ -483,10 +546,10 @@ pub(super) fn show(ui: &mut Ui, state: &mut AppState, stage: Rect, c: &Colors, n
         }
         mesh.add_rect_with_uv(switch, part(tile), tint);
     }
-    p.text(pos2(grid.left() + 5.0, inner.bottom() - foot * 0.42), Align2::LEFT_CENTER, "SEL", ui_mono(font), plate.ink);
+    p.text(pos2(grid.left() + 5.0, inner.bottom() - foot * 0.42), Align2::LEFT_CENTER, "SEL", mono_font.clone(), plate.ink);
     if channels.is_empty() {
         let ink = if dark { STEEL } else { plate.unused };
-        p.text(pos2(split + font * 3.3, y(0)), Align2::LEFT_CENTER, "No agents", ui_mono(font), ink);
+        p.text(pos2(split + font * 3.3, y(0)), Align2::LEFT_CENTER, "No agents", mono_font, ink);
     }
     controls(ui, state, &mut mesh, inner.with_min_x(split).with_min_y(grid.bottom()), c, now);
     p.add(mesh);

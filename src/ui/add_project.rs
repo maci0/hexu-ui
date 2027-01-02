@@ -12,15 +12,17 @@ use crate::ui::win2k_window;
 use crate::win2k::{self, Edge};
 use crate::ui::widgets::{
     ButtonKind, CONTROL_HEIGHT, FieldStyle, TextButton, Tone, cached_no_wrap_galley, dialog_backdrop,
-    paint_hover, key_hints, notice, paint_icon,
-    paint_project_icon, paint_selection, paint_spinner, paint_truncated_text, row_galley_top, search_field,
-    scroll_into_view, segmented_control, selected_fill, text_field, truncated_galley,
+    paint_focus_ring, paint_hover, key_hints, notice, paint_icon, paint_path,
+    paint_project_icon, paint_selection, paint_spinner, paint_truncated_text,
+    row_galley_top, search_field, scroll_into_view, segmented_control, selected_fill, text_field,
+    tooltip, truncated_galley,
 };
 use egui::{
     Align, Color32, CornerRadius, FontId, Key, Layout, Modifiers, Pos2, Rect, Sense, Stroke, Ui, Vec2,
 };
 use fastframe_fonts::Weight;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -36,7 +38,7 @@ const MOST_ROWS: f32 = 8.0;
 
 enum Mark {
     Icon(Icon),
-    /// The picture of a project that Paseo knows.
+    /// The picture of a project that Hexu knows.
     Project(Option<(String, Arc<[u8]>)>),
 }
 
@@ -58,7 +60,9 @@ pub fn show_add_project(ctx: &egui::Context, state: &mut AppState) {
     if !state.add_project.open {
         return;
     }
-    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+    if !egui::Popup::is_any_open(ctx)
+        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+    {
         state.add_project.open = false;
         return;
     }
@@ -80,11 +84,14 @@ pub fn show_add_project(ctx: &egui::Context, state: &mut AppState) {
     let choices = choices(state);
     let dialog = &mut state.add_project;
     let moved = move_with_keys(ctx, dialog, &choices);
-    let width = (screen.width() - 32.0).min(WIDTH).floor();
+    let width = (screen.width() - 32.0)
+        .min(ui_row(WIDTH))
+        .max(280.0_f32.min((screen.width() - 16.0).max(0.0)))
+        .floor();
     // The top stays in place while the tabs differ in height.
     let pos = Pos2::new(
         (screen.center().x - width * 0.5).floor(),
-        (screen.top() + (screen.height() * 0.1).clamp(24.0, 96.0)).floor(),
+        (screen.top() + (screen.height() * 0.1).clamp(16.0, 96.0)).floor(),
     );
     // Reserve space for the error using its last measured height.
     let error_id = panel.with("error_height");
@@ -94,20 +101,34 @@ pub fn show_add_project(ctx: &egui::Context, state: &mut AppState) {
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {
-            egui::Frame::new()
+            let radius = if p.macos9 || p.win2k || p.nextstep {
+                CornerRadius::ZERO
+            } else if p.winxp {
+                CornerRadius::same(4)
+            } else {
+                CornerRadius::same(12)
+            };
+            let shown = egui::Frame::new()
                 .fill(p.surface1)
                 .stroke(Stroke::new(1.0, p.surface1.blend(p.border_accent)))
-                .corner_radius(CornerRadius::same(12))
-                .shadow(ui.visuals().window_shadow)
+                .corner_radius(radius)
+                .shadow(p.shadow(ui.visuals().window_shadow))
                 .inner_margin(egui::Margin::same(PAD as i8))
                 .show(ui, |ui| {
-                    ui.set_width(width - 2.0 * PAD);
+                    ui.set_width((width - 2.0 * PAD).max(0.0));
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let mut submit = false;
                     let free = dialog.busy.is_none();
-                    close |= win2k_window::dialog_caption(ui, "Add Project", PAD);
+                    let has_caption = (p.win2k && crate::win2k::is_active())
+                        || (p.winxp && crate::winxp::is_active());
+                    if has_caption {
+                        close |= win2k_window::dialog_caption(ui, "Add project", PAD);
+                        if p.winxp {
+                            ui.add_space(6.0);
+                        }
+                    }
                     ui.add_enabled_ui(free, |ui| {
-                        show_header(ui, &p, dialog);
+                        show_header(ui, &p, dialog, has_caption);
                         ui.add_space(14.0);
                         submit = match dialog.tab {
                             AddProjectTab::NewFolder => show_new_folder(ui, &p, dialog),
@@ -130,6 +151,9 @@ pub fn show_add_project(ctx: &egui::Context, state: &mut AppState) {
                     close |= cancel;
                     command = next.filter(|_| free && (submit || press));
                 });
+            if let Some(g) = p.glass {
+                super::glass::paint_glass_overlay_chrome(ui.painter(), shown.response.rect, 12.0, g, 0.92);
+            }
         });
 
     if let Some((busy, command)) = command {
@@ -139,6 +163,9 @@ pub fn show_add_project(ctx: &egui::Context, state: &mut AppState) {
 }
 
 fn open_tab(dialog: &mut AddProjectState, tab: AddProjectTab) {
+    if dialog.tab == tab {
+        return;
+    }
     dialog.tab = tab;
     dialog.focus = true;
     dialog.picked = None;
@@ -199,7 +226,7 @@ fn last_part(path: &str) -> &str {
 
 /// Matching known projects followed by daemon-discovered folders.
 fn folder_choices(query: &str, known: &[KnownProject<'_>], found: &[String]) -> Vec<Choice> {
-    let typed = query.trim_end_matches('/');
+    let typed = query.trim_end_matches(['/', '\\']);
     let wanted = typed.to_lowercase();
     let row = |mark, name: &str, folder: &str| {
         let shown = home_relative(Path::new(folder));
@@ -222,9 +249,12 @@ fn folder_choices(query: &str, known: &[KnownProject<'_>], found: &[String]) -> 
         .map(|project| row(Mark::Project(project.image.cloned()), project.name, project.root))
         .collect();
     let found = if query.is_empty() { &[] } else { found };
-    for folder in found {
-        if rows.iter().all(|row| row.source != *folder) {
-            rows.push(row(Mark::Icon(Icon::Folder), last_part(folder), folder));
+    if !found.is_empty() {
+        let mut seen: HashSet<String> = rows.iter().map(|row| row.source.clone()).collect();
+        for folder in found {
+            if seen.insert(folder.clone()) {
+                rows.push(row(Mark::Icon(Icon::Folder), last_part(folder), folder));
+            }
         }
     }
     if is_path(query) && rows.iter().all(|row| row.source != typed && row.detail != typed) {
@@ -368,11 +398,12 @@ fn next_step(dialog: &AddProjectState, choices: &[Choice]) -> Option<(String, Ui
     Some((choice.busy.clone(), command))
 }
 
-fn show_header(ui: &mut Ui, p: &Palette, dialog: &mut AddProjectState) {
-    let size = Vec2::new(ui.available_width(), ui_row(CONTROL_HEIGHT));
-    let (row, _) = ui.allocate_exact_size(size, Sense::hover());
-    if p.win2k {
+fn show_header(ui: &mut Ui, p: &Palette, dialog: &mut AddProjectState, has_caption: bool) {
+    let available = ui.available_width();
+    if has_caption {
         // The caption has the title.
+        let size = Vec2::new(available, ui_row(CONTROL_HEIGHT));
+        let (row, _) = ui.allocate_exact_size(size, Sense::hover());
         let layout = Layout::left_to_right(Align::Center);
         let mut tabs = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(layout));
         if let Some(tab) = segmented_control(&mut tabs, p, &TABS, dialog.tab) {
@@ -381,10 +412,20 @@ fn show_header(ui: &mut Ui, p: &Palette, dialog: &mut AddProjectState) {
         return;
     }
     let font = ui_font(Weight::SemiBold, 15.0);
-    let (left, cy) = (row.left(), row.center().y);
     let title = "Add project";
+    if available < ui_row(380.0) {
+        ui.label(egui::RichText::new(title).font(font).color(p.foreground));
+        ui.add_space(8.0);
+        if let Some(tab) = segmented_control(ui, p, &TABS, dialog.tab) {
+            open_tab(dialog, tab);
+        }
+        return;
+    }
+    let size = Vec2::new(available, ui_row(CONTROL_HEIGHT));
+    let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (left, cy) = (row.left(), row.center().y);
     let title_w = paint_truncated_text(ui.painter(), left, cy, size.x, title, font, p.foreground);
-    let tabs = row.with_min_x(left + title_w + 16.0);
+    let tabs = row.with_min_x((left + title_w + 16.0).min(row.right()));
     let layout = Layout::right_to_left(Align::Center);
     let mut tabs = ui.new_child(egui::UiBuilder::new().max_rect(tabs).layout(layout));
     if let Some(tab) = segmented_control(&mut tabs, p, &TABS, dialog.tab) {
@@ -392,7 +433,8 @@ fn show_header(ui: &mut Ui, p: &Palette, dialog: &mut AddProjectState) {
     }
 }
 
-/// A field with its name before it. Returns whether Enter was pressed in it.
+/// A field with its name before it (or above it in narrow dialogs).
+/// Returns `(changed, entered, field_id)`.
 fn labeled_field(
     ui: &mut Ui,
     p: &Palette,
@@ -400,29 +442,68 @@ fn labeled_field(
     text: &mut String,
     hint: &str,
     focus: bool,
-) -> bool {
-    let label_w = ui_row(76.0);
-    let size = Vec2::new(ui.available_width(), ui_row(CONTROL_HEIGHT));
-    let (row, _) = ui.allocate_exact_size(size, Sense::hover());
-    let font = ui_font(Weight::Regular, 13.0);
-    let cy = row.center().y;
-    paint_truncated_text(ui.painter(), row.left(), cy, label_w, label, font, p.foreground_muted);
-    let area = row.with_min_x(row.left() + label_w);
-    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+) -> (bool, bool, egui::Id) {
+    let available = ui.available_width();
     let style = FieldStyle::default();
-    let field = text_field(&mut ui, p, label, text, hint, area.width(), style);
+    let field = if available < ui_row(260.0) {
+        ui.label(
+            egui::RichText::new(label)
+                .font(ui_font(Weight::Regular, 12.0))
+                .color(p.foreground_muted),
+        );
+        ui.add_space(4.0);
+        text_field(ui, p, label, text, hint, available.max(0.0), style)
+    } else {
+        let label_w = ui_row(84.0);
+        let size = Vec2::new(available, ui_row(CONTROL_HEIGHT));
+        let (row, _) = ui.allocate_exact_size(size, Sense::hover());
+        let font = ui_font(Weight::Regular, 13.0);
+        let cy = row.center().y;
+        paint_truncated_text(
+            ui.painter(),
+            row.left(),
+            cy,
+            (label_w - 8.0).max(0.0),
+            label,
+            font,
+            p.foreground_muted,
+        );
+        let area = row.with_min_x((row.left() + label_w).min(row.right()));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        text_field(&mut child, p, label, text, hint, area.width().max(0.0), style)
+    };
     if focus {
         field.request_focus();
     }
-    field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    (field.changed(), entered, field.id)
 }
 
 fn show_new_folder(ui: &mut Ui, p: &Palette, dialog: &mut AddProjectState) -> bool {
     let focus = std::mem::take(&mut dialog.focus);
-    let mut submit = labeled_field(ui, p, "Name", &mut dialog.name, "my-project", focus);
+    let (name_changed, name_enter, _) =
+        labeled_field(ui, p, "Name", &mut dialog.name, "my-project", focus);
     ui.add_space(8.0);
-    submit |= labeled_field(ui, p, "Create in", &mut dialog.location, "~/projects", false);
-    dialog.focus = submit;
+    let (loc_changed, loc_enter, loc_id) =
+        labeled_field(ui, p, "Create in", &mut dialog.location, "~/projects", false);
+    if name_changed || loc_changed {
+        dialog.error = None;
+    }
+    let name = dialog.name.trim();
+    let name_valid = !name.is_empty() && name_problem(name).is_none();
+    let loc_empty = dialog.location.trim().is_empty();
+    if name_enter && name_valid && loc_empty {
+        ui.memory_mut(|m| m.request_focus(loc_id));
+        return false;
+    }
+    if loc_enter && loc_empty {
+        ui.memory_mut(|m| m.request_focus(loc_id));
+        return false;
+    }
+    let submit = name_enter || loc_enter;
+    if submit && !name_valid {
+        dialog.focus = true;
+    }
     submit
 }
 
@@ -459,19 +540,44 @@ fn show_search(
     if std::mem::take(&mut dialog.focus) {
         field.request_focus();
     }
-    let mut submit = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    let search_enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    let mut submit = search_enter;
     ui.add_space(8.0);
 
-    // Below the list: the location, the buttons and the edge of the dialog.
-    let location_h = if clones { 8.0 + ui_row(CONTROL_HEIGHT) } else { 0.0 };
-    let below = location_h + 16.0 + ui_row(CONTROL_HEIGHT) + PAD + 24.0;
+    // Below the list: the location, stacked status if narrow, the buttons, and the edge of the dialog.
+    let stacked_status = footer_status(dialog, choices).is_some() && width < ui_row(380.0);
+    let status_h = if stacked_status { ui_row(20.0) + 8.0 } else { 0.0 };
+    let location_h = if clones {
+        let field_h = if width < ui_row(260.0) {
+            ui_row(18.0) + 4.0 + ui_row(CONTROL_HEIGHT)
+        } else {
+            ui_row(CONTROL_HEIGHT)
+        };
+        8.0 + field_h
+    } else {
+        0.0
+    };
+    let below = location_h + status_h + 16.0 + ui_row(CONTROL_HEIGHT) + PAD + 24.0;
     let room = bottom - ui.cursor().top() - below;
-    let row_h = ui_row(ROW_HEIGHT);
-    let height = (row_h * MOST_ROWS).min(room).max(row_h * 2.0);
+    let row_h = if p.win2k { ui_row(24.0) } else { ui_row(ROW_HEIGHT) };
+    let min_h = (row_h * 2.0).min(room.max(row_h));
+    let height = (row_h * MOST_ROWS).min(room).max(min_h);
     submit |= show_list(ui, p, dialog, choices, moved, height);
     if clones {
         ui.add_space(8.0);
-        submit |= labeled_field(ui, p, "Clone into", &mut dialog.location, "~/projects", false);
+        let (loc_changed, loc_enter, loc_id) =
+            labeled_field(ui, p, "Clone into", &mut dialog.location, "~/projects", false);
+        if loc_changed {
+            dialog.error = None;
+        }
+        let loc_empty = dialog.location.trim().is_empty();
+        if (search_enter && active_row(dialog, choices).is_some() && loc_empty)
+            || (loc_enter && loc_empty)
+        {
+            ui.memory_mut(|m| m.request_focus(loc_id));
+            return false;
+        }
+        submit |= loc_enter;
     }
     dialog.focus |= submit;
     submit
@@ -514,28 +620,77 @@ fn show_list(
         .id_salt(("add_project_list", dialog.tab == AddProjectTab::Clone))
         .auto_shrink(false)
         .max_height(area.height());
-    list.show(ui, |ui| {
+    list.show_rows(ui, row_h, choices.len(), |ui, visible| {
         let width = if p.win2k { ui.available_width() } else { width };
-        for (index, choice) in choices.iter().enumerate() {
+        let step = row_h + ui.spacing().item_spacing.y;
+        if moved && let Some(active) = active {
+            let top = ui.cursor().top() - visible.start as f32 * step;
+            let target = Rect::from_min_size(
+                Pos2::new(ui.cursor().left(), top + active as f32 * step),
+                Vec2::new(width, row_h),
+            );
+            scroll_into_view(ui, target);
+        }
+        let row_radius = if p.macos9 || p.win2k || p.nextstep {
+            0
+        } else if p.winxp {
+            2
+        } else {
+            6
+        };
+        for index in visible {
+            let choice = &choices[index];
             let size = Vec2::new(width, row_h);
             let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
             let selected = active == Some(index);
-            if selected && moved {
-                scroll_into_view(ui, rect);
-            }
             if selected {
-                paint_selection(ui.painter(), p, rect, 6, selected_fill(p));
+                paint_selection(ui.painter(), p, rect, row_radius, selected_fill(p));
             }
-            paint_hover(ui, p, resp.id, rect, CornerRadius::same(6), !selected && resp.hovered());
-            paint_choice(ui, &p.when_selected(selected), choice, rect, dialog.tab == AddProjectTab::Existing);
+            let hot = !selected && (resp.hovered() || resp.has_focus());
+            paint_hover(ui, p, resp.id, rect, CornerRadius::same(row_radius), hot);
+            if resp.has_focus() {
+                if p.win2k {
+                    win2k::paint_focus(
+                        ui.painter(),
+                        rect.shrink(1.0),
+                        p.when_selected(selected).foreground,
+                    );
+                } else if p.classic_controls() {
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(row_radius),
+                        Stroke::new(1.0, p.border_focus),
+                        egui::StrokeKind::Inside,
+                    );
+                } else {
+                    paint_focus_ring(ui, p, rect, &resp);
+                }
+            }
+            let cut = paint_choice(
+                ui,
+                &p.when_selected(selected),
+                choice,
+                rect,
+                dialog.tab == AddProjectTab::Existing,
+            );
             let enabled = ui.is_enabled();
             resp.widget_info(|| {
                 egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, &choice.title)
             });
-            if resp.clicked() {
+            let clicked = resp.clicked();
+            let double_clicked = resp.double_clicked();
+            if cut && resp.contains_pointer() {
+                let tip = if choice.detail.is_empty() {
+                    choice.title.clone()
+                } else {
+                    format!("{}\n{}", choice.title, choice.detail)
+                };
+                tooltip(resp, p, &tip, None);
+            }
+            if clicked {
                 dialog.picked = Some(index);
                 dialog.focus = true;
-                submit |= resp.double_clicked();
+                submit |= double_clicked;
             }
         }
     });
@@ -550,18 +705,19 @@ fn path_galley(
     color: Color32,
     most: f32,
 ) -> Arc<egui::Galley> {
-    let is_wide =
-        |text: &str| cached_no_wrap_galley(painter, text, font.clone(), color).size().x > most;
+    let is_wide = |text: &str| {
+        cached_no_wrap_galley(painter, text, font.clone(), Color32::PLACEHOLDER).size().x > most
+    };
     let mut text = Cow::Borrowed(path);
-    let mut ends = path.match_indices('/').skip(1).map(|(at, _)| &path[at..]);
+    let mut ends = path.match_indices(['/', '\\']).skip(1).map(|(at, _)| &path[at..]);
     while is_wide(&text) && let Some(end) = ends.next() {
         text = Cow::Owned(format!("…{end}"));
     }
     truncated_galley(painter, &text, font, color, most)
 }
 
-/// A path stands at the right edge, a description follows the name.
-fn paint_choice(ui: &Ui, p: &Palette, choice: &Choice, rect: Rect, detail_right: bool) {
+/// A path stands at the right edge, a description follows the name. Returns whether text was cut.
+fn paint_choice(ui: &Ui, p: &Palette, choice: &Choice, rect: Rect, detail_right: bool) -> bool {
     let cy = rect.center().y;
     let icon_at = Pos2::new(rect.left() + 17.0, cy);
     match &choice.mark {
@@ -572,22 +728,47 @@ fn paint_choice(ui: &Ui, p: &Palette, choice: &Choice, rect: Rect, detail_right:
         }
     }
     let (left, right) = (rect.left() + 34.0, rect.right() - 10.0);
+    let avail = (right - left).max(0.0);
     let font = ui_font(Weight::Regular, 13.0);
     let small = ui_font(Weight::Regular, 12.0);
     let color = p.foreground_extra_muted;
     let painter = ui.painter();
-    if detail_right || choice.typed {
-        let most = (right - left) * 0.6;
-        let detail = path_galley(painter, &choice.detail, small, color, most);
-        let at = Pos2::new(right - detail.size().x, row_galley_top(painter, cy, &detail));
-        painter.galley(at, detail, color);
-        let room = at.x - 12.0 - left;
-        paint_truncated_text(painter, left, cy, room, &choice.title, font, p.foreground);
+    let full_title_w = cached_no_wrap_galley(painter, &choice.title, font.clone(), Color32::PLACEHOLDER).size().x;
+    let full_detail_w = if choice.detail.is_empty() {
+        0.0
     } else {
-        let room = right - left;
-        let title_w = paint_truncated_text(painter, left, cy, room, &choice.title, font, p.foreground);
-        let left = left + title_w + 10.0;
-        paint_truncated_text(painter, left, cy, right - left, &choice.detail, small, color);
+        cached_no_wrap_galley(painter, &choice.detail, small.clone(), Color32::PLACEHOLDER).size().x
+    };
+    if detail_right || choice.typed {
+        let most = if choice.detail.is_empty() {
+            0.0
+        } else {
+            (avail - full_title_w.min(avail * 0.55) - 12.0).max(0.0).min(avail * 0.6)
+        };
+        let room = if most > 16.0 {
+            let detail = path_galley(painter, &choice.detail, small, color, most);
+            let at = Pos2::new(right - detail.size().x, row_galley_top(painter, cy, &detail));
+            painter.galley(at, detail, color);
+            (at.x - 12.0 - left).max(0.0)
+        } else {
+            avail
+        };
+        let title_cut = if choice.typed && is_path(&choice.title) {
+            paint_path(painter, left, cy, room, &choice.title, font, p.foreground).1
+        } else {
+            paint_truncated_text(painter, left, cy, room, &choice.title, font, p.foreground);
+            full_title_w > room + 0.5
+        };
+        title_cut || (!choice.detail.is_empty() && (most <= 16.0 || full_detail_w > most + 0.5))
+    } else {
+        let title_w = paint_truncated_text(painter, left, cy, avail, &choice.title, font, p.foreground);
+        let detail_left = left + title_w + 10.0;
+        let detail_room = (right - detail_left).max(0.0);
+        if detail_room > 16.0 {
+            paint_truncated_text(painter, detail_left, cy, detail_room, &choice.detail, small, color);
+        }
+        full_title_w > avail + 0.5
+            || (!choice.detail.is_empty() && (detail_room <= 16.0 || full_detail_w > detail_room + 0.5))
     }
 }
 
@@ -601,7 +782,7 @@ fn show_empty_list(ui: &mut Ui, p: &Palette, dialog: &AddProjectState, rect: Rec
     };
     let searching = is_searching(dialog);
     let text = match error {
-        _ if searching => "Searching".to_owned(),
+        _ if searching => "Searching…".to_owned(),
         Some(error) if clones => format!("{error}\nA Git URL or owner/repo works without it."),
         Some(error) => error.clone(),
         None if !query.trim().is_empty() => {
@@ -610,20 +791,82 @@ fn show_empty_list(ui: &mut Ui, p: &Palette, dialog: &AddProjectState, rect: Rec
         None if clones => "Type to search, or paste a Git URL".to_owned(),
         None => "Type to search your home folder, or enter a path".to_owned(),
     };
-    let room = (rect.width() - 48.0).min(400.0);
+    let room = (rect.width() - 48.0).clamp(40.0, 400.0);
     let font = ui_font(Weight::Regular, 13.0);
     let mut job = egui::text::LayoutJob::simple(text, font, p.foreground_muted, room);
     job.halign = Align::Center;
     let galley = ui.painter().layout_job(job);
     let top = (rect.center().y - galley.size().y * 0.5).round();
     if searching {
-        let left = rect.center().x - galley.size().x * 0.5 - 16.0;
-        let time = ui.input(|i| i.time);
-        let at = Pos2::new(left, rect.center().y);
-        paint_spinner(ui.painter(), at, 6.0, p.foreground_muted, time);
-        ui.ctx().request_repaint();
+        let shift = 10.0;
+        let at = Pos2::new(rect.center().x - galley.size().x * 0.5 - 4.0, rect.center().y);
+        paint_spinner(ui.painter(), at, 6.0, p.foreground_muted, ui.input(|i| i.time));
+        ui.painter().galley(Pos2::new(rect.center().x + shift, top), galley, p.foreground_muted);
+    } else {
+        ui.painter().galley(Pos2::new(rect.center().x, top), galley, p.foreground_muted);
     }
-    ui.painter().galley(Pos2::new(rect.center().x, top), galley, p.foreground_muted);
+}
+
+#[derive(Clone, Copy)]
+enum FooterStatus<'a> {
+    Busy(&'a str),
+    Error(&'a str),
+    Hint(&'a str),
+}
+
+fn footer_status<'a>(dialog: &'a AddProjectState, choices: &[Choice]) -> Option<FooterStatus<'a>> {
+    if let Some(busy) = dialog.busy.as_deref() {
+        Some(FooterStatus::Busy(busy))
+    } else if dialog.tab == AddProjectTab::NewFolder
+        && let Some(problem) = name_problem(&dialog.name)
+    {
+        Some(FooterStatus::Error(problem))
+    } else if (dialog.tab == AddProjectTab::NewFolder && !dialog.name.trim().is_empty()
+        || dialog.tab == AddProjectTab::Clone && active_row(dialog, choices).is_some())
+        && dialog.location.trim().is_empty()
+    {
+        Some(FooterStatus::Hint("Enter a destination folder"))
+    } else {
+        None
+    }
+}
+
+fn paint_footer_status(ui: &Ui, p: &Palette, rect: Rect, status: FooterStatus<'_>) {
+    let cy = rect.center().y;
+    let small = ui_font(Weight::Regular, 12.0);
+    let (text, room) = match status {
+        FooterStatus::Busy(busy) => {
+            let at = Pos2::new(rect.left() + 7.0, cy);
+            paint_spinner(ui.painter(), at, 6.0, p.foreground_muted, ui.input(|i| i.time));
+            let (x, room) = (rect.left() + 22.0, (rect.width() - 22.0).max(0.0));
+            paint_truncated_text(ui.painter(), x, cy, room, busy, small.clone(), p.foreground_muted);
+            (busy, room)
+        }
+        FooterStatus::Error(problem) => {
+            let color = p.status_text(Tone::Danger.color(p), p.surface1);
+            let room = rect.width().max(0.0);
+            paint_truncated_text(ui.painter(), rect.left(), cy, room, problem, small.clone(), color);
+            (problem, room)
+        }
+        FooterStatus::Hint(hint) => {
+            let room = rect.width().max(0.0);
+            paint_truncated_text(
+                ui.painter(),
+                rect.left(),
+                cy,
+                room,
+                hint,
+                small.clone(),
+                p.foreground_muted,
+            );
+            (hint, room)
+        }
+    };
+    let full_w = cached_no_wrap_galley(ui.painter(), text, small, Color32::PLACEHOLDER).size().x;
+    if full_w > room + 0.5 && ui.rect_contains_pointer(rect) {
+        let resp = ui.interact(rect, ui.make_persistent_id("add_project_footer_status"), Sense::hover());
+        tooltip(resp, p, text, None);
+    }
 }
 
 /// The buttons, with the state of the dialog or its keys before them. Returns whether to close
@@ -635,43 +878,48 @@ fn show_footer(
     ready: bool,
     choices: &[Choice],
 ) -> (bool, bool) {
-    let size = Vec2::new(ui.available_width(), ui_row(CONTROL_HEIGHT));
+    let available = ui.available_width();
+    let status = footer_status(dialog, choices);
+    let stacked_status = status.is_some() && available < ui_row(380.0);
+    if stacked_status && let Some(status) = status {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(available, ui_row(20.0)), Sense::hover());
+        paint_footer_status(ui, p, rect, status);
+        ui.add_space(8.0);
+    }
+
+    let size = Vec2::new(available, ui_row(CONTROL_HEIGHT));
     let (row, _) = ui.allocate_exact_size(size, Sense::hover());
     let layout = Layout::right_to_left(Align::Center);
     let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(layout));
     buttons.spacing_mut().item_spacing.x = 8.0;
     let busy = dialog.busy.is_some();
-    let go = TextButton::new(ButtonKind::Primary, match dialog.tab {
-        AddProjectTab::Existing => "Open project",
-        AddProjectTab::Clone => "Clone project",
-        AddProjectTab::NewFolder => "Create project",
-    });
-    let go = buttons.add_enabled_ui(ready && !busy, |ui| go.show(ui, p).clicked()).inner;
+    let go = TextButton::new(
+        ButtonKind::Primary,
+        match dialog.tab {
+            AddProjectTab::Existing => "Open project",
+            AddProjectTab::Clone => "Clone project",
+            AddProjectTab::NewFolder => "Create project",
+        },
+    )
+    .enabled(ready && !busy)
+    .show(&mut buttons, p)
+    .clicked();
     // Closing the dialog does not stop the daemon.
     let label = if busy { "Close" } else { "Cancel" };
     let close = TextButton::new(ButtonKind::Secondary, label).show(&mut buttons, p).clicked();
 
     let left = row.with_max_x(buttons.min_rect().left() - 16.0);
-    let layout = Layout::left_to_right(Align::Center);
-    let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(layout));
-    let cy = row.center().y;
-    let small = ui_font(Weight::Regular, 12.0);
-    if let Some(busy) = &dialog.busy {
-        let time = ui.input(|i| i.time);
-        let at = Pos2::new(left.left() + 7.0, cy);
-        paint_spinner(ui.painter(), at, 6.0, p.foreground_muted, time);
-        ui.ctx().request_repaint();
-        let (x, room) = (left.left() + 22.0, left.width() - 22.0);
-        paint_truncated_text(ui.painter(), x, cy, room, busy, small, p.foreground_muted);
-    } else if dialog.tab == AddProjectTab::NewFolder
-        && let Some(problem) = name_problem(&dialog.name)
-    {
-        let color = Tone::Danger.color(p);
-        paint_truncated_text(ui.painter(), left.left(), cy, left.width(), problem, small, color);
-    } else {
-        // Only the keys that no control shows.
-        let hints = [("↑↓", "select"), ("Ctrl+1/2/3", "switch")];
-        key_hints(&mut left_ui, p, &hints[usize::from(choices.len() < 2)..]);
+    if left.width() > 24.0 && !stacked_status {
+        if let Some(status) = status {
+            paint_footer_status(ui, p, left, status);
+        } else {
+            let layout = Layout::left_to_right(Align::Center);
+            let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left).layout(layout));
+            // Only the keys that no control shows.
+            let switch = if cfg!(target_os = "macos") { "⌘1/2/3" } else { "Ctrl+1/2/3" };
+            let hints = [("↑↓", "select"), (switch, "switch")];
+            key_hints(&mut left_ui, p, &hints[usize::from(choices.len() < 2)..]);
+        }
     }
     (close, go)
 }
@@ -731,5 +979,119 @@ mod tests {
             assert!(is_path(path), "{path}");
         }
         assert!(!is_path("C:x") && !is_path("srv/x"));
+    }
+
+    #[test]
+    fn list_scales_with_visible_rows_and_winxp_avoids_duplicate_title() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.add_project.open = true;
+        state.add_project.folders.query = "proj".into();
+        state.add_project.folders.found = (0..400).map(|i| format!("/srv/proj-{i:03}")).collect();
+        state.palette = crate::theme::Palette::for_theme(crate::theme::ThemeKind::WinXp);
+        crate::winxp::set_active(true);
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(720.0, 600.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                super::show_add_project(ui.ctx(), &mut state);
+            },
+        );
+        crate::winxp::set_active(false);
+        out.textures_delta.clear();
+        let texts: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        let painted_rows = texts.iter().filter(|t| t.starts_with("proj-")).count();
+        assert!(
+            painted_rows > 0 && painted_rows < 25,
+            "expected virtualized choice list, painted {painted_rows}"
+        );
+        // WinXP caption paints a shadow + foreground copy of the title at the same bar; no third body title.
+        let titles = texts.iter().filter(|t| t.eq_ignore_ascii_case("add project")).count();
+        assert!(titles <= 2, "expected no duplicate WinXP dialog title, found {titles}: {texts:?}");
+    }
+
+    #[test]
+    fn open_tab_ignores_noop_and_clone_enter_focuses_missing_location() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.add_project.open = true;
+        state.add_project.tab = crate::state::AddProjectTab::Clone;
+        state.add_project.picked = Some(0);
+        state.add_project.error = Some("existing error".into());
+        super::open_tab(&mut state.add_project, crate::state::AddProjectTab::Clone);
+        assert_eq!(state.add_project.picked, Some(0));
+        assert_eq!(state.add_project.error.as_deref(), Some("existing error"));
+
+        // Enter in repo search while destination is empty should move focus to Clone into.
+        state.add_project.repos.query = "acme/web".into();
+        state.add_project.location.clear();
+        state.add_project.focus = true;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(720.0, 600.0));
+        let run = |events: Vec<egui::Event>, state: &mut crate::state::AppState| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| super::show_add_project(ui.ctx(), state),
+            );
+            out.textures_delta.clear();
+        };
+        run(Vec::new(), &mut state);
+        let search_id = ctx.memory(|m| m.focused()).expect("repo search focused");
+        run(
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut state,
+        );
+        run(Vec::new(), &mut state);
+        let focused_after = ctx.memory(|m| m.focused());
+        assert!(focused_after.is_some() && focused_after != Some(search_id));
+        assert!(state.add_project.busy.is_none());
+    }
+
+    #[test]
+    fn narrow_dialog_and_windows_paths_render_without_clipping_errors() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.add_project.open = true;
+        state.add_project.tab = crate::state::AddProjectTab::Clone;
+        state.add_project.repos.query = "acme/web".into();
+        state.add_project.location.clear();
+        let narrow = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(280.0, 320.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(narrow),
+                ..Default::default()
+            },
+            |ui| {
+                let p = state.palette;
+                let g = super::path_galley(
+                    ui.painter(),
+                    "C:\\Users\\developer\\workspaces\\very-long-project-name",
+                    crate::theme::ui_font(fastframe_fonts::Weight::Regular, 12.0),
+                    p.foreground_extra_muted,
+                    120.0,
+                );
+                assert!(g.text().starts_with('…'), "expected Windows path elision: {}", g.text());
+                super::show_add_project(ui.ctx(), &mut state);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
     }
 }

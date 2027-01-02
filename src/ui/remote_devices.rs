@@ -1,10 +1,16 @@
 use crate::ask::Ask;
+use crate::display::{plural, single_line_summary};
+use crate::icons::Icon;
 use crate::state::AppState;
-use crate::theme::Palette;
+use crate::theme::{Palette, ui_font, ui_row};
 use crate::time::{Duration, Instant};
 use crate::ui::settings::{ConnectionTone, section_heading};
-use crate::ui::widgets::{ButtonKind, TextButton, card, confirm_dialog, muted};
-use egui::{ScrollArea, Ui};
+use crate::ui::widgets::{
+    ButtonKind, CONTROL_HEIGHT, TextButton, Tone, cached_no_wrap_galley, card, confirm_dialog,
+    hairline, loading_row, muted, notice, paint_hairline, pointer_in, tooltip,
+};
+use egui::{Align, Layout, RichText, ScrollArea, Ui};
+use fastframe_fonts::Weight;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -39,9 +45,10 @@ struct Device {
 pub(crate) struct RemoteDevices {
     generation: u64,
     pending: Option<Instant>,
+    pending_revoke: bool,
     devices: Option<Vec<Device>>,
     confirmation: Option<usize>,
-    status: Option<&'static str>,
+    status: Option<(Tone, &'static str)>,
 }
 
 impl RemoteDevices {
@@ -58,6 +65,8 @@ impl RemoteDevices {
         }
         self.generation = self.generation.wrapping_add(1);
         self.pending = Some(now + Duration::from_secs(10));
+        self.pending_revoke = matches!(action, Action::Revoke(_));
+        self.confirmation = None;
         self.status = None;
         Some(match action {
             Action::List => Ask::ListRemoteDevices(self.generation),
@@ -77,6 +86,8 @@ impl RemoteDevices {
         if generation != self.generation || self.pending.take().is_none() {
             return false;
         }
+        self.pending_revoke = false;
+        self.confirmation = None;
         match credential_id {
             None => {
                 self.devices = result.ok().and_then(|mut reply| {
@@ -86,6 +97,7 @@ impl RemoteDevices {
                         accounts
                             .into_iter()
                             .flat_map(|account| {
+                                let account_label = single_line_summary(&account.label, 80);
                                 account
                                     .credentials
                                     .into_iter()
@@ -94,9 +106,9 @@ impl RemoteDevices {
                                             && !credential.id.is_empty())
                                         .then(|| Device {
                                             id: credential.id,
-                                            label: format!(
-                                                "{} ({})",
-                                                credential.label, account.label
+                                            label: device_display_label(
+                                                &credential.label,
+                                                &account_label,
                                             ),
                                         })
                                     })
@@ -105,9 +117,10 @@ impl RemoteDevices {
                     )
                 });
                 if self.devices.is_none() {
-                    self.status = Some(
+                    self.status = Some((
+                        Tone::Danger,
                         "This daemon did not provide a device list. Check your access and try again.",
-                    );
+                    ));
                 }
             }
             Some(id) => {
@@ -116,10 +129,12 @@ impl RemoteDevices {
                     if let Some(devices) = &mut self.devices {
                         devices.retain(|device| device.id != id);
                     }
-                    self.status = Some("Device access revoked.");
+                    self.status = Some((Tone::Success, "Device access revoked."));
                 } else {
-                    self.status =
-                        Some("The daemon did not confirm revocation. Refresh before trying again.");
+                    self.status = Some((
+                        Tone::Danger,
+                        "The daemon did not confirm revocation. Refresh before trying again.",
+                    ));
                     self.devices = None;
                 }
             }
@@ -148,51 +163,87 @@ impl RemoteDevices {
                 } else {
                     "Device management is unavailable on this daemon."
                 };
-                ui.label(muted(p, reason));
+                ui.add(egui::Label::new(muted(p, reason)).wrap());
                 return;
             }
             if let Some(deadline) = self.pending {
                 if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
                     crate::pane::changes_in_duration(wait);
                     ui.ctx().request_repaint_after(wait);
-                    ui.label(muted(p, "Waiting for the daemon"));
+                    let text = if self.pending_revoke {
+                        "Revoking device access…"
+                    } else {
+                        "Loading paired devices…"
+                    };
+                    loading_row(ui, p, text);
                     return;
                 }
                 self.pending = None;
+                self.pending_revoke = false;
                 self.devices = None;
-                self.status = Some("The request timed out. Refresh to check device access.");
+                self.status = Some((
+                    Tone::Warning,
+                    "The request timed out. Refresh to check device access.",
+                ));
             }
 
-            if let Some(status) = self.status {
-                ui.label(muted(p, status));
+            if let Some((tone, status)) = self.status {
+                let icon = match tone {
+                    Tone::Success => Icon::Check,
+                    Tone::Warning => Icon::TriangleAlert,
+                    _ => Icon::CircleAlert,
+                };
+                notice(ui, p, icon, tone, status);
+                ui.add_space(10.0);
             }
             let label = if self.devices.is_some() {
                 "Refresh devices"
             } else {
                 "Load devices"
             };
-            if TextButton::new(ButtonKind::Secondary, label)
-                .show(ui, p)
-                .clicked()
-            {
-                action = Some(Action::List);
-                self.confirmation = None;
-            }
+            ui.with_layout(
+                Layout::left_to_right(Align::Center).with_main_wrap(true),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.set_min_height(ui_row(CONTROL_HEIGHT));
+                    if TextButton::new(ButtonKind::Secondary, label)
+                        .icon(Icon::RefreshCw)
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        action = Some(Action::List);
+                        self.confirmation = None;
+                    }
+                    if let Some(devices) = &self.devices
+                        && !devices.is_empty()
+                    {
+                        ui.label(muted(p, plural(devices.len(), "paired device")));
+                    }
+                },
+            );
             if let Some(devices) = &self.devices {
+                ui.add_space(10.0);
                 if devices.is_empty() {
-                    ui.label(muted(p, "No paired devices."));
+                    ui.add(egui::Label::new(muted(p, "No paired devices.")).wrap());
                 } else {
+                    hairline(ui, p);
+                    ui.add_space(2.0);
+                    let row_height = ui_row(CONTROL_HEIGHT) + 8.0;
+                    let label_font = ui_font(Weight::Medium, 13.0);
                     ScrollArea::vertical()
                         .id_salt("paired_devices")
-                        .max_height(220.0)
-                        .show_rows(
-                            ui,
-                            crate::ui::widgets::CONTROL_HEIGHT,
-                            devices.len(),
-                            |ui, rows| {
-                                for index in rows {
-                                    ui.push_id(index, |ui| {
-                                        ui.horizontal(|ui| {
+                        .max_height(ui_row(220.0))
+                        .show_rows(ui, row_height, devices.len(), |ui, rows| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let first = rows.start;
+                            for (offset, index) in rows.enumerate() {
+                                let device_label = devices[index].label.as_str();
+                                ui.push_id(devices[index].id.as_str(), |ui| {
+                                    let resp = ui.allocate_ui_with_layout(
+                                        egui::Vec2::new(ui.available_width(), row_height),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
                                             if TextButton::new(
                                                 ButtonKind::Secondary,
                                                 "Revoke access",
@@ -203,28 +254,70 @@ impl RemoteDevices {
                                                 self.confirmation = Some(index);
                                                 ui.ctx().request_repaint();
                                             }
-                                            ui.add(
-                                                egui::Label::new(devices[index].label.as_str())
-                                                    .truncate(),
+                                            ui.with_layout(
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    let room = ui.available_width();
+                                                    let label_resp = ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(device_label)
+                                                                .font(label_font.clone())
+                                                                .color(p.foreground),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    if pointer_in(ui, label_resp.rect) {
+                                                        let full_w = cached_no_wrap_galley(
+                                                            ui.painter(),
+                                                            device_label,
+                                                            label_font.clone(),
+                                                            p.foreground,
+                                                        )
+                                                        .size()
+                                                        .x;
+                                                        if full_w > room + 1.0 {
+                                                            tooltip(
+                                                                label_resp,
+                                                                p,
+                                                                device_label,
+                                                                None,
+                                                            );
+                                                        }
+                                                    }
+                                                },
                                             );
-                                        });
-                                    });
-                                }
-                            },
-                        );
+                                        },
+                                    );
+                                    if first + offset > 0 {
+                                        let r = resp.response.rect;
+                                        paint_hairline(
+                                            ui,
+                                            p,
+                                            egui::Rect::from_min_size(
+                                                r.min,
+                                                egui::Vec2::new(r.width(), 1.0),
+                                            ),
+                                        );
+                                    }
+                                });
+                            }
+                        });
                 }
                 if let Some(device) = self.confirmation.and_then(|index| devices.get(index)) {
                     let answer = confirm_dialog(
                         ui.ctx(),
                         p,
                         "revoke_remote_device",
-                        420.0,
+                        ui_row(420.0),
                         "Revoke device access?",
                         |ui| {
-                            ui.label(muted(
-                                p,
-                                &format!("{} will lose access through this pairing.", device.label),
-                            ));
+                            ui.add(
+                                egui::Label::new(muted(
+                                    p,
+                                    format!("{} will lose access through this pairing.", device.label),
+                                ))
+                                .wrap(),
+                            );
                         },
                         TextButton::new(ButtonKind::Danger, "Revoke device"),
                     );
@@ -238,6 +331,20 @@ impl RemoteDevices {
             }
         });
         action
+    }
+}
+
+fn device_display_label(credential_label: &str, account_label: &str) -> String {
+    let device = single_line_summary(credential_label, 120);
+    let device = if device.is_empty() {
+        "Unnamed device".to_owned()
+    } else {
+        device
+    };
+    if account_label.is_empty() {
+        device
+    } else {
+        format!("{device} ({account_label})")
     }
 }
 
@@ -320,5 +427,106 @@ mod tests {
         assert!(panel.receive(2, None, Err("unsupported".into())));
         assert!(panel.devices.is_none());
         assert!(panel.status.is_some());
+    }
+
+    #[test]
+    fn large_paired_device_list_renders_and_confirms_revocation() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut panel = RemoteDevices {
+            devices: Some(
+                (0..100)
+                    .map(|i| Device {
+                        id: format!("cred-{i}"),
+                        label: format!("Device {i} (Owner)"),
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let p = Palette::for_theme(crate::theme::ThemeKind::Light);
+        let mut time = 0.0;
+        let mut controls = Vec::new();
+        let mut pass = |events: Vec<egui::Event>,
+                        panel: &mut RemoteDevices,
+                        controls: &mut Vec<(String, egui::Pos2)>| {
+            time += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(640.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut action = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_width(600.0);
+                action = panel.show(ui, &p, ConnectionTone::Connected, true);
+            });
+            let update = output.platform_output.accesskit_update.take().unwrap();
+            output.drop_without_applying_deltas();
+            controls.clear();
+            for (_, node) in &update.nodes {
+                if let Some(bounds) = node.bounds()
+                    && let Some(label) = node.label().or_else(|| node.value())
+                {
+                    let center = egui::Pos2::new(
+                        (bounds.x0 + bounds.x1) as f32,
+                        (bounds.y0 + bounds.y1) as f32,
+                    ) * 0.5;
+                    controls.push((label.to_owned(), center));
+                }
+            }
+            action
+        };
+
+        pass(Vec::new(), &mut panel, &mut controls);
+        assert!(controls.iter().any(|(l, _)| l == "100 paired devices"), "{controls:?}");
+        // Only the visible window of rows should be laid out.
+        let revoke_buttons = controls.iter().filter(|(l, _)| l == "Revoke access").count();
+        assert!(revoke_buttons > 0 && revoke_buttons < 20, "expected virtualized rows, got {revoke_buttons}");
+
+        let revoke_pos = controls.iter().find(|(l, _)| l == "Revoke access").unwrap().1;
+        pass(vec![egui::Event::PointerMoved(revoke_pos)], &mut panel, &mut controls);
+        for pressed in [true, false] {
+            pass(
+                vec![egui::Event::PointerButton {
+                    pos: revoke_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut panel,
+                &mut controls,
+            );
+        }
+        assert_eq!(panel.confirmation, Some(0));
+        pass(Vec::new(), &mut panel, &mut controls);
+        let confirm_pos = controls.iter().find(|(l, _)| l == "Revoke device").unwrap().1;
+        pass(vec![egui::Event::PointerMoved(confirm_pos)], &mut panel, &mut controls);
+        let mut action = None;
+        for pressed in [true, false] {
+            action = pass(
+                vec![egui::Event::PointerButton {
+                    pos: confirm_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut panel,
+                &mut controls,
+            );
+        }
+        assert!(matches!(action, Some(Action::Revoke(id)) if id == "cred-0"));
+    }
+
+    #[test]
+    fn device_labels_sanitize_multiline_and_missing_fields() {
+        assert_eq!(device_display_label("Phone\nWork", "Owner"), "Phone Work (Owner)");
+        assert_eq!(device_display_label("Laptop", ""), "Laptop");
+        assert_eq!(device_display_label("   ", "Owner"), "Unnamed device (Owner)");
+        assert_eq!(device_display_label("", ""), "Unnamed device");
     }
 }

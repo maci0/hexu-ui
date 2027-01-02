@@ -1,0 +1,15 @@
+<resources>
+    <style name="Theme.Hexu" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/hexu_navy</item>
+        <item name="android:colorBackground">@color/hexu_navy</item>
+        <item name="android:statusBarColor">@color/hexu_navy</item>
+        <item name="android:navigationBarColor">@color/hexu_navy</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:colorAccent">@color/hexu_peach</item>
+        <item name="android:colorControlActivated">@color/hexu_peach</item>
+        <item name="android:textColorPrimary">@color/hexu_text</item>
+        <item name="android:textColorSecondary">@color/hexu_caption</item>
+        <item name="android:textColorHint">@color/hexu_caption</item>
+    </style>
+</resources>

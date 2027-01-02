@@ -9,16 +9,19 @@ use crate::sidebar_tree::identity_initial;
 use crate::state::AppState;
 use crate::theme::{Palette, identity_color, ui_font, ui_row};
 use crate::ui::plugins::list_card;
-use crate::ui::processes::{Action, FIRST_CHEVRON_X, ROW_HEIGHT, format_memory, paint_name};
+use crate::ui::processes::{Action, FIRST_CHEVRON_X, ProcessView, ROW_HEIGHT, format_memory, paint_name};
 use crate::ui::scratch::{folder_name, rounded, time_ago};
 use crate::ui::units::project_label;
 use crate::ui::widgets::{
-    copy_icon, empty_state, lines_tooltip, mark_copied, muted, paint_cached_text, paint_hover,
-    paint_disclosure, paint_icon, paint_project_icon, paint_spinner, paint_vertical_rule, segmented_control,
+    ButtonKind, FxHasher, TextButton, Tone, card, copy_icon, empty_state, lines_tooltip,
+    mark_copied, muted, neutral_fill, notice, paint_cached_text, paint_disclosure,
+    paint_focus_ring, paint_hairline, paint_hover, paint_icon, paint_project_icon, paint_spinner,
+    paint_vertical_rule, pointer_in, segmented_control, ui_text,
 };
 use egui::{Align2, Color32, Pos2, Rect, Sense, Ui, Vec2};
 use fastframe_fonts::Weight;
 use std::collections::HashSet;
+use std::hash::{Hash as _, Hasher as _};
 use std::path::Path;
 
 const ACTION_W: f32 = 36.0;
@@ -49,6 +52,91 @@ enum Row {
     Item { at: usize, group: usize },
 }
 
+/// Inner corner radius of rows inside [`list_card`], matching the card border across themes.
+const fn card_inner_radius(p: &Palette) -> u8 {
+    if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        3
+    } else {
+        7
+    }
+}
+
+/// Corner radius of the proportional overview bar across classic and modern themes.
+const fn bar_radius(p: &Palette) -> u8 {
+    if p.win2k || p.macos9 || p.nextstep { 0 } else { 2 }
+}
+
+/// Keys every input read by [`AgentDataPage::ensure_fresh`] so cached rows never go stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CacheKey {
+    revision: u64,
+    kind: Option<Kind>,
+    filter_hash: u64,
+    toggled_hash: u64,
+    projects_hash: u64,
+    providers_hash: u64,
+}
+
+impl CacheKey {
+    fn new(state: &AppState, kind: Option<Kind>, filter: &str, toggled: &HashSet<String>) -> Self {
+        let mut filter_hasher = FxHasher::default();
+        filter.trim().hash(&mut filter_hasher);
+        // XOR + sum per-entry hashes so HashSet iteration order cannot perturb the key
+        // and duplicate/symmetric hashes cannot cancel out.
+        let mut toggled_xor = 0_u64;
+        let mut toggled_sum = 0_u64;
+        for entry in toggled {
+            let mut entry_hasher = FxHasher::default();
+            entry.hash(&mut entry_hasher);
+            let value = entry_hasher.finish();
+            toggled_xor ^= value;
+            toggled_sum = toggled_sum.wrapping_add(value);
+        }
+        let mut toggled_hasher = FxHasher::default();
+        toggled.len().hash(&mut toggled_hasher);
+        toggled_xor.hash(&mut toggled_hasher);
+        toggled_sum.hash(&mut toggled_hasher);
+
+        let mut projects_hasher = FxHasher::default();
+        state.projects.len().hash(&mut projects_hasher);
+        let mut proj_xor = 0_u64;
+        let mut proj_sum = 0_u64;
+        for project in state.projects.values() {
+            let mut item = FxHasher::default();
+            project.project_root_path.trim_end_matches('/').hash(&mut item);
+            project.effective_name().hash(&mut item);
+            let value = item.finish();
+            proj_xor ^= value;
+            proj_sum = proj_sum.wrapping_add(value);
+        }
+        proj_xor.hash(&mut projects_hasher);
+        proj_sum.hash(&mut projects_hasher);
+        state.empty_projects.len().hash(&mut projects_hasher);
+        for project in &state.empty_projects {
+            project.project_root_path.trim_end_matches('/').hash(&mut projects_hasher);
+            project.effective_name().hash(&mut projects_hasher);
+        }
+
+        let mut providers_hasher = FxHasher::default();
+        state.providers.len().hash(&mut providers_hasher);
+        for provider in &state.providers {
+            provider.provider.hash(&mut providers_hasher);
+            provider.label.hash(&mut providers_hasher);
+        }
+
+        Self {
+            revision: state.agent_data.revision,
+            kind,
+            filter_hash: filter_hasher.finish(),
+            toggled_hash: toggled_hasher.finish(),
+            projects_hash: projects_hasher.finish(),
+            providers_hash: providers_hasher.finish(),
+        }
+    }
+}
+
 /// The rows laid out for the last listing.
 #[derive(Clone, Debug, Default)]
 pub struct AgentDataPage {
@@ -56,7 +144,9 @@ pub struct AgentDataPage {
     kind: Option<Kind>,
     groups: Vec<Group>,
     rows: Vec<Row>,
-    built_from: Option<u64>,
+    built_from: Option<CacheKey>,
+    #[cfg(test)]
+    rebuilds: usize,
 }
 
 fn counts_text(listing: &Listing, items: &[usize]) -> String {
@@ -145,8 +235,8 @@ impl AgentDataPage {
     }
 
     fn ensure_fresh(&mut self, state: &AppState, filter: &str, toggled: &HashSet<String>) {
-        let revision = state.agent_data.revision;
-        let Some(listing) = state.agent_data.listing().filter(|_| self.built_from != Some(revision))
+        let key = CacheKey::new(state, self.kind, filter, toggled);
+        let Some(listing) = state.agent_data.listing().filter(|_| self.built_from != Some(key))
         else {
             return;
         };
@@ -160,7 +250,11 @@ impl AgentDataPage {
                 self.rows.extend(known.items.iter().map(|at| Row::Item { at: *at, group }));
             }
         }
-        self.built_from = Some(revision);
+        self.built_from = Some(key);
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
     }
 }
 
@@ -175,11 +269,19 @@ pub fn agent_progress_text(listing: Option<&Listing>) -> Option<String> {
 }
 
 fn show_loading(ui: &mut Ui, state: &AppState, p: &Palette) {
-    ui.add_space(80.0);
+    ui.add_space((ui.available_height() * 0.36 - 20.0).max(48.0));
     let size = Vec2::new(ui.available_width(), 20.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     paint_spinner(ui.painter(), rect.center(), 8.0, p.foreground_muted, state.anim_time());
-    ui.ctx().request_repaint();
+    ui.add_space(8.0);
+    let status = agent_progress_text(state.agent_data.listing())
+        .unwrap_or_else(|| "Scanning agent data…".to_owned());
+    ui.vertical_centered(|ui| {
+        ui.label(muted(p, status));
+    });
+    if crate::motion::effect(crate::motion::Effect::StatusMotion) {
+        ui.ctx().request_repaint();
+    }
 }
 
 fn storage_overview(ui: &mut Ui, state: &AppState, p: &Palette, listing: &Listing) {
@@ -188,46 +290,70 @@ fn storage_overview(ui: &mut Ui, state: &AppState, p: &Palette, listing: &Listin
         return;
     }
 
-    egui::Frame::new()
-        .fill(p.surface1)
-        .stroke(egui::Stroke::new(1.0, p.border))
-        .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(format_memory(total)).color(p.foreground).strong());
-                ui.label(muted(p, "Measured on this computer"));
-            });
-            ui.add_space(4.0);
-            let (track, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
-            let mut counted = 0;
-            for (provider, bytes) in &listing.totals {
-                let x = |bytes: u64| track.left() + track.width() * (bytes as f64 / total as f64) as f32;
-                let left = x(counted);
-                counted += bytes;
-                let right = x(counted);
-                let segment = Rect::from_min_max(
-                    Pos2::new(left, track.top()),
-                    Pos2::new(right, track.bottom()),
-                );
-                ui.painter().rect_filled(segment, 2.0, identity_color(provider));
-            }
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 14.0;
-                for (provider, bytes) in &listing.totals {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (swatch, _) =
-                            ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                        ui.painter().circle_filled(swatch.center(), 3.5, identity_color(provider));
-                        let name = provider_name(&state.providers, provider);
-                        ui.label(muted(p, format!("{name} {}", format_memory(*bytes))));
-                    });
-                }
-            });
+    card(ui, p, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(ui_text(format_memory(total), 13.0, p.foreground).strong());
+            ui.label(muted(p, "Measured on this computer"));
         });
+        ui.add_space(4.0);
+        let (track, track_resp) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+        let cap = bar_radius(p);
+        ui.painter().rect_filled(track, f32::from(cap), neutral_fill(p));
+        let mut counted = 0;
+        let mut segments = Vec::with_capacity(listing.totals.len());
+        for (provider, bytes) in &listing.totals {
+            let x = |bytes: u64| track.left() + track.width() * (bytes as f64 / total as f64) as f32;
+            let left = x(counted);
+            counted += bytes;
+            let right = x(counted);
+            if right - left < 0.5 {
+                continue;
+            }
+            segments.push((*provider, left, right));
+        }
+        let last = segments.len().saturating_sub(1);
+        for (idx, (provider, left, right)) in segments.into_iter().enumerate() {
+            let segment = Rect::from_min_max(
+                Pos2::new(left, track.top()),
+                Pos2::new(right, track.bottom()),
+            );
+            let r_left = if idx == 0 { cap } else { 0 };
+            let r_right = if idx == last { cap } else { 0 };
+            let radius = egui::CornerRadius { nw: r_left, sw: r_left, ne: r_right, se: r_right };
+            let color = identity_color(provider);
+            let color = if p.eink { crate::eink::grey(color) } else { color };
+            ui.painter().rect_filled(segment, radius, color);
+        }
+        if track_resp.hovered() {
+            let lines: Vec<_> = listing
+                .totals
+                .iter()
+                .map(|(provider, bytes)| {
+                    let name = provider_name(&state.providers, provider);
+                    let pct = (*bytes as f64 / total as f64) * 100.0;
+                    (format!("{name}: {} ({pct:.0}%)", format_memory(*bytes)), false)
+                })
+                .collect();
+            lines_tooltip(track_resp, p, &lines);
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            for (provider, bytes) in &listing.totals {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (swatch, _) =
+                        ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                    let color = identity_color(provider);
+                    let color = if p.eink { crate::eink::grey(color) } else { color };
+                    ui.painter().circle_filled(swatch.center(), 3.5, color);
+                    let name = provider_name(&state.providers, provider);
+                    ui.label(muted(p, format!("{name} {}", format_memory(*bytes))));
+                });
+            }
+        });
+    });
     ui.add_space(10.0);
 }
 
@@ -258,14 +384,23 @@ pub fn show_agent_data(
     });
     ui.add_space(10.0);
     if listing.scan_failed {
-        ui.label(muted(p, "The agent data scan could not start."));
+        notice(ui, p, Icon::TriangleAlert, Tone::Warning, "The agent data scan could not start.");
+        ui.add_space(6.0);
     }
     if let Some(issue) = listing.history_issue {
-        ui.label(muted(p, issue));
+        notice(ui, p, Icon::TriangleAlert, Tone::Warning, issue);
+        ui.add_space(6.0);
     }
     for provider in &listing.unavailable_sessions {
         let name = provider_name(&state.providers, provider);
-        ui.label(muted(p, format!("Could not read the {name} session database.")));
+        notice(
+            ui,
+            p,
+            Icon::TriangleAlert,
+            Tone::Warning,
+            &format!("Could not read the {name} session database."),
+        );
+        ui.add_space(6.0);
     }
     page.ensure_fresh(state, filter, toggled);
     if page.rows.is_empty() {
@@ -279,13 +414,22 @@ pub fn show_agent_data(
         let (title, detail) = if unavailable {
             ("Agent data unavailable", "No entries could be shown for this selection.")
         } else if !filter.trim().is_empty() {
-            ("No matches", "Try a title, a project, a provider or a session id.")
+            ("No matches", "Try a title, project, provider, or session ID.")
+        } else if page.kind == Some(Kind::Session) {
+            ("No sessions", "Agent sessions on this computer show up here.")
         } else if page.kind == Some(Kind::Memory) {
             ("No memories", "What agents remember about you and your projects shows up here.")
+        } else if page.kind == Some(Kind::Other) {
+            ("No other files", "Caches and other files kept by agents show up here.")
         } else {
             ("No agent data", "Sessions and memories of the agents on this computer show up here.")
         };
-        empty_state(ui, p, Icon::Brain, title, detail, None);
+        let filtered = !filter.trim().is_empty();
+        let clear = (!unavailable && filtered)
+            .then(|| TextButton::new(ButtonKind::Secondary, "Clear filter"));
+        if empty_state(ui, p, Icon::Brain, title, detail, clear) {
+            return Some(Action::SwitchView(ProcessView::AgentData, String::new()));
+        }
         return None;
     }
     let mut action = None;
@@ -294,14 +438,15 @@ pub fn show_agent_data(
         let count = page.rows.len();
         let size = Vec2::new(ui.available_width(), height * count as f32);
         let (all, slot) = ui.allocate_exact_size(size, Sense::hover());
+        let inner_r = card_inner_radius(p);
         // There can be thousands of rows, so only those in view are touched.
         let view = ui.clip_rect();
         let row_at = |y: f32| ((y - all.top()) / height).max(0.0) as usize;
         for at in row_at(view.top())..count.min(row_at(view.bottom()) + 1) {
             let top = all.top() + height * at as f32;
             let rect = Rect::from_min_size(Pos2::new(all.left(), top), Vec2::new(all.width(), height));
-            let corners = (if at == 0 { 7 } else { 0 }, if at + 1 == count { 7 } else { 0 });
-            let place = Place { rect, corners, list: slot.id };
+            let corners = (if at == 0 { inner_r } else { 0 }, if at + 1 == count { inner_r } else { 0 });
+            let place = Place { rect, corners, divider: at > 0, list: slot.id };
             let picked = match page.rows[at] {
                 Row::Group { at, open } => show_group(ui, state, p, place, &page.groups[at], open),
                 Row::Item { at, group } => {
@@ -320,30 +465,35 @@ struct Place {
     rect: Rect,
     /// The radius of its upper and its lower corners.
     corners: (u8, u8),
+    /// Whether this row sits below another row and should paint a top hairline when needed.
+    divider: bool,
     list: egui::Id,
 }
 
-/// Paints a figure that ends at `right`.
-fn figure(ui: &Ui, right: f32, cy: f32, text: String, weight: Weight, color: Color32) {
+/// Paints a figure that ends at `right` and returns its painted width.
+fn figure(ui: &Ui, right: f32, cy: f32, text: String, weight: Weight, color: Color32) -> f32 {
     let (at, font) = (Pos2::new(right, cy), ui_font(weight, 12.0));
-    paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, text, font, color);
+    paint_cached_text(ui.painter(), at, Align2::RIGHT_CENTER, text, font, color).width()
 }
 
 fn show_group(
     ui: &Ui,
     state: &AppState,
     p: &Palette,
-    Place { rect, corners, list }: Place,
+    Place { rect, corners, divider, list }: Place,
     group: &Group,
     open: bool,
 ) -> Option<Action> {
-    let resp = ui.interact(rect, list.with(&group.key), Sense::click());
-    let hovered = resp.has_focus() || ui.rect_contains_pointer(rect);
+    let resp = ui
+        .interact(rect, list.with(&group.key), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = resp.has_focus() || pointer_in(ui, rect);
     let cy = rect.center().y;
-    if corners.0 == 0 {
-        ui.painter().hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, p.border));
+    if divider {
+        paint_hairline(ui, p, rect);
     }
     paint_hover(ui, p, resp.id, rect, rounded(corners), hovered);
+    paint_focus_ring(ui, p, rect, &resp);
     flow::opens(&resp);
     let tint = if hovered { p.foreground } else { p.foreground_muted };
     let left = rect.left() + FIRST_CHEVRON_X;
@@ -356,23 +506,34 @@ fn show_group(
         let fallback = (identity_color(&label), identity_initial(&label));
         paint_project_icon(ui, icon_at, 16.0, state.project_icon_for_cwd(&group.folder), fallback);
     }
-    let mut right = rect.right() - ACTION_W;
-    figure(ui, right, cy, format_memory(group.bytes), Weight::Medium, p.foreground);
-    right -= ui_row(SIZE_W);
-    if rect.width() >= ui_row(560.0) {
-        figure(ui, right, cy, group.counts.clone(), Weight::Regular, p.foreground_muted);
-        right -= ui_row(COUNT_W);
+    let name_left = left + 38.0;
+    let mut right = rect.right() - ui_row(ACTION_W);
+    if right - name_left >= ui_row(88.0) {
+        figure(ui, right, cy, format_memory(group.bytes), Weight::Medium, p.foreground);
+        right -= ui_row(SIZE_W);
     }
-    paint_name(ui, p, left + 38.0, cy, right, (&group.title, &group.detail), Weight::Medium);
+    if rect.width() >= ui_row(560.0) {
+        let used = figure(ui, right, cy, group.counts.clone(), Weight::Regular, p.foreground_muted);
+        right -= ui_row(COUNT_W).max(used + 12.0);
+    }
+    paint_name(ui, p, name_left, cy, right.max(name_left), (&group.title, &group.detail), Weight::Medium);
     resp.widget_info(|| {
-        let role = egui::Role::DisclosureTriangle;
-        egui::WidgetInfo::labeled(role, ui.is_enabled(), &group.title)
+        egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, ui.is_enabled(), open, &group.title)
     });
-    resp.clicked().then(|| Action::Toggle(group.key.clone()))
+    let clicked = resp.clicked();
+    if pointer_in(ui, rect) {
+        let mut lines = vec![(group.title.clone(), false)];
+        if !group.detail.is_empty() {
+            lines.push((group.detail.clone(), !group.folder.is_empty()));
+        }
+        lines.push((format!("{} ({})", group.counts, format_memory(group.bytes)), false));
+        lines_tooltip(resp, p, &lines);
+    }
+    clicked.then(|| Action::Toggle(group.key.clone()))
 }
 
 fn provider_icon(provider: &str) -> Icon {
-    if provider == "paseo" { Icon::Server } else { Icon::for_provider(provider) }
+    if matches!(provider, "paseo" | "hexu") { Icon::Server } else { Icon::for_provider(provider) }
 }
 
 /// What stands for an item. A session that is in no index and wrote no title has none.
@@ -436,7 +597,7 @@ fn show_item(
     ui: &Ui,
     state: &AppState,
     p: &Palette,
-    Place { rect, corners, list }: Place,
+    Place { rect, corners, list, .. }: Place,
     item: &Item,
     group: &Group,
 ) -> Option<Action> {
@@ -444,41 +605,66 @@ fn show_item(
     let id = list.with((&item.path, &item.id));
     let agent = item.agent.as_ref().filter(|id| state.agents.contains_key(*id));
     let sense = if agent.is_some() { Sense::click() } else { Sense::hover() };
-    let resp = ui.interact(rect, id, sense);
+    let mut resp = ui.interact(rect, id, sense);
+    if agent.is_some() {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
     let cy = rect.center().y;
-    let action = agent.filter(|_| resp.clicked()).map(|id| Action::Open(id.clone()));
-    let hovered = ui.rect_contains_pointer(rect);
-    paint_hover(ui, p, id, rect, rounded(corners), resp.has_focus() || hovered);
-    if resp.has_focus() || hovered {
-        let center = Pos2::new(rect.right() - ACTION_W * 0.5, cy);
+    let copy_id = id.with("copy");
+    let pointer_over = pointer_in(ui, rect);
+    let active = resp.has_focus()
+        || ui.ctx().memory(|m| m.has_focus(copy_id))
+        || pointer_over;
+    paint_hover(ui, p, id, rect, rounded(corners), active);
+    if agent.is_some() {
+        paint_focus_ring(ui, p, rect, &resp);
+        flow::opens(&resp);
+    }
+    let action_w = ui_row(ACTION_W);
+    let mut copy_clicked = false;
+    let mut copy_hovered = false;
+    if active {
+        let center = Pos2::new(rect.right() - action_w * 0.5, cy);
         let copy = copy_icon(ui, id, "Copy path").small();
-        if copy.show_at(ui, p, center, id.with("copy")).clicked() {
+        let copy_resp = copy.show_at(ui, p, center, copy_id);
+        copy_hovered = copy_resp.hovered();
+        if copy_resp.clicked() {
             write_clipboard_text(ui.ctx(), &item.path);
             mark_copied(ui, id);
+            copy_clicked = true;
         }
     }
-    let now = jiff::Timestamp::now().as_second();
-    let mut right = rect.right() - ACTION_W;
-    let size = item.bytes.map_or_else(String::new, format_memory);
-    figure(ui, right, cy, size, Weight::Regular, p.foreground_muted);
-    right -= ui_row(SIZE_W);
+    let action = agent.filter(|_| !copy_clicked && resp.clicked()).map(|id| Action::Open(id.clone()));
+    let now = if state.frame_now_secs > 0 {
+        state.frame_now_secs
+    } else {
+        jiff::Timestamp::now().as_second()
+    };
+    let guide = (rect.left() + FIRST_CHEVRON_X).floor();
+    paint_vertical_rule(ui, guide, rect.y_range(), p.tree_guide);
+    let left = rect.left() + FIRST_CHEVRON_X + 22.0;
+    let name_left = left + 16.0;
+    let mut right = rect.right() - action_w;
+    if right - name_left >= ui_row(88.0) {
+        if let Some(bytes) = item.bytes {
+            figure(ui, right, cy, format_memory(bytes), Weight::Regular, p.foreground_muted);
+        }
+        right -= ui_row(SIZE_W);
+    }
     if rect.width() >= ui_row(480.0) {
         let age = relative_time(item.modified, now);
         figure(ui, right, cy, age, Weight::Regular, p.foreground_extra_muted);
         right -= ui_row(AGE_W);
     }
-    let guide = (rect.left() + FIRST_CHEVRON_X).floor();
-    paint_vertical_rule(ui, guide, rect.y_range(), p.tree_guide);
-    let left = rect.left() + FIRST_CHEVRON_X + 22.0;
     let icon = if item.kind == Kind::Memory { Icon::Brain } else { provider_icon(item.provider) };
     paint_icon(ui, icon, Pos2::new(left, cy), 14.0, p.foreground_muted);
     let detail = detail_of(item, group);
-    paint_name(ui, p, left + 16.0, cy, right, (title_of(item), &detail), Weight::Regular);
+    paint_name(ui, p, name_left, cy, right.max(name_left), (title_of(item), &detail), Weight::Regular);
     resp.widget_info(|| {
         let role = if agent.is_some() { egui::Role::Button } else { egui::Role::Label };
         egui::WidgetInfo::labeled(role, ui.is_enabled(), title_of(item))
     });
-    if hovered {
+    if pointer_over && !copy_hovered {
         lines_tooltip(resp, p, &describe(state, item, now));
     }
     action
@@ -579,5 +765,94 @@ mod tests {
             output.textures_delta.clear();
             assert_eq!(page.rows.len(), rows);
         }
+    }
+
+    #[test]
+    fn row_cache_hits_on_unchanged_inputs_and_rebuilds_on_filter_or_toggle_change() {
+        let state = state();
+        let mut page = AgentDataPage::default();
+        let mut toggled = HashSet::new();
+
+        page.ensure_fresh(&state, "", &toggled);
+        assert_eq!(page.rebuilds, 1);
+        assert_eq!(page.rows.len(), 3);
+
+        // Same inputs hit the cache without rebuilding.
+        page.ensure_fresh(&state, "", &toggled);
+        assert_eq!(page.rebuilds, 1);
+
+        // Changing the filter invalidates automatically even without `invalidate()`.
+        page.ensure_fresh(&state, "app", &toggled);
+        assert_eq!(page.rebuilds, 2);
+        assert_eq!(page.rows.len(), 4);
+
+        // Repeating the same filter hits the cache.
+        page.ensure_fresh(&state, "app", &toggled);
+        assert_eq!(page.rebuilds, 2);
+
+        // Toggling a group invalidates automatically.
+        toggled.insert("data /w/app".into());
+        page.ensure_fresh(&state, "app", &toggled);
+        assert_eq!(page.rebuilds, 3);
+        assert_eq!(page.rows.len(), 1);
+
+        // Updating a provider label invalidates automatically.
+        let mut state = state;
+        state.providers.push(crate::protocol::ProviderSnapshotEntry {
+            provider: "claude".into(),
+            label: Some("Claude Custom".into()),
+            ..Default::default()
+        });
+        page.ensure_fresh(&state, "app", &toggled);
+        assert_eq!(page.rebuilds, 4);
+    }
+
+    #[test]
+    fn filtered_empty_state_offers_clear_filter_action() {
+        let state = state();
+        let p = state.palette;
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fastframe_fonts::FontSetup::default().definitions());
+        let mut page = AgentDataPage::default();
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                events,
+                ..Default::default()
+            };
+            let mut picked = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                picked = show_agent_data(ui, &state, &p, &mut page, "no-such-match", &HashSet::new());
+            });
+            out.textures_delta.clear();
+            let pos = out.shapes.into_iter().find_map(|s| match s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Clear filter" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            });
+            (picked, pos)
+        };
+        let (_, pos) = frame(Vec::new());
+        let pos = pos.expect("Clear filter button is rendered");
+        frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (picked, _) = frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(matches!(picked, Some(Action::SwitchView(ProcessView::AgentData, ref f)) if f.is_empty()));
     }
 }

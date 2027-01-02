@@ -118,7 +118,13 @@ impl Outline {
     /// Shows the run in `area`. Returns what was clicked.
     pub fn show(&mut self, ui: &mut Ui, scene: &Scene<'_>, folded: &HashSet<TaskId>, state: &AppState, area: Rect) -> (Option<Clicked>, Option<Action>) {
         let p = scene.look.p;
-        ui.painter().rect_filled(scene.view, crate::ui::CARD_RADIUS, p.surface0);
+        let card_radius = if scene.replay_time.is_some() {
+            let r = crate::ui::CARD_RADIUS as u8;
+            CornerRadius { nw: 0, ne: 0, sw: r, se: r }
+        } else {
+            CornerRadius::same(crate::ui::CARD_RADIUS as u8)
+        };
+        ui.painter().rect_filled(scene.view, card_radius, p.surface0);
         // A click beside the lines takes the selection back.
         let beside = ui.interact(scene.view, ui.scope_id().with("outline"), Sense::click());
         let mut clicked = beside.clicked().then_some(Clicked { task: None, is_double: false });
@@ -137,12 +143,14 @@ impl Outline {
         }
         let height = ui_row(if columns.is_narrow() { 46.0 } else { 31.0 });
         let reveal = self.reveal.take().and_then(|id| lines.iter().position(|line| line.id == id));
+        let now_time = ui.input(|i| i.time);
+        let menu_open = egui::Popup::is_any_open(ui.ctx());
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(body));
             ui.spacing_mut().item_spacing.y = 0.0;
             let scroll = egui::ScrollArea::vertical().id_salt(("hive_outline", scene.root)).auto_shrink([false, false]);
             scroll.show_viewport(ui, |ui, seen| {
-                let (all, _) = ui.allocate_exact_size(vec2(body.width() - 12.0, height * lines.len() as f32), Sense::hover());
+                let (all, _) = ui.allocate_exact_size(vec2((body.width() - 12.0).max(1.0), height * lines.len() as f32), Sense::hover());
                 let place = |at: usize| Rect::from_min_size(pos2(all.left(), all.top() + at as f32 * height), vec2(all.width(), height));
                 if let Some(at) = reveal {
                     ui.scroll_to_rect(place(at).expand2(vec2(0.0, height)), None);
@@ -150,7 +158,7 @@ impl Outline {
                 let from = (seen.top() / height).floor().max(0.0) as usize;
                 let to = ((seen.bottom() / height).ceil().max(0.0) as usize).min(lines.len());
                 for (at, line) in lines.iter().enumerate().take(to).skip(from) {
-                    let (touched, wish) = self.show_line(ui, scene, folded, state, line, place(at), columns);
+                    let (touched, wish) = self.show_line(ui, scene, folded, state, line, place(at), columns, now_time, menu_open);
                     clicked = touched.or(clicked.take());
                     action = wish.or(action.take());
                 }
@@ -202,6 +210,8 @@ impl Outline {
         line: &Line,
         rect: Rect,
         columns: Columns,
+        now_time: f64,
+        menu_open: bool,
     ) -> (Option<Clicked>, Option<Action>) {
         let (p, look) = (&scene.look.p, scene.look);
         let (task, card) = (&scene.tasks[&line.id], &scene.cards[&line.id]);
@@ -209,6 +219,8 @@ impl Outline {
         let is_root = line.id == scene.root;
         let is_selected = scene.selected == Some(line.id);
         let resp = ui.interact(rect, ui.scope_id().with(("line", line.id)), Sense::click());
+        crate::render_cache::record_widget(&resp);
+        crate::render_cache::record_tooltip_rect(rect);
         resp.widget_info(|| {
             let queen = if is_root { "Queen, " } else { "" };
             let label = format!("{queen}{}, {}, {}", task.title, card.role.label(), card.text);
@@ -221,33 +233,65 @@ impl Outline {
             action = task_menu::show(ui, &resp, state, line.id, task_menu::ChatTarget::Task, is_folded);
         }
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        let is_hot = resp.hovered() || resp.has_focus() || ui.rect_contains_pointer(rect);
+        let has_menu = crate::ui::widgets::has_open_menu(ui, &resp);
+        let is_hot = has_menu || resp.hovered() || resp.has_focus() || (!menu_open && ui.rect_contains_pointer(rect));
 
         // The ground of a line says whether it is chosen, needs the user or has just changed.
         let painter = ui.painter().clone();
         let ground = rect.shrink2(vec2(0.0, 1.0));
+        let row_radius = if p.classic_controls() { 0 } else if p.winxp { 3 } else { 6 };
         let needs_user = card.group == Group::NeedsYou;
+        let row_p = p.when_selected(is_selected);
         if is_selected {
-            painter.rect_filled(ground, 6.0, p.foreground.gamma_multiply(0.11));
-        } else if is_hot {
-            painter.rect_filled(ground, 6.0, p.foreground.gamma_multiply(0.06));
-        } else if needs_user {
-            painter.rect_filled(ground, 6.0, card.tint.gamma_multiply(0.09));
+            crate::ui::widgets::paint_selection(&painter, p, ground, row_radius, crate::ui::widgets::selected_fill(p));
+        } else {
+            if needs_user && !is_hot {
+                painter.rect_filled(ground, CornerRadius::same(row_radius), card.tint.gamma_multiply(0.09));
+            }
+            crate::ui::widgets::paint_hover(ui, p, resp.id, ground, CornerRadius::same(row_radius), is_hot);
         }
-        if resp.has_focus() {
-            painter.rect_stroke(ground, 6.0, Stroke::new(2.0, p.border_focus), StrokeKind::Inside);
-        }
-        let since = self.seen.get(&line.id).map_or(f64::INFINITY, |(_, at)| ui.input(|i| i.time) - at);
+        crate::ui::widgets::paint_focus_ring(ui, p, ground, &resp);
+        let since = self.seen.get(&line.id).map_or(f64::INFINITY, |(_, at)| now_time - at);
         if is_live && since < GLOW && crate::motion::is_on() {
             let fade = (1.0 - since / GLOW) as f32;
-            painter.rect_filled(ground, 6.0, card.tint.gamma_multiply(0.26 * fade * fade));
+            painter.rect_filled(ground, CornerRadius::same(row_radius), card.tint.gamma_multiply(0.26 * fade * fade));
             crate::motion::next_frame(ui.ctx());
         }
 
+        // The time, and the way to the chat while the pointer is here.
         let first = if columns.is_narrow() { rect.top() + ui_row(15.5) } else { rect.center().y };
-        self.draw_guides(&painter, look, line, rect, first);
+        let below_edge = rect.left() + columns.time;
+        let mut edge = below_edge;
+        if is_hot && is_live && let Some(open) = task_menu::open_chat(state, line.id, task_menu::ChatTarget::Task) {
+            let size = ui_row(24.0);
+            let spot = Rect::from_center_size(pos2(edge + ui_row(18.0), rect.center().y), Vec2::splat(size));
+            let chat = ui.scope_builder(UiBuilder::new().max_rect(spot), |ui| {
+                IconButton::new(Icon::MessageSquare, "Open agent chat")
+                    .small()
+                    .tooltip_palette(p)
+                    .show(ui, &row_p)
+                    .clicked()
+            });
+            if chat.inner {
+                clicked = None;
+                action = Some(open);
+            }
+        }
+        let right = |x: f32, text: &str, y: f32| {
+            let galley = cached_no_wrap_galley(&painter, text, ui_mono(11.5), row_p.foreground_muted);
+            painter.galley(pos2(x - galley.size().x, y - galley.size().y * 0.5), galley.clone(), row_p.foreground_muted);
+            galley.size().x
+        };
+        if !card.time.is_empty() {
+            edge -= right(edge, &card.time, first) + 10.0;
+        }
 
-        let mut x = rect.left() + 8.0 + INDENT * line.depth as f32;
+        let end = columns.role.or(columns.state).map_or(edge, |x| rect.left() + x - 14.0);
+        let max_depth = ((end - rect.left() - 96.0).max(0.0) / INDENT).floor() as usize;
+        let visual_depth = line.depth.min(max_depth);
+        self.draw_guides(&painter, look, line, visual_depth, rect, first);
+
+        let mut x = rect.left() + 8.0 + INDENT * visual_depth as f32;
         if !task.children.is_empty() {
             let is_folded = folded.contains(&line.id);
             let caret = Rect::from_center_size(pos2(x + 6.0, first), Vec2::splat(ui_row(20.0)));
@@ -256,94 +300,102 @@ impl Outline {
                 let verb = if is_folded { "Show" } else { "Hide" };
                 WidgetInfo::labeled(egui::Role::Button, true, format!("{verb} the subtasks of {}", task.title))
             });
-            let ink = if fold.hovered() || fold.has_focus() { p.foreground } else { p.foreground_muted };
-            paint_icon(ui, if is_folded { Icon::ChevronRight } else { Icon::ChevronDown }, pos2(x + 6.0, first), 13.0, ink);
+            let ink = if fold.hovered() || fold.has_focus() { row_p.foreground } else { row_p.foreground_muted };
+            crate::ui::widgets::paint_focus_ring(ui, p, caret, &fold);
+            paint_icon(ui, if is_folded { Icon::ChevronRight } else { Icon::ChevronDown }, pos2(x + 6.0, first), 14.0, ink);
             if fold.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 clicked = None;
                 action = Some(Action::Fold(line.id));
             }
         } else {
-            painter.circle_filled(pos2(x + 6.0, first), 2.2, look.text(card.tint));
+            let dot_tint = if is_selected { row_p.status_text(card.tint, row_p.surface1) } else { look.text(card.tint) };
+            painter.circle_filled(pos2(x + 6.0, first), 2.2, dot_tint);
         }
         x += 20.0;
 
-        // The time, and the way to the chat while the pointer is here.
-        let mut edge = rect.left() + columns.time;
-        if is_hot && is_live && let Some(open) = task_menu::open_chat(state, line.id, task_menu::ChatTarget::Task) {
-            let size = ui_row(24.0);
-            let spot = Rect::from_center_size(pos2(edge + ui_row(18.0), rect.center().y), Vec2::splat(size));
-            let chat = ui.scope_builder(UiBuilder::new().max_rect(spot), |ui| {
-                IconButton::new(Icon::MessageSquare, "Open agent chat").small_icon().show(ui, p).clicked()
-            });
-            if chat.inner {
-                clicked = None;
-                action = Some(open);
-            }
-        }
-        let right = |x: f32, text: &str, y: f32| {
-            let galley = cached_no_wrap_galley(&painter, text, ui_mono(11.5), p.foreground_muted);
-            painter.galley(pos2(x - galley.size().x, y - galley.size().y * 0.5), galley.clone(), p.foreground_muted);
-            galley.size().x
-        };
-        if !card.time.is_empty() {
-            edge -= right(edge, &card.time, first) + 10.0;
-        }
-
         let weight = if is_root { Weight::SemiBold } else if task.children.is_empty() { Weight::Regular } else { Weight::Medium };
         let is_over = matches!(card.group, Group::Done) && !is_root || card.is_paused;
-        let ink = if is_over { p.foreground_muted } else { p.foreground };
-        let end = columns.role.or(columns.state).map_or(edge, |x| rect.left() + x - 14.0);
+        let ink = if is_over { row_p.foreground_muted } else { row_p.foreground };
         let hidden = (card.hidden > 0).then(|| format!("+{}", card.hidden));
         let extra = if hidden.is_some() { ui_row(34.0) } else { 0.0 };
-        let wide = text(&painter, pos2(x, first), &task.title, ui_font(weight, 13.5), ink, end - x - extra);
+        let title_font = ui_font(weight, 13.5);
+        let title_room = end - x - extra;
+        let wide = text(&painter, pos2(x, first), &task.title, title_font.clone(), ink, title_room);
         if let Some(hidden) = hidden {
-            text(&painter, pos2(x + wide + 8.0, first), &hidden, ui_mono(11.0), p.foreground_muted, extra);
+            text(&painter, pos2(x + wide + 8.0, first), &hidden, ui_mono(11.0), row_p.foreground_muted, extra);
         }
 
-        let tint = p.status_text(card.tint, p.surface0);
+        let row_bg = if is_selected { row_p.surface1 } else { p.surface0 };
+        let tint = row_p.status_text(card.tint, row_bg);
         let quiet = card.spiders.is_empty() && matches!(card.group, Group::Waiting);
-        let state_ink = if quiet { p.foreground_muted } else { tint };
+        let state_ink = if quiet { row_p.foreground_muted } else { tint };
         let role = if is_root { "Queen" } else { card.role.label() };
         let small = |weight| ui_font(weight, 12.0);
         if let Some(role_x) = columns.role {
-            text(&painter, pos2(rect.left() + role_x, first), role, small(Weight::Regular), p.foreground_muted, ui_row(92.0));
+            text(&painter, pos2(rect.left() + role_x, first), role, small(Weight::Regular), row_p.foreground_muted, ui_row(92.0));
         }
         // The sign says the same as the colour. Returns how wide both are.
         let show_state = |at: Pos2, room: f32| {
-            paint_icon(ui, card.icon, at + vec2(6.0, 0.0), 12.5, state_ink);
+            paint_icon(ui, card.icon, at + vec2(6.0, 0.0), 12.0, state_ink);
             19.0 + text(&painter, at + vec2(19.0, 0.0), &card.text, small(Weight::Medium), state_ink, room - 19.0)
         };
-        let note = || if task.children.is_empty() || task.status.is_terminal() || !card.spiders.is_empty() { now(state, task, line.id, card) } else { None };
+        let note_text = if is_live && (task.children.is_empty() || task.status.is_terminal() || !card.spiders.is_empty()) {
+            now(state, task, line.id, card)
+        } else {
+            None
+        };
+        let mut note_room = 0.0_f32;
         if let (Some(state_x), Some(now_x)) = (columns.state, columns.now) {
             let state_x = rect.left() + state_x;
             show_state(pos2(state_x, first), now_x - columns.state.unwrap_or(0.0) - 14.0);
             let now_x = rect.left() + now_x;
-            if let Some(note) = note().filter(|_| is_live) {
-                text(&painter, pos2(now_x, first), &note, small(Weight::Regular), p.foreground_muted, edge - now_x - 6.0);
+            note_room = edge - now_x - 6.0;
+            if let Some(note) = &note_text {
+                text(&painter, pos2(now_x, first), note, small(Weight::Regular), row_p.foreground_muted, note_room);
             } else if !task.children.is_empty() {
-                draw_tally(&painter, scene, task, pos2(now_x, first), edge - now_x - 6.0);
+                draw_tally(&painter, scene, task, pos2(now_x, first), note_room);
             }
         } else {
             let below = first + ui_row(18.0);
-            let wide = show_state(pos2(x, below), edge - x);
-            if let Some(note) = note().filter(|_| is_live) {
-                text(&painter, pos2(x + wide + 10.0, below), &note, small(Weight::Regular), p.foreground_muted, edge - x - wide - 10.0);
+            let wide = show_state(pos2(x, below), below_edge - x);
+            note_room = below_edge - x - wide - 10.0;
+            if let Some(note) = &note_text {
+                text(&painter, pos2(x + wide + 10.0, below), note, small(Weight::Regular), row_p.foreground_muted, note_room);
+            }
+        }
+        if resp.hovered() && !menu_open {
+            let title_clipped = !task.title.is_empty()
+                && cached_no_wrap_galley(&painter, &task.title, title_font, ink).size().x > title_room + 1.0;
+            let note_clipped = note_text.as_ref().is_some_and(|note| {
+                note_room < 12.0 || cached_no_wrap_galley(&painter, note, small(Weight::Regular), row_p.foreground_muted).size().x > note_room + 1.0
+            });
+            if title_clipped || note_clipped {
+                let mut tip_lines = vec![(task.title.clone(), false)];
+                if let Some(note) = note_text {
+                    tip_lines.push((note, false));
+                }
+                lines_tooltip(resp, p, &tip_lines);
             }
         }
         (clicked, action)
     }
 
     /// The lines that lead from a parent to its subtasks.
-    fn draw_guides(&self, painter: &egui::Painter, look: &Look, line: &Line, rect: Rect, first: f32) {
-        let stroke = Stroke::new(1.0, look.coat.honey.gamma_multiply(if look.p.dark { 0.42 } else { 0.62 }));
+    fn draw_guides(&self, painter: &egui::Painter, look: &Look, line: &Line, depth: usize, rect: Rect, first: f32) {
+        let color = if look.p.high_contrast || look.p.eink {
+            look.p.tree_guide
+        } else {
+            look.coat.honey.gamma_multiply(if look.p.dark { 0.42 } else { 0.62 })
+        };
+        let stroke = Stroke::new(1.0, color);
         let x = |level: usize| rect.left() + 14.0 + INDENT * level as f32;
-        for above in 1..line.depth {
+        for above in 1..depth {
             if line.goes_on >> above.min(127) & 1 == 1 {
-                painter.vline(x(line.depth - 1 - above), rect.y_range(), stroke);
+                painter.vline(x(depth - 1 - above), rect.y_range(), stroke);
             }
         }
-        if line.depth > 0 {
-            let x = x(line.depth - 1);
+        if depth > 0 {
+            let x = x(depth - 1);
             let turn = 6.0;
             if line.goes_on & 1 == 1 {
                 painter.vline(x, rect.y_range(), stroke);
@@ -382,7 +434,7 @@ fn draw_tally(painter: &egui::Painter, scene: &Scene<'_>, task: &Task, at: Pos2,
             (None, Status::Closed) => scene.look.done,
             (None, Status::Failed) => scene.look.failed,
             (None, Status::AwaitingApproval) => scene.look.asks,
-            _ => scene.look.p.foreground.gamma_multiply(0.16),
+            _ => crate::ui::widgets::neutral_fill(&scene.look.p),
         };
         let mark = Rect::from_min_size(pos2(at.x + i as f32 * (wide + 3.0), at.y - 2.0), vec2(wide, 4.0));
         painter.rect_filled(mark, 2.0, color);

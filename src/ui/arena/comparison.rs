@@ -61,16 +61,55 @@ pub(super) fn show(ui: &mut Ui, state: &AppState, round: &Round) -> Option<Strin
         let role = &round.roles[side];
         let title = ["Answer A", "Answer B"][side];
         let label = ["answer A", "answer B"][side];
-        heading(ui, p, title);
         let (tone, status) = answer_status(round, side, role.agent_id.as_deref().is_some_and(asks));
-        badge(ui, p, tone, status).widget_info(|| {
-            egui::WidgetInfo::labeled(Role::Label, ui.is_enabled(), format!("{title}, {status}"))
-        });
+        let status_badge = |ui: &mut Ui| {
+            badge(ui, p, tone, status).widget_info(|| {
+                egui::WidgetInfo::labeled(Role::Label, ui.is_enabled(), format!("{title}, {status}"))
+            });
+        };
+        let title_font = ui_font(Weight::SemiBold, 16.);
+        let title_w = super::widgets::cached_no_wrap_galley(ui.painter(), title, title_font.clone(), p.foreground)
+            .size()
+            .x;
+        let inline_min = ui_row(22.0) + 16.0 + title_w + super::widgets::badge_width(ui, status) + 12.0;
+        if ui.available_width() >= inline_min {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                role_disc(ui, p, side);
+                ui.label(
+                    RichText::new(title)
+                        .font(title_font)
+                        .color(p.foreground),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    status_badge(ui);
+                });
+            });
+            ui.add_space(4.);
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                role_disc(ui, p, side);
+                ui.label(
+                    RichText::new(title)
+                        .font(title_font)
+                        .color(p.foreground),
+                );
+            });
+            ui.add_space(4.);
+            status_badge(ui);
+        }
         if let Some(id) = details(ui, state, role, ROLES[side], now) {
             open = Some(id);
         }
         match &role.stage {
             Stage::Answer(answer) => show_reply_labeled(ui, state, role, answer, Some(label)),
+            Stage::Running if !role.agent_id.as_deref().is_some_and(asks) => {
+                if let Some(doing) = live_activity(&role.activity) {
+                    ui.add_space(4.);
+                    ui.add(egui::Label::new(muted(p, doing)).wrap());
+                }
+            }
             Stage::Failed(error) if !round.stopped => show_failure(ui, p, error, false),
             _ => {}
         }
@@ -99,6 +138,15 @@ fn answer_status(round: &Round, side: usize, asks: bool) -> (Tone, &'static str)
     }
 }
 
+fn live_activity(activity: &Activity) -> Option<String> {
+    match &activity.doing {
+        Some(Doing::Thinking) => Some("Thinking…".to_owned()),
+        Some(Doing::Writing) => Some("Writing answer…".to_owned()),
+        Some(Doing::Tool(name)) => Some(format!("Using {name}…")),
+        None => None,
+    }
+}
+
 fn details(
     ui: &mut Ui,
     state: &AppState,
@@ -108,18 +156,12 @@ fn details(
 ) -> Option<String> {
     let p = &state.palette;
     let agent = role.agent_id.as_ref().and_then(|id| state.agents.get(id));
-    let mut choice = role.choice.clone();
-    if let Some(agent) = agent {
-        choice.model = agent.snapshot.model.clone().or(choice.model);
-        choice.thinking_option_id = agent
-            .snapshot
-            .effective_thinking_option_id
-            .clone()
-            .or_else(|| agent.snapshot.thinking_option_id.clone())
-            .or(choice.thinking_option_id);
+    let choice = resolved_choice(state, role);
+    let summary = model_line(&state.providers, &choice, "");
+    if !summary.is_empty() {
+        ui.add_space(4.);
+        ui.add(egui::Label::new(muted(p, summary)).wrap());
     }
-    ui.add_space(4.);
-    ui.add(egui::Label::new(muted(p, model_line(&state.providers, &choice, ""))).wrap());
     let mut metrics = Vec::new();
     if let Some(elapsed) = role.elapsed(now) {
         metrics.push(format!(
@@ -145,7 +187,12 @@ fn details(
             .total_cost_usd
             .filter(|cost| cost.is_finite() && *cost >= 0.)
         {
-            metrics.push(format!("USD ${cost}"));
+            let formatted = if cost > 0. && cost < 0.01 {
+                format!("USD ${cost:.4}")
+            } else {
+                format!("USD ${cost:.2}")
+            };
+            metrics.push(formatted);
         }
     }
     if !metrics.is_empty() {
@@ -155,12 +202,32 @@ fn details(
     if agent.is_some() {
         ui.add_space(4.);
         let label = format!("Open {name} chat");
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ui_row(CONTROL_HEIGHT)), Sense::hover());
+        let mut line = ui.new_child(UiBuilder::new().id_salt(("comparison-open", name)).max_rect(row.with_min_x(row.left() - 8.)));
         if TextButton::new(ButtonKind::Ghost, &label)
-            .show(ui, p)
+            .icon(Icon::MessageSquare)
+            .show(&mut line, p)
             .clicked()
         {
             return role.agent_id.clone();
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_activity_formats_running_agent_states_cleanly() {
+        let mut activity = Activity::default();
+        assert_eq!(live_activity(&activity), None);
+        activity.doing = Some(Doing::Thinking);
+        assert_eq!(live_activity(&activity).as_deref(), Some("Thinking…"));
+        activity.doing = Some(Doing::Writing);
+        assert_eq!(live_activity(&activity).as_deref(), Some("Writing answer…"));
+        activity.doing = Some(Doing::Tool("Read".into()));
+        assert_eq!(live_activity(&activity).as_deref(), Some("Using Read…"));
+    }
 }

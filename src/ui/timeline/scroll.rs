@@ -1,8 +1,11 @@
 use crate::icons::Icon;
 use crate::session::kept_scroll;
 use crate::state::{TimelineRow, TimelineRowKind};
-use crate::theme::{Palette, ui_font};
-use crate::ui::widgets::{ScrollKey, cached_no_wrap_galley, hover_fill, paint_icon, tooltip};
+use crate::theme::{Palette, ui_font, ui_row};
+use crate::ui::widgets::{
+    ScrollKey, cached_no_wrap_galley, hover_fill, paint_icon, paint_truncated_text, row_galley_top,
+    tooltip,
+};
 use crate::{flow, motion};
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
 use fastframe_fonts::Weight;
@@ -201,19 +204,48 @@ pub(super) fn scroll_to_bottom_button(
         })
         .filter(|(text, _)| action_width + text.size().x + 34.0 <= view.width() - 24.0);
     let status_width = status.as_ref().map_or(0.0, |(text, _)| text.size().x + 34.0);
-    let center = Pos2::new(view.center().x.round(), view.bottom().round() - 28.0);
-    let rect = Rect::from_center_size(center, Vec2::new(action_width + status_width, 32.0));
+    let pill_h = ui_row(32.0);
+    let pill_w = (action_width + status_width).min((view.width() - 16.0).max(pill_h));
+    let center_y = (view.bottom().round() - (pill_h * 0.5 + 12.0)).max(view.top() + pill_h * 0.5);
+    let center = Pos2::new(view.center().x.round(), center_y);
+    let rect = Rect::from_center_size(center, Vec2::new(pill_w, pill_h));
     let pass = ui.ctx().cumulative_pass_nr();
     ui.data_mut(|data| data.insert_temp(egui::Id::unique(JUMP_BUTTON), (pass, rect)));
     let resp = ui
         .interact(rect, id, if shown { Sense::click() } else { Sense::empty() })
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    let fill = if unseen { p.accent } else { p.surface2 };
-    let stroke = if resp.has_focus() { p.border_focus } else { p.border_accent };
-    let radius = CornerRadius::same(16);
-    painter.rect(rect, radius, fill, Stroke::new(1.0, stroke), StrokeKind::Inside);
-    let glow = motion::hover(id, resp.hovered());
-    painter.rect_filled(rect.shrink(1.0), radius, hover_fill(p).gamma_multiply(glow));
+    let glow = if resp.is_pointer_button_down_on() {
+        1.0
+    } else {
+        motion::hover(id, resp.hovered() || resp.has_focus())
+    };
+    let fill = if unseen {
+        if glow > 0.0 && !p.high_contrast {
+            p.accent.lerp_to_gamma(p.accent_hover, glow)
+        } else {
+            p.accent
+        }
+    } else {
+        p.surface2
+    };
+    let stroke = if resp.has_focus() {
+        Stroke::new(1.5, p.border_focus)
+    } else if unseen && p.high_contrast && (resp.hovered() || resp.has_focus()) {
+        Stroke::new(1.5, p.border_focus)
+    } else {
+        Stroke::new(1.0, p.border_accent)
+    };
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same((pill_h * 0.5).round() as u8)
+    };
+    painter.rect(rect, radius, fill, stroke, StrokeKind::Inside);
+    if !unseen && glow > 0.0 {
+        painter.rect_filled(rect.shrink(1.0), radius, hover_fill(p).gamma_multiply(glow));
+    }
     let arrow = Pos2::new(rect.left() + 17.0, center.y);
     let progress = (1.0 - below / scroll_range.max(1.0)).clamp(0.0, 1.0);
     let ring = if unseen { tint } else { p.accent_text() };
@@ -231,14 +263,27 @@ pub(super) fn scroll_to_bottom_button(
             .collect();
         painter.add(egui::Shape::line(arc, Stroke::new(1.5, ring)));
     }
-    paint_icon(ui, Icon::ArrowDown, arrow, 13.0, tint);
-    let text_top = center.y - galley.size().y * 0.5;
-    painter.galley(Pos2::new(rect.left() + 34.0, text_top), galley, tint);
+    paint_icon(ui, Icon::ArrowDown, arrow, 14.0, tint);
+    let label_max_w = (pill_w - 48.0).max(0.0);
+    if galley.size().x <= label_max_w {
+        let text_top = row_galley_top(painter, center.y, &galley);
+        painter.galley(Pos2::new(rect.left() + 34.0, text_top), galley, tint);
+    } else {
+        paint_truncated_text(
+            painter,
+            rect.left() + 34.0,
+            center.y,
+            label_max_w,
+            label,
+            ui_font(Weight::Medium, 12.0),
+            tint,
+        );
+    }
     if let Some((text, dot)) = status {
-        let divider = rect.left() + action_width;
+        let divider = (rect.left() + action_width).floor() + 0.5;
         painter.vline(divider, center.y - 7.0..=center.y + 7.0, Stroke::new(1.0, tint.gamma_multiply(0.24)));
         painter.circle_filled(Pos2::new(divider + 11.0, center.y), 3.0, if unseen { tint } else { dot });
-        let text_top = center.y - text.size().y * 0.5;
+        let text_top = row_galley_top(painter, center.y, &text);
         painter.galley(Pos2::new(divider + 20.0, text_top), text, tint);
     }
     flow::fade_since(ui, from, opacity);
@@ -247,7 +292,7 @@ pub(super) fn scroll_to_bottom_button(
     let tip = activity.map_or_else(|| tip.to_owned(), |(label, _)| format!("{tip} · {label}"));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, shown, &tip));
     if shown {
-        let percent = (progress * 100.0).floor();
+        let percent = (progress * 100.0).clamp(0.0, 100.0).floor();
         tooltip(resp, p, &format!("{tip} · {percent:.0}% through conversation"), None);
     }
     clicked
@@ -304,5 +349,55 @@ mod tests {
         assert!(latest.unseen);
         latest.observe(&second, true);
         assert!(!latest.unseen);
+    }
+
+    #[test]
+    fn unseen_jump_button_in_high_contrast_keeps_accent_fill_on_hover() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(crate::theme::ThemeKind::HighContrastDark);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let mut timeline = crate::state::AgentTimeline::new("hc-agent");
+        timeline.push_item(
+            serde_json::from_value(json!({"type": "assistant_message", "text": "First", "messageId": "a"}))
+                .unwrap(),
+            "",
+            None,
+        );
+        let list = egui::Id::unique("hc_jump_list");
+        let run = |rows: &[TimelineRow], hover: Option<Pos2>| {
+            let events = hover.into_iter().map(egui::Event::PointerMoved).collect();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    scroll_to_bottom_button(ui, &p, list, screen, 200.0, 600.0, rows, None);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let _ = run(&timeline.rows, None);
+        timeline.push_item(
+            serde_json::from_value(json!({"type": "assistant_message", "text": "Second", "messageId": "b"}))
+                .unwrap(),
+            "",
+            None,
+        );
+        let _ = run(&timeline.rows, None);
+        let pill = ctx
+            .data(|d| d.get_temp::<(u64, Rect)>(egui::Id::unique(JUMP_BUTTON)))
+            .expect("jump pill rect")
+            .1;
+        let hovered = run(&timeline.rows, Some(pill.center()));
+        let painted_surface_hover = hovered.shapes.iter().any(|c| {
+            matches!(&c.shape, Shape::Rect(r) if r.fill == p.surface_hover)
+        });
+        assert!(
+            !painted_surface_hover,
+            "High Contrast unseen jump button must not paint opaque surface_hover over accent fill"
+        );
     }
 }

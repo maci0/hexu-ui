@@ -28,13 +28,15 @@ pub const FACE: Color32 = rgb(0xD4_D0_C8);
 pub const HILIGHT: Color32 = rgb(0xFF_FF_FF);
 pub const SHADOW: Color32 = rgb(0x80_80_80);
 pub const DK_SHADOW: Color32 = rgb(0x40_40_40);
+pub const INK: Color32 = Color32::BLACK;
 pub const WINDOW: Color32 = rgb(0xFF_FF_FF);
 pub const SELECTION: Color32 = rgb(0x0A_24_6A);
 pub const INFO: Color32 = rgb(0xFF_FF_E1);
 pub const DESKTOP: Color32 = rgb(0x3A_6E_A5);
 /// Both ends of a caption, and the shade that keeps white text readable on the way.
 pub const CAPTION: [Color32; 3] = [rgb(0x0A_24_6A), rgb(0x2B_47_86), rgb(0xA6_CA_F0)];
-pub const IDLE_CAPTION: [Color32; 3] = [rgb(0x70_70_70), rgb(0x81_81_81), rgb(0xC0_C0_C0)];
+/// Inactive caption gradient, tuned so [`FACE`] caption text keeps >= 4.5:1 contrast across the title span.
+pub const IDLE_CAPTION: [Color32; 3] = [rgb(0x54_54_54), rgb(0x58_58_58), rgb(0xA8_A8_A8)];
 
 /// Borders: sunken around a field, raised around a control, etched around nothing.
 pub const PEN: Color32 = rgb(0x81_80_80);
@@ -199,9 +201,12 @@ fn checker(ctx: &Context) -> TextureId {
 /// Every other pixel of `rect` in `color`.
 fn dither(texture: TextureId, rect: Rect, color: Color32, ppp: f32) -> Mesh {
     let rect = rect.round_to_pixels(ppp);
+    let mut mesh = Mesh::with_texture(texture);
+    if !rect.is_positive() {
+        return mesh;
+    }
     let period = 2.0 * line(ppp);
     let uv = Rect::from_min_max((rect.min.to_vec2() / period).to_pos2(), (rect.max.to_vec2() / period).to_pos2());
-    let mut mesh = Mesh::with_texture(texture);
     mesh.add_rect_with_uv(rect, uv, color);
     mesh
 }
@@ -220,6 +225,9 @@ pub fn paint_dialog_shade(painter: &Painter, rect: Rect) {
 fn add_dotted_frame(mesh: &mut Mesh, texture: TextureId, rect: Rect, color: Color32, ppp: f32) {
     let w = line(ppp);
     let r = rect.round_to_pixels(ppp);
+    if r.width() < 2.0 * w || r.height() < 2.0 * w {
+        return;
+    }
     for side in [
         r.with_max_y(r.top() + w),
         r.with_min_y(r.bottom() - w),
@@ -236,12 +244,17 @@ pub fn paint_focus(painter: &Painter, rect: Rect, color: Color32) {
     let texture = checker(ctx);
     let mut mesh = Mesh::with_texture(texture);
     add_dotted_frame(&mut mesh, texture, rect, color, ctx.pixels_per_point());
-    painter.add(Shape::mesh(mesh));
+    if !mesh.is_empty() {
+        painter.add(Shape::mesh(mesh));
+    }
 }
 
 /// Paints a caption: `colors` from left to right.
 pub fn paint_caption(painter: &Painter, rect: Rect, colors: [Color32; 3]) {
     let rect = rect.round_to_pixels(painter.ctx().pixels_per_point());
+    if !rect.is_positive() {
+        return;
+    }
     let mut mesh = Mesh::default();
     let middle = rect.left() + rect.width() * 0.65;
     for (x, color) in [rect.left(), middle, rect.right()].into_iter().zip(colors) {
@@ -347,6 +360,9 @@ pub fn paint_tab(painter: &Painter, rect: Rect, active: bool) {
     if active {
         r.max.y += w;
     }
+    if r.width() < 4.0 * w || r.height() < 3.0 * w {
+        return;
+    }
     let mut mesh = Mesh::default();
     let mut part = |x0: f32, y0: f32, x1: f32, y1: f32, color: Color32| {
         mesh.add_colored_rect(Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1)), color);
@@ -418,15 +434,23 @@ pub fn paint_tree_lines(
     levels: u16,
     open: u32,
 ) {
-    let w = line(painter.ctx().pixels_per_point());
-    let dots = |rect| paint_dither(painter, rect, SHADOW);
+    let ctx = painter.ctx();
+    let ppp = ctx.pixels_per_point();
+    let w = line(ppp);
+    let texture = checker(ctx);
+    let mut mesh = Mesh::with_texture(texture);
+    let mut dots = |rect: Rect| {
+        if rect.is_positive() {
+            mesh.append(dither(texture, rect, SHADOW, ppp));
+        }
+    };
     let at = icon.center();
     if open & tree_bit(levels) != 0 {
-        let x = at.x.floor();
+        let x = at.x.round_to_pixels(ppp);
         dots(Rect::from_x_y_ranges(x..=x + w, icon.bottom()..=y.max));
     }
     for level in 0..levels {
-        let x = (at.x - f32::from(levels - level) * step).floor();
+        let x = (at.x - f32::from(levels - level) * step).round_to_pixels(ppp);
         let goes_on = open & tree_bit(level) != 0;
         if goes_on || (to.is_some() && level + 1 == levels) {
             let bottom = if goes_on { y.max } else { at.y };
@@ -436,8 +460,12 @@ pub fn paint_tree_lines(
     if let Some(to) = to
         && levels > 0
     {
-        let x = (at.x - step).floor();
-        dots(Rect::from_x_y_ranges(x..=to, at.y.floor()..=at.y.floor() + w));
+        let x = (at.x - step).round_to_pixels(ppp);
+        let mid_y = at.y.round_to_pixels(ppp);
+        dots(Rect::from_x_y_ranges(x..=to, mid_y..=mid_y + w));
+    }
+    if !mesh.is_empty() {
+        painter.add(Shape::mesh(mesh));
     }
 }
 
@@ -506,8 +534,9 @@ impl Bar {
         let at = |rect: Rect| if vertical { rect.y_range() } else { rect.x_range() };
         let (whole, handle) = (at(track), at(handle));
         let cross = if vertical { track.width() } else { track.height() };
-        let arrow = cross.min(whole.span() * 0.5);
-        let scale = (whole.span() - 2.0 * arrow) / whole.span();
+        let span = whole.span().max(0.0);
+        let arrow = cross.min(span * 0.5).max(0.0);
+        let scale = if span > 0.0 { ((span - 2.0 * arrow) / span).max(0.0) } else { 0.0 };
         let before = if paired { 0.0 } else { arrow };
         let place = |v: f32| whole.min + before + (v - whole.min) * scale;
         let part = |from: f32, to: f32| {
@@ -811,7 +840,7 @@ impl Dresser {
                         && rect.stroke.color == macos9::SHADOW
                         && rect.rect.size().min_elem() >= SMALLEST_GROUP;
                     if is_group {
-                        *shape = Shape::mesh(macos9::group(bordered(rect), rect.fill, 1.0 / self.ppp));
+                        *shape = Shape::mesh(macos9::group(bordered(rect), rect.fill, line(self.ppp)));
                     } else {
                         rect.corner_radius = rect.corner_radius.at_most(macos9::RADIUS);
                     }
@@ -942,21 +971,26 @@ impl Dresser {
                 let down = held == Some(BarPart::Arrow { on });
                 shapes.extend(winxp::scroll_arrow(rect, bar.vertical, on, down, self.ppp));
             }
-            shapes.extend(winxp::scroll_thumb(bar.thumb, bar.vertical, fill, self.ppp));
+            if bar.thumb.is_positive() {
+                shapes.extend(winxp::scroll_thumb(bar.thumb, bar.vertical, fill, self.ppp));
+            }
             self.bars.push(bar);
             return Shape::Vec(shapes);
         }
         let mut mesh = Mesh::default();
         if self.macos9 {
-            macos9::bevel(&mut mesh, bar.track, macos9::TRACK, true, 1.0 / self.ppp);
+            let w = line(self.ppp);
+            macos9::bevel(&mut mesh, bar.track, macos9::TRACK, true, w);
             let (back, on) = if bar.vertical { (Glyph::Up, Glyph::Down) } else { (Glyph::Left, Glyph::Right) };
             for (rect, glyph, on) in [(bar.back, back, false), (bar.on, on, true)] {
                 let down = held == Some(BarPart::Arrow { on });
                 let face = if down { macos9::THUMB } else { macos9::FACE };
-                macos9::bevel(&mut mesh, rect, face, down, 1.0 / self.ppp);
+                macos9::bevel(&mut mesh, rect, face, down, w);
                 add_glyph(&mut mesh, glyph, rect.center(), macos9::INK, self.ppp);
             }
-            macos9::thumb(&mut mesh, bar.thumb, bar.vertical, fill, self.ppp);
+            if bar.thumb.is_positive() {
+                macos9::thumb(&mut mesh, bar.thumb, bar.vertical, fill, self.ppp);
+            }
             self.bars.push(bar);
             return Shape::mesh(mesh);
         }
@@ -983,9 +1017,11 @@ impl Dresser {
             let edge = if down { Edge::SunkenThin } else { Edge::Window };
             mesh.append(bevel(rect, FACE, edge, self.ppp));
             let shift = if down { line(self.ppp) } else { 0.0 };
-            add_glyph(&mut mesh, glyph, rect.center() + Vec2::splat(shift), Color32::BLACK, self.ppp);
+            add_glyph(&mut mesh, glyph, rect.center() + Vec2::splat(shift), INK, self.ppp);
         }
-        mesh.append(bevel(bar.thumb, FACE, Edge::Window, self.ppp));
+        if bar.thumb.is_positive() {
+            mesh.append(bevel(bar.thumb, FACE, Edge::Window, self.ppp));
+        }
         shapes.push(Shape::mesh(mesh));
         self.bars.push(bar);
         Shape::Vec(shapes)
@@ -1006,6 +1042,7 @@ pub fn dress(ctx: &Context) {
                 continue;
             };
             dresser.layer = layer;
+            dresser.track = None;
             for i in 0..list.next_idx().0 {
                 list.mutate_shape(ShapeIdx(i), |clipped| dresser.clipped(clipped));
             }
@@ -1415,6 +1452,41 @@ fn split_ligatures(font: &mut [u8]) -> Option<()> {
     Some(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct ClassicFontCache {
+    entries: Vec<([PathBuf; 2], Option<[Arc<egui::FontData>; 2]>)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ClassicFontCache {
+    const LIMIT: usize = 4;
+
+    fn get_or_load(
+        &mut self,
+        paths: [PathBuf; 2],
+        load: impl FnOnce(&[PathBuf; 2]) -> Option<[Arc<egui::FontData>; 2]>,
+    ) -> Option<[Arc<egui::FontData>; 2]> {
+        if let Some((_, cached)) = self.entries.iter().find(|(key, _)| *key == paths) {
+            return cached.clone();
+        }
+        let loaded = load(&paths);
+        if self.entries.len() >= Self::LIMIT {
+            self.entries.remove(0);
+        }
+        self.entries.push((paths, loaded.clone()));
+        loaded
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_patched_face(file: &PathBuf) -> Option<Arc<egui::FontData>> {
+    let mut font = std::fs::read(file).ok()?;
+    let _ = split_ligatures(&mut font);
+    let _ = lower_middle_dot(&mut font);
+    Some(Arc::new(egui::FontData::from_owned(font)))
+}
+
 /// The interface fonts of this theme and of Windows XP: Tahoma in front of those of the other themes.
 pub fn fonts() -> FontDefinitions {
     #[cfg(target_arch = "wasm32")]
@@ -1427,14 +1499,22 @@ pub fn fonts() -> FontDefinitions {
     #[cfg(not(target_arch = "wasm32"))]
     {
     use fastframe_fonts::Weight;
+    static DETECTED_FACES: std::sync::OnceLock<Option<[PathBuf; 2]>> = std::sync::OnceLock::new();
+    static LOADED_FACES: std::sync::OnceLock<std::sync::Mutex<ClassicFontCache>> = std::sync::OnceLock::new();
     let mut fonts = fastframe_fonts::FontSetup::default().definitions();
-    let read = |file: &PathBuf| {
-        let mut font = std::fs::read(file).ok()?;
-        let _ = split_ligatures(&mut font);
-        let _ = lower_middle_dot(&mut font);
-        Some(Arc::new(egui::FontData::from_owned(font)))
+    let Some(paths) = DETECTED_FACES.get_or_init(faces).clone() else {
+        return fonts;
     };
-    let Some([regular, bold]) = faces().and_then(|[regular, bold]| Some([read(&regular)?, read(&bold)?])) else {
+    let loaded = LOADED_FACES
+        .get_or_init(|| std::sync::Mutex::new(ClassicFontCache::default()))
+        .lock()
+        .ok()
+        .and_then(|mut cache| {
+            cache.get_or_load(paths, |[regular, bold]| {
+                Some([read_patched_face(regular)?, read_patched_face(bold)?])
+            })
+        });
+    let Some([regular, bold]) = loaded else {
         return fonts;
     };
     for (name, data, weights) in [
@@ -1829,5 +1909,98 @@ mod tests {
         for error in [p.status_danger, p.dot_danger, p.foreground, p.foreground_muted] {
             assert_eq!(art(error), Win2kIcon::Error);
         }
+    }
+
+    #[test]
+    fn no_win2k_surface_collides_with_a_pen_or_scrollbar_token() {
+        let p = crate::theme::Palette::for_theme(crate::theme::ThemeKind::Windows2000);
+        let surfaces = [
+            p.surface0,
+            p.surface1,
+            p.surface2,
+            p.surface3,
+            p.surface4,
+            p.surface_sidebar,
+            p.surface_hover,
+            p.surface_selected,
+            p.dot_idle,
+        ];
+        for pen in [PEN, PEN_WINDOW, PEN_FOCUS, PEN_TREE, TRACK, THUMB] {
+            assert!(!surfaces.contains(&pen), "surface collides with pen {pen:?}");
+        }
+    }
+
+    #[test]
+    fn active_and_idle_captions_keep_text_readable() {
+        use crate::theme::contrast;
+        for shade in [CAPTION[0], CAPTION[1]] {
+            assert!(contrast(HILIGHT, shade) >= 4.5, "active caption contrast on {shade:?}");
+        }
+        for shade in [IDLE_CAPTION[0], IDLE_CAPTION[1]] {
+            assert!(contrast(FACE, shade) >= 4.5, "idle caption contrast on {shade:?}");
+        }
+    }
+
+    #[test]
+    fn paint_tree_lines_batches_into_a_single_mesh_and_handles_dpi() {
+        let ctx = Context::default();
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let input = egui::RawInput {
+                viewports: [(
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo { native_pixels_per_point: Some(ppp), ..Default::default() },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let icon = Rect::from_min_size(Pos2::new(60.0, 20.0), Vec2::splat(16.0));
+                paint_tree_lines(ui.painter(), icon, Some(58.0), egui::Rangef::new(10.0, 50.0), 16.0, 3, 0b1111);
+            });
+            out.textures_delta.clear();
+            assert_eq!(out.shapes.len(), 1, "tree lines should batch into one textured mesh at ppp={ppp}");
+            let Shape::Mesh(mesh) = &out.shapes[0].shape else {
+                panic!("expected batched mesh");
+            };
+            assert!(mesh.is_valid() && !mesh.is_empty());
+        }
+    }
+
+    #[test]
+    fn zero_size_scroll_track_never_produces_nan() {
+        let track = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::ZERO);
+        let bar = Bar::new(LayerId::background(), Rect::EVERYTHING, track, track, 1.5, false);
+        assert!(bar.thumb.min.x.is_finite() && bar.thumb.min.y.is_finite());
+        assert!(bar.thumb.max.x.is_finite() && bar.thumb.max.y.is_finite());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn classic_font_cache_hits_and_stays_bounded() {
+        let mut cache = ClassicFontCache::default();
+        let mut loads = 0usize;
+        let fake_pair = |n: usize| [PathBuf::from(format!("reg_{n}.ttf")), PathBuf::from(format!("bold_{n}.ttf"))];
+        let dummy = || Some([Arc::new(egui::FontData::from_owned(vec![1])), Arc::new(egui::FontData::from_owned(vec![2]))]);
+
+        let first = cache.get_or_load(fake_pair(0), |_| {
+            loads += 1;
+            dummy()
+        }).unwrap();
+        let second = cache.get_or_load(fake_pair(0), |_| {
+            loads += 1;
+            dummy()
+        }).unwrap();
+        assert_eq!(loads, 1, "second request must hit classic font cache");
+        assert!(Arc::ptr_eq(&first[0], &second[0]));
+        assert!(Arc::ptr_eq(&first[1], &second[1]));
+
+        for i in 1..=ClassicFontCache::LIMIT + 3 {
+            cache.get_or_load(fake_pair(i), |_| {
+                loads += 1;
+                dummy()
+            });
+        }
+        assert_eq!(cache.entries.len(), ClassicFontCache::LIMIT, "cache size must stay bounded");
     }
 }

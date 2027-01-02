@@ -11,10 +11,10 @@ use crate::display::relative_time;
 use crate::icons::Icon;
 use crate::protocol::AgentStatus;
 use crate::state::{AppState, TimelineRowKind, tool_label};
-use crate::theme::ui_font;
+use crate::theme::{Palette, ui_font, ui_row};
 use crate::ui::question::asked;
 use crate::ui::timeline::{tool_row_icon, tool_target};
-use crate::ui::widgets::{paint_icon, truncated_galley};
+use crate::ui::widgets::{IconButton, cached_no_wrap_galley, hover_fill, paint_icon, tooltip, truncated_galley};
 use egui::{Align2, Color32, CornerRadius, Id, Key, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2};
 use fastframe_fonts::Weight;
 use std::collections::HashMap;
@@ -127,7 +127,7 @@ impl Scene {
 
     /// Notes what everyone who works is at, a few times a second.
     fn look_up_errands(&mut self, state: &AppState, people: &[Person], t: f32) {
-        if self.looked.is_some_and(|looked| t - looked < 0.4) {
+        if self.looked.is_some_and(|looked| t >= looked && t - looked < 0.4) {
             return;
         }
         self.looked = Some(t);
@@ -181,8 +181,8 @@ impl Scene {
     }
 
     fn prune_effects(&mut self, t: f32) {
-        self.ripples.retain(|r| t - r.born < RIPPLE_LIFE);
-        self.meteors.retain(|m| t - m.born < METEOR_LIFE);
+        self.ripples.retain(|r| t >= r.born && t - r.born < RIPPLE_LIFE);
+        self.meteors.retain(|m| t >= m.born && t - m.born < METEOR_LIFE);
     }
 }
 
@@ -353,9 +353,6 @@ struct Person {
 
 /// Gives everyone a place. Also returns how many found no seat.
 fn cast(state: &AppState, stage: &Stage) -> (Vec<Person>, usize) {
-    let listed = |id: &String| Some((id.clone(), state.agents.get(id)?.snapshot.agent_status()));
-    let everyone: Vec<_> = state.sorted_agent_ids.iter().filter_map(listed).collect();
-    let leader = |id: &str| state.subagents.owner(id).map(str::to_owned);
     let seats: Vec<Pos2> = (0..SEATS)
         .flat_map(|seat| stage.benches().map(move |x| (x, seat)))
         .map(|(x, seat)| Pos2::new(x + (seat as f32 - (SEATS - 1) as f32 * 0.5) * (stage.width() * 0.021).clamp(26.0, 44.0), stage.benches))
@@ -363,27 +360,28 @@ fn cast(state: &AppState, stage: &Stage) -> (Vec<Person>, usize) {
     let stands = |status: AgentStatus| {
         matches!(status, AgentStatus::NeedsInput | AgentStatus::Failed | AgentStatus::Unread)
     };
-    let standing = everyone.iter().filter(|(_, status)| stands(*status)).count().min(MOST);
     let (mut people, mut seated, mut stood, mut home, mut queued) = (Vec::new(), 0, 0, 0, 0_u8);
-    let mut behind: HashMap<String, usize> = HashMap::new();
-    for (id, status) in everyone {
-        let leader = leader(&id);
+    let mut behind: HashMap<&str, usize> = HashMap::new();
+    let mut standing_indices: Vec<usize> = Vec::new();
+    for (id, status) in state
+        .sorted_agent_ids
+        .iter()
+        .filter_map(|id| Some((id.as_str(), state.agents.get(id)?.snapshot.agent_status())))
+    {
+        let leader = state.subagents.owner(id);
         let (mut place, mut follows, mut size) = (None, None, 1.2);
         if status == AgentStatus::Running {
             if let Some(leader) = leader {
                 size = 0.78;
                 let runs = |a: &crate::state::AgentEntry| a.snapshot.agent_status() == AgentStatus::Running;
-                if state.agents.get(&leader).is_some_and(runs) {
-                    let line = behind.entry(leader.clone()).or_default();
+                if state.agents.get(leader).is_some_and(runs) {
+                    let line = behind.entry(leader).or_default();
                     *line += 1;
-                    follows = Some((leader, 12.0 + 32.0 * *line as f32));
+                    follows = Some((leader.to_owned(), 12.0 + 32.0 * *line as f32));
                 }
             }
         } else if stands(status) {
-            // They leave the guitarist in sight.
-            let left = life::guitarist_at(stage).x.max(stage.view.left()) + 40.0;
-            let x = (stage.view.right() - left) * (stood as f32 + 0.5) / standing as f32;
-            place = Some(Pos2::new(left + x, stage.stand));
+            place = Some(Pos2::new(0.0, stage.stand));
             stood += 1;
         } else if status == AgentStatus::RateLimited && queued < 12 {
             // While they wait for quota they queue for ice cream.
@@ -402,9 +400,24 @@ fn cast(state: &AppState, stage: &Stage) -> (Vec<Person>, usize) {
             continue;
         }
         if people.len() < MOST {
-            people.push(Person { id, status, place, size, follows });
+            if stands(status) {
+                standing_indices.push(people.len());
+            }
+            people.push(Person { id: id.to_owned(), status, place, size, follows });
         } else {
+            if stands(status) {
+                stood -= 1;
+            }
             home += 1;
+        }
+    }
+    if stood > 0 {
+        // They leave the guitarist in sight and spread evenly across the remaining width.
+        let left = life::guitarist_at(stage).x.max(stage.view.left()) + 40.0;
+        let span = (stage.view.right() - left).max(1.0);
+        for (slot, index) in standing_indices.into_iter().enumerate() {
+            let x = left + span * (slot as f32 + 0.5) / stood as f32;
+            people[index].place = Some(Pos2::new(x, stage.stand));
         }
     }
     // Leaders go first, so that those behind them know where they went.
@@ -899,7 +912,7 @@ fn paint_person(art: &art::Art, ui: &Ui, stage: &Stage, walker: &Walker, look: &
             painter.rect_filled(bubble, CornerRadius::same((8.0 * s) as u8), amber);
             let tip = [(4.0, 0.0), (10.0, 0.0), (13.0, 8.0)].map(|(x, y)| bubble.center_bottom() + v(x, y - 1.0));
             painter.add(Shape::convex_polygon(tip.to_vec(), amber, Stroke::NONE));
-            let font = egui::FontId::new(17.0 * s, Weight::Bold.font_id(17.0).family);
+            let font = Weight::Bold.font_id(17.0 * s);
             painter.text(bubble.center(), Align2::CENTER_CENTER, "!", font, Color32::BLACK);
             space = space.union(bubble);
         }
@@ -945,14 +958,18 @@ fn paint_snore(painter: &Painter, head: Pos2, t: f32, shift: f32) {
 /// Something said out loud above `bottom`.
 fn paint_words(painter: &Painter, bottom: Pos2, words: &str, shown: f32) {
     let shown = shown.clamp(0.0, 1.0);
-    let galley = painter.layout_no_wrap(words.to_owned(), ui_font(Weight::SemiBold, 12.0), INK.gamma_multiply(shown));
+    if shown <= 0.01 {
+        return;
+    }
+    let ink = INK.gamma_multiply(shown);
+    let galley = cached_no_wrap_galley(painter, words, ui_font(Weight::SemiBold, 12.0), ink);
     let rect = life::bubble(painter, bottom, galley.size() + Vec2::new(18.0, 8.0), Color32::from_white_alpha((236.0 * shown) as u8));
-    painter.galley(rect.min + Vec2::new(9.0, 4.0), galley, INK);
+    painter.galley(rect.min + Vec2::new(9.0, 4.0), galley, ink);
 }
 
 /// The space that the bubble with an errand above `bottom` takes.
 fn errand_width(painter: &Painter, errand: &Errand) -> (std::sync::Arc<egui::Galley>, Vec2) {
-    let galley = truncated_galley(painter, &errand.text, ui_font(Weight::Medium, 12.0), INK, 190.0);
+    let galley = truncated_galley(painter, &errand.text, ui_font(Weight::Medium, 12.0), INK, ui_row(190.0));
     let size = Vec2::new(galley.size().x + 38.0, galley.size().y + 10.0);
     (galley, size)
 }
@@ -963,7 +980,7 @@ fn paint_errands(ui: &Ui, scene: &Scene, heads: &[(&str, Rect)], t: f32) {
         .iter()
         .filter(|(_, space)| ui.clip_rect().x_range().contains(space.center().x))
         .filter_map(|(id, space)| Some((scene.errands.get(*id)?, *space)))
-        .filter(|(errand, _)| t - errand.since < ERRAND_LIFE)
+        .filter(|(errand, _)| (0.0..ERRAND_LIFE).contains(&(t - errand.since)))
         .collect();
     fresh.sort_by(|a, b| b.0.since.total_cmp(&a.0.since));
     let mut taken: Vec<Rect> = Vec::new();
@@ -983,7 +1000,8 @@ fn paint_errands(ui: &Ui, scene: &Scene, heads: &[(&str, Rect)], t: f32) {
         taken.push(area);
         let rect = life::bubble(painter, bottom, size, Color32::from_white_alpha((240.0 * shown) as u8));
         paint_icon(ui, errand.icon, rect.left_center() + Vec2::new(17.0, 0.0), 14.0, INK.gamma_multiply(shown));
-        painter.galley_with_override_text_color(rect.min + Vec2::new(29.0, 5.0), galley, INK.gamma_multiply(shown));
+        let text_y = rect.top() + (rect.height() - galley.size().y) * 0.5;
+        painter.galley_with_override_text_color(Pos2::new(rect.left() + 29.0, text_y), galley, INK.gamma_multiply(shown));
     }
 }
 
@@ -1005,20 +1023,34 @@ fn errand(state: &AppState, id: &str) -> Option<(Icon, String)> {
 }
 
 /// What an agent is up to, for the note above it.
+#[cfg(test)]
 fn doing(state: &AppState, id: &str) -> String {
+    doing_at(state, id, jiff::Timestamp::now().as_second())
+}
+
+fn doing_at(state: &AppState, id: &str, now_secs: i64) -> String {
     let snap = &state.agents[id].snapshot;
-    let first = |text: &str| text.lines().next().unwrap_or_default().to_owned();
+    let first_non_empty = |text: &str| text.lines().map(str::trim).find(|line| !line.is_empty());
     match snap.agent_status() {
         AgentStatus::NeedsInput => {
             let request = snap.pending_permissions.iter().flatten().next();
-            format!("Waiting for you: {}", first(&request.map(asked).unwrap_or_default()))
+            let detail = request.map(asked).unwrap_or_default();
+            match first_non_empty(&detail) {
+                Some(line) => format!("Waiting for you: {line}"),
+                None => "Waiting for your input".to_owned(),
+            }
         }
         AgentStatus::Running => errand(state, id).map_or_else(|| "Walking and working".to_owned(), |(_, text)| text),
         AgentStatus::RateLimited => "Has an ice cream until there is quota again".to_owned(),
-        AgentStatus::Failed => first(snap.last_error.as_deref().unwrap_or("Failed")),
+        AgentStatus::Failed => snap
+            .last_error
+            .as_deref()
+            .and_then(first_non_empty)
+            .unwrap_or("Failed")
+            .to_owned(),
         AgentStatus::Unread => "Finished, and has something to show you".to_owned(),
         AgentStatus::Idle => match state.agents[id].updated_secs {
-            Some(secs) => match relative_time(secs, jiff::Timestamp::now().as_second()).as_str() {
+            Some(secs) => match relative_time(secs, now_secs).as_str() {
                 "now" => "Just sat down".to_owned(),
                 ago => format!("Dozing for {ago}"),
             },
@@ -1027,24 +1059,130 @@ fn doing(state: &AppState, id: &str) -> String {
     }
 }
 
-/// A dark label above `bottom` with lines up to `most` wide, kept inside `within`.
-fn paint_note(painter: &Painter, bottom: Pos2, within: Rect, most: f32, lines: &[(&str, f32, Color32)]) {
+fn note_radius(p: &Palette) -> CornerRadius {
+    if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(10)
+    }
+}
+
+fn note_chrome(p: &Palette) -> (Color32, Color32, CornerRadius) {
+    let alpha = if p.high_contrast || p.eink || p.win2k || p.macos9 || p.nextstep { 255 } else { 232 };
+    let fill = Color32::from_rgba_unmultiplied(p.surface1.r(), p.surface1.g(), p.surface1.b(), alpha);
+    let border = if p.high_contrast { p.border_focus } else { p.surface1.blend(p.border_accent) };
+    (fill, border, note_radius(p))
+}
+
+fn paint_focus_outline(painter: &Painter, p: &Palette, rect: Rect) {
+    let radius = if p.macos9 || p.win2k || p.nextstep { CornerRadius::ZERO } else { CornerRadius::same(8) };
+    painter.rect_stroke(
+        rect.expand(4.0),
+        radius,
+        Stroke::new(2.0, p.surface0.gamma_multiply(0.8)),
+        egui::StrokeKind::Outside,
+    );
+    painter.rect_stroke(rect.expand(3.0), radius, Stroke::new(1.5, p.border_focus), egui::StrokeKind::Outside);
+}
+
+/// Layouts and paints a themed overlay card inside `within`, delegating vertical placement to `place_top`.
+fn paint_note_box(
+    painter: &Painter,
+    p: &Palette,
+    within: Rect,
+    most: f32,
+    lines: &[(&str, f32, Color32)],
+    place: impl FnOnce(Rect, Vec2) -> Pos2,
+) -> Rect {
+    let inner = within.shrink(8.0);
+    if inner.width() <= 24.0 || inner.height() <= 14.0 {
+        return Rect::NOTHING;
+    }
+    let max_text = most.min(inner.width() - 24.0);
     let font = |i: usize, size| ui_font(if i == 0 { Weight::SemiBold } else { Weight::Regular }, size);
-    let rows: Vec<_> =
-        lines.iter().enumerate().map(|(i, (text, size, color))| truncated_galley(painter, text, font(i, *size), *color, most)).collect();
-    let width = rows.iter().map(|row| row.size().x).fold(0.0, f32::max) + 24.0;
-    let height = rows.iter().map(|row| row.size().y + 2.0).sum::<f32>() + 14.0;
-    let within = within.shrink(8.0);
-    let left = (bottom.x - width * 0.5).min(within.right() - width).max(within.left());
-    let top = (bottom.y - height).max(within.top());
-    let rect = Rect::from_min_size(Pos2::new(left, top).round(), Vec2::new(width, height));
-    painter.rect_filled(rect, CornerRadius::same(10), Color32::from_rgba_unmultiplied(14, 15, 26, 225));
+    let rows: Vec<_> = lines
+        .iter()
+        .filter(|(text, _, _)| !text.is_empty())
+        .enumerate()
+        .map(|(i, (text, size, color))| (truncated_galley(painter, text, font(i, *size), *color, max_text), *color))
+        .collect();
+    if rows.is_empty() {
+        return Rect::NOTHING;
+    }
+    let size = Vec2::new(
+        (rows.iter().map(|(row, _)| row.size().x).fold(0.0, f32::max) + 24.0).min(inner.width()),
+        rows.iter().map(|(row, _)| row.size().y + 2.0).sum::<f32>() + 14.0,
+    );
+    let min = place(inner, size);
+    let rect = Rect::from_min_size(min.round(), size);
+    let (fill, border, radius) = note_chrome(p);
+    painter.rect(rect, radius, fill, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    if let Some(g) = p.glass {
+        super::glass::paint_glass_overlay_chrome(painter, rect, f32::from(radius.nw), g, 0.85);
+    }
     let mut y = rect.top() + 8.0;
-    for (row, (_, _, color)) in rows.into_iter().zip(lines) {
+    for (row, color) in rows {
         let next = y + row.size().y + 2.0;
-        painter.galley(Pos2::new(rect.left() + 12.0, y), row, *color);
+        painter.galley(Pos2::new(rect.left() + 12.0, y), row, color);
         y = next;
     }
+    rect
+}
+
+/// Places a themed overlay label above `anchor` when there is clear room above the top HUD
+/// (`top_clearance`), otherwise flips it below `anchor` so high sky props (sun, moon, balloon)
+/// never cover themselves or the top HUD.
+fn paint_note_near(
+    painter: &Painter,
+    p: &Palette,
+    anchor: Rect,
+    within: Rect,
+    top_clearance: f32,
+    most: f32,
+    lines: &[(&str, f32, Color32)],
+) -> Rect {
+    paint_note_box(painter, p, within, most, lines, |inner, size| {
+        let left = (anchor.center().x - size.x * 0.5).min(inner.right() - size.x).max(inner.left());
+        let above_top = anchor.top() - 8.0 - size.y;
+        let below_top = anchor.bottom() + 8.0;
+        let top = if above_top >= top_clearance.max(inner.top()) {
+            above_top
+        } else if below_top + size.y <= inner.bottom() {
+            below_top
+        } else {
+            above_top.max(inner.top()).min((inner.bottom() - size.y).max(inner.top()))
+        };
+        Pos2::new(left, top)
+    })
+}
+
+/// A themed overlay label above `bottom` with lines up to `most` wide, kept inside `within`.
+fn paint_note(painter: &Painter, p: &Palette, bottom: Pos2, within: Rect, most: f32, lines: &[(&str, f32, Color32)]) -> Rect {
+    paint_note_box(painter, p, within, most, lines, |inner, size| {
+        let left = (bottom.x - size.x * 0.5).min(inner.right() - size.x).max(inner.left());
+        let top = (bottom.y - size.y).max(inner.top());
+        Pos2::new(left, top)
+    })
+}
+
+fn show_close_button(ui: &mut Ui, p: &Palette, hud_bounds: Rect) -> (Rect, bool) {
+    let close_box = ui_row(34.0);
+    let close_rect = Rect::from_min_size(
+        Pos2::new(hud_bounds.right() - 8.0 - close_box, hud_bounds.top() + 8.0).round(),
+        Vec2::splat(close_box),
+    );
+    let (close_fill, close_border, close_radius) = note_chrome(p);
+    ui.painter().rect(close_rect, close_radius, close_fill, Stroke::new(1.0, close_border), egui::StrokeKind::Inside);
+    if let Some(g) = p.glass {
+        super::glass::paint_glass_overlay_chrome(ui.painter(), close_rect, f32::from(close_radius.nw), g, 0.85);
+    }
+    let clicked = IconButton::new(Icon::X, "Close stroll")
+        .shortcut("Esc")
+        .show_at(ui, p, close_rect.center(), ui.scope_id().with("stroll_close"))
+        .clicked();
+    (close_rect, clicked)
 }
 
 fn summary(people: &[Person], home: usize) -> String {
@@ -1097,14 +1235,14 @@ fn format_clock(hour: f32) -> String {
 
 /// Full-window promenade overlay when open.
 pub fn show(ctx: &egui::Context, state: &mut AppState) {
+    if state.command_center.open {
+        // The palette takes the focus; keep the scene intact while it is open.
+        return;
+    }
     // It is put back at the end of the frame, which saves a copy.
     let Some(mut scene) = ctx.data_mut(|d| d.remove_temp::<Scene>(scene_id())) else {
         return;
     };
-    if state.command_center.open {
-        // The palette takes the focus.
-        return;
-    }
     if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         close(ctx, state);
         return;
@@ -1141,11 +1279,15 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
     scene.boat_phase += dt * if boosting { 24.0 } else { 5.0 };
 
     let screen = ctx.viewport_rect();
+    if !screen.is_positive() {
+        ctx.data_mut(|d| d.insert_temp(scene_id(), scene));
+        return;
+    }
     let hour = scene.hour_override.unwrap_or(live_hour);
     let (top, low, dark) = sky(hour);
     let mut stage = Stage::new(screen, dark);
     let pointer = ctx.pointer_hover_pos();
-    let toward = pointer.map_or(0.0, |at| 0.5 - (at.x - screen.left()) / screen.width());
+    let toward = pointer.map_or(0.0, |at| (0.5 - (at.x - screen.left()) / screen.width().max(1.0)).clamp(-0.5, 0.5));
     scene.lean += (toward - scene.lean) * (1.0 - (-3.5 * dt).exp());
     // The other side of the bay also slides into place when the scene opens.
     let arrival = if still { 0.0 } else { (-2.6 * t).exp() };
@@ -1192,16 +1334,24 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
     let burns = t < scene.burner_until;
     scene.balloon_lift += (f32::from(u8::from(burns)) - scene.balloon_lift) * (1.0 - (-dt * if burns { 0.9 } else { 0.12 }).exp());
 
+    let p = state.palette;
     let mut chosen = None;
+    let mut wants_close = false;
     egui::Area::new(Id::unique("stroll_area")).fade_in(!still).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
         ui.set_opacity(if still { 1.0 } else { (t / 0.35).clamp(0.0, 1.0) });
         // Block focus and clicks behind the scene.
         ctx.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
         let bg_resp = ui.allocate_response(screen.size(), Sense::click());
         let painter = ui.painter().clone();
+        let hud_bounds = screen.shrink(8.0);
         let Some(art) = scene.art.get() else {
             gradient(&painter, screen, top, low);
-            super::widgets::paint_spinner(&painter, screen.center(), 13.0, Color32::WHITE, now);
+            let spinner_color = if dark < 0.35 { INK } else { Color32::WHITE };
+            super::widgets::paint_spinner(&painter, screen.center(), 13.0, spinner_color, now);
+            let loading_lines = [("Loading stroll…", 13.0, p.foreground)];
+            paint_note(&painter, &p, screen.center() + Vec2::new(0.0, ui_row(58.0)), screen, ui_row(200.0), &loading_lines);
+            let (_, closed) = show_close_button(ui, &p, hud_bounds);
+            wants_close = closed;
             return;
         };
         let (orb_rect, sea_rect) = paint_sky(art, &painter, &stage, (top, low), (hour, moon), t, &scene);
@@ -1219,11 +1369,16 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
         // Those in front cover those behind them. People always take a click first.
         let works = people.iter().any(|person| person.status == AgentStatus::Running);
         let encore = t < scene.life.encore;
-        let orb_resp = ui.interact(orb_rect, ui.scope_id().with("stroll_orb"), Sense::drag());
-        let balloon_resp = thing(ui, balloon_rect, "Hot-air balloon");
-        let boat_resp = thing(ui, boat_rect, "Bay sloop");
-        let cart_resp = thing(ui, cart_rect, "Ice cream cart");
-        let cat_resp = thing(ui, cat_rect, "The sea-wall cat");
+        let orb_name = if by_day { "The sun" } else { sky::moon_name(moon) };
+        let orb_resp = ui.interact(orb_rect, ui.scope_id().with("stroll_orb"), Sense::click_and_drag());
+        orb_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, orb_name));
+        if orb_resp.has_focus() {
+            paint_focus_outline(&painter, &p, orb_rect);
+        }
+        let balloon_resp = thing(ui, &p, balloon_rect, "Hot-air balloon");
+        let boat_resp = thing(ui, &p, boat_rect, "Bay sloop");
+        let cart_resp = thing(ui, &p, cart_rect, "Ice cream cart");
+        let cat_resp = thing(ui, &p, cat_rect, "The sea-wall cat");
 
         enum Actor<'a> {
             Person(&'a Person),
@@ -1249,12 +1404,12 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 }
                 Actor::Guitarist => {
                     let rect = life::paint_guitarist(art, &painter, &stage, works || encore, encore, t);
-                    guitar_resp = Some((rect, thing(ui, rect, "The guitarist")));
+                    guitar_resp = Some((rect, thing(ui, &p, rect, "The guitarist")));
                     continue;
                 }
                 Actor::Dog => {
                     if let Some(rect) = scene.life.dog.paint(art, &painter, &stage, t) {
-                        dog_resp = Some((rect, thing(ui, rect, "The dog")));
+                        dog_resp = Some((rect, thing(ui, &p, rect, "The dog")));
                     }
                     continue;
                 }
@@ -1292,6 +1447,12 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             let resp = ui.interact(space, ui.scope_id().with(&person.id), Sense::click());
             let title = entry.snapshot.display_title();
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+            if resp.has_focus() {
+                paint_focus_outline(&painter, &p, space);
+            } else if resp.hovered() && state.selected_agent_id.as_ref() != Some(&person.id) {
+                let ring = Vec2::new(20.0, 5.8) * person.size;
+                painter.add(Shape::ellipse_stroke(walker.at, ring, Stroke::new(1.5, p.border_focus.gamma_multiply(0.75))));
+            }
             if resp.hovered() || resp.has_focus() {
                 hovered_any_person = true;
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1311,6 +1472,8 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             let dx = orb_resp.drag_delta().x;
             let span = (screen.width() - 180.0).max(1.0);
             scene.nudge_hour(live_hour, dx / span * 13.0);
+        } else if orb_resp.clicked() {
+            scene.cycle_time_preset();
         }
 
         // What to say about the thing at the pointer or with the focus.
@@ -1321,14 +1484,25 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
             }
             resp.clicked()
         };
-        if orb_resp.hovered() && !orb_resp.dragged() {
-            let name = if by_day { "The sun" } else { sky::moon_name(moon) };
-            touched(&orb_resp, orb_rect, name, &|| "Drag across the sky to change the hour".to_owned());
+        if (orb_resp.hovered() || orb_resp.has_focus()) && !orb_resp.dragged() {
+            touched(&orb_resp, orb_rect, orb_name, &|| "Drag to scrub time · click to cycle".to_owned());
         }
-        if touched(&balloon_resp, balloon_rect, "Hot-air balloon", &|| "Click to fire the burner".to_owned()) {
+        if touched(
+            &balloon_resp,
+            balloon_rect,
+            "Hot-air balloon",
+            &|| if still { "Drifting across the bay" } else { "Click to fire the burner" }.to_owned(),
+        ) && !still
+        {
             scene.burner_until = t + 2.6;
         }
-        if touched(&boat_resp, boat_rect, "Bay sloop", &|| "Click for a gust of wind".to_owned()) {
+        if touched(
+            &boat_resp,
+            boat_rect,
+            "Bay sloop",
+            &|| if still { "Sailing across the bay" } else { "Click for a gust of wind" }.to_owned(),
+        ) && !still
+        {
             scene.boat_boost_until = t + 2.4;
             scene.add_ripple(boat_rect.center_bottom(), t);
         }
@@ -1339,26 +1513,117 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
         };
         touched(&cart_resp, cart_rect, "Ice cream cart", &waiting);
         let cat = scene.life.cat;
-        if touched(&cat_resp, cat_rect, "The sea-wall cat", &|| cat.describe(t)) {
+        if touched(&cat_resp, cat_rect, "The sea-wall cat", &|| cat.describe(t)) && !still {
             scene.life.cat.pet(t);
         }
         if let Some((rect, resp)) = guitar_resp {
-            let mood = || if works { "Plays while your agents work · click for an encore" } else { "Rests until someone works · click for a song" }.to_owned();
-            if touched(&resp, rect, "The guitarist", &mood) {
+            let mood = || match (works, still) {
+                (true, true) => "Plays while your agents work",
+                (false, true) => "Rests until someone works",
+                (true, false) => "Plays while your agents work · click for an encore",
+                (false, false) => "Rests until someone works · click for a song",
+            }
+            .to_owned();
+            if touched(&resp, rect, "The guitarist", &mood) && !still {
                 scene.life.encore = t + 7.0;
             }
         }
         if let Some((rect, resp)) = dog_resp {
             let friend = scene.life.dog.friend.as_ref().and_then(|id| state.agents.get(id));
             let mood = || friend.map_or_else(|| "Waits for someone to walk with".to_owned(), |entry| format!("Walks with {}", entry.snapshot.display_title()));
-            if touched(&resp, rect, "The dog", &mood) {
+            if touched(&resp, rect, "The dog", &mood) && !still {
                 scene.life.dog.call(t);
             }
         }
 
+        let greeting = match hour {
+            _ if clock.new_year == Some(true) => "¡Feliz año nuevo!",
+            _ if clock.new_year == Some(false) => "The last stroll of the year",
+            5.0..12.0 => "A morning stroll",
+            12.0..18.0 => "An afternoon stroll",
+            _ => "An evening stroll",
+        };
+        let text = summary(&people, home);
+        let lines = [(greeting, 17.0, p.foreground), (text.as_str(), 13.0, p.foreground_muted)];
+        let (close_rect, closed) = show_close_button(ui, &p, hud_bounds);
+        wants_close = closed;
+        let show_hint = screen.width() >= 480.0;
+        let hint_rect = if show_hint {
+            let clock_label = format_clock(hour);
+            let time_line =
+                if scene.hour_override.is_some() { format!("{clock_label} · T cycle · R live") } else { format!("{clock_label} · T / ← → time") };
+            let keys = if still { "Esc back" } else { "F fireworks · Esc back" };
+            let hint = [(time_line.as_str(), 12.0, p.foreground), (keys, 11.5, p.foreground_muted)];
+            let hint_within = hud_bounds.with_max_x((close_rect.left() - 2.0).max(hud_bounds.left() + 80.0));
+            let hint_max = (screen.width() * 0.42).clamp(ui_row(160.0), ui_row(260.0));
+            let rect = paint_note(&painter, &p, hint_within.right_top(), hint_within, hint_max, &hint);
+            if rect.is_positive() {
+                let hint_resp = ui.interact(rect, ui.scope_id().with("stroll_time_hud"), Sense::click());
+                hint_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Time of day: {clock_label}"))
+                });
+                if hint_resp.has_focus() {
+                    paint_focus_outline(&painter, &p, rect);
+                } else if hint_resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    let border = if p.high_contrast { p.border_focus } else { p.border_accent };
+                    painter.rect_filled(rect, note_radius(&p), hover_fill(&p));
+                    painter.rect_stroke(rect, note_radius(&p), Stroke::new(1.0, border), egui::StrokeKind::Inside);
+                }
+                if hint_resp.clicked() {
+                    scene.cycle_time_preset();
+                } else if hint_resp.secondary_clicked() {
+                    scene.hour_override = None;
+                }
+                tooltip(hint_resp, &p, "Click to cycle time · Right-click for live time", None);
+            }
+            rect
+        } else {
+            Rect::NOTHING
+        };
+        let title_right = if hint_rect.is_positive() {
+            hint_rect.left() - 10.0
+        } else {
+            close_rect.left() - 10.0
+        }
+        .max(hud_bounds.left() + 96.0);
+        let title_within = hud_bounds.with_max_x(title_right);
+        let title_max = (title_within.width() - 40.0).max(80.0);
+        let title_rect = paint_note(&painter, &p, title_within.left_top(), title_within, title_max, &lines);
+        if title_rect.is_positive() {
+            let _ = ui.interact(title_rect, ui.scope_id().with("stroll_title_hud"), Sense::click());
+        }
+
+        // Paint hover/focus tooltips above the top HUD and flip below high sky props so nothing collides.
+        let hud_bottom = title_rect
+            .bottom()
+            .max(hint_rect.bottom())
+            .max(close_rect.bottom())
+            + 8.0;
+        if let Some((id, space)) = &note {
+            let entry = &state.agents[id];
+            let project_color = p.status_text(entry.identity().0, p.surface1);
+            let lines = [
+                (entry.snapshot.display_title(), 14.0, p.foreground),
+                (&doing_at(state, id, clock.secs), 12.5, p.foreground_muted),
+                (&entry.project_label, 12.0, project_color),
+            ];
+            paint_note_near(&painter, &p, *space, screen, hud_bottom, ui_row(340.0), &lines);
+        } else if let Some((rect, name, text)) = &about {
+            if !still && *name != "Ice cream cart" && !orb_resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let lines = [(*name, 13.5, p.foreground), (text.as_str(), 12.0, p.foreground_muted)];
+            paint_note_near(&painter, &p, *rect, screen, hud_bottom, ui_row(320.0), &lines);
+        }
+
         // Click water for ripples, the night sky for a shooting star, and near the pigeons to scare them.
-        if bg_resp.clicked()
+        if !still
+            && bg_resp.clicked()
             && let Some(pos) = bg_resp.interact_pointer_pos()
+            && !close_rect.contains(pos)
+            && !hint_rect.contains(pos)
+            && !title_rect.contains(pos)
         {
             if sea_rect.contains(pos) {
                 scene.add_ripple(pos, t);
@@ -1372,40 +1637,11 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
                 scene.life.flock.startle(&stage, pos, 120.0, t);
             }
         }
-
-        let soft = Color32::from_rgb(196, 198, 214);
-        if let Some((id, space)) = &note {
-            let entry = &state.agents[id];
-            let lines = [
-                (entry.snapshot.display_title(), 14.0, Color32::WHITE),
-                (&doing(state, id), 12.5, soft),
-                (&entry.project_label, 12.0, entry.identity().0.lerp_to_gamma(Color32::WHITE, 0.45)),
-            ];
-            paint_note(&painter, space.center_top() - Vec2::new(0.0, 8.0), screen, 340.0, &lines);
-        } else if let Some((rect, name, text)) = &about {
-            if *name != "Ice cream cart" && !orb_resp.hovered() {
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            let lines = [(*name, 13.5, Color32::WHITE), (text.as_str(), 12.0, soft)];
-            paint_note(&painter, rect.center_top() - Vec2::new(0.0, 8.0), screen, 320.0, &lines);
-        }
-        let greeting = match hour {
-            _ if clock.new_year == Some(true) => "¡Feliz año nuevo!",
-            _ if clock.new_year == Some(false) => "The last paseo of the year",
-            5.0..12.0 => "A morning paseo",
-            12.0..18.0 => "An afternoon paseo",
-            _ => "An evening paseo",
-        };
-        let text = summary(&people, home);
-        let lines = [(greeting, 17.0, Color32::WHITE), (text.as_str(), 13.0, soft)];
-        paint_note(&painter, screen.left_top(), screen.shrink(8.0), screen.width() - 250.0, &lines);
-        let clock = format_clock(hour);
-        let time_line =
-            if scene.hour_override.is_some() { format!("{clock} · T cycle · R live") } else { format!("{clock} · T / ← → time") };
-        let keys = if still { "Esc back" } else { "F fireworks · Esc back" };
-        let hint = [(time_line.as_str(), 12.0, Color32::WHITE), (keys, 11.5, soft)];
-        paint_note(&painter, screen.right_top(), screen.shrink(8.0), 210.0, &hint);
     });
+    if wants_close {
+        close(ctx, state);
+        return;
+    }
     ctx.data_mut(|d| d.insert_temp(scene_id(), scene));
     if !still {
         crate::motion::next_frame(ctx);
@@ -1417,11 +1653,11 @@ pub fn show(ctx: &egui::Context, state: &mut AppState) {
 }
 
 /// Something in the scene that does something when it is clicked.
-fn thing(ui: &Ui, rect: Rect, name: &'static str) -> egui::Response {
+fn thing(ui: &Ui, p: &Palette, rect: Rect, name: &'static str) -> egui::Response {
     let resp = ui.interact(rect, ui.scope_id().with(name), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     if resp.has_focus() {
-        ui.painter().rect_stroke(rect.expand(3.0), CornerRadius::same(8), Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Outside);
+        paint_focus_outline(ui.painter(), p, rect);
     }
     resp
 }
@@ -1582,5 +1818,250 @@ mod tests {
         assert_eq!(new_year(1, 1, 0), Some(true));
         assert_eq!(new_year(1, 1, 4), None);
         assert_eq!(new_year(6, 30, 23), None);
+    }
+
+    #[test]
+    fn needs_input_without_permission_detail_has_clean_copy() {
+        let (_, mut state) = crate::ui::tests::test_ctx_and_state();
+        let entry = state.agents.get_mut("agent-0").unwrap();
+        entry.snapshot.status = "running".into();
+        entry.snapshot.pending_permissions = Some(vec![crate::protocol::AgentPermissionRequest {
+            id: "p1".into(),
+            title: Some(String::new()),
+            ..Default::default()
+        }]);
+        let line = doing(&state, "agent-0");
+        assert_eq!(line, "Waiting for your input");
+        assert!(!line.ends_with(':'));
+    }
+
+    #[test]
+    fn close_button_exits_stroll_and_hud_uses_stroll_copy() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        ctx.enable_accesskit();
+        open(&ctx);
+        let run = |state: &mut AppState, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(980.0, 720.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| show(ui.ctx(), state));
+            let tree = out.platform_output.accesskit_update.take().unwrap();
+            let texts: Vec<String> = out
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            out.drop_without_applying_deltas();
+            (tree, texts)
+        };
+        let (tree, texts) = run(&mut state, vec![]);
+        assert!(is_open(&ctx));
+        assert!(
+            !texts.iter().any(|t| t.to_ascii_lowercase().contains("paseo")),
+            "HUD copy should use stroll rather than paseo: {texts:?}"
+        );
+        let close_pos = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some("Close stroll")).then(|| {
+                    let b = node.bounds().unwrap();
+                    Pos2::new((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5)
+                })
+            })
+            .expect("Close stroll button");
+        run(&mut state, vec![egui::Event::PointerMoved(close_pos)]);
+        for pressed in [true, false] {
+            run(
+                &mut state,
+                vec![egui::Event::PointerButton {
+                    pos: close_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        assert!(!is_open(&ctx));
+    }
+
+    #[test]
+    fn standing_agents_spread_evenly_when_capped() {
+        let (_, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.agents.clear();
+        state.sorted_agent_ids.clear();
+        // 50 running + 20 failed = 70 total, so only 10 failed fit in MOST (60).
+        for i in 0..70 {
+            let id = format!("agent-{i}");
+            let status = if i < 50 { "running" } else { "error" };
+            let snap = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "title": id,
+                "status": status,
+                "cwd": "/repo",
+            }))
+            .unwrap();
+            state.agents.insert(id.clone(), crate::state::AgentEntry::from_snapshot(snap, None));
+            state.sorted_agent_ids.push(id);
+        }
+        let stage = stage();
+        let (people, home) = cast(&state, &stage);
+        assert_eq!(people.len(), MOST);
+        assert_eq!(home, 10);
+        let xs: Vec<f32> = people
+            .iter()
+            .filter(|person| person.status == AgentStatus::Failed)
+            .map(|person| person.place.unwrap().x)
+            .collect();
+        assert_eq!(xs.len(), 10);
+        let left = life::guitarist_at(&stage).x.max(stage.view.left()) + 40.0;
+        let expected_mid = (left + stage.view.right()) * 0.5;
+        let actual_mid = (xs.first().unwrap() + xs.last().unwrap()) * 0.5;
+        assert!((actual_mid - expected_mid).abs() < 1.0, "{actual_mid} vs {expected_mid}");
+    }
+
+    #[test]
+    fn time_hud_click_cycles_preset_and_loading_state_exposes_close_button() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        ctx.enable_accesskit();
+
+        // Loading state (no art yet) still exposes Close stroll button.
+        ctx.data_mut(|d| d.insert_temp(scene_id(), Scene::default()));
+        let run = |state: &mut AppState, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(980.0, 720.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| show(ui.ctx(), state));
+            let tree = out.platform_output.accesskit_update.take().unwrap();
+            out.drop_without_applying_deltas();
+            tree
+        };
+        let tree = run(&mut state, vec![]);
+        let close_pos = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.label() == Some("Close stroll")).then(|| {
+                    let b = node.bounds().unwrap();
+                    Pos2::new((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5)
+                })
+            })
+            .expect("Close stroll button while loading");
+        run(&mut state, vec![egui::Event::PointerMoved(close_pos)]);
+        for pressed in [true, false] {
+            run(
+                &mut state,
+                vec![egui::Event::PointerButton {
+                    pos: close_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        assert!(!is_open(&ctx));
+
+        // Loaded scene: clicking the time HUD cycles the time preset, secondary click resets to live.
+        open(&ctx);
+        let tree = run(&mut state, vec![]);
+        let time_pos = tree
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                node.label()
+                    .is_some_and(|label| label.starts_with("Time of day:"))
+                    .then(|| {
+                        let b = node.bounds().unwrap();
+                        Pos2::new((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5)
+                    })
+            })
+            .expect("Time of day HUD button");
+        run(&mut state, vec![egui::Event::PointerMoved(time_pos)]);
+        for pressed in [true, false] {
+            run(
+                &mut state,
+                vec![egui::Event::PointerButton {
+                    pos: time_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        assert!(ctx.data(|d| d.get_temp::<Scene>(scene_id())).unwrap().hour_override.is_some());
+
+        for pressed in [true, false] {
+            run(
+                &mut state,
+                vec![egui::Event::PointerButton {
+                    pos: time_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        assert!(ctx.data(|d| d.get_temp::<Scene>(scene_id())).unwrap().hour_override.is_none());
+    }
+
+    #[test]
+    fn doing_falls_back_cleanly_on_blank_errors_and_multiline_permissions() {
+        let (_, mut state) = crate::ui::tests::test_ctx_and_state();
+        let entry = state.agents.get_mut("agent-0").unwrap();
+        entry.snapshot.status = "error".into();
+        entry.snapshot.last_error = Some("   \n\t  ".into());
+        assert_eq!(doing(&state, "agent-0"), "Failed");
+
+        entry.snapshot.last_error = Some("\n  Connection reset  \nstack trace".into());
+        assert_eq!(doing(&state, "agent-0"), "Connection reset");
+    }
+
+    #[test]
+    fn errand_lookup_recovers_after_backward_clock_jump() {
+        let (_, mut state) = crate::ui::tests::test_ctx_and_state();
+        let report = |state: &mut AppState, status: &str| {
+            let progress = serde_json::json!({ "percent": 50, "status": status });
+            state.agents.get_mut("agent-0").unwrap().snapshot.metadata.insert(crate::protocol::AGENT_PROGRESS_METADATA_KEY.into(), progress);
+        };
+        report(&mut state, "Still step");
+        let (people, _) = cast(&state, &stage());
+        let mut scene = Scene::default();
+        scene.look_up_errands(&state, &people, STILL_AT);
+        assert_eq!(scene.errands["agent-0"].text, "Still step · 50%");
+
+        report(&mut state, "Live step");
+        scene.look_up_errands(&state, &people, 2.0);
+        assert_eq!(scene.errands["agent-0"].text, "Live step · 50%");
+        assert_eq!(scene.errands["agent-0"].since, 2.0);
+    }
+
+    #[test]
+    fn hover_note_flips_below_high_sky_props_to_clear_top_hud() {
+        let (ctx, state) = crate::ui::tests::test_ctx_and_state();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(980.0, 720.0));
+        let high_orb = Rect::from_center_size(Pos2::new(490.0, 70.0), Vec2::splat(64.0));
+        let mut placed = Rect::NOTHING;
+        let out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                let lines = [
+                    ("The sun", 13.5, state.palette.foreground),
+                    ("Drag to scrub time", 12.0, state.palette.foreground_muted),
+                ];
+                placed = paint_note_near(ui.painter(), &state.palette, high_orb, screen, 76.0, 320.0, &lines);
+            },
+        );
+        out.drop_without_applying_deltas();
+        assert!(
+            placed.top() >= high_orb.bottom(),
+            "tooltip {placed:?} should flip below high sky prop {high_orb:?}"
+        );
     }
 }

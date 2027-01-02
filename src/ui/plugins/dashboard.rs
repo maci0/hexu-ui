@@ -30,13 +30,30 @@ struct Display {
 #[derive(Default)]
 pub struct Dashboard {
     display: Display,
-    key: Option<(u64, Display, usize, u32, i64)>,
+    key: Option<(u64, Display, usize, u32, i64, u64)>,
     rows: Vec<Row>,
     ready: usize,
     total: usize,
     planning: bool,
     order_requested: bool,
     plan: Vec<(i64, String)>,
+}
+
+fn hash_order(order: &Value) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = crate::ui::widgets::FxHasher::default();
+    if let Some(map) = order.as_object() {
+        for (family, ids) in map {
+            family.hash(&mut hasher);
+            if let Some(arr) = ids.as_array() {
+                arr.len().hash(&mut hasher);
+                for id in arr {
+                    id.as_str().unwrap_or_default().hash(&mut hasher);
+                }
+            }
+        }
+    }
+    hasher.finish()
 }
 
 struct Row {
@@ -353,7 +370,15 @@ impl Dashboard {
         now: i64,
     ) -> bool {
         let now = now.div_euclid(60) * 60;
-        let key = (revision, self.display.clone(), columns, crate::theme::ui_px(100.0).to_bits(), now / 60);
+        let order_hash = if self.display.sort == Sort::Custom { hash_order(order) } else { 0 };
+        let key = (
+            revision,
+            self.display.clone(),
+            columns,
+            crate::theme::ui_px(100.0).to_bits(),
+            now / 60,
+            order_hash,
+        );
         if self.key.as_ref() == Some(&key) {
             return false;
         }
@@ -638,13 +663,28 @@ fn card(
 ) -> Option<AccountAction> {
     let rect = ui.max_rect();
     ui.set_clip_rect(ui.clip_rect().intersect(rect));
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        8
+    };
+    let fill = if let Some(g) = p.glass {
+        Color32::from_rgba_unmultiplied(p.surface1.r(), p.surface1.g(), p.surface1.b(), g.card_alpha)
+    } else {
+        p.surface1
+    };
     ui.painter().rect(
         rect,
-        if p.win2k { 0 } else { 8 },
-        p.surface1,
+        radius,
+        fill,
         Stroke::new(1.0, p.border),
         egui::StrokeKind::Inside,
     );
+    if let Some(g) = p.glass {
+        crate::ui::glass::paint_glass_overlay_chrome(ui.painter(), rect, f32::from(radius), g, 0.78);
+    }
     let inside = rect.shrink2(Vec2::new(12.0, if look == Look::Card { 12.0 } else { ui_row(10.0) }));
     let mut body = ui.new_child(egui::UiBuilder::new().max_rect(inside).layout(Layout::top_down(Align::Min)));
     let ui = &mut body;
@@ -659,7 +699,14 @@ fn card(
         indicator.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{} · {}", a.label, status.replace('_', " ")))
         });
-        ui.painter().rect_filled(avatar, 6, crate::ui::widgets::neutral_fill(p));
+        let avatar_radius = if p.win2k || p.macos9 || p.nextstep {
+            0
+        } else if p.winxp {
+            3
+        } else {
+            6
+        };
+        ui.painter().rect_filled(avatar, avatar_radius, crate::ui::widgets::neutral_fill(p));
         let initial = a.label.chars().next().unwrap_or('?').to_uppercase().to_string();
         paint_cached_text(
             ui.painter(),
@@ -726,9 +773,11 @@ fn card(
             if look == Look::Row {
                 // One left edge for all rows, whatever buttons they have.
                 let start = inside.left() + (inside.width() * 0.34).floor();
-                let size = Vec2::new(ui.available_rect_before_wrap().right() - start, avatar.height());
+                let room = (ui.available_rect_before_wrap().right() - start).max(0.0);
+                let size = Vec2::new(room, avatar.height());
                 ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                     ui.set_width(size.x);
+                    ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
                     badges(ui, p, a, false, isolated_browser_profiles);
                     usage_line(ui, p, a);
                 });
@@ -810,7 +859,7 @@ fn card(
         text.push_str(&format!(" · updated {age}{}", if age == "now" { "" } else { " ago" }));
     }
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if IconButton::new(Icon::ChevronDown, &format!("Details for {}", a.label)).small().show(ui, p).clicked() {
+        if IconButton::new(Icon::Info, &format!("Details for {}", a.label)).small().show(ui, p).clicked() {
             action = Some(AccountAction::Ask(AccountTask::Edit(Editor::Details)));
         }
         if a.paused() {
@@ -831,8 +880,9 @@ fn card(
 
 fn display_menu(ui: &mut Ui, p: &Palette, d: &mut Display, hide: bool) -> bool {
     let mut toggle = false;
-    let button =
-        IconButton::new(Icon::ListFilter, "Account display").active(!d.filter.is_empty() || d.table).show(ui, p);
+    let button = IconButton::new(Icon::ListFilter, "Account display")
+        .active(!d.filter.is_empty() || d.table || d.sort != Sort::Priority)
+        .show(ui, p);
     egui::Popup::menu(&button).gap(4.0).align(egui::RectAlign::BOTTOM_END).show(|ui| {
         ui.set_width(ui_row(200.0));
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -884,7 +934,7 @@ pub fn show_subscriptions_screen(ui: &mut Ui, state: &mut AppState) {
                 let (title, detail) = if state.plugins_listed {
                     ("Subscriptions unavailable", "Install and enable the Subscriptions plugin on the connected daemon.")
                 } else {
-                    ("Loading subscriptions", "Waiting for the daemon's plugin list.")
+                    ("Loading subscriptions", "Waiting for the daemon’s plugin list.")
                 };
                 empty_state(ui, &p, Icon::Gauge, title, detail, None);
             }
@@ -921,7 +971,7 @@ pub fn show_subscriptions_screen(ui: &mut Ui, state: &mut AppState) {
             });
             ui.add_enabled_ui(connected && !refreshing, |ui| {
                 if refreshing {
-                    TextButton::new(ButtonKind::Secondary, "Refreshing").busy().show(ui, &p);
+                    busy_button(TextButton::new(ButtonKind::Secondary, "Refreshing"), true).show(ui, &p);
                 } else if IconButton::new(Icon::RefreshCw, "Refresh usage").show(ui, &p).clicked() {
                     refresh = Some(json!({}));
                 }
@@ -946,7 +996,10 @@ pub fn show_subscriptions_screen(ui: &mut Ui, state: &mut AppState) {
             page_header(ui, &p, "Subscriptions", &subtitle, controls);
         } else {
             page_header(ui, &p, "Subscriptions", &subtitle, |_| {});
-            ui.horizontal_wrapped(controls);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                controls(ui);
+            });
             ui.add_space(8.0);
         }
         if connected && !dash.order_requested && !subs.accounts.is_empty() {
@@ -988,8 +1041,19 @@ pub fn show_subscriptions_screen(ui: &mut Ui, state: &mut AppState) {
             }
             if dash.display.filter.is_empty() {
                 empty_state(ui, &p, Icon::Gauge, "No accounts", "Choose Add account to sign in to a provider.", None);
-            } else if TextButton::new(ButtonKind::Secondary, "Show all accounts").show(ui, &p).clicked() {
-                dash.display.filter = "";
+            } else {
+                let clear = TextButton::new(ButtonKind::Secondary, "Show all accounts");
+                if empty_state(
+                    ui,
+                    &p,
+                    Icon::ListFilter,
+                    "No matching accounts",
+                    "No accounts match the active filter.",
+                    Some(clear),
+                ) {
+                    dash.display.filter = "";
+                    ui.ctx().request_repaint();
+                }
             }
             return;
         }
@@ -1011,52 +1075,80 @@ pub fn show_subscriptions_screen(ui: &mut Ui, state: &mut AppState) {
                     let rect = Rect::from_min_size(start, Vec2::new(width, row.height));
                     let mut child = ui.new_child(egui::UiBuilder::new().id_salt(family).max_rect(rect));
                     let ui = &mut child;
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(ui_row(CONTROL_HEIGHT));
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        let name = provider_label(family);
-                        let folded = dash.display.folded.contains(family);
-                        let (fold_icon, verb) =
-                            if folded { (Icon::ChevronRight, "Expand") } else { (Icon::ChevronDown, "Collapse") };
-                        if IconButton::new(fold_icon, &format!("{verb} {name}"))
-                        .small()
-                        .show(ui, &p)
-                        .clicked()
-                        {
-                            fold = Some(family.clone());
-                        }
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                        paint_provider(ui, &p, family, r.center(), 18.0);
-                        let title =
-                            if family == "codex" && wide { "ChatGPT (Codex)".into() } else { name.clone() };
-                        ui.label(RichText::new(title).font(ui_font(Weight::SemiBold, 15.0)).color(p.foreground));
-                        ui.label(muted(&p, count.to_string()));
-                        if wide && let Some(avg) = average {
-                            ui.add_space(6.0);
-                            let tone = crate::ui::composer::usage_tone(*avg).unwrap_or(Tone::Neutral);
-                            badge(ui, &p, tone, &format!("Weekly average · {avg:.0}% used"));
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let name = provider_label(family);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(width, ui_row(CONTROL_HEIGHT)),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
                             for (icon, editor) in [
                                 (Icon::Plus, Editor::Add),
                                 (Icon::Route, Editor::Preview),
                                 (Icon::Settings, Editor::Family),
                             ] {
-                                if IconButton::new(icon, &format!("{} · {name}", editor.title()))
+                                let enabled = connected || editor != Editor::Add;
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    if IconButton::new(icon, &format!("{} · {name}", editor.title()))
+                                        .show(ui, &p)
+                                        .clicked()
+                                    {
+                                        open = Some((editor, family.clone()));
+                                    }
+                                });
+                            }
+                            ui.add_enabled_ui(connected && !refreshing, |ui| {
+                                if IconButton::new(Icon::RefreshCw, &format!("Refresh usage of {name}"))
                                     .show(ui, &p)
                                     .clicked()
                                 {
-                                    open = Some((editor, family.clone()));
+                                    refresh = Some(json!({"family":family}));
                                 }
-                            }
-                            if IconButton::new(Icon::RefreshCw, &format!("Refresh usage of {name}"))
-                                .show(ui, &p)
-                                .clicked()
-                            {
-                                refresh = Some(json!({"family":family}));
-                            }
-                        });
-                    });
+                            });
+                            let left_room = ui.available_width().max(0.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(left_room, ui_row(CONTROL_HEIGHT)),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let folded = dash.display.folded.contains(family);
+                                    let (fold_icon, verb) = if folded {
+                                        (Icon::ChevronRight, "Expand")
+                                    } else {
+                                        (Icon::ChevronDown, "Collapse")
+                                    };
+                                    if IconButton::new(fold_icon, &format!("{verb} {name}"))
+                                        .small()
+                                        .show(ui, &p)
+                                        .clicked()
+                                    {
+                                        fold = Some(family.clone());
+                                    }
+                                    let (r, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                    paint_provider(ui, &p, family, r.center(), 18.0);
+                                    let title = if family == "codex" && wide {
+                                        "ChatGPT (Codex)".into()
+                                    } else {
+                                        name.clone()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title)
+                                                .font(ui_font(Weight::SemiBold, 15.0))
+                                                .color(p.foreground),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.label(muted(&p, count.to_string()));
+                                    if wide && let Some(avg) = average {
+                                        ui.add_space(6.0);
+                                        let tone = crate::ui::composer::usage_tone(*avg).unwrap_or(Tone::Neutral);
+                                        badge(ui, &p, tone, &format!("Weekly average · {avg:.0}% used"));
+                                    }
+                                },
+                            );
+                        },
+                    );
                     if !next.is_empty() {
                         line(
                             ui,
@@ -1148,6 +1240,14 @@ mod tests {
         dash.display.folded.push("claude".into());
         assert!(dash.prepare(&view, 2, 1, &order, 60));
         assert_eq!(dash.rows.len(), 1);
+        dash.display.folded.clear();
+        dash.display.filter = "";
+        dash.display.sort = Sort::Custom;
+        let first_order = json!({"claude": ["1", "0"]});
+        let second_order = json!({"claude": ["0", "1"]});
+        assert!(dash.prepare(&view, 2, 1, &first_order, 60));
+        assert!(!dash.prepare(&view, 2, 1, &first_order, 60), "unchanged custom order must hit cache");
+        assert!(dash.prepare(&view, 2, 1, &second_order, 60), "updated custom order must invalidate cache");
     }
 
     #[test]

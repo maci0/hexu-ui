@@ -1163,14 +1163,12 @@ impl FileFilterCache {
         self.fingerprint = Some(fp);
         self.indices.clear();
 
+        let files_svc = crate::core_services::files_presentation();
         if trimmed.is_empty() {
             self.indices.extend(0..files.len());
-            self.indices.sort_by(|&a, &b| {
-                let ea = &files[a];
-                let eb = &files[b];
-                let da = ea.kind == "directory";
-                let db = eb.kind == "directory";
-                db.cmp(&da).then_with(|| cmp_ascii_ignore_case(&ea.name, &eb.name))
+            hexu_files_api::sort_indices(files_svc, &mut self.indices, |idx| {
+                let entry = &files[idx];
+                (entry.kind == "directory", entry.name.as_str())
             });
         } else {
             let needle: Vec<u8> = trimmed.bytes().map(|b| b.to_ascii_lowercase()).collect();
@@ -1182,11 +1180,14 @@ impl FileFilterCache {
                 })
                 .collect();
             scored.sort_by(|&(ia, sa), &(ib, sb)| {
-                let da = files[ia].kind == "directory";
-                let db = files[ib].kind == "directory";
-                sb.cmp(&sa)
-                    .then_with(|| db.cmp(&da))
-                    .then_with(|| cmp_ascii_ignore_case(&files[ia].name, &files[ib].name))
+                sb.cmp(&sa).then_with(|| {
+                    files_svc.compare_entries(
+                        files[ia].kind == "directory",
+                        &files[ia].name,
+                        files[ib].kind == "directory",
+                        &files[ib].name,
+                    )
+                })
             });
             self.indices.extend(scored.into_iter().map(|(idx, _)| idx));
         }
@@ -1225,16 +1226,6 @@ fn fuzzy_score(haystack: &str, needle_lower: &[u8]) -> Option<i32> {
         }
     }
     None
-}
-
-fn cmp_ascii_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
-    for (ba, bb) in a.bytes().zip(b.bytes()) {
-        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
-        if ord != std::cmp::Ordering::Equal {
-            return ord;
-        }
-    }
-    a.len().cmp(&b.len())
 }
 
 /// Compact byte size (`420 B`, `3.2 KB`, `1.4 MB`).
@@ -1392,10 +1383,14 @@ impl FileTreeCache {
                     e
                 })
                 .collect();
+            let files_svc = crate::core_services::files_presentation();
             sorted.sort_by(|a, b| {
-                let da = a.kind == "directory";
-                let db = b.kind == "directory";
-                db.cmp(&da).then_with(|| cmp_ascii_ignore_case(&a.name, &b.name))
+                files_svc.compare_entries(
+                    a.kind == "directory",
+                    &a.name,
+                    b.kind == "directory",
+                    &b.name,
+                )
             });
             owned_fallback = sorted;
             &owned_fallback

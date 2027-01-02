@@ -76,22 +76,35 @@ pub(super) fn show(
     let asking = egui::Id::unique("settings_keybindings_reset_all");
     let filter_id = egui::Id::unique("settings_keybindings_filter");
     let mut filter = ui.data(|d| d.get_temp::<String>(filter_id).unwrap_or_default());
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let reset = TextButton::new(ButtonKind::Secondary, "Reset all").icon(Icon::RotateCcw);
-        let reset = reset.enabled(!keys.overrides.is_empty());
-        let width = (ui.available_width() - reset.width(ui) - 8.0).max(120.0);
-        search_field(ui, p, "settings_keybindings_filter_field", &mut filter, "Filter shortcuts", width);
+    let reset = TextButton::new(ButtonKind::Secondary, "Reset all")
+        .icon(Icon::RotateCcw)
+        .enabled(!keys.overrides.is_empty());
+    let reset_w = reset.width(ui);
+    if ui.available_width() >= reset_w + ui_row(148.0) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let width = (ui.available_width() - reset_w - 8.0).max(120.0);
+            let field = search_field(ui, p, "settings_keybindings_filter_field", &mut filter, "Filter shortcuts", width);
+            field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), "Filter shortcuts"));
+            if reset.show(ui, p).clicked() {
+                ui.data_mut(|d| d.insert_temp(asking, true));
+                *recorder = None;
+            }
+        });
+    } else {
+        let field = search_field(ui, p, "settings_keybindings_filter_field", &mut filter, "Filter shortcuts", ui.available_width());
+        field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), "Filter shortcuts"));
+        ui.add_space(8.0);
         if reset.show(ui, p).clicked() {
             ui.data_mut(|d| d.insert_temp(asking, true));
             *recorder = None;
         }
-    });
+    }
     if !keys.overrides.is_empty() && ui.data(|d| d.get_temp::<bool>(asking)).unwrap_or(false) {
         let lost = crate::display::plural(keys.overrides.len(), "custom shortcut");
         let question = format!("Your {lost} will be lost and the defaults restored.");
         let content = |ui: &mut Ui| {
-            ui.label(muted(p, question));
+            ui.add(egui::Label::new(muted(p, question)).wrap());
         };
         let confirm = TextButton::new(ButtonKind::Danger, "Reset shortcuts");
         let title = "Reset all shortcuts?";
@@ -103,7 +116,7 @@ pub(super) fn show(
             }
         }
     }
-    let query = filter.trim().to_lowercase();
+    let query = filter.trim().to_owned();
     ui.data_mut(|d| d.insert_temp(filter_id, filter));
     ui.add_space(18.0);
 
@@ -120,8 +133,9 @@ pub(super) fn show(
     let mut is_first = true;
     for actions in ShortcutAction::ALL.chunk_by(|a, b| a.category() == b.category()) {
         let is_shown = |action: &&ShortcutAction| {
-            let has = |text: &str| text.to_lowercase().contains(&query);
-            query.is_empty() || has(action.label()) || has(&keys.display_for(**action))
+            query.is_empty()
+                || contains_ignore_ascii_case(action.label(), &query)
+                || contains_ignore_ascii_case(&keys.display_for(**action), &query)
         };
         let shown: Vec<_> = actions.iter().filter(is_shown).copied().collect();
         if shown.is_empty() {
@@ -139,19 +153,35 @@ pub(super) fn show(
                     hairline(ui, p);
                     ui.add_space(5.0);
                 }
-                let others = conflicts.iter().filter_map(|&(a, b)| match action {
-                    _ if a == action => Some(b.label()),
-                    _ if b == action => Some(a.label()),
-                    _ => None,
-                });
-                changed |= row(ui, keys, p, recorder, action, &others.collect::<Vec<_>>().join(", "));
+                if conflicts.is_empty() {
+                    changed |= row(ui, keys, p, recorder, action, "");
+                } else {
+                    let others: Vec<_> = conflicts.iter().filter_map(|&(a, b)| match action {
+                        _ if a == action => Some(b.label()),
+                        _ if b == action => Some(a.label()),
+                        _ => None,
+                    }).collect();
+                    if others.is_empty() {
+                        changed |= row(ui, keys, p, recorder, action, "");
+                    } else {
+                        changed |= row(ui, keys, p, recorder, action, &others.join(", "));
+                    }
+                }
             }
         });
     }
     if is_first {
-        ui.label(muted(p, "No matches"));
+        ui.label(muted(p, "No shortcuts match that filter."));
     }
     changed
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let needle = needle.as_bytes();
+    haystack.as_bytes().windows(needle.len()).any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// The row of a shortcut. `others` names the shortcuts with the same keys.
@@ -164,11 +194,19 @@ fn row(
     others: &str,
 ) -> bool {
     let first = recorder.as_ref().filter(|r| r.action == action).map(|r| r.strokes.first().copied());
+    if first.is_none() && others.is_empty() && ui.available_width() >= ui_row(STACK_ROW_WIDTH) {
+        let height = ui_row(36.0);
+        let probe = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), height));
+        if !ui.is_rect_visible(probe.expand(6.0)) {
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+            return false;
+        }
+    }
     let is_own = keys.is_overridden(action);
     let (detail, color) = match first {
         Some(None) => ("Press the keys. Backspace removes the shortcut.".to_owned(), p.accent_text()),
         Some(Some(_)) => ("Save it, or press a second key for a sequence.".to_owned(), p.accent_text()),
-        None if !others.is_empty() => (format!("Same as {others}"), p.status_warning),
+        None if !others.is_empty() => (format!("Same as {others}"), p.status_text(p.status_warning, p.surface1)),
         None if is_own => {
             let usual = action.default_binding().display_label();
             let usual = if usual.is_empty() { "Not set" } else { &usual };
@@ -204,7 +242,8 @@ fn row(
         if button.clicked() {
             *recorder = Some(ShortcutRecorder::new(action));
         }
-        if is_own && IconButton::new(Icon::RotateCcw, "Reset to the default").small().show(ui, p).clicked() {
+        let reset_tip = format!("Reset {} to default", action.label());
+        if is_own && IconButton::new(Icon::RotateCcw, &reset_tip).small().show(ui, p).clicked() {
             keys.reset_binding(action);
             changed = true;
         }
@@ -334,5 +373,39 @@ mod tests {
                 assert_eq!(texts.iter().filter(|painted| *painted == text).count(), 1, "{text} in {texts:?}");
             }
         }
+    }
+
+    #[test]
+    fn offscreen_keybinding_rows_are_skipped_while_preserving_visible_rows() {
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(ThemeKind::PaseoDark);
+        let mut config = KeybindingsConfig::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 360.0))),
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            ui.set_clip_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 360.0)));
+            show(ui, &mut config, &p, &mut None);
+        });
+        let mut painted = Vec::new();
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        out.shapes.iter().for_each(|s| collect(&s.shape, &mut painted));
+        out.drop_without_applying_deltas();
+        let shown_actions = ShortcutAction::ALL
+            .iter()
+            .filter(|a| painted.iter().any(|text| text == a.label()))
+            .count();
+        assert!(
+            shown_actions > 0 && shown_actions < ShortcutAction::ALL.len(),
+            "expected only visible keybindings to paint in 360px viewport, got {shown_actions} of {}",
+            ShortcutAction::ALL.len()
+        );
     }
 }

@@ -156,10 +156,37 @@ pub(super) fn scatter(n: u32) -> f32 {
     ((n >> 9) & 0xFFFF) as f32 / 65536.0
 }
 
+fn current(c: &mut Canvas, art: &Art, time: f32) {
+    // Refract the surface in shallow bands, leaving the playfield steady.
+    for row in 0..10 {
+        let y = row as f32 * 2.0;
+        let drift = ((time * 2.8 + y * 0.6).sin() * 3.0).round();
+        let strip = Rect::from_min_size(pos2(3.0 + drift, y), vec2(STAGE.x - 6.0, 2.0));
+        c.slice(&art.stage, strip, pos2(3.0, y), false, Color32::WHITE);
+    }
+    glow(c, pos2(MIDDLE, 96.0), 24.0 + 4.0 * (time * 2.0).sin(), Color32::from_rgb(0, 56, 48));
+    for i in 0..48 {
+        let phase = (scatter(i + 100) + time * (0.08 + scatter(i + 200) * 0.12)).fract();
+        let x = (scatter(i) * STAGE.x + 4.0 * (phase * 12.0 + i as f32).sin()).round();
+        let y = (art.set.ground * (1.0 - phase)).round();
+        let alpha = (180.0 * (phase * std::f32::consts::PI).sin()) as u8;
+        let light = Color32::from_rgba_unmultiplied(170, 255, 252, alpha);
+        c.fill(x, y, 1.0, 1.0, light);
+        if i % 3 == 0 {
+            c.fill(x - 1.0, y + 1.0, 1.0, 1.0, light);
+            c.fill(x + 1.0, y + 1.0, 1.0, 1.0, light.gamma_multiply(0.5));
+            c.fill(x, y + 2.0, 1.0, 1.0, light.gamma_multiply(0.5));
+        }
+    }
+}
+
 fn scenery(c: &mut Canvas, art: &Art, fight: &Fight, cards: &[Card; 2]) {
     let set = art.set;
     let whole = Rect::from_min_size(Pos2::ZERO, STAGE);
     c.slice(&art.stage, whole, Pos2::ZERO, false, Color32::WHITE);
+    if art.theme == crate::arena::Theme::Atlantis {
+        current(c, art, fight.time);
+    }
     // The crowd: narrow strips that hop, wilder the harder the last blow was.
     let wild = 0.35 + 0.1 * fight.shake + if fight.is_over() || fight.party().is_some() { 0.5 } else { 0.0 };
     for area in set.crowd {
@@ -332,7 +359,25 @@ pub(super) fn body(c: &mut Canvas, art: &Art, fight: &Fight, fighter: &Fighter) 
     let sheet = &art.fighters[side];
     let ground = art.set.ground;
     let frame = frame_of(fighter.pose, fight.time + side as f32 * 0.21);
-    let at = pos2(MIDDLE + fighter.x, ground - fighter.lift);
+    let mut at = pos2(MIDDLE + fighter.x, ground - fighter.lift);
+    if art.theme == crate::arena::Theme::Atlantis {
+        let direction = if fighter.left { -1.0 } else { 1.0 };
+        if matches!(fighter.pose, Pose::Idle | Pose::Walk | Pose::Win) {
+            let phase = fight.time * 2.8 + side as f32 * 1.7;
+            at.y += (phase.sin() * 4.0).round();
+            at.x += direction * (phase.cos() * 2.0).round();
+        }
+        if matches!(fighter.pose, Pose::Dash | Pose::Thrust | Pose::Kick | Pose::Chop) && fight.impact <= 0.0 {
+            let tint = if side == 0 { Color32::from_rgb(113, 250, 255) } else { Color32::from_rgb(34, 9, 66) };
+            for i in 0..18 {
+                let age = (fight.time * 3.0 + scatter(i)).fract();
+                let x = at.x - direction * (25.0 + age * 42.0);
+                let y = at.y - 36.0 + (scatter(i + 20) - 0.5) * (10.0 + age * 32.0);
+                let size = if side == 0 { 2.0 } else { 6.0 };
+                c.fill(x.round(), y.round(), size + 2.0, size, tint.gamma_multiply(1.0 - age));
+            }
+        }
+    }
     if fight.impact > 0.0 {
         if fighter.pose != Pose::Gone {
             c.sprite(sheet, frame, at, fighter.left, INK, true);
@@ -552,8 +597,9 @@ pub(super) enum Side {
 /// The window for everything the picture announces, of which the first `shown` letters are there.
 pub(super) fn caption(c: &mut Canvas, art: &Art, view: View, side: Side, room: f32, text: &str, shown: usize) {
     const PAD: f32 = 12.0;
-    let text = fitted(text, room - 2.0 * PAD);
-    let width = (text_width(&text) + 2.0 * PAD).max(110.0);
+    let room = room.max(24.0);
+    let text = fitted(text, (room - 2.0 * PAD).max(0.0));
+    let width = (text_width(&text) + 2.0 * PAD).clamp(110.0_f32.min(room), room);
     let y = if side == Side::Top { view.top + EDGE } else { view.bottom() - EDGE - CAPTION_HEIGHT };
     c.window(Rect::from_min_size(pos2((MIDDLE - width * 0.5).round(), y), vec2(width, CAPTION_HEIGHT)));
     let left = (MIDDLE - text_width(&text) * 0.5).round();

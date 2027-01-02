@@ -3,7 +3,8 @@
 mod dictionary;
 
 use self::dictionary::{Dictionary, Word};
-use super::widgets::{MenuRow, menu_row, menu_separator};
+use super::widgets::{MenuRow, menu_message, menu_row, menu_separator};
+use crate::icons::Icon;
 use crate::theme::Palette;
 use egui::{
     Context, Galley, Id, Pos2, Rect, Shape, Stroke, Ui, text::CharIndex, text_edit::TextEditOutput,
@@ -83,17 +84,21 @@ impl Spelling {
     fn draft(&mut self, ctx: &Context, id: Id, galley: &Arc<Galley>) -> Option<Draft> {
         // Cache only recent editors, with at most one snapshot per editor.
         if let Some(i) = self.drafts.iter().position(|d| d.id == id) {
-            let draft = &mut self.drafts[i];
+            let mut draft = self.drafts.remove(i);
             if draft.layout.ptr_eq(&Arc::downgrade(galley)) {
-                return Some(draft.clone());
+                self.drafts.push(draft.clone());
+                return Some(draft);
             }
             if draft.check.text == galley.text() {
-                let errors = draft.check.errors.get()?;
+                let Some(errors) = draft.check.errors.get() else {
+                    self.drafts.push(draft);
+                    return None;
+                };
                 draft.marks = Arc::new(marks(galley, errors));
                 draft.layout = Arc::downgrade(galley);
-                return Some(draft.clone());
+                self.drafts.push(draft.clone());
+                return Some(draft);
             }
-            self.drafts.remove(i);
         }
         if galley.is_empty() || galley.text().len() > MAX_DRAFT_BYTES {
             return None;
@@ -206,7 +211,7 @@ pub(super) fn paint(ui: &Ui, p: &Palette, out: &TextEditOutput) -> Option<Arc<Me
         if rect.top() > clip.bottom() {
             break;
         }
-        if rect.intersects(clip) {
+        if rect.intersects(clip) && rect.width() > 0.0 {
             painter.add(Shape::line(wave(rect), Stroke::new(1.1, p.status_danger)));
             if pointer.is_some_and(|pos| rect.contains(pos)) {
                 hit = Some(mark.word);
@@ -232,8 +237,8 @@ pub(super) fn paint(ui: &Ui, p: &Palette, out: &TextEditOutput) -> Option<Arc<Me
             s.submit(move |_| {
                 if let Some(menu) = pending.upgrade()
                     && let Some(check) = menu.check.upgrade()
+                    && let Some(word) = check.errors.get().and_then(|errors| errors.get(menu.index))
                 {
-                    let word = &check.errors.get().unwrap()[menu.index];
                     let _ = menu
                         .choices
                         .set(dictionary::suggestions(&check.text[word.bytes.clone()]));
@@ -261,11 +266,12 @@ impl Menu {
             return None;
         }
         let word = check.errors.get()?.get(self.index)?;
-        let row = |ui: &mut Ui, label: &str| {
+        let row = |ui: &mut Ui, icon: Option<Icon>, label: &str| {
             menu_row(
                 ui,
                 p,
                 MenuRow {
+                    icon,
                     label,
                     ..Default::default()
                 },
@@ -274,22 +280,28 @@ impl Menu {
         };
         let mut correction = None;
         if let Some(choices) = self.choices.get() {
-            for choice in choices {
-                if row(ui, choice) {
-                    correction = Some(Correction {
-                        bytes: word.bytes.clone(),
-                        chars: word.chars.clone(),
-                        replacement: choice.clone(),
-                    });
+            if choices.is_empty() {
+                menu_message(ui, p, "No suggestions");
+            } else {
+                for choice in choices {
+                    if row(ui, None, choice) {
+                        correction = Some(Correction {
+                            bytes: word.bytes.clone(),
+                            chars: word.chars.clone(),
+                            replacement: choice.clone(),
+                        });
+                    }
                 }
             }
+            menu_separator(ui, p);
         } else {
             // Rows below will move when suggestions arrive. Do not start clicks on them yet.
             ui.disable();
-            row(ui, "Checking...");
+            menu_message(ui, p, "Checking…");
+            menu_separator(ui, p);
         }
-        let ignore = row(ui, "Ignore");
-        let save = row(ui, "Add to dictionary");
+        let ignore = row(ui, Some(Icon::X), "Ignore");
+        let save = row(ui, Some(Icon::Plus), "Add to dictionary");
         if ignore || save {
             let value = text[word.bytes.clone()].to_owned();
             let ctx = ui.ctx().clone();
@@ -363,6 +375,24 @@ mod tests {
             assert!(Arc::ptr_eq(&wide.check, &check));
             assert_eq!(wide.marks.len(), 1);
             assert!(state.draft(&ctx, id, &layout("fixed", 400.0)).is_none());
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn draft_cache_stays_bounded_at_max_drafts() {
+        let ctx = Context::default();
+        let mut state = Spelling::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for i in 0..(MAX_DRAFTS + 5) {
+                let galley = ui.painter().layout_no_wrap(
+                    format!("word{i}"),
+                    egui::FontId::proportional(14.0),
+                    ui.visuals().text_color(),
+                );
+                let _ = state.draft(&ctx, Id::unique(("editor", i)), &galley);
+            }
+            assert_eq!(state.drafts.len(), MAX_DRAFTS);
         });
         output.textures_delta.clear();
     }

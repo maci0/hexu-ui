@@ -9,10 +9,11 @@ use crate::state::{AppState, ForegroundWaitInfo, ForegroundWaitTarget};
 use crate::theme::{Palette, ui_font, ui_mono, ui_row};
 use crate::ui::subagents::{Mark, pill};
 use crate::ui::widgets::{
-    CONTROL_HEIGHT, IconButton, Tone, hover_fill, menu_message, paint_icon, paint_spinner,
-    paint_truncated_text, row_galley_top, text_tooltip, tooltip,
+    CONTROL_HEIGHT, IconButton, Tone, cached_no_wrap_galley, confirm_removal, hover_fill,
+    menu_message, paint_hover, paint_icon, paint_spinner, paint_truncated_text, row_galley_top,
+    text_tooltip, tooltip,
 };
-use egui::{Color32, CornerRadius, Pos2, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align, Color32, CornerRadius, Layout, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use fastframe_fonts::Weight;
 
 /// Compact label for the live foreground-waiting composer pill.
@@ -88,31 +89,50 @@ pub(super) fn show_foreground_wait_pill(
     let label = foreground_wait_pill_label(&wait);
     let tip = foreground_wait_tooltip(&wait);
     let font = ui_font(Weight::Medium, 12.0);
-    let max_pill_w = ui.available_width().clamp(120.0, MAX_PILL_W);
-    let max_text_w = (max_pill_w - 2.0 * PAD - ICON_W - ICON_GAP).max(40.0);
+    let max_pill_w = ui.available_width().min(MAX_PILL_W).max(40.0);
+    let max_text_w = (max_pill_w - 2.0 * PAD - ICON_W - ICON_GAP).max(0.0);
 
     // Measure and, if narrow, shrink only the middle command summary so the elapsed suffix stays
     // visible.
     let mut display_label = label;
     let measure = |text: &str| {
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+        cached_no_wrap_galley(ui.painter(), text, font.clone(), Color32::PLACEHOLDER)
     };
     let mut measured = measure(&display_label);
     if measured.size().x > max_text_w && wait.is_command && !wait.short_summary.is_empty() {
         let elapsed = (wait.elapsed_secs > 0).then(|| format_duration_secs(wait.elapsed_secs));
-        let mut chars: Vec<char> = wait.short_summary.chars().collect();
-        while !chars.is_empty() && measured.size().x > max_text_w {
-            chars.pop();
-            let trimmed: String = chars.iter().collect::<String>().trim_end().to_owned();
-            display_label = match (trimmed.is_empty(), &elapsed) {
+        let format_trimmed = |len: usize| {
+            let byte_end = wait
+                .short_summary
+                .char_indices()
+                .nth(len)
+                .map_or(wait.short_summary.len(), |(idx, _)| idx);
+            let trimmed = wait.short_summary[..byte_end].trim_end();
+            match (trimmed.is_empty(), &elapsed) {
                 (false, Some(dur)) => format!("Waiting on command · {trimmed}… · {dur}"),
                 (false, None) => format!("Waiting on command · {trimmed}…"),
                 (true, Some(dur)) => format!("Waiting on command · {dur}"),
                 (true, None) => "Waiting on command".to_owned(),
-            };
-            measured = measure(&display_label);
+            }
+        };
+        let char_count = wait.short_summary.chars().count();
+        let mut lo = 0usize;
+        let mut hi = char_count.saturating_sub(1);
+        let mut best = 0usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let candidate = format_trimmed(mid);
+            if measure(&candidate).size().x <= max_text_w {
+                best = mid;
+                lo = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
         }
+        display_label = format_trimmed(best);
+        measured = measure(&display_label);
     }
 
     let width = (2.0 * PAD + ICON_W + ICON_GAP + measured.size().x.min(max_text_w)).ceil();
@@ -128,7 +148,13 @@ pub(super) fn show_foreground_wait_pill(
         p.surface1
     };
     let fill = base_fill.blend(hover_fill(p).gamma_multiply(hover_alpha));
-    let radius = CornerRadius::same((rect.height() * 0.5) as u8);
+    let radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same((rect.height() * 0.5) as u8)
+    };
     let border = if resp.has_focus() {
         Stroke::new(1.5, p.border_focus)
     } else if wait.warning {
@@ -174,11 +200,13 @@ pub(super) fn show_foreground_wait_pill(
         p.foreground_muted
     };
     let text_x = rect.left() + PAD + ICON_W + ICON_GAP;
-    let galley = ui
-        .painter()
-        .layout_no_wrap(display_label, font, text_color);
-    let text_pos = Pos2::new(text_x, row_galley_top(ui.painter(), cy, &galley));
-    ui.painter().galley(text_pos, galley, text_color);
+    if measured.size().x <= max_text_w {
+        let galley = cached_no_wrap_galley(ui.painter(), &display_label, font, text_color);
+        let text_pos = Pos2::new(text_x, row_galley_top(ui.painter(), cy, &galley));
+        ui.painter().galley(text_pos, galley, text_color);
+    } else if max_text_w > 0.0 {
+        paint_truncated_text(ui.painter(), text_x, cy, max_text_w, &display_label, font, text_color);
+    }
 
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
     if tooltip(resp, p, &tip, None).clicked() {
@@ -195,13 +223,24 @@ pub(super) fn show_background_work(ui: &mut Ui, state: &AppState, p: &Palette, a
     let mut action = None;
     let label = format!("{} running", plural(count, "background task"));
     let popup_id = ui.make_persistent_id("composer_background");
+    let confirm_id = popup_id.with("confirm_stop");
     let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    if !open {
+        ui.ctx().data_mut(|d| d.remove_temp::<String>(confirm_id));
+    }
     let mark = Mark::Tinted(Icon::SquareTerminal, p.dot_running);
     let resp = pill(ui, state, p, &[(mark, label.clone())], open);
-    if !p.win2k {
+    if !p.win2k && !resp.has_focus() {
+        let radius = if p.macos9 || p.nextstep {
+            CornerRadius::ZERO
+        } else if p.winxp {
+            CornerRadius::same(4)
+        } else {
+            CornerRadius::same((resp.rect.height() * 0.5) as u8)
+        };
         ui.painter().rect_stroke(
             resp.rect,
-            CornerRadius::same((resp.rect.height() * 0.5) as u8),
+            radius,
             Stroke::new(1.0, p.dot_running.gamma_multiply(0.65)),
             StrokeKind::Inside,
         );
@@ -216,33 +255,66 @@ pub(super) fn show_background_work(ui: &mut Ui, state: &AppState, p: &Palette, a
     if resp.clicked() && !open {
         action = Some(PillAction::ListBackgroundWork);
     }
+    let mut confirming = ui.ctx().data(|d| d.get_temp::<String>(confirm_id));
+    let confirming_before = confirming.clone();
     egui::Popup::menu(&resp)
         .id(popup_id)
         .gap(4.0)
         .align(egui::RectAlign::TOP_START)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_width(400.0);
+            let max_w = (ui.ctx().viewport_rect().width() - 24.0).max(220.0);
+            ui.set_width(ui_row(400.0).min(max_w));
             ui.spacing_mut().item_spacing.y = 0.0;
             let Some(items) = state.background_work.get(agent_id) else {
-                menu_message(ui, p, "Loading");
+                menu_message(ui, p, "Loading…");
                 return;
             };
             if items.is_empty() {
                 menu_message(ui, p, "Nothing runs in the background");
+                return;
             }
             // The popup keeps the height of its first message otherwise.
-            let height = (items.len() as f32 * ui_row(WORK_ROW_HEIGHT)).min(320.0);
-            egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
-                for item in items {
-                    let can_stop = features.agent_background_work_stop && item.is_stoppable();
-                    let stopping = state.stopping_work.contains(&item.id);
-                    if show_background_item(ui, state, p, item, can_stop, stopping) {
-                        action = Some(PillAction::StopBackgroundWork(item.clone()));
+            let row_h = ui_row(WORK_ROW_HEIGHT);
+            let max_h = (ui.ctx().viewport_rect().height() - 140.0).clamp(row_h, 320.0);
+            let height = (items.len() as f32 * row_h).min(max_h);
+            egui::ScrollArea::vertical()
+                .id_salt("composer_background_items")
+                .max_height(height)
+                .min_scrolled_height(height)
+                .show_rows(ui, row_h, items.len(), |ui, visible| {
+                    for item in &items[visible] {
+                        let can_stop = features.agent_background_work_stop && item.is_stoppable();
+                        let stopping = state.stopping_work.contains(&item.id);
+                        let confirmed = ui
+                            .push_id(&item.id, |ui| {
+                                show_background_item(
+                                    ui,
+                                    state,
+                                    p,
+                                    item,
+                                    can_stop,
+                                    stopping,
+                                    &mut confirming,
+                                )
+                            })
+                            .inner;
+                        if confirmed {
+                            action = Some(PillAction::StopBackgroundWork(item.clone()));
+                        }
                     }
-                }
-            });
+                });
         });
+    if confirming != confirming_before {
+        ui.ctx().data_mut(|d| match confirming {
+            Some(id) => {
+                let _ = d.insert_temp(confirm_id, id);
+            }
+            None => {
+                let _ = d.remove_temp::<String>(confirm_id);
+            }
+        });
+    }
     if !open {
         tooltip(resp, p, "Still running in the background", None);
     }
@@ -251,7 +323,7 @@ pub(super) fn show_background_work(ui: &mut Ui, state: &AppState, p: &Palette, a
 
 const WORK_ROW_HEIGHT: f32 = 46.0;
 
-/// One running command or watch. Returns whether its stop button was clicked.
+/// One running command or watch. Returns whether stopping it was confirmed.
 fn show_background_item(
     ui: &mut Ui,
     state: &AppState,
@@ -259,6 +331,7 @@ fn show_background_item(
     item: &BackgroundWorkItem,
     can_stop: bool,
     stopping: bool,
+    confirming_stop: &mut Option<String>,
 ) -> bool {
     let command = item.command.as_deref().map(|text| single_line_summary(text, SUMMARY_LENGTH));
     let description = item.description.as_deref().map(str::trim).filter(|text| !text.is_empty());
@@ -266,24 +339,42 @@ fn show_background_item(
     let title = description.or(command.as_deref()).unwrap_or(kind);
     let started = item.started_at.parse::<jiff::Timestamp>().ok();
     let age = started.map(|at| relative_time(at.as_second(), state.frame_now_secs)).unwrap_or_default();
+    let is_confirming = can_stop && !stopping && confirming_stop.as_deref() == Some(item.id.as_str());
 
     let size = Vec2::new(ui.available_width(), ui_row(WORK_ROW_HEIGHT));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let row_radius = if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(2)
+    } else {
+        CornerRadius::same(6)
+    };
+    paint_hover(ui, p, resp.id, rect, row_radius, resp.hovered());
     let left = rect.left() + 8.0;
     let icon = if item.kind == "monitor" { Icon::Eye } else { Icon::SquareTerminal };
     let (upper, lower) = (rect.center().y - ui_row(9.0), rect.center().y + ui_row(9.0));
     paint_icon(ui, icon, Pos2::new(left + 8.0, upper), 16.0, p.foreground_muted);
     let left = left + 24.0;
-    let right = rect.right() - 8.0 - if can_stop { 28.0 } else { 0.0 };
+    let controls_w = if is_confirming {
+        ui_row(132.0)
+    } else if can_stop || stopping {
+        28.0
+    } else {
+        0.0
+    };
+    let right = (rect.right() - 8.0 - controls_w).max(left);
     let (font, small) = (ui_font(Weight::Regular, 13.0), ui_font(Weight::Regular, 12.0));
-    let mut cut = paint_truncated_text(ui.painter(), left, upper, right - left, title, font, p.foreground) > right - left - 12.0;
+    let room = (right - left).max(0.0);
+    let mut cut = paint_truncated_text(ui.painter(), left, upper, room, title, font, p.foreground) > room - 12.0;
     let mut below = left;
     if !age.is_empty() {
-        below += paint_truncated_text(ui.painter(), left, lower, right - left, &age, small, p.foreground_muted) + 8.0;
+        below += paint_truncated_text(ui.painter(), left, lower, room, &age, small, p.foreground_muted) + 8.0;
     }
     if description.is_some() && let Some(command) = &command {
-        let shown = paint_truncated_text(ui.painter(), below, lower, right - below, command, ui_mono(12.0), p.foreground_muted);
-        cut |= shown > right - below - 12.0;
+        let cmd_room = (right - below).max(0.0);
+        let shown = paint_truncated_text(ui.painter(), below, lower, cmd_room, command, ui_mono(12.0), p.foreground_muted);
+        cut |= shown > cmd_room - 12.0;
     }
     if let Some(command) = item.command.as_ref().filter(|_| cut) {
         text_tooltip(resp, p, command, ui_mono(12.0));
@@ -291,11 +382,32 @@ fn show_background_item(
     let at = Pos2::new(rect.right() - 20.0, rect.center().y);
     if stopping {
         paint_spinner(ui.painter(), at, 6.0, p.foreground_muted, ui.input(|i| i.time));
-        ui.ctx().request_repaint();
+        if crate::motion::is_on() {
+            ui.ctx().request_repaint();
+        }
+        return false;
+    }
+    if is_confirming {
+        let controls_rect = Rect::from_min_max(
+            Pos2::new(right + 4.0, rect.top()),
+            Pos2::new(rect.right() - 8.0, rect.bottom()),
+        );
+        let mut controls = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(controls_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        if let Some(answer) = confirm_removal(&mut controls, p, "Stop") {
+            *confirming_stop = None;
+            return answer;
+        }
         return false;
     }
     let id = ui.scope_id().with(("stop_background", &item.id));
-    can_stop && IconButton::new(Icon::CircleStop, "Stop").small().danger().show_at(ui, p, at, id).clicked()
+    if can_stop && IconButton::new(Icon::CircleStop, "Stop").small().danger().show_at(ui, p, at, id).clicked() {
+        *confirming_stop = Some(item.id.clone());
+    }
+    false
 }
 
 #[cfg(test)]

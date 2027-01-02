@@ -42,6 +42,13 @@ const MAX_PING_BYTES: usize = 64;
 const MAX_WINDOW_BYTES: u32 = 0x7fff_ffff;
 const CLIENT_STREAM_ID_MAX: u32 = 0x7fff_fffe;
 const PING_INTERVAL: Duration = Duration::from_secs(15);
+/// Relaxed keepalive cadence when the tunnel is open with zero active TCP streams (safely
+/// below daemon's 45 s idle timeout and 40 s `LIVENESS_TIMEOUT`).
+const IDLE_PING_INTERVAL: Duration = Duration::from_secs(30);
+/// Coarse alignment boundary so tunnel keepalives coalesce with the main daemon heartbeat.
+const KEEPALIVE_COALESCE_GRID_MS: u64 = 15_000;
+/// Minimum headroom reserved between a keepalive ping and `LIVENESS_TIMEOUT` for the pong reply.
+const PING_RESPONSE_HEADROOM: Duration = Duration::from_secs(5);
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(40);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -878,6 +885,50 @@ struct ActiveSession {
     streams: HashMap<u32, ActiveStream>,
     next_stream_id: u32,
     last_inbound: tokio::time::Instant,
+    last_ping_sent: Option<tokio::time::Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TunnelDeadlineKind {
+    Ping,
+    LivenessTimeout,
+}
+
+/// Computes the next single wakeup deadline for an active tunnel session:
+/// - Suppresses pings while inbound traffic is flowing (next ping is measured from `last_inbound`).
+/// - Relaxes cadence from 15 s (active streams) to 30 s (idle registered forwards).
+/// - Aligns ping wakeups onto a coarse 15 s wall-clock boundary to coalesce with the main
+///   daemon heartbeat timer while preserving at least `PING_RESPONSE_HEADROOM` before timeout.
+/// - Once a ping has been sent without an inbound reply, wakes once at exact `LIVENESS_TIMEOUT`.
+pub(super) fn next_tunnel_deadline(
+    last_inbound: tokio::time::Instant,
+    last_ping_sent: Option<tokio::time::Instant>,
+    has_active_streams: bool,
+    now_mono: tokio::time::Instant,
+    now_wall_ms: u64,
+) -> (tokio::time::Instant, TunnelDeadlineKind) {
+    let liveness_at = last_inbound + LIVENESS_TIMEOUT;
+    if last_ping_sent.is_some() {
+        return (liveness_at, TunnelDeadlineKind::LivenessTimeout);
+    }
+    let cadence = if has_active_streams { PING_INTERVAL } else { IDLE_PING_INTERVAL };
+    let raw_ping_at = last_inbound + cadence;
+    let latest_ping_at = liveness_at
+        .checked_sub(PING_RESPONSE_HEADROOM)
+        .unwrap_or(liveness_at);
+    let wait = raw_ping_at.saturating_duration_since(now_mono);
+    let target_wall_ms = now_wall_ms.saturating_add(wait.as_millis() as u64);
+    let rem = target_wall_ms % KEEPALIVE_COALESCE_GRID_MS;
+    let aligned_extra_ms = if rem == 0 { 0 } else { KEEPALIVE_COALESCE_GRID_MS - rem };
+    let aligned_ping_at = raw_ping_at + Duration::from_millis(aligned_extra_ms);
+    let ping_at = aligned_ping_at.min(latest_ping_at);
+    (ping_at, TunnelDeadlineKind::Ping)
+}
+
+fn current_wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 impl ActiveSession {
@@ -896,6 +947,7 @@ impl ActiveSession {
             streams: HashMap::new(),
             next_stream_id: 1,
             last_inbound: tokio::time::Instant::now(),
+            last_ping_sent: None,
         }
     }
 
@@ -1993,12 +2045,18 @@ pub(super) async fn run_manager(
         reconnect_at: None,
     };
 
-    let mut ping_ticker = tokio::time::interval(PING_INTERVAL);
-    ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ping_seq: u64 = 0;
 
     loop {
-        if mgr.session.is_some() {
+        if let Some(session) = mgr.session.as_ref() {
+            let now_mono = tokio::time::Instant::now();
+            let (deadline, deadline_kind) = next_tunnel_deadline(
+                session.last_inbound,
+                session.last_ping_sent,
+                !session.streams.is_empty(),
+                now_mono,
+                current_wall_ms(),
+            );
             tokio::select! {
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
@@ -2011,8 +2069,9 @@ pub(super) async fn run_manager(
                         mgr.handle_internal(ev).await;
                     }
                 }
-                _ = ping_ticker.tick() => {
-                    let stale = mgr.session.as_ref().is_some_and(|s| s.last_inbound.elapsed() >= LIVENESS_TIMEOUT);
+                _ = tokio::time::sleep_until(deadline) => {
+                    let stale = matches!(deadline_kind, TunnelDeadlineKind::LivenessTimeout)
+                        || mgr.session.as_ref().is_some_and(|s| s.last_inbound.elapsed() >= LIVENESS_TIMEOUT);
                     if stale {
                         mgr.drop_session(Some("Tunnel liveness timeout".into())).await;
                     } else if let Some(session) = &mut mgr.session {
@@ -2020,6 +2079,7 @@ pub(super) async fn run_manager(
                         let frame = TunnelFrame::Ping {
                             payload: ping_seq.to_be_bytes().to_vec(),
                         };
+                        session.last_ping_sent = Some(tokio::time::Instant::now());
                         if let Err(err) = session.transport.send_frame(&frame).await {
                             mgr.drop_session(Some(err)).await;
                         }
@@ -2032,6 +2092,7 @@ pub(super) async fn run_manager(
                         Some(Ok(Message::Binary(bytes))) => {
                             if let Some(session) = &mut mgr.session {
                                 session.last_inbound = tokio::time::Instant::now();
+                                session.last_ping_sent = None;
                             }
                             match TunnelFrame::decode(&bytes) {
                                 Ok(frame) => mgr.handle_tunnel_frame(frame).await,
@@ -2041,12 +2102,14 @@ pub(super) async fn run_manager(
                         Some(Ok(Message::Ping(p))) => {
                             if let Some(session) = &mut mgr.session {
                                 session.last_inbound = tokio::time::Instant::now();
+                                session.last_ping_sent = None;
                                 let _ = session.transport.socket.send(Message::Pong(p)).await;
                             }
                         }
                         Some(Ok(Message::Pong(_))) => {
                             if let Some(session) = &mut mgr.session {
                                 session.last_inbound = tokio::time::Instant::now();
+                                session.last_ping_sent = None;
                             }
                         }
                         Some(Ok(Message::Close(_))) | None => {
@@ -2510,5 +2573,51 @@ mod tests {
 
         cmd_tx.send(PortForwardCommand::Shutdown).unwrap();
         mgr_task.await.unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn tunnel_deadline_relaxes_when_idle_coalesces_to_grid_and_suppresses_pings_on_traffic() {
+        let t0 = tokio::time::Instant::now();
+
+        // Active stream: raw ping at +15 s, aligned onto 15 s grid from wall offset 3_000 ms -> +27 s?
+        // No: raw target wall = 3_000 + 15_000 = 18_000 ms -> next 15 s boundary is 30_000 ms (+27 s),
+        // which stays below liveness - 5 s (35 s).
+        let (active_at, kind) = next_tunnel_deadline(t0, None, true, t0, 3_000);
+        assert_eq!(kind, TunnelDeadlineKind::Ping);
+        assert_eq!(active_at.duration_since(t0), Duration::from_secs(27));
+
+        // Already aligned on a 15 s wall boundary: active stream fires at exact 15 s,
+        // idle tunnel (0 streams) relaxes to 30 s (-50% wakeups).
+        let (active_aligned, kind_active) = next_tunnel_deadline(t0, None, true, t0, 15_000);
+        let (idle_aligned, kind_idle) = next_tunnel_deadline(t0, None, false, t0, 15_000);
+        assert_eq!(kind_active, TunnelDeadlineKind::Ping);
+        assert_eq!(kind_idle, TunnelDeadlineKind::Ping);
+        assert_eq!(active_aligned.duration_since(t0), Duration::from_secs(15));
+        assert_eq!(idle_aligned.duration_since(t0), Duration::from_secs(30));
+
+        // Idle tunnel never pushes ping past liveness_timeout - 5 s (35 s) even with wall offset.
+        let (idle_clamped, kind_clamped) = next_tunnel_deadline(t0, None, false, t0, 2_000);
+        assert_eq!(kind_clamped, TunnelDeadlineKind::Ping);
+        assert_eq!(idle_clamped.duration_since(t0), Duration::from_secs(35));
+
+        // Once a ping is sent without an inbound reply, next wakeup is exact LIVENESS_TIMEOUT (40 s).
+        let (timeout_at, kind_timeout) =
+            next_tunnel_deadline(t0, Some(idle_aligned), false, idle_aligned, 45_000);
+        assert_eq!(kind_timeout, TunnelDeadlineKind::LivenessTimeout);
+        assert_eq!(timeout_at.duration_since(t0), LIVENESS_TIMEOUT);
+
+        // Simulate 60 s of steady inbound traffic every 10 s: deadline always stays in the future -> 0 pings!
+        let mut last_inbound = t0;
+        let mut pings_triggered = 0u32;
+        for step in 1..=6 {
+            let now = t0 + Duration::from_secs(step * 10);
+            let (next_at, _) = next_tunnel_deadline(last_inbound, None, true, now, step * 10_000);
+            if next_at <= now {
+                pings_triggered += 1;
+            }
+            last_inbound = now;
+        }
+        assert_eq!(pings_triggered, 0, "active inbound traffic must suppress keepalive pings");
     }
 }

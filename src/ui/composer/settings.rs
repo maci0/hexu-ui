@@ -14,11 +14,12 @@ use crate::display::{is_cloud_provider, provider_entry_name, provider_name, unli
 use crate::icons::{BrandIcon, Icon};
 use crate::plugins::{DaybreakState, SubscriptionAccount};
 use crate::protocol::{AgentMode, AgentOptionControl, ProviderSnapshotEntry, thinking_label};
-use crate::theme::{Palette, ui_font};
+use crate::theme::{Palette, ui_font, ui_row};
 use crate::ui::subagents::pill_frame;
 use crate::ui::widgets::{
-    MenuRow, SelectStyle, menu_caption, menu_message, menu_row, menu_separator, menu_width, model_menu,
-    model_menu_width, muted, paint_icon, row_galley_top, select, tooltip,
+    MenuRow, SelectStyle, cached_no_wrap_galley, menu_caption, menu_message, menu_row,
+    menu_separator, menu_width, model_menu, model_menu_width, paint_icon, paint_truncated_text,
+    row_galley_top, select, tooltip,
 };
 use egui::{Key, Pos2, Ui};
 use fastframe_fonts::Weight;
@@ -121,21 +122,41 @@ pub(super) fn show_staged_switch_pill(
         format!("Switch to {provider_label} on send")
     };
     let font = ui_font(Weight::Medium, 12.0);
-    let galley = ui.painter().layout_no_wrap(text, font.clone(), p.accent_text());
-    let width = 14.0 + 6.0 + galley.size().x + 6.0 + 12.0;
+    let galley = cached_no_wrap_galley(ui.painter(), &text, font.clone(), p.accent_text());
+    let max_pill_w = (ui.available_width() - 20.0).max(40.0);
+    let max_text_w = (max_pill_w - 38.0).max(0.0);
+    let text_w = galley.size().x.min(max_text_w);
+    let width = 14.0 + 6.0 + text_w + 6.0 + 12.0;
     let (rect, resp, _) = pill_frame(ui, p, width, true);
     let cy = rect.center().y;
     paint_icon(ui, Icon::for_provider(provider_id), Pos2::new(rect.left() + 7.0, cy), 14.0, p.accent_text());
-    let at = Pos2::new(rect.left() + 20.0, row_galley_top(ui.painter(), cy, &galley));
-    ui.painter().galley(at, galley, p.accent_text());
-    paint_icon(ui, Icon::X, Pos2::new(rect.right() - 6.0, cy), 12.0, p.foreground_muted);
+    if galley.size().x <= max_text_w {
+        let at = Pos2::new(rect.left() + 20.0, row_galley_top(ui.painter(), cy, &galley));
+        ui.painter().galley(at, galley, p.accent_text());
+    } else if max_text_w > 0.0 {
+        paint_truncated_text(
+            ui.painter(),
+            rect.left() + 20.0,
+            cy,
+            max_text_w,
+            &text,
+            font.clone(),
+            p.accent_text(),
+        );
+    }
+    let close_tint = if resp.hovered() || resp.has_focus() {
+        p.foreground
+    } else {
+        p.foreground_muted
+    };
+    paint_icon(ui, Icon::X, Pos2::new(rect.right() - 6.0, cy), 12.0, close_tint);
     let tip = "Cancel the switch";
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
     if tooltip(resp, p, tip, None).clicked() {
         action = Some(StagedSwitchAction::Cancel);
     }
     if can_switch_now {
-        let galley = ui.painter().layout_no_wrap("Switch now".into(), font, p.accent_text());
+        let galley = cached_no_wrap_galley(ui.painter(), "Switch now", font, p.accent_text());
         let width = 12.0 + 5.0 + galley.size().x;
         let (rect, resp, _) = pill_frame(ui, p, width, true);
         let cy = rect.center().y;
@@ -205,7 +226,7 @@ pub(super) fn show_agent_settings(
             } else {
                 format!("Provider: {provider_name_label}")
             },
-            tint: agent.staged.then_some(p.accent_bright),
+            tint: agent.staged.then(|| p.accent_text()),
             gauge: None,
         });
         pills.len() - 1
@@ -320,7 +341,7 @@ pub(super) fn show_agent_settings(
                 };
                 let pct = parse_trailing_percent(label_text);
                 let tint = if icon == Icon::CircleAlert {
-                    Some(p.status_warning)
+                    Some(p.status_text(p.status_warning, p.surface1))
                 } else {
                     pct.and_then(usage_tone).map(|tone| tone.color(p))
                 };
@@ -387,7 +408,8 @@ pub(super) fn show_agent_settings(
     select(ui, p, "composer_model", text(model_at), model_style, |ui| {
         if let Some((state, picked)) = profiles {
             crate::ui::widgets::submenu_row(ui, p, Icon::Bot, "Agent profiles", |ui| {
-                ui.set_width(360.0);
+                let max_w = (ui.ctx().viewport_rect().width() - 24.0).max(200.0);
+                ui.set_width(ui_row(360.0).min(max_w));
                 crate::ui::widgets::menu_note(ui, p, "System prompts apply to new agents only.");
                 *picked = super::profiles::profile_menu(ui, state, p, Some(agent.live_provider));
             });
@@ -477,17 +499,22 @@ pub(super) fn show_agent_settings(
             }
         }
         select(ui, p, "composer_account", text(i), account_style, |ui| {
+            let mut has_above = false;
             if let Some(active) = active_api {
                 show_api_session_summary(ui, p, active, agent.session_metrics);
+                has_above = true;
             } else if let Some(active) = active_sub {
                 *refresh_usage |= show_subscription_usage_card(ui, p, active, agent.refreshing_usage);
+                has_above = true;
             }
             if let Some(route) = agent.route {
                 if let Some(waiting) = route.waiting.as_deref() {
                     menu_message(ui, p, &format!("Switch pending · {waiting}"));
+                    has_above = true;
                 }
                 if let Some(reason) = route.selection_reason.as_deref() {
                     menu_message(ui, p, &format!("Started here · {}", reason.replace('_', " ")));
+                    has_above = true;
                 }
                 if route.pinned {
                     menu_caption(
@@ -495,10 +522,12 @@ pub(super) fn show_agent_settings(
                         p,
                         if route.allow_limited { "Pinned past limit" } else { "Pinned to this account" },
                     );
+                    has_above = true;
                 }
             }
             if stays {
                 menu_message(ui, p, "This conversation stays on its account.");
+                has_above = true;
             }
             if movable {
                 let row = MenuRow {
@@ -510,9 +539,12 @@ pub(super) fn show_agent_settings(
                 if menu_row(ui, p, row).clicked() {
                     *new_account = Some(AccountPick::Switch(None, false));
                 }
+                has_above = true;
             }
             let mut is_captioned = !continues;
-            menu_separator(ui, p);
+            if has_above {
+                menu_separator(ui, p);
+            }
             for (i, (a, detail)) in details.iter().enumerate() {
                 let current = is_current(a);
                 if !is_captioned && !current {
@@ -621,11 +653,15 @@ pub(super) fn show_agent_settings(
     }
     for (i, pid, item_id, sel) in aot_select_entries {
         let mut sel_style = style(i);
-        let has_gauges = sel
-            .options
-            .iter()
-            .any(|o| parse_max_percent(&o.detail).is_some());
-        if !sel.options.is_empty() {
+        let id_salt = ("composer_aot_select", pid, item_id);
+        let popup_id = ui.make_persistent_id(id_salt);
+        let need_menu = egui::Popup::is_id_open(ui.ctx(), popup_id) || may_open_menu;
+        let has_gauges = need_menu
+            && sel
+                .options
+                .iter()
+                .any(|o| parse_max_percent(&o.detail).is_some());
+        if need_menu && !sel.options.is_empty() {
             sel_style.menu_width = menu_width(
                 ui,
                 sel.options
@@ -637,17 +673,12 @@ pub(super) fn show_agent_settings(
             select(
                 ui,
                 p,
-                ("composer_aot_select", pid, item_id),
+                id_salt,
                 text(i),
                 sel_style,
                 |ui| {
                     if sel.options.is_empty() {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(8.0);
-                            ui.label(muted(p, sel.label));
-                        });
-                        ui.add_space(6.0);
+                        menu_message(ui, p, sel.label);
                     }
                     for (idx, opt) in sel.options.iter().enumerate() {
                         if idx > 0 && opt.value == "manage" {

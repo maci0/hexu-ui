@@ -95,6 +95,7 @@ fn show_no_details(ui: &mut Ui, p: &Palette) {
 
 /// Whether [`show_known_detail`] has anything to draw for `detail` and `error`.
 pub(in crate::ui) fn has_known_detail(detail: Option<&ToolCallDetail>, error: Option<&str>) -> bool {
+    let error = error.filter(|s| !s.trim().is_empty());
     let non_empty = |text: Option<&str>| text.is_some_and(|s| !s.trim().is_empty());
     if let Some(d) = detail {
         if d.plan().is_some() && error.is_none() {
@@ -106,16 +107,14 @@ pub(in crate::ui) fn has_known_detail(detail: Option<&ToolCallDetail>, error: Op
             || non_empty(d.url.as_deref())
             || non_empty(d.description.as_deref())
             || non_empty(d.input.as_ref().map(|input| input.text.as_str()))
-            || d.unified_diff.is_some()
-            || d.old_string.is_some()
-            || d.new_string.is_some()
+            || has_diff(d)
             || non_empty(detail_body(d).map(String::as_str))
             || d.exit_code.is_some_and(|code| code != 0)
         {
             return true;
         }
     }
-    non_empty(error)
+    error.is_some()
 }
 
 /// True for tool kinds whose plain text outputs are code, terminal output, or search listings
@@ -140,6 +139,7 @@ pub(in crate::ui) fn show_known_detail(
         show_formatted_block, show_markdown_block, show_raw_block, show_section_header,
     };
 
+    let error = error.filter(|s| !s.trim().is_empty());
     let p = style.p;
     ui.spacing_mut().item_spacing.y = 0.0;
     if let (Some(plan), None) = (detail.and_then(ToolCallDetail::plan), error) {
@@ -147,9 +147,11 @@ pub(in crate::ui) fn show_known_detail(
             show_section_header(ui, p, "Plan", None, false);
             show_raw_block(ui, plan, p.foreground, style, MAX_DETAIL_LINES);
         } else {
+            let card_p = p.on_card();
+            let card_style = DetailStyle { p: &card_p, ..style };
             egui::Frame::new()
                 .inner_margin(Margin::symmetric(12, 10))
-                .show(ui, |ui| show_markdown_block(ui, plan, style));
+                .show(ui, |ui| show_markdown_block(ui, plan, card_style));
         }
         return true;
     }
@@ -197,7 +199,7 @@ pub(in crate::ui) fn show_known_detail(
             if style.raw {
                 show_raw_block(ui, url, p.foreground, style, MAX_DETAIL_LINES);
             } else {
-                show_code_well(ui, url, p.status_text(p.accent_bright, p.surface2), style, MAX_DETAIL_LINES);
+                show_code_well(ui, url, p.status_text(p.accent_bright, p.on_card().surface2), style, MAX_DETAIL_LINES);
             }
         }
         if let Some(description) = d.description.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -222,7 +224,7 @@ pub(in crate::ui) fn show_known_detail(
             start_section(ui, "Input", fmt.badge(), false);
             show_formatted_block(ui, input, fmt, true, p.foreground, style, MAX_DETAIL_LINES);
         }
-        if d.unified_diff.is_some() || d.old_string.is_some() || d.new_string.is_some() {
+        if has_diff(d) {
             if drew.replace(true) {
                 show_rule(ui, style);
             }
@@ -273,7 +275,7 @@ pub(in crate::ui) fn show_known_detail(
         if style.raw {
             show_raw_block(ui, error, danger, style, MAX_DETAIL_LINES);
         } else {
-            show_code_well(ui, error, p.status_text(p.status_danger, p.surface2), style, MAX_DETAIL_LINES);
+            show_code_well(ui, error, p.status_text(p.status_danger, p.on_card().surface2), style, MAX_DETAIL_LINES);
         }
     }
     drew.get()
@@ -647,6 +649,13 @@ mod tests {
         assert!(!has_known_detail(Some(&empty), None));
         assert!(has_known_detail(Some(&empty), Some("Sub-agent failed")));
 
+        let empty_diff = ToolCallDetail {
+            kind: "edit".into(),
+            unified_diff: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(!has_known_detail(Some(&empty_diff), None));
+
         let with_desc = ToolCallDetail {
             kind: "sub_agent".into(),
             sub_agent_type: Some("Sub-agent".into()),
@@ -676,5 +685,49 @@ mod tests {
             })
             .collect();
         assert!(texts.contains(&"Inspect the tax binaries."), "texts={texts:?}");
+    }
+
+    #[test]
+    fn whitespace_only_error_does_not_suppress_plan_detail() {
+        let plan_detail = ToolCallDetail {
+            kind: "plan".into(),
+            plan: Some("Ship the release checklist".into()),
+            ..Default::default()
+        };
+        assert!(has_known_detail(Some(&plan_detail), Some("   ")));
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0));
+        let p = Palette::for_theme(crate::theme::ThemeKind::Light);
+        let style = DetailStyle {
+            images: None,
+            p: &p,
+            cwd: None,
+            font_size: 14.0,
+            code_font_size: 12.0,
+            wrap: true,
+            raw: false,
+        };
+        let mut drew = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                drew = show_known_detail(ui, Some(&plan_detail), Some("  \n "), None, style);
+            },
+        );
+        out.textures_delta.clear();
+        assert!(drew);
+        let texts: Vec<&str> = out
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Ship the release checklist")),
+            "expected plan text to render, got {texts:?}"
+        );
     }
 }

@@ -13,6 +13,7 @@ pub(super) fn icon(id: &str) -> Icon {
         "nested-workspaces" => Icon::FolderGit2,
         "hexu-ui-skills" => Icon::Blocks,
         "hexu-ui-schedules" => Icon::CalendarDays,
+        "hexu-ui-shared-board" => Icon::MessageSquare,
         "hexu-ui-agent-graph" => Icon::Waypoints,
         "hexu-ui-agent-arena" => Icon::Swords,
         "hive" => Icon::Hive,
@@ -23,6 +24,7 @@ pub(super) fn icon(id: &str) -> Icon {
         "quick-terminal" => Icon::SquareTerminal,
         "paseo-statistics" => Icon::ChartColumn,
         "hexu-ui-bug-reports" => Icon::Bug,
+        "visual-ask" => Icon::Sparkles,
         "manager" | "paseo-manager" | "hexu-ui-manager" => Icon::Users,
         _ => Icon::Puzzle,
     }
@@ -43,6 +45,7 @@ impl Slide {
         if count <= 1 {
             return;
         }
+        ui.spacing_mut().item_spacing.x = 6.0;
         if IconButton::new(Icon::ChevronLeft, "Previous screenshot")
             .small()
             .show(ui, p)
@@ -71,16 +74,25 @@ pub(super) fn show(
 ) {
     let count = images.len();
     slide.index = slide.index.min(count.saturating_sub(1));
+    let frame_radius = if p.macos9 || p.win2k || p.nextstep {
+        0
+    } else if p.winxp {
+        4
+    } else {
+        6
+    };
     let paint = |ui: &Ui, rect: Rect, index| {
         if let Some(texture) = images
             .get(index)
             .and_then(|pic| gallery.pictures.texture(ui.ctx(), gallery.revision, pic))
+            && texture.resolution_vec2().x > 0.0
+            && texture.resolution_vec2().y > 0.0
         {
             let size = texture.resolution_vec2();
             let fit = (rect.width() / size.x).min(rect.height() / size.y);
             let target = Rect::from_center_size(rect.center(), size * fit);
-            ui.painter().rect_filled(rect, 6, p.surface0);
-            egui::Image::new(&texture).paint_at(ui, target);
+            ui.painter().rect_filled(rect, frame_radius, p.surface0);
+            egui::Image::new(&texture).corner_radius(frame_radius).paint_at(ui, target);
         } else {
             miniature(ui, p, rect, entry);
         }
@@ -88,6 +100,7 @@ pub(super) fn show(
     let width = ui.available_width();
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(width, (width * 0.45).clamp(145.0, 250.0)), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Enlarge {} preview", entry.title)));
     if response.clicked() {
         slide.zoomed = true;
@@ -98,14 +111,22 @@ pub(super) fn show(
         let border = if hot { p.hover_border() } else { p.border };
         ui.painter().rect_stroke(
             rect,
-            6,
+            frame_radius,
             Stroke::new(if hot { 2.0 } else { 1.0 }, border),
             StrokeKind::Inside,
         );
+        paint_focus_ring(ui, p, rect.expand(2.0), &response);
         let mark = rect.right_bottom() - Vec2::splat(18.0);
-        ui.painter().circle_filled(mark, 12.0, p.surface1);
-        paint_icon(ui, Icon::Maximize2, mark, 14.0, p.foreground);
+        ui.painter().circle(mark, 12.0, p.surface1, Stroke::new(1.0, border));
+        paint_icon(
+            ui,
+            Icon::Maximize2,
+            mark,
+            14.0,
+            if hot { p.foreground } else { p.foreground_muted },
+        );
     }
+    let response = tooltip(response, p, "Enlarge preview", None);
     if count > 1 {
         ui.add_space(6.0);
         ui.horizontal(|ui| slide.navigation(ui, p, count));
@@ -119,33 +140,67 @@ pub(super) fn show(
     ctx.input_mut(|input| {
         let mut key = |key| input.consume_key(egui::Modifiers::NONE, key);
         close |= key(egui::Key::Escape);
-        if key(egui::Key::ArrowLeft) {
+        if count > 1 && key(egui::Key::ArrowLeft) {
             slide.step(count, -1);
         }
-        if key(egui::Key::ArrowRight) {
+        if count > 1 && key(egui::Key::ArrowRight) {
             slide.step(count, 1);
         }
     });
+    let modal_radius = if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(8)
+    };
     egui::Area::new(panel)
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            egui::Frame::new()
+            let shown = egui::Frame::new()
                 .fill(p.surface1)
+                .stroke(Stroke::new(1.0, p.surface1.blend(p.border_accent)))
+                .shadow(p.shadow(ui.visuals().window_shadow))
                 .inner_margin(12)
-                .corner_radius(8)
+                .corner_radius(modal_radius)
                 .show(ui, |ui| {
-                    let size = (ctx.viewport_rect().size() - Vec2::new(64.0, 108.0)).max(Vec2::splat(100.0));
+                    let size = (ctx.viewport_rect().size() - Vec2::new(64.0, 116.0)).max(Vec2::splat(100.0));
                     ui.set_width(size.x);
-                    ui.horizontal(|ui| {
-                        slide.navigation(ui, p, count);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(size.x, ui_row(CONTROL_HEIGHT)),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             close |= IconButton::new(Icon::X, "Close preview").show(ui, p).clicked();
-                        });
-                    });
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(entry.title)
+                                            .font(ui_font(Weight::SemiBold, 14.0))
+                                            .color(p.foreground),
+                                    )
+                                    .truncate(),
+                                );
+                                slide.navigation(ui, p, count);
+                            });
+                        },
+                    );
+                    ui.add_space(8.0);
                     let rect = ui.allocate_exact_size(size, Sense::hover()).0;
                     paint(ui, rect, slide.index);
                 });
+            if let Some(g) = p.glass {
+                crate::ui::glass::paint_glass_overlay_chrome(
+                    ui.painter(),
+                    shown.response.rect,
+                    f32::from(modal_radius.nw),
+                    g,
+                    0.92,
+                );
+            }
         });
     if close {
         slide.zoomed = false;
@@ -155,14 +210,15 @@ pub(super) fn show(
 
 fn miniature(ui: &Ui, p: &Palette, rect: Rect, entry: &Entry<'_>) {
     let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-    painter.rect_filled(rect, 6, p.surface0);
+    let square = p.win2k || p.macos9 || p.nextstep;
+    painter.rect_filled(rect, if square { 0 } else if p.winxp { 4 } else { 6 }, p.surface0);
     let scale = (rect.width() / 394.0).min(rect.height() / 194.0);
     let origin = (rect.center() - Vec2::new(185.0, 86.0) * scale).round();
     let at = |x, y| (origin + Vec2::new(x, y) * scale).round();
     let block = |x, y, w, h, radius, color| {
         painter.rect_filled(
             Rect::from_min_size(at(x, y), Vec2::new(w, h) * scale),
-            if p.win2k { 0.0 } else { radius * scale },
+            if square { 0.0 } else { radius * scale },
             color,
         );
     };
@@ -284,7 +340,7 @@ fn miniature(ui: &Ui, p: &Palette, rect: Rect, entry: &Entry<'_>) {
             }
         }
         "hexu-ui-agent-arena" | "cua-driver" | "computer-use" => {
-            let arena = entry.id == "hexu-ui-agent-arena";
+            let arena = canonical == "hexu-ui-agent-arena";
             for (i, title) in if arena {
                 ["Agent A", "Agent B"]
             } else {
@@ -413,6 +469,16 @@ fn miniature(ui: &Ui, p: &Palette, rect: Rect, entry: &Entry<'_>) {
                     ("Workspaces", "Activity"),
                     ("Client", "2 active"),
                     ("Backend", "4 active"),
+                ],
+                "hexu-ui-shared-board" => [
+                    ("Shared Board", "Connected"),
+                    ("Pinned", "Release checklist"),
+                    ("Members", "3 online"),
+                ],
+                "visual-ask" => [
+                    ("Visual Ask", "Interactive"),
+                    ("Queue", "2 pending"),
+                    ("Playground", "9 widgets"),
                 ],
                 _ => [("Plugin", entry.title), ("Source", entry.id), ("Interface", "Overview")],
             };

@@ -3,7 +3,7 @@ use crate::arena::ModelChoice;
 use crate::display::{model_name, provider_name};
 use crate::icons::{BrandIcon, Icon};
 use crate::protocol::ProviderSnapshotEntry;
-use crate::theme::Palette;
+use crate::theme::{Palette, ui_row};
 use crate::ui::new_workspace::provider_menu;
 use crate::ui::widgets::{model_menu, model_menu_width};
 use egui::{Role, Ui, WidgetInfo};
@@ -23,7 +23,13 @@ pub(super) fn show(ui: &mut Ui, p: &Palette, providers: &[ProviderSnapshotEntry]
             setting_row(ui, p, "Default agent", "The coding agent that answers.", |ui| {
                 let brand = BrandIcon::for_provider(&choice.provider);
                 let icon = brand.is_none().then_some(Icon::Bot);
-                let style = SelectStyle { icon, brand, width: Some(WIDTH), menu_width: 260.0, ..Default::default() };
+                let style = SelectStyle {
+                    icon,
+                    brand,
+                    width: Some(ui_row(WIDTH).min(ui.available_width())),
+                    menu_width: ui_row(260.0),
+                    ..Default::default()
+                };
                 let button = select(ui, p, "default_agent", &name, style, |ui| {
                     picked = provider_menu(ui, p, providers, &choice.provider);
                 });
@@ -43,7 +49,11 @@ pub(super) fn show(ui: &mut Ui, p: &Palette, providers: &[ProviderSnapshotEntry]
         };
         setting_row(ui, p, "Default model", "The agent decides unless you choose one.", |ui| {
             let menu_width = model_menu_width(ui, &choice.provider, models, true);
-            let style = SelectStyle { width: Some(WIDTH), menu_width, ..Default::default() };
+            let style = SelectStyle {
+                width: Some(ui_row(WIDTH).min(ui.available_width())),
+                menu_width,
+                ..Default::default()
+            };
             let button = select(ui, p, "default_model", &name, style, |ui| {
                 picked = model_menu(ui, p, &choice.provider, models, choice.model.as_deref(), true, 0.0);
             });

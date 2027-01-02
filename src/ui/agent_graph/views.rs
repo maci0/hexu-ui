@@ -17,7 +17,7 @@ const MODES: [(GraphMode, Icon, &str, &str); 6] = [
     (GraphMode::Classic, Icon::Globe, "Classic", "Galaxy and replay"),
     (GraphMode::Guild, Icon::Swords, "Guild Hall", "Campaign map and replay"),
     (GraphMode::Platinum, Icon::Monitor, "Platinum", "Desktop and replay"),
-    (GraphMode::Unix3d, Icon::LayoutGrid, "Unix 3D", "Fly through the filesystem"),
+    (GraphMode::Unix3d, Icon::LayoutGrid, "Unix 3D", "3D landscape and replay"),
     (GraphMode::Sortie, Icon::Server, "Sortie", "Cluster traffic and replay"),
     (GraphMode::Spydr, Icon::Hive, "Hive", "Colony and replay"),
 ];
@@ -149,7 +149,7 @@ impl Roster {
                 None => plural(node.messages, "message"),
             };
             let (_, _, status) = body_status(p, b, p.foreground_muted);
-            node.headline = format!("{}   /   {status}", b.title);
+            node.headline = format!("{} · {status}", b.title);
             node.summary = format!("{} · {} · Context {}", node.assignment, node.activity, node.context);
             node.description = format!("{} · {}", node.headline, node.summary);
         }
@@ -228,7 +228,7 @@ impl Scene<'_> {
         let bar = area.shrink2(vec2(10.0, 0.0)).with_max_y(field.top());
         let name = MODES.iter().find(|item| item.0 == mode).unwrap().2;
         let title = if let Some(s) = self.graph.galaxy.only() {
-            format!("{name}  /  {}", self.graph.galaxy.systems[s].name)
+            format!("{name} · {}", self.graph.galaxy.systems[s].name)
         } else {
             name.to_owned()
         };
@@ -252,10 +252,21 @@ impl Scene<'_> {
             }
             self.show_project_filter(ui, motion::now());
             if count > per {
-                if IconButton::new(Icon::ChevronRight, "Next page").shortcut("PageDown").show(ui, &p).clicked() {
+                let tips = &self.state.palette;
+                if IconButton::new(Icon::ChevronRight, "Next page")
+                    .shortcut("PageDown")
+                    .tooltip_palette(tips)
+                    .show(ui, &p)
+                    .clicked()
+                {
                     jump = Some(end % count);
                 }
-                if IconButton::new(Icon::ChevronLeft, "Previous page").shortcut("PageUp").show(ui, &p).clicked() {
+                if IconButton::new(Icon::ChevronLeft, "Previous page")
+                    .shortcut("PageUp")
+                    .tooltip_palette(tips)
+                    .show(ui, &p)
+                    .clicked()
+                {
                     jump = Some(if first == 0 { (count - 1) / per * per } else { first - per });
                 }
             }
@@ -295,11 +306,16 @@ impl Scene<'_> {
         let n = &roster.nodes[current];
         let preview = &roster.nodes[board.preview.unwrap_or(current)];
         ui.scope_builder(controls, |ui| {
-            if TextButton::new(ButtonKind::Primary, "Open agent").enabled(!b.archived).show(ui, &p).clicked() {
+            let tips = &self.state.palette;
+            let open_btn = TextButton::new(ButtonKind::Primary, "Open agent").enabled(!b.archived).show(ui, &p);
+            if open_btn.clicked() {
                 open = true;
             }
+            if b.archived {
+                open_btn.on_disabled_hover_ui(|ui| widgets::tooltip_text(ui, tips, "Archived agents cannot be opened", None));
+            }
             if let Some(parent) = n.parent.and_then(|j| roster.nodes[j].position)
-                && IconButton::new(Icon::ChevronUp, "Go to parent").show(ui, &p).clicked()
+                && IconButton::new(Icon::ChevronUp, "Go to parent").tooltip_palette(tips).show(ui, &p).clicked()
             {
                 jump = Some(parent);
             }

@@ -951,6 +951,8 @@ fn resolve_icon(name: &str) -> Option<Icon> {
         "CirclePlay" => Some(Icon::CirclePlay),
         "Play" => Some(Icon::Play),
         "CirclePause" => Some(Icon::CirclePause),
+        "Snowflake" => Some(Icon::Snowflake),
+        "HardDrive" => Some(Icon::HardDrive),
         "Pause" => Some(Icon::Pause),
         "CircleStop" | "StopCircle" => Some(Icon::CircleStop),
         "CircleX" | "XCircle" => Some(Icon::CircleX),

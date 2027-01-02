@@ -92,7 +92,7 @@ pub(in crate::ui) fn draft_pill(state: &AppState, p: &Palette) -> Option<Pill<'s
             || "Choose an agent profile".into(),
             |s| format!("Launch profile: {}", s.name),
         ),
-        tint: selected.map(|_| p.accent_bright),
+        tint: selected.map(|_| p.accent_text()),
         gauge: None,
     })
 }
@@ -126,31 +126,33 @@ pub(in crate::ui) fn profile_menu(ui: &mut Ui, state: &AppState, p: &Palette, li
     if profiles.is_empty() {
         let is_new = state.daemon_config.as_ref().is_none_or(|c| c.agent_profiles.is_empty());
         menu_message(ui, p, if is_new { "No profiles yet" } else { "No matching profiles for available providers" });
-    }
-    if filter.is_some_and(|query| query.entered)
-        && let Some((profile, _)) = profiles.first()
-    {
-        picked = Some(Pick::Profile(profile.id.clone()));
-        ui.close();
-    }
-    let height = (ui.available_height() - menu_row_height() - 12.0).clamp(menu_row_height(), 280.0);
-    egui::ScrollArea::vertical()
-        .id_salt("profiles")
-        .max_height(height)
-        .show_rows(ui, menu_row_height(), profiles.len(), |ui, visible| {
-            for (profile, _) in &profiles[visible] {
-                let row = MenuRow {
-                    icon: Some(profile.icon()),
-                    label: &profile.name,
-                    detail: &profile.summary(&state.providers),
-                    selected: selected.is_some_and(|s| s.id == profile.id),
-                    ..Default::default()
-                };
-                if menu_row(ui, p, row).clicked() {
-                    picked = Some(Pick::Profile(profile.id.clone()));
+    } else {
+        if filter.is_some_and(|query| query.entered)
+            && let Some((profile, _)) = profiles.first()
+        {
+            picked = Some(Pick::Profile(profile.id.clone()));
+            ui.close();
+        }
+        let height = (ui.ctx().viewport_rect().height() - 160.0).clamp(menu_row_height(), 280.0);
+        egui::ScrollArea::vertical()
+            .id_salt("profiles")
+            .max_height(height)
+            .show_rows(ui, menu_row_height(), profiles.len(), |ui, visible| {
+                for (profile, _) in &profiles[visible] {
+                    let row = MenuRow {
+                        icon: Some(profile.icon()),
+                        icon_tint: Some(profile.tint(p)),
+                        label: &profile.name,
+                        detail: &profile.summary(&state.providers),
+                        selected: selected.is_some_and(|s| s.id == profile.id),
+                        ..Default::default()
+                    };
+                    if menu_row(ui, p, row).clicked() {
+                        picked = Some(Pick::Profile(profile.id.clone()));
+                    }
                 }
-            }
-        });
+            });
+    }
     menu_separator(ui, p);
     let manage = MenuRow {
         icon: Some(Icon::Settings),

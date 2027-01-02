@@ -11,10 +11,11 @@ use crate::motion;
 use crate::pane;
 use crate::state::{TimelineRow, TimelineRowKind};
 use crate::theme::{Palette, ui_font, ui_mono, ui_row};
+use crate::ui::plugins::list_card;
 use crate::ui::timeline::tool_row_icon;
 use crate::ui::widgets::{
-    cached_no_wrap_galley, hover_fill, paint_cached_text, paint_hover,
-    paint_icon, paint_icon_at, paint_truncated_text, tooltip,
+    FxBuildHasher, cached_no_wrap_galley, hover_fill, paint_cached_text, paint_focus_ring,
+    paint_hover, paint_icon, paint_icon_at, paint_truncated_text, row_galley_top, tooltip,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2,
@@ -33,6 +34,17 @@ const MINI_BAR_W: f32 = 46.0;
 /// Where the lines of the grid are, as shares of the track.
 const GRID: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
 const MINI_BAR_H: f32 = 5.0;
+const ROW_GAP: f32 = 4.0;
+
+fn card_radius(p: &Palette, radius: u8) -> CornerRadius {
+    if p.macos9 || p.win2k || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(radius.min(4))
+    } else {
+        CornerRadius::same(radius)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EventKind {
@@ -213,7 +225,7 @@ fn max_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
 }
 
 fn events(rows: &[TimelineRow], now_ms: Option<i64>, by_program: bool) -> Vec<Event<'_>> {
-    let mut failures = HashSet::new();
+    let mut failures: HashSet<(&str, &str), FxBuildHasher> = HashSet::with_hasher(FxBuildHasher);
     rows.iter()
         .filter_map(|row| {
             let at_ms = row.ts_secs.map(|secs| secs.saturating_mul(1000));
@@ -282,9 +294,9 @@ fn events(rows: &[TimelineRow], now_ms: Option<i64>, by_program: bool) -> Vec<Ev
                     event.end_ms = timing
                         .start_ms
                         .and(timing.finish_ms.or(now_ms.filter(|_| status == "running")));
-                    if !summary.is_empty() {
+                    if !summary.is_empty() && (!failures.is_empty() || event.failed) {
                         let key = (name.as_str(), summary.as_str());
-                        event.repeated = failures.contains(&key);
+                        event.repeated = !failures.is_empty() && failures.contains(&key);
                         if event.failed {
                             failures.insert(key);
                         }
@@ -430,7 +442,7 @@ pub(super) fn show(
         .unwrap_or(0);
     if any_running {
         let shown = if prefs.order == Order::Slowest { max_duration } else { span };
-        let half_pixel = 0.5 / (ui.available_width() * ui.ctx().pixels_per_point());
+        let half_pixel = 0.5 / (ui.available_width().max(1.0) * ui.ctx().pixels_per_point());
         ui.ctx().request_repaint_after(until_bars_move(shown, half_pixel));
     }
 
@@ -439,150 +451,186 @@ pub(super) fn show(
     let prefs_before = prefs;
 
     ui.add_space(4.0);
-    egui::Frame::new()
-        .fill(p.surface1)
-        .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+    list_card(ui, p, |ui| {
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
 
-            show_header_bar(
-                ui,
-                p,
-                rows,
-                &all_events,
-                tool_count,
-                failed_count,
-                &mut prefs,
-            );
-            paint_breakdown_bar(ui, p, &all_events, span);
-
-            let wide = ui.available_width() >= WIDE_BREAKPOINT;
-            let label_w = if wide {
-                (ui.available_width() * 0.42).clamp(160.0, 290.0)
-            } else {
-                ui.available_width()
-            };
-            let track_left_offset = label_w + 10.0;
-
-            let ruler_rect = if wide && (span > 0 || prefs.order == Order::Slowest) {
-                Some(paint_ruler_header(
+                show_header_bar(
                     ui,
                     p,
-                    label_w,
-                    track_left_offset,
-                    span,
-                    max_duration,
-                    prefs.order,
-                ))
-            } else {
-                None
-            };
+                    rows,
+                    &all_events,
+                    tool_count,
+                    failed_count,
+                    &mut prefs,
+                );
+                paint_breakdown_bar(ui, p, &all_events, span);
 
-            let rows_top = ui.cursor().top();
-            let track_x_range = if wide {
-                let left = ui.max_rect().left() + track_left_offset;
-                let right = ui.max_rect().right() - 4.0;
-                (left, right)
-            } else {
-                (ui.max_rect().left() + 4.0, ui.max_rect().right() - 4.0)
-            };
+                let wide = ui.available_width() >= WIDE_BREAKPOINT;
+                let label_w = if wide {
+                    (ui.available_width() * 0.42).clamp(160.0, 290.0)
+                } else {
+                    ui.available_width()
+                };
+                let track_left_offset = label_w + 10.0;
 
-            // Pre-paint subtle vertical gridlines behind the waterfall rows.
-            let grid_layer_idx = ui.painter().add(Shape::Noop);
-            let mut row_rects_end = rows_top;
-
-            for &idx in &visible {
-                let event = &all_events[idx];
-                let clicked = if wide {
-                    show_waterfall_row(
+                let ruler_rect = if wide && (span > 0 || prefs.order == Order::Slowest) {
+                    Some(paint_ruler_header(
                         ui,
                         p,
-                        event,
-                        start,
+                        label_w,
+                        track_left_offset,
                         span,
                         max_duration,
                         prefs.order,
-                        label_w,
-                        track_left_offset,
-                        time_now,
-                    )
+                    ))
                 } else {
-                    show_compact_row(ui, p, event, start, span, max_duration, prefs.order, time_now)
+                    None
                 };
-                row_rects_end = ui.cursor().top();
-                if clicked {
-                    picked = Some(event.row_id);
-                }
-            }
-            let rows_bottom = row_rects_end;
 
-            if wide
-                && rows_bottom > rows_top
-                && track_x_range.1 > track_x_range.0 + 16.0
-                && (span > 0 || prefs.order == Order::Slowest)
-            {
-                let mut shapes = Vec::with_capacity(6);
-                let grid_color = p.border.gamma_multiply(if p.dark { 0.45 } else { 0.6 });
-                // Column separator between label and waterfall track.
-                let sep_x = track_x_range.0 - 6.0;
-                shapes.push(Shape::line_segment(
-                    [pos2(sep_x, rows_top), pos2(sep_x, rows_bottom)],
-                    Stroke::new(1.0, grid_color),
-                ));
-                let tw = track_x_range.1 - track_x_range.0;
-                for frac in GRID {
-                    let gx = (track_x_range.0 + tw * frac).round() + 0.5;
-                    shapes.push(Shape::line_segment(
-                        [pos2(gx, rows_top), pos2(gx, rows_bottom)],
-                        Stroke::new(1.0, grid_color.gamma_multiply(0.55)),
-                    ));
-                }
-                ui.painter().set(grid_layer_idx, Shape::Vec(shapes));
+                let rows_top = ui.cursor().top();
+                let track_x_range = if wide {
+                    let left = ui.max_rect().left() + track_left_offset;
+                    let right = ui.max_rect().right() - 4.0;
+                    (left, right)
+                } else {
+                    (ui.max_rect().left() + 4.0, ui.max_rect().right() - 4.0)
+                };
 
-                // Synchronized vertical hover crosshair + floating ruler timestamp pill.
-                if prefs.order == Order::Timeline
-                    && span > 0
-                    && let Some(ruler) = ruler_rect
-                    && let Some(ptr) = ui.ctx().pointer_hover_pos()
+                // Pre-paint subtle vertical gridlines behind the waterfall rows.
+                let grid_layer_idx = ui.painter().add(Shape::Noop);
+                let clip = ui.clip_rect();
+                let row_h = ui_row(if wide { ROW_HEIGHT } else { COMPACT_ROW_HEIGHT });
+                let stride = row_h + ROW_GAP;
+                let count = visible.len();
+                let total_rows_h = if count == 0 {
+                    0.0
+                } else {
+                    count as f32 * row_h + (count - 1) as f32 * ROW_GAP
+                };
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    if count == 0 {
+                        return;
+                    }
+                    let first = ((clip.top() - rows_top - stride) / stride).floor().max(0.0) as usize;
+                    let last = (((clip.bottom() - rows_top + stride) / stride).ceil().max(0.0) as usize).min(count);
+                    if first >= last {
+                        ui.add_space(total_rows_h);
+                        return;
+                    }
+                    if first > 0 {
+                        ui.add_space(first as f32 * stride);
+                    }
+                    for pos in first..last {
+                        let event = &all_events[visible[pos]];
+                        let clicked = if wide {
+                            show_waterfall_row(
+                                ui,
+                                p,
+                                event,
+                                start,
+                                span,
+                                max_duration,
+                                prefs.order,
+                                label_w,
+                                track_left_offset,
+                                time_now,
+                            )
+                        } else {
+                            show_compact_row(ui, p, event, start, span, max_duration, prefs.order, time_now)
+                        };
+                        if clicked {
+                            picked = Some(event.row_id);
+                        }
+                        if pos + 1 < last {
+                            ui.add_space(ROW_GAP);
+                        }
+                    }
+                    if last < count {
+                        ui.add_space((count - last) as f32 * stride);
+                    }
+                });
+                let rows_bottom = rows_top + total_rows_h;
+
+                if wide
+                    && rows_bottom > rows_top
+                    && track_x_range.1 > track_x_range.0 + 16.0
+                    && (span > 0 || prefs.order == Order::Slowest)
                 {
-                    let track_zone = Rect::from_min_max(
-                        pos2(track_x_range.0, ruler.top()),
-                        pos2(track_x_range.1, rows_bottom),
-                    );
-                    pane::scrub(track_zone);
-                    if track_zone.contains(ptr) {
-                        let frac = ((ptr.x - track_x_range.0) / tw).clamp(0.0, 1.0);
-                        let at_ms = (frac as f64 * span as f64).round() as i64;
-                        let cx = ptr.x.clamp(track_x_range.0, track_x_range.1);
-                        let painter = ui.painter();
-                        painter.line_segment(
-                            [pos2(cx, ruler.bottom()), pos2(cx, rows_bottom)],
-                            Stroke::new(1.0, p.accent_text().gamma_multiply(0.65)),
+                    let vis_top = rows_top.max(clip.top());
+                    let vis_bottom = rows_bottom.min(clip.bottom());
+                    if vis_bottom > vis_top {
+                        let mut shapes = Vec::with_capacity(6);
+                        let grid_color = p.border.gamma_multiply(if p.dark { 0.45 } else { 0.6 });
+                        // Column separator between label and waterfall track.
+                        let sep_x = track_x_range.0 - 6.0;
+                        shapes.push(Shape::line_segment(
+                            [pos2(sep_x, vis_top), pos2(sep_x, vis_bottom)],
+                            Stroke::new(1.0, grid_color),
+                        ));
+                        let tw = track_x_range.1 - track_x_range.0;
+                        for frac in GRID {
+                            let gx = (track_x_range.0 + tw * frac).round() + 0.5;
+                            shapes.push(Shape::line_segment(
+                                [pos2(gx, vis_top), pos2(gx, vis_bottom)],
+                                Stroke::new(1.0, grid_color.gamma_multiply(0.55)),
+                            ));
+                        }
+                        ui.painter().set(grid_layer_idx, Shape::Vec(shapes));
+                    }
+
+                    // Synchronized vertical hover crosshair + floating ruler timestamp pill.
+                    let tw = track_x_range.1 - track_x_range.0;
+                    if prefs.order == Order::Timeline
+                        && span > 0
+                        && let Some(ruler) = ruler_rect
+                        && let Some(ptr) = ui.ctx().pointer_hover_pos()
+                    {
+                        let track_zone = Rect::from_min_max(
+                            pos2(track_x_range.0, ruler.top()),
+                            pos2(track_x_range.1, rows_bottom),
                         );
-                        let label = format!("+{}", duration(at_ms));
-                        let font = ui_mono(10.0);
-                        let galley = cached_no_wrap_galley(painter, &label, font, p.on_accent(p.accent));
-                        let pill_w = galley.size().x + 10.0;
-                        let pill_h = 15.0;
-                        let pill_x = (cx - pill_w * 0.5)
-                            .clamp(track_x_range.0, (track_x_range.1 - pill_w).max(track_x_range.0));
-                        let pill = Rect::from_min_size(
-                            pos2(pill_x, ruler.center().y - pill_h * 0.5),
-                            vec2(pill_w, pill_h),
-                        );
-                        painter.rect_filled(pill, CornerRadius::same(4), p.accent);
-                        painter.galley(
-                            pos2(pill.left() + 5.0, pill.center().y - galley.size().y * 0.5),
-                            galley,
-                            p.on_accent(p.accent),
-                        );
+                        pane::scrub(track_zone);
+                        if track_zone.contains(ptr) {
+                            let frac = ((ptr.x - track_x_range.0) / tw).clamp(0.0, 1.0);
+                            let at_ms = (frac as f64 * span as f64).round() as i64;
+                            let cx = ptr.x.clamp(track_x_range.0, track_x_range.1);
+                            let painter = ui.painter();
+                            let line_top = ruler.bottom().max(clip.top());
+                            let line_bottom = rows_bottom.min(clip.bottom());
+                            if line_bottom > line_top {
+                                painter.line_segment(
+                                    [pos2(cx, line_top), pos2(cx, line_bottom)],
+                                    Stroke::new(1.0, p.accent_text().gamma_multiply(0.65)),
+                                );
+                            }
+                            let label = format!("+{}", duration(at_ms));
+                            let font = ui_mono(10.0);
+                            let on_accent = p.on_accent(p.accent);
+                            let galley = cached_no_wrap_galley(painter, &label, font, on_accent);
+                            let pill_w = galley.size().x + 10.0;
+                            let pill_h = ui_row(15.0);
+                            let pill_x = (cx - pill_w * 0.5)
+                                .clamp(track_x_range.0, (track_x_range.1 - pill_w).max(track_x_range.0));
+                            let pill = Rect::from_min_size(
+                                pos2(pill_x, ruler.center().y - pill_h * 0.5),
+                                vec2(pill_w, pill_h),
+                            );
+                            painter.rect_filled(pill, card_radius(p, 4), p.accent);
+                            painter.galley(
+                                pos2(pill.left() + 5.0, row_galley_top(painter, pill.center().y, &galley)),
+                                galley,
+                                on_accent,
+                            );
+                        }
                     }
                 }
-            }
-        });
+            });
+    });
 
     if prefs.filter != prefs_before.filter || prefs.order != prefs_before.order {
         ui.data_mut(|data| data.insert_temp(id, prefs));
@@ -603,8 +651,10 @@ fn show_header(ui: &mut Ui, p: &Palette, summary: TurnSummary, open: bool) -> bo
     let response = ui
         .interact(row, slot.id.with("header"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
+    crate::render_cache::record_widget(&response);
     let hot = response.hovered() || response.has_focus();
-    paint_hover(ui, p, response.id, row, CornerRadius::same(8), hot);
+    paint_hover(ui, p, response.id, row, card_radius(p, 8), hot);
+    paint_focus_ring(ui, p, row, &response);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::DisclosureTriangle,
@@ -632,18 +682,19 @@ fn show_header(ui: &mut Ui, p: &Palette, summary: TurnSummary, open: bool) -> bo
         vec2(MINI_BAR_W, MINI_BAR_H),
     );
     let left = rect.left() + 24.0;
-    let room = strip.left() - 12.0 - left;
+    let room = (strip.left() - 12.0 - left).max(0.0);
     let font = ui_font(Weight::Medium, 13.0);
     let label_w = paint_truncated_text(ui.painter(), left, cy, room, "Execution timeline", font, color);
     let steps = plural(summary.total, "step");
-    let text = if summary.span_ms > 0 {
-        format!("{steps} · {}", duration(summary.span_ms))
-    } else {
-        steps
+    let text = match (summary.failed > 0, summary.span_ms > 0) {
+        (true, true) => format!("{steps} · {} failed · {}", summary.failed, duration(summary.span_ms)),
+        (true, false) => format!("{steps} · {} failed", summary.failed),
+        (false, true) => format!("{steps} · {}", duration(summary.span_ms)),
+        (false, false) => steps,
     };
     let after = label_w + 10.0;
     let font = ui_font(Weight::Regular, 13.0);
-    paint_truncated_text(ui.painter(), left + after, cy, room - after, &text, font, p.foreground_extra_muted);
+    paint_truncated_text(ui.painter(), left + after, cy, (room - after).max(0.0), &text, font, p.foreground_extra_muted);
     paint_mini_bar(ui.painter(), p, strip, summary);
     response.clicked()
 }
@@ -668,10 +719,11 @@ fn paint_mini_bar(painter: &egui::Painter, p: &Palette, strip: Rect, summary: Tu
     let spare = room - least * shown as f32;
     let total = summary.total.max(1) as f32;
     let mut x = strip.left();
+    let bar_radius = card_radius(p, 2);
     for (count, color) in parts.into_iter().filter(|(count, _)| *count > 0) {
         let right = x + least + spare * count as f32 / total;
         let part = Rect::from_min_max(pos2(x, strip.top()), pos2(right, strip.bottom()));
-        painter.rect_filled(part, CornerRadius::same(2), color);
+        painter.rect_filled(part, bar_radius, color);
         x = right + 1.0;
     }
 }
@@ -686,6 +738,118 @@ fn show_header_bar(
     failed_count: usize,
     prefs: &mut ViewPrefs,
 ) {
+    let has_durations = all_events.iter().any(|e| e.duration_ms().is_some()) && all_events.len() > 1;
+    let show_filters = failed_count > 0 || (tool_count > 0 && tool_count < all_events.len());
+    let has_controls = has_durations || show_filters;
+
+    let order_label = match prefs.order {
+        Order::Timeline => "Slowest",
+        Order::Slowest => "Timeline",
+    };
+    let failed_lbl = (show_filters && failed_count > 0).then(|| format!("Failed {failed_count}"));
+    let tools_lbl =
+        (show_filters && tool_count > 0 && tool_count < all_events.len()).then(|| format!("Tools {tool_count}"));
+    let all_lbl = (show_filters && prefs.filter != Filter::All).then(|| format!("All {}", all_events.len()));
+
+    let chip_w = |painter: &egui::Painter, label: &str| {
+        cached_no_wrap_galley(painter, label, ui_font(Weight::Medium, 11.0), p.foreground).size().x + 14.0
+    };
+    let mut controls_w = 0.0_f32;
+    let mut control_count = 0_usize;
+    {
+        let painter = ui.painter();
+        if has_durations {
+            controls_w += chip_w(painter, order_label);
+            control_count += 1;
+        }
+        for lbl in [&failed_lbl, &tools_lbl, &all_lbl].into_iter().flatten() {
+            controls_w += chip_w(painter, lbl);
+            control_count += 1;
+        }
+    }
+    if control_count > 1 {
+        controls_w += (control_count - 1) as f32 * 4.0;
+    }
+
+    let paint_controls = |ui: &mut Ui, prefs: &mut ViewPrefs, rtl: bool| {
+        let mut draw_order = |ui: &mut Ui, prefs: &mut ViewPrefs| {
+            if has_durations {
+                let order_tip = match prefs.order {
+                    Order::Timeline => "Sort steps slowest first",
+                    Order::Slowest => "Show chronological waterfall",
+                };
+                if toggle_chip(
+                    ui,
+                    p,
+                    order_label,
+                    prefs.order == Order::Slowest,
+                    p.accent,
+                    order_tip,
+                ) {
+                    prefs.order = match prefs.order {
+                        Order::Timeline => Order::Slowest,
+                        Order::Slowest => Order::Timeline,
+                    };
+                }
+            }
+        };
+        let mut draw_failed = |ui: &mut Ui, prefs: &mut ViewPrefs| {
+            if let Some(lbl) = &failed_lbl
+                && toggle_chip(
+                    ui,
+                    p,
+                    lbl,
+                    prefs.filter == Filter::Failed,
+                    p.status_danger,
+                    "Show only failed steps",
+                )
+            {
+                prefs.filter = if prefs.filter == Filter::Failed {
+                    Filter::All
+                } else {
+                    Filter::Failed
+                };
+            }
+        };
+        let mut draw_tools = |ui: &mut Ui, prefs: &mut ViewPrefs| {
+            if let Some(lbl) = &tools_lbl
+                && toggle_chip(
+                    ui,
+                    p,
+                    lbl,
+                    prefs.filter == Filter::Tools,
+                    p.accent,
+                    "Show only tool calls",
+                )
+            {
+                prefs.filter = if prefs.filter == Filter::Tools {
+                    Filter::All
+                } else {
+                    Filter::Tools
+                };
+            }
+        };
+        let mut draw_all = |ui: &mut Ui, prefs: &mut ViewPrefs| {
+            if let Some(lbl) = &all_lbl
+                && toggle_chip(ui, p, lbl, false, p.foreground_muted, "Show all steps")
+            {
+                prefs.filter = Filter::All;
+            }
+        };
+        if rtl {
+            draw_order(ui, prefs);
+            draw_failed(ui, prefs);
+            draw_tools(ui, prefs);
+            draw_all(ui, prefs);
+        } else {
+            draw_all(ui, prefs);
+            draw_tools(ui, prefs);
+            draw_failed(ui, prefs);
+            draw_order(ui, prefs);
+        }
+    };
+
+    let mut controls_drawn_inline = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
 
@@ -713,76 +877,21 @@ fn show_header_bar(
             }
         }
 
-        // Right-aligned filter & ordering pills when there is room.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-
-            let has_durations = all_events.iter().any(|e| e.duration_ms().is_some());
-            if has_durations && all_events.len() > 1 {
-                let order_label = match prefs.order {
-                    Order::Timeline => "Slowest",
-                    Order::Slowest => "Timeline",
-                };
-                if toggle_chip(
-                    ui,
-                    p,
-                    order_label,
-                    prefs.order == Order::Slowest,
-                    p.accent,
-                    "Toggle chronological waterfall vs. slowest-first ranking",
-                ) {
-                    prefs.order = match prefs.order {
-                        Order::Timeline => Order::Slowest,
-                        Order::Slowest => Order::Timeline,
-                    };
-                }
-            }
-
-            let show_filters = failed_count > 0 || (tool_count > 0 && tool_count < all_events.len());
-            if show_filters {
-                if failed_count > 0 {
-                    let lbl = format!("Failed {failed_count}");
-                    if toggle_chip(
-                        ui,
-                        p,
-                        &lbl,
-                        prefs.filter == Filter::Failed,
-                        p.status_danger,
-                        "Show only failed steps",
-                    ) {
-                        prefs.filter = if prefs.filter == Filter::Failed {
-                            Filter::All
-                        } else {
-                            Filter::Failed
-                        };
-                    }
-                }
-                if tool_count > 0 && tool_count < all_events.len() {
-                    let lbl = format!("Tools {tool_count}");
-                    if toggle_chip(
-                        ui,
-                        p,
-                        &lbl,
-                        prefs.filter == Filter::Tools,
-                        p.accent,
-                        "Show only tool calls",
-                    ) {
-                        prefs.filter = if prefs.filter == Filter::Tools {
-                            Filter::All
-                        } else {
-                            Filter::Tools
-                        };
-                    }
-                }
-                if prefs.filter != Filter::All {
-                    let lbl = format!("All {}", all_events.len());
-                    if toggle_chip(ui, p, &lbl, false, p.foreground_muted, "Show all steps") {
-                        prefs.filter = Filter::All;
-                    }
-                }
-            }
-        });
+        // Right-align filter & ordering pills only when the current row has room without overlap.
+        if has_controls && ui.available_rect_before_wrap().width() >= controls_w + 8.0 {
+            controls_drawn_inline = true;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                paint_controls(ui, prefs, true);
+            });
+        }
     });
+    if has_controls && !controls_drawn_inline {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            paint_controls(ui, prefs, false);
+        });
+    }
 }
 
 fn paint_metric_chip(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
@@ -794,10 +903,10 @@ fn paint_metric_chip(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
     let pad_x = 8.0;
     let gap = 5.0;
     let width = pad_x * 2.0 + lg.size().x + gap + vg.size().x;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 21.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, ui_row(21.0)), Sense::hover());
     ui.painter().rect(
         rect,
-        CornerRadius::same(6),
+        card_radius(p, 6),
         p.surface2,
         Stroke::new(1.0, p.border),
         StrokeKind::Inside,
@@ -831,7 +940,7 @@ fn toggle_chip(
 ) -> bool {
     let font = ui_font(Weight::Medium, 11.0);
     let galley = cached_no_wrap_galley(ui.painter(), label, font.clone(), p.foreground);
-    let size = vec2(galley.size().x + 14.0, 21.0);
+    let size = vec2(galley.size().x + 14.0, ui_row(21.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     crate::render_cache::record_widget(&resp);
@@ -840,17 +949,30 @@ fn toggle_chip(
 
     let (fill, stroke, text_color) = if active {
         let fill = tint.gamma_multiply(if p.dark { 0.22 } else { 0.15 });
-        (fill, tint.gamma_multiply(0.55), p.status_text(tint, p.surface1.blend(fill)))
+        let border = if resp.has_focus() {
+            p.border_focus
+        } else if p.high_contrast {
+            tint
+        } else {
+            tint.gamma_multiply(0.55)
+        };
+        (fill, border, p.status_text(tint, p.block_fill().blend(fill)))
     } else {
         (
             p.surface2.blend(hover_fill(p).gamma_multiply(glow)),
-            if hot { p.border_accent } else { p.border },
+            if resp.has_focus() {
+                p.border_focus
+            } else if hot {
+                p.border_accent
+            } else {
+                p.border
+            },
             if hot { p.foreground } else { p.foreground_muted },
         )
     };
     ui.painter().rect(
         rect,
-        CornerRadius::same(6),
+        card_radius(p, 6),
         fill,
         Stroke::new(1.0, stroke),
         StrokeKind::Inside,
@@ -875,7 +997,8 @@ fn paint_breakdown_bar(ui: &mut Ui, p: &Palette, all_events: &[Event<'_>], span:
         pos2(rect.right(), rect.center().y + 3.0),
     );
     let painter = ui.painter();
-    painter.rect_filled(bar, CornerRadius::same(3), p.surface2);
+    let bar_radius = card_radius(p, 3);
+    painter.rect_filled(bar, bar_radius, p.surface2);
 
     let mut tools_ok_ms = 0_i64;
     let mut failed_ms = 0_i64;
@@ -958,32 +1081,35 @@ fn paint_breakdown_bar(ui: &mut Ui, p: &Palette, all_events: &[Event<'_>], span:
         if right > x {
             painter.rect_filled(
                 Rect::from_min_max(pos2(x, bar.top()), pos2(right, bar.bottom())),
-                CornerRadius::same(3),
+                bar_radius,
                 color,
             );
             x = right + 1.5;
         }
     }
 
-    let mut tip_parts = Vec::new();
-    for &(name, _, ms, count, _) in &slices {
-        if count == 0 {
-            continue;
+    crate::render_cache::record_tooltip_rect(resp.interact_rect);
+    if resp.contains_pointer() {
+        let mut tip_parts = Vec::new();
+        for &(name, _, ms, count, _) in &slices {
+            if count == 0 {
+                continue;
+            }
+            if use_time && ms > 0 {
+                let pct = (ms as f64 / denom as f64 * 100.0).round() as i64;
+                tip_parts.push(format!("{name}: {} ({pct}%, {count})", duration(ms)));
+            } else {
+                tip_parts.push(format!("{name}: {count}"));
+            }
         }
-        if use_time && ms > 0 {
-            let pct = (ms as f64 / denom as f64 * 100.0).round() as i64;
-            tip_parts.push(format!("{name}: {} ({pct}%, {count})", duration(ms)));
-        } else {
-            tip_parts.push(format!("{name}: {count}"));
+        if use_time && span > measured_ms {
+            let model_gap = span - measured_ms;
+            let pct = (model_gap as f64 / span as f64 * 100.0).round() as i64;
+            tip_parts.push(format!("Model / overhead: {} ({pct}%)", duration(model_gap)));
         }
-    }
-    if use_time && span > measured_ms {
-        let model_gap = span - measured_ms;
-        let pct = (model_gap as f64 / span as f64 * 100.0).round() as i64;
-        tip_parts.push(format!("Model / overhead: {} ({pct}%)", duration(model_gap)));
-    }
-    if !tip_parts.is_empty() {
-        tooltip(resp, p, &tip_parts.join(" · "), None);
+        if !tip_parts.is_empty() {
+            tooltip(resp, p, &tip_parts.join(" · "), None);
+        }
     }
 }
 
@@ -996,7 +1122,7 @@ fn paint_ruler_header(
     max_duration: i64,
     order: Order,
 ) -> Rect {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), RULER_HEIGHT), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ui_row(RULER_HEIGHT)), Sense::hover());
     let painter = ui.painter();
     let header_font = ui_font(Weight::Medium, 10.0);
     let mono = ui_mono(10.0);
@@ -1020,7 +1146,7 @@ fn paint_ruler_header(
     };
 
     if total_ms > 0 {
-        for (i, frac) in [0.0_f32, 0.25, 0.5, 0.75, 1.0].into_iter().enumerate() {
+        for (i, frac) in GRID.into_iter().enumerate() {
             let ms = (frac as f64 * total_ms as f64).round() as i64;
             let txt = if i == 0 { "0".to_owned() } else { duration(ms) };
             let anchor = if i == 0 {
@@ -1076,15 +1202,9 @@ fn show_waterfall_row(
     crate::render_cache::record_widget(&response);
     let hot = response.hovered() || response.has_focus();
     let glow = motion::hover(response.id, hot);
-
+    paint_hover(ui, p, response.id, rect, card_radius(p, 6), hot);
+    paint_focus_ring(ui, p, rect, &response);
     let painter = ui.painter();
-    if glow > 0.01 {
-        painter.rect_filled(
-            rect,
-            CornerRadius::same(6),
-            hover_fill(p).gamma_multiply(glow),
-        );
-    }
 
     let offset = event
         .at_ms
@@ -1097,8 +1217,9 @@ fn show_waterfall_row(
         (None, Some(ms)) => format!("+{}", duration(ms)),
         _ => String::new(),
     };
-    let row_name = row_accessible_name(event, &timing);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &row_name));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, row_accessible_name(event, &timing))
+    });
 
     let accent = event.color(p);
     let cy = rect.center().y;
@@ -1108,11 +1229,11 @@ fn show_waterfall_row(
     if !p.win2k {
         painter.rect_filled(
             Rect::from_center_size(icon_center, vec2(18.0, 18.0)),
-            CornerRadius::same(5),
+            card_radius(p, 5),
             accent.gamma_multiply(if p.dark { 0.16 } else { 0.12 } + 0.08 * glow),
         );
     }
-    paint_icon_at(ui.ctx(), painter, event.icon(), icon_center, 11.5, accent);
+    paint_icon_at(ui.ctx(), painter, event.icon(), icon_center, 12.0, accent);
 
     // 2. Right-hand micro badge inside the label column (Retry / Failed / Running).
     let mut label_right = rect.left() + label_w - 4.0;
@@ -1125,19 +1246,20 @@ fn show_waterfall_row(
     } else {
         None
     };
+    let card_bg = p.block_fill();
     if let Some((btext, bcolor)) = badge_spec {
         let fill = bcolor.gamma_multiply(if p.dark { 0.18 } else { 0.13 });
-        let background = p.surface1.blend(hover_fill(p).gamma_multiply(glow));
+        let background = card_bg.blend(hover_fill(p).gamma_multiply(glow));
         let bcolor = p.status_text(bcolor, background.blend(fill));
         let bfont = ui_font(Weight::Medium, 9.5);
         let bgalley = cached_no_wrap_galley(painter, btext, bfont.clone(), bcolor);
         let bw = bgalley.size().x + 10.0;
-        let bh = 15.0;
+        let bh = ui_row(15.0);
         if label_right - bw > rect.left() + 68.0 {
             let brect = Rect::from_min_size(pos2(label_right - bw, cy - bh * 0.5), vec2(bw, bh));
             painter.rect_filled(
                 brect,
-                CornerRadius::same(4),
+                card_radius(p, 4),
                 fill,
             );
             paint_cached_text(painter, brect.center(), Align2::CENTER_CENTER, btext, bfont, bcolor);
@@ -1150,7 +1272,7 @@ fn show_waterfall_row(
     let avail = (label_right - title_x).max(0.0);
     let title_font = ui_font(Weight::Medium, 12.0);
     let title_color = if event.failed {
-        p.status_text(p.status_danger, p.surface1.blend(hover_fill(p).gamma_multiply(glow)))
+        p.status_text(p.status_danger, card_bg.blend(hover_fill(p).gamma_multiply(glow)))
     } else {
         p.foreground
     };
@@ -1158,9 +1280,13 @@ fn show_waterfall_row(
         paint_truncated_text(painter, title_x, cy, avail, event.label, title_font, title_color);
     } else {
         let title_galley = cached_no_wrap_galley(painter, event.label, title_font.clone(), title_color);
-        let title_w = title_galley.size().x.min(avail * 0.65);
-        paint_truncated_text(painter, title_x, cy, title_w, event.label, title_font, title_color);
-        let sum_x = title_x + title_w + 6.0;
+        let title_max = if avail > 44.0 {
+            title_galley.size().x.min(avail * 0.65)
+        } else {
+            avail
+        };
+        let drawn_w = paint_truncated_text(painter, title_x, cy, title_max, event.label, title_font, title_color);
+        let sum_x = title_x + drawn_w + 6.0;
         let sum_avail = (label_right - sum_x).max(0.0);
         if sum_avail > 14.0 {
             paint_truncated_text(
@@ -1198,8 +1324,14 @@ fn show_waterfall_row(
         &timing,
     );
 
-    let tip = rich_tooltip(event, offset, dur, span);
-    tooltip(response, p, &tip, None).clicked()
+    crate::render_cache::record_tooltip_rect(response.interact_rect);
+    let response = if response.contains_pointer() {
+        let tip = rich_tooltip(event, offset, dur, span);
+        tooltip(response, p, &tip, None)
+    } else {
+        response
+    };
+    response.clicked()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1226,23 +1358,27 @@ fn paint_waterfall_bar(
         Order::Slowest => {
             if let Some(ms) = dur.filter(|_| max_duration > 0) {
                 let share = (ms as f32 / max_duration as f32).clamp(0.0, 1.0);
-                let label_reserve = 78.0;
-                let bar_space = (tw - label_reserve).max(20.0);
-                let bar_w = (bar_space * share).max(4.0);
-                let bar = Rect::from_min_size(pos2(track_left, cy - BAR_HEIGHT * 0.5), vec2(bar_w, BAR_HEIGHT));
-                paint_span_pill(painter, p, bar, accent, hot, event.is_running(), time_now);
                 let pct = if span > 0 {
                     format!("{} ({:.0}%)", duration(ms), (ms as f64 / span as f64 * 100.0).min(100.0))
                 } else {
                     duration(ms)
                 };
+                let text_color = if hot { p.foreground } else { p.foreground_muted };
+                let pct_w = cached_no_wrap_galley(painter, &pct, mono.clone(), text_color)
+                    .size()
+                    .x;
+                let label_reserve = (pct_w + 8.0).max(52.0);
+                let bar_space = (tw - label_reserve).max(20.0);
+                let bar_w = (bar_space * share).max(4.0);
+                let bar = Rect::from_min_size(pos2(track_left, cy - BAR_HEIGHT * 0.5), vec2(bar_w, BAR_HEIGHT));
+                paint_span_pill(painter, p, bar, accent, hot, event.is_running(), time_now);
                 paint_cached_text(
                     painter,
                     pos2(track_right, cy),
                     Align2::RIGHT_CENTER,
                     &pct,
                     mono,
-                    if hot { p.foreground } else { p.foreground_muted },
+                    text_color,
                 );
             } else if !timing.is_empty() {
                 paint_cached_text(
@@ -1291,7 +1427,7 @@ fn paint_waterfall_bar(
                     painter.add(Shape::convex_polygon(
                         diamond,
                         accent.gamma_multiply(if hot { 1.0 } else { 0.85 }),
-                        Stroke::new(1.0, p.surface1),
+                        Stroke::new(1.0, p.block_fill()),
                     ));
                     paint_bar_timing(
                         painter,
@@ -1322,18 +1458,35 @@ fn paint_waterfall_bar(
 
 /// A bar with a highlight along its top edge.
 pub(super) fn paint_pill_body(painter: &egui::Painter, bar: Rect, fill: Color32, sheen: Color32) {
-    painter.rect_filled(bar, CornerRadius::same(4), fill);
-    if bar.width() >= 8.0 {
+    paint_pill_body_with_radius(painter, bar, CornerRadius::same(4), fill, sheen);
+}
+
+fn paint_pill_body_with_radius(
+    painter: &egui::Painter,
+    bar: Rect,
+    radius: CornerRadius,
+    fill: Color32,
+    sheen: Color32,
+) {
+    painter.rect_filled(bar, radius, fill);
+    if bar.width() >= 8.0 && bar.height() >= 6.0 {
         let edge = Rect::from_min_max(
             pos2(bar.left() + 1.0, bar.top() + 0.5),
             pos2(bar.right() - 1.0, bar.top() + 2.0),
         );
-        painter.rect_filled(edge, CornerRadius::same(2), sheen);
+        let sheen_radius = CornerRadius::same(radius.nw.min(2));
+        painter.rect_filled(edge, sheen_radius, sheen);
     }
 }
 
 /// The light that travels across the bar of something that runs. `phase` goes from 0 to 1.
-fn paint_pill_light(painter: &egui::Painter, bar: Rect, phase: f32) {
+fn paint_pill_light(
+    painter: &egui::Painter,
+    bar: Rect,
+    radius: CornerRadius,
+    highlight: Color32,
+    phase: f32,
+) {
     if bar.width() < 12.0 {
         return;
     }
@@ -1344,7 +1497,11 @@ fn paint_pill_light(painter: &egui::Painter, bar: Rect, phase: f32) {
         pos2((left + width).min(bar.right()), bar.bottom()),
     );
     if light.width() > 1.0 {
-        painter.rect_filled(light, CornerRadius::same(3), Color32::WHITE.gamma_multiply(0.26));
+        painter.rect_filled(
+            light,
+            CornerRadius::same(radius.nw.min(3)),
+            highlight.gamma_multiply(0.26),
+        );
     }
 }
 
@@ -1363,23 +1520,25 @@ fn paint_span_pill(
     running: bool,
     time_now: f64,
 ) {
-    let sheen = Color32::WHITE.gamma_multiply(if p.eink { 0.0 } else if p.dark { 0.18 } else { 0.28 });
+    let radius = card_radius(p, if bar.height() < 6.0 { 1 } else { 4 });
+    let highlight = p.on_accent(accent);
+    let sheen = highlight.gamma_multiply(if p.eink { 0.0 } else if p.dark { 0.18 } else { 0.28 });
     if running {
         // Its light moves in every frame, and the row around it stays.
         crate::pane::moving(painter, bar, time_now, move |painter, time| {
             let pulse = 0.72 + 0.28 * (time * 4.5).sin().abs() as f32;
-            paint_pill_body(painter, bar, accent.gamma_multiply(pulse), sheen);
-            paint_pill_light(painter, bar, (time * 0.85).fract() as f32);
+            paint_pill_body_with_radius(painter, bar, radius, accent.gamma_multiply(pulse), sheen);
+            paint_pill_light(painter, bar, radius, highlight, (time * 0.85).fract() as f32);
         });
     } else {
         let strength = if hot { 0.95 } else { 0.80 };
-        paint_pill_body(painter, bar, accent.gamma_multiply(strength), sheen);
+        paint_pill_body_with_radius(painter, bar, radius, accent.gamma_multiply(strength), sheen);
     }
 
     if hot {
         painter.rect_stroke(
             bar,
-            CornerRadius::same(4),
+            radius,
             Stroke::new(1.0, p.foreground.gamma_multiply(0.45)),
             StrokeKind::Outside,
         );
@@ -1435,6 +1594,33 @@ fn paint_bar_timing(
             font,
             color,
         );
+    } else {
+        // Full-span bar with no room on either side: keep duration visible in a compact pill.
+        let pill_w = text_w + 8.0;
+        let pill_h = ui_row(14.0);
+        if track_right - track_left >= pill_w + 4.0 {
+            let pill = Rect::from_min_size(
+                pos2(track_right - pill_w - 2.0, cy - pill_h * 0.5),
+                vec2(pill_w, pill_h),
+            );
+            let bg = p.block_fill().gamma_multiply(0.92);
+            painter.rect(
+                pill,
+                card_radius(p, 3),
+                bg,
+                Stroke::new(1.0, p.border),
+                StrokeKind::Inside,
+            );
+            let pill_text = if hot { p.foreground } else { p.foreground_muted };
+            paint_cached_text(
+                painter,
+                pill.center(),
+                Align2::CENTER_CENTER,
+                timing,
+                font,
+                pill_text,
+            );
+        }
     }
 }
 
@@ -1457,7 +1643,8 @@ fn show_compact_row(
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     crate::render_cache::record_widget(&response);
     let hot = response.hovered() || response.has_focus();
-    paint_hover(ui, p, response.id, rect, CornerRadius::same(5), hot);
+    paint_hover(ui, p, response.id, rect, card_radius(p, 5), hot);
+    paint_focus_ring(ui, p, rect, &response);
     let painter = ui.painter();
 
     let offset = event
@@ -1471,23 +1658,31 @@ fn show_compact_row(
         (None, Some(ms)) => format!("+{}", duration(ms)),
         _ => String::new(),
     };
-    let row_name = row_accessible_name(event, &timing);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &row_name));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, row_accessible_name(event, &timing))
+    });
 
     let accent = event.color(p);
-    let text_y = rect.top() + 12.0;
-    paint_icon_at(ui.ctx(), painter, event.icon(), pos2(rect.left() + 10.0, text_y), 11.5, accent);
+    let glow = motion::hover(response.id, hot);
+    let bar_y = rect.bottom() - 5.0;
+    let text_y = (rect.top() + bar_y) * 0.5;
+    paint_icon_at(ui.ctx(), painter, event.icon(), pos2(rect.left() + 10.0, text_y), 12.0, accent);
 
     let mono = ui_mono(11.0);
-    let right = paint_cached_text(
-        painter,
-        pos2(rect.right() - 4.0, text_y),
-        Align2::RIGHT_CENTER,
-        &timing,
-        mono,
-        p.foreground_muted,
-    )
-    .left();
+    let right = if timing.is_empty() {
+        rect.right() - 4.0
+    } else {
+        paint_cached_text(
+            painter,
+            pos2(rect.right() - 4.0, text_y),
+            Align2::RIGHT_CENTER,
+            &timing,
+            mono,
+            p.foreground_muted,
+        )
+        .left()
+            - 6.0
+    };
     let label = if event.summary.is_empty() {
         event.label.to_owned()
     } else {
@@ -1497,19 +1692,22 @@ fn show_compact_row(
         painter,
         rect.left() + 22.0,
         text_y,
-        (right - rect.left() - 28.0).max(0.0),
+        (right - (rect.left() + 22.0)).max(0.0),
         &label,
         ui_font(Weight::Regular, 12.0),
-        if event.failed { p.status_text(p.status_danger, p.surface1) } else { p.foreground },
+        if event.failed {
+            p.status_text(p.status_danger, p.block_fill().blend(hover_fill(p).gamma_multiply(glow)))
+        } else {
+            p.foreground
+        },
     );
 
-    let bar_y = rect.bottom() - 5.0;
     let left_pad = rect.left() + 4.0;
     let right_pad = rect.right() - 4.0;
     let tw = (right_pad - left_pad).max(1.0);
     painter.rect_filled(
         Rect::from_min_max(pos2(left_pad, bar_y), pos2(right_pad, bar_y + 3.0)),
-        CornerRadius::same(1),
+        card_radius(p, 1),
         p.surface2,
     );
     match order {
@@ -1531,8 +1729,14 @@ fn show_compact_row(
         }
     }
 
-    let tip = rich_tooltip(event, offset, dur, span);
-    tooltip(response, p, &tip, None).clicked()
+    crate::render_cache::record_tooltip_rect(response.interact_rect);
+    let response = if response.contains_pointer() {
+        let tip = rich_tooltip(event, offset, dur, span);
+        tooltip(response, p, &tip, None)
+    } else {
+        response
+    };
+    response.clicked()
 }
 
 fn row_accessible_name(event: &Event<'_>, timing: &str) -> String {
@@ -1816,5 +2020,178 @@ mod tests {
             out.textures_delta.clear();
             assert!(out.shapes.len() > 20);
         }
+    }
+
+    #[test]
+    fn large_turn_only_paints_visible_waterfall_rows() {
+        let mut timeline = AgentTimeline::new("large-turn");
+        timeline.push_item(
+            serde_json::from_value(json!({"type": "user_message", "text": "bulk run"})).unwrap(),
+            "2026-01-01T00:00:00.000Z",
+            None,
+        );
+        for i in 0..1_500 {
+            let item = serde_json::from_value(json!({
+                "type": "tool_call",
+                "callId": format!("call-{i}"),
+                "name": format!("step-{i:04}"),
+                "status": "completed",
+                "detail": {"type": "shell", "command": "true"},
+            }))
+            .unwrap();
+            timeline.push_item(item, "2026-01-01T00:00:05.000Z", None);
+        }
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(780.0, 500.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let pid = ui.make_persistent_id(("execution_timeline", timeline.rows[0].id));
+                    ui.data_mut(|d| {
+                        d.insert_temp(
+                            pid,
+                            ViewPrefs {
+                                open: true,
+                                filter: Filter::All,
+                                order: Order::Timeline,
+                            },
+                        );
+                    });
+                    let _ = show(ui, &p, &timeline.rows[0], &timeline.rows[1..], false, true, false);
+                });
+            });
+        });
+        out.textures_delta.clear();
+        let painted_steps = out
+            .shapes
+            .iter()
+            .filter(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text().starts_with("step-")))
+            .count();
+        assert!(
+            (1..=25).contains(&painted_steps),
+            "expected only visible waterfall rows to be painted, got {painted_steps}"
+        );
+    }
+
+    #[test]
+    fn narrow_header_bar_wraps_filter_chips_without_overlapping_metrics() {
+        let mut timeline = AgentTimeline::new("narrow-header");
+        timeline.push_item(
+            serde_json::from_value(json!({"type": "user_message", "text": "check"})).unwrap(),
+            "2026-01-01T00:00:00.000Z",
+            None,
+        );
+        push_tool(&mut timeline, "t1", "running", "2026-01-01T00:00:00.200Z");
+        push_tool(&mut timeline, "t1", "failed", "2026-01-01T00:00:01.200Z");
+        push_tool(&mut timeline, "t2", "running", "2026-01-01T00:00:01.400Z");
+        push_tool(&mut timeline, "t2", "completed", "2026-01-01T00:00:02.400Z");
+        timeline.push_item(
+            serde_json::from_value(json!({"type": "assistant_message", "text": "done"})).unwrap(),
+            "2026-01-01T00:00:03.000Z",
+            None,
+        );
+        timeline.rows.last_mut().unwrap().turn_metrics = vec![
+            crate::protocol::AgentMetric { label: "Elapsed".into(), value: "3.0s".into(), tone: None },
+            crate::protocol::AgentMetric { label: "Model time".into(), value: "1.0s".into(), tone: None },
+            crate::protocol::AgentMetric { label: "Tool time".into(), value: "2.0s".into(), tone: None },
+            crate::protocol::AgentMetric { label: "TTFT".into(), value: "420 ms".into(), tone: None },
+        ];
+
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        for width in [320.0_f32, 380.0_f32] {
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 600.0))),
+                    ..Default::default()
+                };
+                out = ctx.run_ui(raw, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let pid = ui.make_persistent_id(("execution_timeline", timeline.rows[0].id));
+                        ui.data_mut(|d| {
+                            d.insert_temp(
+                                pid,
+                                ViewPrefs {
+                                    open: true,
+                                    filter: Filter::All,
+                                    order: Order::Timeline,
+                                },
+                            );
+                        });
+                        let _ = show(ui, &p, &timeline.rows[0], &timeline.rows[1..], false, true, false);
+                    });
+                });
+                out.textures_delta.clear();
+            }
+            let texts: Vec<(String, Rect)> = out
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if !t.galley.text().is_empty() => {
+                        Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(texts.iter().any(|(t, _)| t == "Slowest"), "Slowest chip missing at {width}");
+            assert!(texts.iter().any(|(t, _)| t == "Failed 1"), "Failed 1 chip missing at {width}");
+            for (i, (text, rect)) in texts.iter().enumerate() {
+                for (other, at) in &texts[..i] {
+                    let common = rect.intersect(*at);
+                    assert!(
+                        common.width() < 1.0 || common.height() < 1.0,
+                        "{other} overlaps {text} at width {width}: {at:?} vs {rect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_span_bar_still_renders_duration_label_in_timeline_order() {
+        let mut timeline = AgentTimeline::new("full-span");
+        timeline.push_item(
+            serde_json::from_value(json!({"type": "user_message", "text": "build"})).unwrap(),
+            "2026-01-01T00:00:00.000Z",
+            None,
+        );
+        push_tool(&mut timeline, "t1", "running", "2026-01-01T00:00:00.000Z");
+        push_tool(&mut timeline, "t1", "completed", "2026-01-01T00:00:10.000Z");
+        push_tool(&mut timeline, "t2", "running", "2026-01-01T00:00:09.800Z");
+        push_tool(&mut timeline, "t2", "completed", "2026-01-01T00:00:10.000Z");
+
+        let ctx = egui::Context::default();
+        let p = Palette::for_theme(crate::theme::ThemeKind::PaseoDark);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(780.0, 500.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let pid = ui.make_persistent_id(("execution_timeline", timeline.rows[0].id));
+                ui.data_mut(|d| {
+                    d.insert_temp(
+                        pid,
+                        ViewPrefs {
+                            open: true,
+                            filter: Filter::All,
+                            order: Order::Timeline,
+                        },
+                    );
+                });
+                let _ = show(ui, &p, &timeline.rows[0], &timeline.rows[1..], false, true, false);
+            });
+        });
+        out.textures_delta.clear();
+        let has_10s = out.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(t) => t.galley.text() == "10.0s",
+            _ => false,
+        });
+        assert!(has_10s, "expected full-span bar to still display its 10.0s duration label");
     }
 }

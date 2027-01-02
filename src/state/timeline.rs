@@ -87,7 +87,7 @@ pub struct ToolTiming {
 
 /// Whether a tool call status string represents an active in-progress execution.
 pub(crate) fn is_tool_running_status(status: &str) -> bool {
-    matches!(status, "running" | "in_progress" | "pending")
+    crate::core_services::activity_presentation().is_active(status)
 }
 
 /// Whether a tool call executes a shell or foreground command.
@@ -119,12 +119,13 @@ pub(crate) fn is_shell_tool_call(name: &str, detail: Option<&ToolCallDetail>) ->
 
 impl ToolTiming {
     fn observe(&mut self, status: &str, at_ms: Option<i64>, changed: bool) {
-        if is_tool_running_status(status) {
+        let phase = crate::core_services::activity_presentation().classify_tool_phase(status);
+        if phase.is_active() {
             self.start_ms = self.start_ms.or(at_ms);
             if changed || self.last_update_ms.is_none() {
                 self.last_update_ms = at_ms.or(self.last_update_ms);
             }
-        } else if matches!(status, "completed" | "failed" | "canceled") {
+        } else if phase.is_terminal() {
             self.finish_ms = self.finish_ms.or(at_ms);
             if changed || self.last_update_ms.is_none() {
                 self.last_update_ms = at_ms.or(self.last_update_ms);
@@ -334,7 +335,10 @@ impl AgentTimeline {
         let TimelineItem::ToolCall { call_id, status, .. } = &live.item else {
             return None;
         };
-        if !matches!(status.as_str(), "completed" | "failed" | "canceled") {
+        if !crate::core_services::activity_presentation()
+            .classify_tool_phase(status)
+            .is_terminal()
+        {
             return None;
         }
         let &index = self.call_id_index.get(call_id)?;

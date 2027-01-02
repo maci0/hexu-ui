@@ -780,26 +780,27 @@ impl WorkspaceDescriptor {
             .title
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != self.id)
         {
             return t;
         }
         let name = self.name.trim();
-        if !name.is_empty() {
+        if !name.is_empty() && name != self.id {
             return name;
         }
         if let Some(b) = self
             .branch
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != self.id)
         {
             return b;
         }
         self.directory()
-            .rsplit('/')
+            .rsplit(['/', '\\'])
             .find(|s| !s.is_empty())
-            .unwrap_or(&self.id)
+            .filter(|s| *s != self.id)
+            .unwrap_or_else(|| self.effective_project_name())
     }
 
     /// What the sidebar calls this workspace.
@@ -5318,6 +5319,23 @@ mod tests {
         assert_eq!(status_for("attention"), AgentStatus::Unread);
         assert_eq!(status_for("done"), AgentStatus::Idle);
         assert_eq!(status_for(""), AgentStatus::Idle);
+    }
+
+    #[test]
+    fn workspace_display_name_falls_back_when_metadata_contains_only_an_id() {
+        let mut ws = WorkspaceDescriptor {
+            id: "wks_123".into(),
+            name: "wks_123".into(),
+            title: Some("wks_123".into()),
+            workspace_directory: Some(r"C:\projects\gauntlet".into()),
+            ..Default::default()
+        };
+        assert_eq!(ws.display_name(), "gauntlet");
+        ws.title = Some("Review changes".into());
+        assert_eq!(ws.display_name(), "Review changes");
+        ws.title = None;
+        ws.workspace_directory = None;
+        assert_eq!(ws.display_name(), "Workspace");
     }
 
     #[test]

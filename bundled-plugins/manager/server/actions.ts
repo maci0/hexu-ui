@@ -23,6 +23,8 @@ export type UiBridgeEvent =
 
 export interface UiSubscriber {
   replies?: boolean;
+  sessionId?: string;
+  transport?: string;
   push: (event: UiBridgeEvent) => Promise<void>;
   signal: AbortSignal;
 }
@@ -31,6 +33,22 @@ export class UiBridge {
   readonly requests = new UiRequests();
 
   request(domain: string, payload: Record<string, unknown>) {
+    // Resolve exactly one live recipient. Never broadcast or retry a layout mutation.
+    if (domain === "layout") {
+      const { windowTarget, ...command } = payload;
+      const live = [...this.subscribers].filter(s => s.replies && !s.signal.aborted);
+      if (windowTarget || live.length > 1) {
+        const matches = windowTarget
+          ? live.filter(s => s.transport === windowTarget)
+          : live.filter(s => s.sessionId && command.workspaceId && this.workspaces.get(s.sessionId) === command.workspaceId);
+        if (matches.length !== 1) {
+          const options = live.map(s => s.transport ?? "unknown").join(", ");
+          return Promise.resolve({ ok: false, message:
+            `Layout matched ${matches.length} windows. Specify windowTarget for one connected window (${options || "none"}).` });
+        }
+        return this.requests.request(new Set(matches), domain, command);
+      }
+    }
     return this.requests.request(this.subscribers, domain, payload);
   }
   listSettings(input: { query?: string; scope?: "hexu-ui" | "daemon" }) {
@@ -44,6 +62,7 @@ export class UiBridge {
   private uiState: UiStateSnapshot | null = null;
   private uiStateUpdatedAt: string | null = null;
   private readonly actions: UiAction[] = [];
+  private readonly workspaces = new Map<string, string>();
   private readonly subscribers = new Set<UiSubscriber>();
 
   getUiState(includeHive = true): UiStateSnapshot | null {
@@ -67,8 +86,17 @@ export class UiBridge {
   updateUiState(
     input: UiStateSnapshot,
     now: () => string = () => new Date().toISOString(),
+    sessionId?: string,
   ): { ok: boolean; updatedAt: string } {
     const parsed = uiStateSnapshotSchema.parse(input);
+    // State can arrive before watch registration. Bound entries for callers without a watch.
+    if (sessionId) {
+      this.workspaces.delete(sessionId);
+      if (parsed.selectedWorkspaceId) {
+        if (this.workspaces.size >= 256) this.workspaces.delete(this.workspaces.keys().next().value!);
+        this.workspaces.set(sessionId, parsed.selectedWorkspaceId);
+      }
+    }
     const updatedAt = parsed.updatedAt || now();
     this.uiState = { ...parsed, openTabs: [...parsed.openTabs].slice(0, 64), updatedAt };
     this.uiStateUpdatedAt = updatedAt;
@@ -80,6 +108,8 @@ export class UiBridge {
     return () => {
       this.subscribers.delete(subscriber);
       this.requests.disconnect(subscriber);
+      if (subscriber.sessionId && ![...this.subscribers].some(s => s.sessionId === subscriber.sessionId))
+        this.workspaces.delete(subscriber.sessionId);
     };
   }
 
@@ -157,6 +187,7 @@ export class UiBridge {
   clear(): void {
     this.requests.clear();
     this.subscribers.clear();
+    this.workspaces.clear();
   }
 }
 

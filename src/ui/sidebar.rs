@@ -22,7 +22,7 @@ use crate::session::{kept_scroll, list_id, recall, remember};
 use crate::sidebar_tree::{SidebarRow, SidebarRowKind, SidebarTree, identity_initial};
 use crate::protocol::{AgentStatus, HostStatus};
 use crate::state::{ActiveView, AppState, CommandScope, ConnectionState, SidebarGrouping, SidebarHoverTarget};
-use crate::theme::{Palette, identity_color, ui_font, ui_row};
+use crate::theme::{Palette, identity_color, ui_font, ui_px, ui_row};
 use crate::toast::Toast;
 use crate::ui::composer::DraggedSession;
 use crate::ui::fit::{self, FitPanel};
@@ -33,11 +33,11 @@ use crate::ui::settings;
 use crate::ui::subagents::state_color;
 use crate::ui::timeline::paint_diff_stats;
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, FxHasher, IconButton, MenuRow, TextButton, Tone, cached_no_wrap_galley, context_menu,
-    paint_hairline,
+    ButtonKind, CONTROL_HEIGHT, FxHasher, IconButton, MenuRow, TextButton, Tone, cached_no_wrap_galley,
+    confirm_removal, context_menu, paint_hairline,
     has_open_menu, hover_fill, lines_tooltip, menu_row, menu_separator, muted, paint_cached_text, paint_hover, paint_icon, paint_project_icon,
     paint_status_badge, paint_status_indicator, paint_truncated_text, paint_vertical_rule, paint_waiting_ring, pointer_in, row_galley_top, scroll_into_view, search_field,
-    menu_caption, truncated_galley,
+    menu_caption,
 };
 use egui::{Align2, CornerRadius, Pos2, Rangef, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 use fastframe_fonts::Weight;
@@ -138,6 +138,7 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
         (state.active_view as u8).hash(&mut h);
         state.selected_workspace_id.hash(&mut h);
         state.selected_agent_id.hash(&mut h);
+        state.viewing_provider_subagent.hash(&mut h);
         state.workspaces_version.hash(&mut h);
         state.agents_version.hash(&mut h);
         state.provider_subagents_version.hash(&mut h);
@@ -153,10 +154,27 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
         state.sidebar_navigation_height.map(f32::to_bits).hash(&mut h);
         state.filter_open_tabs.hash(&mut h);
         state.sidebar_filter.hash(&mut h);
+        state.focus_set.hash(&mut h);
+        state.config.focus_sets.len().hash(&mut h);
+        state.active_focus_set().map(|s| (&s.name, s.members.len())).hash(&mut h);
         (state.sidebar_grouping as u8).hash(&mut h);
         (state.config.sidebar_sort as u8).hash(&mut h);
         (state.config.sidebar_trailing as u8).hash(&mut h);
         state.config.sidebar_show_agents.hash(&mut h);
+        (state.config.workspace_names as u8).hash(&mut h);
+        state.config.bundle_workspaces.hash(&mut h);
+        state.config.nested_workspaces.hash(&mut h);
+        state.config.list_subagents.hash(&mut h);
+        state.config.builtin_plugin_uis.enabled.hash(&mut h);
+        state.config.builtin_plugin_uis.yolo.hash(&mut h);
+        state.config.experimental_aot_plugins.hash(&mut h);
+        state.config.disabled_plugin_uis.len().hash(&mut h);
+        state.plugins_listed.hash(&mut h);
+        state.plugins.len().hash(&mut h);
+        state.config.show_cpu_use.hash(&mut h);
+        state.bug_reports.waiting().hash(&mut h);
+        state.collapsed_groups.len().hash(&mut h);
+        state.pinned_ids.len().hash(&mut h);
         state.config.timeline_tasks.sidebar_tasks_card.hash(&mut h);
         state.config.timeline_tasks.use_sidebar_tasks_card().hash(&mut h);
         (state.config.density as u8).hash(&mut h);
@@ -167,9 +185,25 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
         state.update_toast.covers.to_bits().hash(&mut h);
         state.update_ready.hash(&mut h);
         state.yolo_mode.hash(&mut h);
+        state.yolo_until.hash(&mut h);
+        state.yolo_total_approved.hash(&mut h);
+        state.config.zen_mode.hash(&mut h);
+        (state.config.alert_mode() as u8).hash(&mut h);
+        state.config.clipboard_sync.enabled.hash(&mut h);
+        state.features().clipboard_sync.hash(&mut h);
+        state.clipboard_sync.paused.hash(&mut h);
+        state.reconnecting.hash(&mut h);
+        state.daemon_url.hash(&mut h);
+        footer::host_name(state).hash(&mut h);
         connection_status(state).hash(&mut h);
         state.vibe.active.hash(&mut h);
+        state.vibe.shows_dock_orb().hash(&mut h);
         super::vibe::orb_listening(state).hash(&mut h);
+        state.manager.ensuring.hash(&mut h);
+        state.manager.error.is_some().hash(&mut h);
+        state.manager.agent_id.as_deref().hash(&mut h);
+        state.manager.memory_count.hash(&mut h);
+        state.manager_agent_status().map(|s| s as u8).hash(&mut h);
         h.finish()
     };
     let mut body = |ui: &mut Ui| {
@@ -211,7 +245,7 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
         let list_gap = if compact { 0.0 } else { 2.0 };
         let nav_row = ui_row(density.sidebar_nav_row_height());
         let list_well = if p.win2k || p.winxp || p.macos9 || p.nextstep { 4.0 } else { 0.0 };
-        let search_height = ui_row(CONTROL_HEIGHT) + search_extra + 2.0 * search_gap;
+        let search_height = ui_row(CONTROL_HEIGHT) + search_extra + search_gap + 6.0;
         let workspace_min = 2.0 * section_gap + 1.0
             + search_height
             + nav_row + list_gap + list_well + 2.0 * ui_row(density.sidebar_row_height())
@@ -302,7 +336,8 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
         }
         // Header displays match count and grouping toggle.
         tree.ensure_fresh(state, state.use_builtin_nested_workspaces());
-        pane::row(ui, part("list_header"), |ui| {
+        let list_header_key = list_header_part_key(state, tree, full_width);
+        pane::row(ui, Part { key: list_header_key, ..part("list_header") }, |ui| {
             show_list_header(ui, state, tree, &p, full_width);
             0.0
         });
@@ -318,29 +353,33 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
         );
         state.update_toast.sidebar = Some(list);
         let list = list.with_max_y((list.bottom() - state.update_toast.covers).max(list.top()));
-        let list = if p.win2k {
-            let well = list.shrink2(Vec2::new(4.0, 0.0));
-            crate::win2k::paint_bevel(ui.painter(), well, crate::win2k::WINDOW, crate::win2k::Edge::Sunken);
-            well.shrink(2.0)
-        } else if p.macos9 {
-            let well = list.shrink2(Vec2::new(4.0, 0.0));
-            crate::macos9::field(ui.painter(), well, false, false);
-            well.shrink(2.0)
-        } else if p.nextstep {
-            let well = list.shrink2(Vec2::new(4.0, 0.0));
-            crate::nextstep::frame(ui.painter(), well, p.surface_sidebar, crate::win2k::Edge::Sunken);
-            well.shrink(2.0)
-        } else if p.winxp {
-            let well = list.shrink2(Vec2::new(4.0, 0.0));
-            crate::winxp::paint_well(ui.painter(), well);
-            well.shrink(2.0)
+        let list = if list.height() > 4.0 && list.width() > 8.0 {
+            if p.win2k {
+                let well = list.shrink2(Vec2::new(4.0, 0.0));
+                crate::win2k::paint_bevel(ui.painter(), well, crate::win2k::WINDOW, crate::win2k::Edge::Sunken);
+                well.shrink(2.0)
+            } else if p.macos9 {
+                let well = list.shrink2(Vec2::new(4.0, 0.0));
+                crate::macos9::field(ui.painter(), well, false, false);
+                well.shrink(2.0)
+            } else if p.nextstep {
+                let well = list.shrink2(Vec2::new(4.0, 0.0));
+                crate::nextstep::frame(ui.painter(), well, p.surface_sidebar, crate::win2k::Edge::Sunken);
+                well.shrink(2.0)
+            } else if p.winxp {
+                let well = list.shrink2(Vec2::new(4.0, 0.0));
+                crate::winxp::paint_well(ui.painter(), well);
+                well.shrink(2.0)
+            } else {
+                list
+            }
         } else {
             list
         };
         ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
             ui.set_clip_rect(list.intersect(ui.clip_rect()));
             if tree.rows().is_empty() {
-                show_empty_list(ui, state, &p);
+                show_empty_list(ui, state, tree, &p);
             } else {
                 show_list(ui, state, tree, &p, &pill, &mut actions);
             }
@@ -356,12 +395,7 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
             ui.max_rect().max,
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(footer), |ui| {
-            let key = u64::from(super::vibe::orb_listening(state))
-                | (u64::from(controls) << 1)
-                | (u64::from(has_graph) << 2)
-                | (u64::from(matches!(state.connection, ConnectionState::Connected(_))) << 3)
-                | (u64::from(matches!(state.connection, ConnectionState::Connecting(_))) << 4)
-                | (u64::from(state.reconnecting) << 5);
+            let key = footer_part_key(state, separate_status, controls, has_graph);
             pane::area(ui, Part { place: footer, key, ..part("footer") }, |ui| {
                 show_footer(ui, state, &p, separate_status, home_dx, controls);
             });
@@ -374,7 +408,7 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
     if full_width {
         let visible = ui.available_rect_before_wrap().intersect(ui.clip_rect());
         body(ui);
-        if visible.is_positive() {
+        if visible.is_positive() && state.show_left_sidebar {
             state.sidebar_drop_rect = Some(visible);
         }
     } else {
@@ -394,7 +428,7 @@ pub fn show_sidebar(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, f
                 })
             });
         let visible = dock_rect.intersect(ui.clip_rect());
-        if visible.is_positive() {
+        if state.show_left_sidebar && visible.width() >= 80.0 && visible.height() >= 80.0 {
             state.sidebar_drop_rect = Some(visible);
         }
     }
@@ -520,11 +554,13 @@ fn show_tab_filter(ui: &mut Ui, state: &mut AppState, p: &Palette) {
     let (matching, total) = state.workspace_tab_match_count();
     let size = Vec2::new(ui.available_width(), ui_row(26.0));
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     crate::render_cache::record_widget(&response);
     if response.clicked() {
         state.filter_open_tabs = !state.filter_open_tabs;
     }
     let active = state.filter_open_tabs;
+    let compact = state.config.density == DensityPreset::Compact;
     let label = "Matching tabs only";
     response.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -535,20 +571,36 @@ fn show_tab_filter(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         )
     });
 
-    let tint = if active { p.accent_bright } else { p.foreground_muted };
-    let radius = CornerRadius::same(6);
-    if active {
-        ui.painter().rect_filled(rect, radius, tint.gamma_multiply(0.13));
-    } else if response.hovered() {
-        ui.painter().rect_filled(rect, radius, hover_fill(p));
+    let radius = row_radius(p, compact);
+    let classic_selected = active && (p.classic_controls() || p.high_contrast);
+    let row_p = &p.in_row(classic_selected);
+    let tint = if classic_selected {
+        row_p.foreground
+    } else if active {
+        let active_bg = p.surface_sidebar.blend(p.accent_bright.gamma_multiply(0.13));
+        p.status_text(p.accent_bright, active_bg)
+    } else {
+        p.foreground_muted
+    };
+    if classic_selected {
+        ui.painter().rect_filled(rect, radius, p.surface_sidebar_selected);
+    } else if active {
+        ui.painter().rect_filled(rect, radius, p.accent_bright.gamma_multiply(0.13));
+    } else {
+        paint_hover(ui, p, response.id, rect, radius, response.hovered() || response.has_focus());
     }
     if response.has_focus() {
-        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.border_focus), egui::StrokeKind::Inside);
+        if p.win2k {
+            crate::win2k::paint_focus(ui.painter(), rect.shrink(2.0), row_p.foreground);
+        } else {
+            ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.border_focus), egui::StrokeKind::Inside);
+        }
     }
 
     let cy = rect.center().y;
     let icon = if active { Icon::Check } else { Icon::ListFilter };
-    paint_icon(ui, icon, Pos2::new(rect.left() + 13.0, cy), 14.0, tint);
+    let icon_x = rect.left() + 13.0;
+    paint_icon(ui, icon, Pos2::new(icon_x, cy), 14.0, tint);
 
     let count = paint_cached_text(
         ui.painter(),
@@ -558,7 +610,7 @@ fn show_tab_filter(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         ui_font(Weight::Medium, 11.0),
         tint,
     );
-    let left = rect.left() + 25.0;
+    let left = icon_x + crate::theme::icon_px(14.0) * 0.5 + 5.0;
     paint_truncated_text(
         ui.painter(),
         left,
@@ -566,7 +618,11 @@ fn show_tab_filter(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         (count.left() - 8.0 - left).max(0.0),
         label,
         ui_font(Weight::Medium, 12.0),
-        if active { p.foreground } else { p.foreground_muted },
+        if active || response.hovered() || response.has_focus() {
+            row_p.foreground
+        } else {
+            p.foreground_muted
+        },
     );
     super::widgets::tooltip(
         response,
@@ -810,29 +866,33 @@ pub(super) fn show_pinned_manager_row(
     crate::render_cache::record_widget(&resp);
 
     let selected = state.is_manager_chat_selected();
-    let hot = resp.hovered() || resp.has_focus() || has_open_menu(ui, &resp);
+    let menu_open = has_open_menu(ui, &resp);
+    let hot = resp.hovered() || resp.has_focus() || menu_open;
     let row_palette = &p.in_row(selected);
     let rect = slot.shrink2(Vec2::new(inset_x, 0.0));
-    let radius = CornerRadius::same(if compact { 5 } else { 6 });
+    let radius = row_radius(p, compact);
     if let Some(pill) = pill {
         paint_row_fill(ui, row_palette, pill, resp.id, slot, selected, hot, compact);
     } else if selected {
-        ui.painter()
-            .rect_filled(rect, radius, p.surface_sidebar_selected);
+        super::widgets::paint_selection(ui.painter(), p, rect, radius.nw, p.surface_sidebar_selected);
     } else {
         paint_hover(ui, row_palette, resp.id, rect, radius, hot);
     }
-    if !selected && !hot && !p.win2k {
+    if !selected && !hot && !p.classic_controls() && !p.high_contrast {
         ui.painter()
             .rect_filled(rect, radius, p.accent_bright.gamma_multiply(0.08));
     }
     if resp.has_focus() {
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0, p.border_focus),
-            StrokeKind::Inside,
-        );
+        if p.win2k {
+            crate::win2k::paint_focus(ui.painter(), rect.shrink(2.0), row_palette.foreground);
+        } else {
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0, p.border_focus),
+                StrokeKind::Inside,
+            );
+        }
     }
     super::ping::mark(ui, "sidebar.manager", rect);
 
@@ -843,7 +903,13 @@ pub(super) fn show_pinned_manager_row(
     let trailing_pad = if inset_x > 0.0 { TRAILING_X } else { 10.0 };
     let icon_pos = Pos2::new((slot.left() + icon_offset).round(), cy);
     let icon_size = if compact { 14.0 } else { 15.0 };
-    if let Some(st @ (AgentStatus::Running | AgentStatus::NeedsInput | AgentStatus::Failed)) = status {
+    if let Some(
+        st @ (AgentStatus::Running
+        | AgentStatus::NeedsInput
+        | AgentStatus::Failed
+        | AgentStatus::RateLimited),
+    ) = status
+    {
         paint_status_indicator(ui.painter(), icon_pos, st, row_palette, state.anim_time());
     } else {
         paint_icon(
@@ -874,18 +940,22 @@ pub(super) fn show_pinned_manager_row(
             Some(AgentStatus::Running) => Some(("Working", row_palette.dot_running)),
             Some(AgentStatus::NeedsInput) => Some(("Reply", row_palette.dot_warning)),
             Some(AgentStatus::Failed) => Some(("Failed", row_palette.dot_danger)),
+            Some(AgentStatus::RateLimited) => Some(("Limited", row_palette.dot_rate_limit)),
             Some(AgentStatus::Unread) => Some(("Done", row_palette.dot_success)),
             _ => None,
         }
     };
     if let Some((badge_text, badge_color)) = status_meta {
-        let on_selection = selected || !p.win2k;
-        let fill = if on_selection {
-            super::widgets::selected_fill(row_palette)
+        let under = if selected {
+            p.surface_sidebar.blend(super::widgets::selected_fill(row_palette))
+        } else if hot {
+            p.surface_sidebar.blend(hover_fill(p))
+        } else if !p.classic_controls() && !p.high_contrast {
+            p.surface_sidebar.blend(p.accent_bright.gamma_multiply(0.08))
         } else {
-            egui::Color32::TRANSPARENT
+            p.surface_sidebar
         };
-        let text_color = row_palette.status_text(badge_color, p.surface_sidebar.blend(fill));
+        let text_color = row_palette.status_text(badge_color, under);
         let painted = paint_cached_text(
             ui.painter(),
             Pos2::new(right, cy),
@@ -965,7 +1035,12 @@ pub(super) fn show_pinned_manager_row(
     };
     let tooltip_text = format!("{about}{shortcut} asks it from anywhere\nShift+click opens it beside this chat");
     let shift = ui.input(|i| i.modifiers.shift);
-    if super::widgets::side_tooltip(resp, p, &tooltip_text).clicked() && action.is_none() {
+    let clicked = if menu_open {
+        resp.clicked()
+    } else {
+        super::widgets::side_tooltip(resp, p, &tooltip_text).clicked()
+    };
+    if clicked && action.is_none() {
         action = Some(if shift {
             PinnedManagerAction::OpenBeside
         } else {
@@ -1022,30 +1097,38 @@ fn show_header(ui: &mut Ui, state: &mut AppState, p: &Palette, home_dx: f32, con
 
     let right = bar.right() - ROW_INSET_X - 14.0;
     let search_center_x = right - 30.0;
-    let slot_left = (bar.left() + TEXT_COLUMN_X + 2.0).round();
+    let slot_left = (bar.left() + TEXT_COLUMN_X + 4.0).round();
     let slot_right = (search_center_x - CONTROL_HEIGHT * 0.5 - 6.0).floor();
     let (header_clicked, header_has_workspace, toggle_card_from_header) = if slot_right > slot_left + 12.0 {
         let header = resolve_header_identity(state);
+        let half_h = ((BAR_HEIGHT - 9.0) * 0.5).floor();
+        let badge_top = (cy - half_h).max(bar.top() + 2.0).round();
+        let badge_bottom = (cy + half_h).min(bar.bottom() - 2.0).round();
         let badge_rect = Rect::from_min_max(
-            Pos2::new((slot_left - 4.0).round(), (bar.top() + 4.0).round()),
-            Pos2::new(slot_right, (bar.bottom() - 5.0).round()),
+            Pos2::new((slot_left - 4.0).round(), badge_top),
+            Pos2::new(slot_right, badge_bottom),
         );
-        let resp = ui.interact(badge_rect, id.with("active_workspace"), Sense::click());
+        let resp = ui
+            .interact(badge_rect, id.with("active_workspace"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         crate::render_cache::record_widget(&resp);
-        if !header.tooltip_lines.is_empty() {
+        let menu_open = has_open_menu(ui, &resp);
+        if !header.tooltip_lines.is_empty() && !menu_open {
             crate::render_cache::record_tooltip_rect(badge_rect);
         }
-        let radius = CornerRadius::same(if p.win2k { 0 } else { 6 });
-        if resp.hovered() {
-            ui.painter().rect_filled(badge_rect, radius, hover_fill(p));
-        }
+        let radius = row_radius(p, false);
+        paint_hover(ui, p, resp.id, badge_rect, radius, resp.hovered() || resp.has_focus() || menu_open);
         if resp.has_focus() {
-            ui.painter().rect_stroke(
-                badge_rect,
-                radius,
-                Stroke::new(1.0, p.border_focus),
-                StrokeKind::Inside,
-            );
+            if p.win2k {
+                crate::win2k::paint_focus(ui.painter(), badge_rect.shrink(2.0), p.foreground);
+            } else {
+                ui.painter().rect_stroke(
+                    badge_rect,
+                    radius,
+                    Stroke::new(1.0, p.border_focus),
+                    StrokeKind::Inside,
+                );
+            }
         }
 
         let text_left = if let Some(project) = header.project_name.as_deref() {
@@ -1058,11 +1141,11 @@ fn show_header(ui: &mut Ui, state: &mut AppState, p: &Palette, home_dx: f32, con
         };
         let text_room = (slot_right - 4.0 - text_left).max(0.0);
         if text_room > 0.0 {
-            let can_two_line = ui_row(28.0) <= BAR_HEIGHT - 4.0;
+            let can_two_line = ui_row(30.0) <= BAR_HEIGHT - 4.0;
             if let Some(sub) = header.subtitle.as_deref() {
                 if can_two_line {
-                    let title_y = (cy - 6.0).round();
-                    let sub_y = (cy + 7.0).round();
+                    let title_y = (cy - ui_px(6.0)).round();
+                    let sub_y = (cy + ui_px(7.0)).round();
                     fit::paint_text(
                         ui.painter(),
                         text_left,
@@ -1128,7 +1211,11 @@ fn show_header(ui: &mut Ui, state: &mut AppState, p: &Palette, home_dx: f32, con
             egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), accessible.as_str())
         });
         let toggle_card = tasks_card.is_some_and(|shown| show_tasks_card_menu(&resp, p, shown));
-        let clicked = lines_tooltip(resp, p, &header.tooltip_lines).clicked();
+        let clicked = if menu_open {
+            resp.clicked()
+        } else {
+            lines_tooltip(resp, p, &header.tooltip_lines).clicked()
+        };
         (clicked, header.has_workspace, toggle_card)
     } else {
         (false, false, false)
@@ -1237,10 +1324,15 @@ fn attention_row(
     if !ui.is_rect_visible(slot) {
         return;
     }
-    let selected = state.selected_agent_id.as_deref() == Some(id);
-    let p = &p.when_selected(selected);
+    let shows_manager = state.manager_row_visible() && state.is_manager_chat_selected();
+    let selected = state.active_view == ActiveView::Conversation
+        && !shows_manager
+        && state.viewing_provider_subagent.is_none()
+        && state.selected_agent_id.as_deref() == Some(id);
+    let p = &p.in_row(selected);
     let hot = resp.hovered() || resp.has_focus();
     paint_row_fill(ui, p, pill, resp.id, slot, selected, hot, compact);
+    paint_row_focus(ui, p, slot, resp.has_focus(), compact);
     super::ping::mark_viewport(
         ui,
         &format!("agent.{id}"),
@@ -1297,7 +1389,7 @@ fn attention_row(
     let bottom = slot.center().y + height * 0.19;
     paint_status_indicator(painter, Pos2::new(slot.left() + ICON_COLUMN_X, top), status, p, state.anim_time());
     let title = agent.display_title();
-    fit::paint_text(painter, x, top, right - x, title, ui_font(Weight::Medium, 13.0), p.foreground);
+    fit::paint_text(painter, x, top, (right - x).max(0.0), title, ui_font(Weight::Medium, 13.0), p.foreground);
     let has_percent = running && agent_progress.is_some();
     let progress = running && !has_percent && !tasks.is_empty();
     let count = if let Some(prog) = agent_progress.as_ref().filter(|_| running) {
@@ -1359,7 +1451,7 @@ fn attention_row(
             })
             .unwrap_or_default();
         let tip = if beside {
-            format!("{title}\n{subtitle}{quiet_hint}\nShift-click to open beside conversation")
+            format!("{title}\n{subtitle}{quiet_hint}\nShift+click to open beside conversation")
         } else {
             format!("{title}\n{subtitle}{quiet_hint}")
         };
@@ -1410,12 +1502,23 @@ fn show_attention(ui: &mut Ui, state: &mut AppState, p: &Palette, pill: &Pill, a
     let item_step = attention_row_height(density) + ui.spacing().item_spacing.y;
     let finished = items.iter().all(|(_, status)| *status == AgentStatus::Unread);
     let title = if finished { "Finished" } else { label };
-    let interaction = NavRow::fold(title, expanded, items.len()).show(
+    let mut header = NavRow::fold(title, expanded, items.len());
+    if inbox {
+        let mut start = 0;
+        let counts = std::array::from_fn(|index| {
+            let end = items.partition_point(|(_, status)| priority(*status) <= index as u8);
+            let count = end - start;
+            start = end;
+            count
+        });
+        header.figure = NavFigure::Inbox(counts);
+    }
+    let interaction = header.show(
         ui,
         p,
         pill,
         density,
-        NavMenu::TasksCardOnly,
+        NavMenu::Attention { inbox },
         menu_state,
     );
     if interaction.clicked {
@@ -1439,7 +1542,9 @@ fn show_attention(ui: &mut Ui, state: &mut AppState, p: &Palette, pill: &Pill, a
             for (id, status) in &items[first..last] {
                 // The selected row carries the pill.
                 let slot = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), attention_row_height(density)));
-                let live = state.selected_agent_id.as_deref() == Some(id) || ui.rect_contains_pointer(slot);
+                let live = (state.active_view == ActiveView::Conversation
+                    && state.selected_agent_id.as_deref() == Some(id))
+                    || ui.rect_contains_pointer(slot);
                 let part = Part { live, ..Part::new(Pane::Sidebar, ui.scope_id().with(id)) };
                 pane::row(ui, part, |ui| {
                     attention_row(ui, state, pill, actions, id, *status);
@@ -1502,15 +1607,29 @@ impl ToolGroups {
         }
         self.last = Some(group);
         let key = group.fold_key();
-        let (open, resp) = super::widgets::nav_category_with_response(
+        let (mut open, resp) = super::widgets::nav_category_with_response(
             ui,
             p,
             key,
             group.title(),
             (ROW_INSET_X, TEXT_COLUMN_X, TRAILING_X),
         );
+        let hot = resp.hovered() || resp.has_focus() || has_open_menu(ui, &resp);
         let center = Pos2::new(resp.rect.left() + ICON_COLUMN_X, resp.rect.center().y);
-        paint_icon(ui, group.icon(), center, 14.0, if resp.hovered() { p.foreground } else { p.foreground_muted });
+        paint_icon(ui, group.icon(), center, 14.0, if hot { p.foreground } else { p.foreground_muted });
+        if resp.has_focus() {
+            let arrow_toggle = ui.input_mut(|input| {
+                if open {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                } else {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                }
+            });
+            if arrow_toggle {
+                open = !open;
+                *menu_action = Some(ToolMenuAction::ToggleToolGroup { key, open });
+            }
+        }
         self.open = open;
         context_menu(&resp, |ui| {
             let toggle = MenuRow {
@@ -1582,7 +1701,7 @@ fn tool_menu_state(state: &AppState) -> ToolMenuState {
 
 #[derive(Clone, Copy)]
 enum NavMenu<'a> {
-    TasksCardOnly,
+    Attention { inbox: bool },
     ToolsFold,
     Page {
         page: Page,
@@ -1602,6 +1721,7 @@ enum NavMenu<'a> {
 
 enum ToolMenuAction {
     ToggleTasksCard,
+    HideAttention { inbox: bool },
     ToggleToolGroup { key: &'static str, open: bool },
     SetAllToolGroups { open: bool },
     OpenPluginsSettings,
@@ -1699,12 +1819,32 @@ fn show_nav_menu(
 ) -> Option<ToolMenuAction> {
     let mut action = None;
     match menu {
-        NavMenu::TasksCardOnly => {
-            if let Some(shown) = ms.tasks_card
-                && show_tasks_card_menu(resp, p, shown)
-            {
-                action = Some(ToolMenuAction::ToggleTasksCard);
-            }
+        NavMenu::Attention { inbox } => {
+            context_menu(resp, |ui| {
+                if let Some(shown) = ms.tasks_card {
+                    let row = MenuRow {
+                        icon: Some(if shown { Icon::X } else { Icon::SquareKanban }),
+                        label: if shown { "Hide Tasks card" } else { "Show Tasks card" },
+                        ..Default::default()
+                    };
+                    if menu_row(ui, p, row).clicked() {
+                        action = Some(ToolMenuAction::ToggleTasksCard);
+                    }
+                    menu_separator(ui, p);
+                }
+                let row = MenuRow {
+                    icon: Some(Icon::X),
+                    label: if inbox { "Hide Inbox" } else { "Hide Working" },
+                    ..Default::default()
+                };
+                if menu_row(ui, p, row).clicked() {
+                    action = Some(ToolMenuAction::HideAttention { inbox });
+                }
+                menu_separator(ui, p);
+                if configure_sidebar_row(ui, p) {
+                    action = Some(ToolMenuAction::ConfigureSidebar);
+                }
+            });
         }
         NavMenu::ToolsFold => {
             context_menu(resp, |ui| {
@@ -2027,6 +2167,7 @@ fn show_nav_menu(
             };
             context_menu(resp, |ui| {
                 let open_row = MenuRow {
+                    icon: Some(Icon::Puzzle),
                     label: &open_label,
                     ..Default::default()
                 };
@@ -2209,6 +2350,16 @@ fn apply_tool_menu_action(ctx: &egui::Context, state: &mut AppState, action: Too
             state.changes.everything();
             ctx.request_repaint();
         }
+        ToolMenuAction::HideAttention { inbox } => {
+            let (section, label) = if inbox {
+                (&mut state.config.sidebar.inbox, "Inbox")
+            } else {
+                (&mut state.config.sidebar.working, "Working")
+            };
+            section.visible = false;
+            sidebar_changed(ctx, state);
+            state.show_toast(Toast::note(format!("Hid {label} from sidebar")).detail("Restore in Settings → Sidebar"));
+        }
         ToolMenuAction::HideTool { key, label } => {
             state.config.sidebar.set_tool_visible(&key, false);
             sidebar_changed(ctx, state);
@@ -2294,9 +2445,16 @@ fn show_nav(
     let loading = !state.plugins_listed && state.plugins.is_empty();
     let sidebar = &state.config.sidebar;
     let grouped = !pinned && state.tools_open;
+    let mut has_pinned = false;
     for tool in tools::catalog(&state.config, &state.plugins, &state.aot_plugins) {
         let key = tool.key.as_ref();
-        if !tool.enabled || !sidebar.tool_visible(tool.category, key) || sidebar.pinned_tools.contains(key) != pinned {
+        if !tool.enabled || !sidebar.tool_visible(tool.category, key) {
+            continue;
+        }
+        if sidebar.pinned_tools.contains(key) != pinned {
+            if !pinned {
+                has_pinned = true;
+            }
             continue;
         }
         // Keep daemon-backed rows visible until the inventory arrives.
@@ -2360,10 +2518,20 @@ fn show_nav(
         }
         menu_action = interaction.action.or(menu_action);
     }
-    if grouped && groups.last.is_none()
-        && TextButton::new(ButtonKind::Ghost, "Configure sidebar…").show(ui, p).clicked()
-    {
-        menu_action = Some(ToolMenuAction::ConfigureSidebar);
+    if grouped && groups.last.is_none() {
+        inset(ui, |ui| {
+            ui.add_space(4.0);
+            let empty_msg = if has_pinned {
+                "All tools are pinned above"
+            } else {
+                "All tools are hidden"
+            };
+            ui.label(muted(p, empty_msg));
+            ui.add_space(4.0);
+            if TextButton::new(ButtonKind::Ghost, "Configure sidebar…").show(ui, p).clicked() {
+                menu_action = Some(ToolMenuAction::ConfigureSidebar);
+            }
+        });
     }
     if let Some(action) = menu_action {
         apply_tool_menu_action(ui.ctx(), state, action);
@@ -2374,6 +2542,7 @@ fn show_nav(
 #[derive(Clone, Copy)]
 enum NavFigure {
     Count(usize),
+    Inbox([usize; 4]),
     Cpu { cpu: f32, cores: usize },
 }
 
@@ -2424,7 +2593,16 @@ impl<'a> NavRow<'a> {
             let (response, row_action) = self.paint(ui, p, pill, density, menu, menu_state);
             hovered = response.hovered() && !self.active;
             action = row_action;
-            f32::from(response.clicked())
+            let arrow_toggle = response.has_focus()
+                && matches!(menu, NavMenu::ToolsFold | NavMenu::Attention { .. })
+                && ui.input_mut(|input| {
+                    if self.icon == Icon::ChevronRight {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                    } else {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                    }
+                });
+            f32::from(response.clicked() || arrow_toggle)
         }) != 0.0;
         NavInteraction { clicked, hovered: hovered.then_some(id), action }
     }
@@ -2451,7 +2629,8 @@ impl<'a> NavRow<'a> {
         let hot = resp.hovered() || resp.has_focus() || menu_open;
         let p = &p.in_row(active);
         paint_row_fill(ui, p, pill, resp.id, slot, active, hot, compact);
-        if matches!(menu, NavMenu::ToolsFold | NavMenu::TasksCardOnly) {
+        paint_row_focus(ui, p, slot, resp.has_focus(), compact);
+        if matches!(menu, NavMenu::ToolsFold | NavMenu::Attention { .. }) {
             let fold_rect = slot.shrink2(Vec2::new(ROW_INSET_X, 0.0));
             let lower = label.to_ascii_lowercase();
             super::ping::mark(ui, &format!("sidebar.fold.{lower}"), fold_rect);
@@ -2466,11 +2645,42 @@ impl<'a> NavRow<'a> {
         let cy = slot.center().y;
         let icon_size = if compact { 14.0 } else { 16.0 };
         paint_icon(ui, icon, Pos2::new(slot.left() + indent + ICON_COLUMN_X, cy), icon_size, tint);
+        let left = slot.left() + indent + TEXT_COLUMN_X;
         let mut right = slot.right() - TRAILING_X;
         if matches!(menu, NavMenu::Page { pinned: true, .. } | NavMenu::Plugin { pinned: true, .. }) {
-            paint_icon(ui, Icon::Pin, Pos2::new(right - 6.0, cy), 12.0, p.foreground_muted);
+            let pin_tint = if active || hot {
+                p.foreground_muted
+            } else {
+                p.foreground_extra_muted
+            };
+            paint_icon(ui, Icon::Pin, Pos2::new(right - 6.0, cy), 12.0, pin_tint);
             right -= 18.0;
         }
+        let inbox_summary = if let NavFigure::Inbox(counts) = figure {
+            let statuses = [
+                ("Reply", p.dot_warning),
+                ("Failed", p.dot_danger),
+                ("Limited", p.dot_rate_limit),
+                ("Done", p.dot_success),
+            ];
+            for (&count, &(_, color)) in counts.iter().zip(&statuses).rev() {
+                if count == 0 || right < left + 36.0 {
+                    continue;
+                }
+                let badge_slot = slot.with_max_x(right + TRAILING_X);
+                let width = paint_trailing_text(ui, p, badge_slot, cy, &count.to_string());
+                let dot_x = right - width - 6.0;
+                ui.painter().circle_filled(Pos2::new(dot_x, cy), 3.0, color);
+                right = dot_x - 9.0;
+            }
+            Some(counts.iter().zip(statuses)
+                .filter(|(count, _)| **count > 0)
+                .map(|(count, (name, _))| format!("{name}: {count}"))
+                .collect::<Vec<_>>()
+                .join(", "))
+        } else {
+            None
+        };
         match figure {
             NavFigure::Count(count) if count > 0 => {
                 let badge_slot = slot.with_max_x(right + TRAILING_X);
@@ -2481,9 +2691,11 @@ impl<'a> NavRow<'a> {
             }
             _ => {}
         }
-        let left = slot.left() + indent + TEXT_COLUMN_X;
-        fit::paint_text(ui.painter(), left, cy, right - left, label, ui_font(Weight::Regular, 13.0), tint);
+        fit::paint_text(ui.painter(), left, cy, (right - left).max(0.0), label, ui_font(Weight::Regular, 13.0), tint);
         resp.widget_info(|| {
+            if let Some(summary) = &inbox_summary {
+                return egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, format!("{label}, {summary}"));
+            }
             if let NavFigure::Count(count) = figure
                 && count > 0
                 && let Some((_, meaning)) = hint.split_once(" · ")
@@ -2499,9 +2711,36 @@ impl<'a> NavRow<'a> {
             } else {
                 hint
             };
-            super::widgets::side_tooltip(resp.clone(), p, hint);
+            super::widgets::side_tooltip(resp.clone(), p, inbox_summary.as_deref().unwrap_or(hint));
         }
         (resp, action)
+    }
+}
+
+fn row_radius(p: &Palette, compact: bool) -> CornerRadius {
+    if p.win2k || p.macos9 || p.nextstep {
+        CornerRadius::ZERO
+    } else if p.winxp {
+        CornerRadius::same(2)
+    } else {
+        CornerRadius::same(if compact { 5 } else { 6 })
+    }
+}
+
+fn paint_row_focus(ui: &Ui, p: &Palette, slot: Rect, focused: bool, compact: bool) {
+    if !focused {
+        return;
+    }
+    let rect = slot.shrink2(Vec2::new(ROW_INSET_X, 0.0));
+    if p.win2k {
+        crate::win2k::paint_focus(ui.painter(), rect.shrink(2.0), p.foreground);
+    } else {
+        ui.painter().rect_stroke(
+            rect,
+            row_radius(p, compact),
+            Stroke::new(1.0, p.border_focus),
+            StrokeKind::Inside,
+        );
     }
 }
 
@@ -2518,10 +2757,10 @@ fn paint_row_fill(
     compact: bool,
 ) {
     let rect = slot.shrink2(Vec2::new(ROW_INSET_X, 0.0));
+    let radius = row_radius(p, compact);
     if p.classic_controls() && selected {
         // The list well covers the pill drawn beneath the rows.
         pill.select_unpainted(rect);
-        let radius = if p.winxp { CornerRadius::same(2) } else { CornerRadius::ZERO };
         ui.painter().rect_filled(rect, radius, p.surface_sidebar_selected);
         if p.win2k && hovered {
             crate::win2k::paint_focus(ui.painter(), rect.shrink(2.0), p.foreground);
@@ -2530,7 +2769,6 @@ fn paint_row_fill(
     }
     // Keep hovered row lit until selection pill arrives.
     let bare = !selected || pill.select(ui, id, rect);
-    let radius = CornerRadius::same(if compact { 5 } else { 6 });
     paint_hover(ui, p, id, rect, radius, hovered && bare);
 }
 
@@ -2552,6 +2790,29 @@ fn paint_trailing_text(ui: &Ui, p: &Palette, slot: Rect, cy: f32, text: &str) ->
     .width()
 }
 
+fn list_header_part_key(state: &AppState, tree: &SidebarTree, full_width: bool) -> u64 {
+    let mut h = FxHasher::default();
+    full_width.hash(&mut h);
+    state.workspaces_version.hash(&mut h);
+    state.agents_version.hash(&mut h);
+    tree.workspace_count().hash(&mut h);
+    state.sidebar_filter.hash(&mut h);
+    state.focus_set.hash(&mut h);
+    state.config.focus_sets.len().hash(&mut h);
+    state.active_focus_set().map(|s| (&s.name, s.members.len())).hash(&mut h);
+    (state.sidebar_grouping as u8).hash(&mut h);
+    (state.config.sidebar_sort as u8).hash(&mut h);
+    state.config.nested_workspaces.hash(&mut h);
+    state.config.bundle_workspaces.hash(&mut h);
+    state.config.sidebar_show_agents.hash(&mut h);
+    state.config.list_subagents.hash(&mut h);
+    state.config.manager_pinned.hash(&mut h);
+    tasks_card_menu_state(state).hash(&mut h);
+    (state.config.density as u8).hash(&mut h);
+    state.config.ui_font_size.to_bits().hash(&mut h);
+    h.finish()
+}
+
 fn show_list_header(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, p: &Palette, full_width: bool) {
     let density = state.config.density;
     let compact = density == DensityPreset::Compact;
@@ -2560,6 +2821,10 @@ fn show_list_header(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, p
     super::ping::mark(ui, "sidebar.workspaces", rect.shrink2(Vec2::new(ROW_INSET_X, 0.0)));
     let cy = rect.center().y;
     let left = rect.left() + 16.0;
+    let btn_half = if compact { 10.0 } else { 12.0 };
+    let filter_x = rect.right() - ROW_INSET_X - btn_half;
+    let add_proj_center = Pos2::new(filter_x - if compact { 20.0 } else { 24.0 }, cy);
+    let buttons_left = add_proj_center.x - btn_half;
     let total = if !state.workspaces.is_empty() {
         state.sorted_workspace_ids.len()
     } else {
@@ -2573,7 +2838,14 @@ fn show_list_header(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, p
     };
     let focus = state.active_focus_set();
     let count = match focus.filter(|_| state.sidebar_filter.trim().is_empty()) {
-        Some(set) => format!("{} of {total}", state.workspaces.values().filter(|ws| set.holds(ws)).count()),
+        Some(set) => {
+            let matching = state
+                .sorted_workspace_ids
+                .iter()
+                .filter(|id| state.workspaces.get(*id).is_some_and(|ws| set.holds(ws)))
+                .count();
+            format!("{matching} of {total}")
+        }
         None => count,
     };
     let list_name = focus.map_or("Workspaces", |set| set.name.as_str()).to_owned();
@@ -2581,33 +2853,60 @@ fn show_list_header(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, p
         let noun = if total == 1 { "workspace" } else { "workspaces" };
         (format!("{count} {noun}"), left)
     } else {
-        let label_width = paint_truncated_text(
+        let focus_id = ui.scope_id().with("focus_sets");
+        let focus_popup = focus_id.with("popup");
+        let focus_open = egui::Popup::is_id_open(ui.ctx(), focus_popup);
+        let label_p = &p.in_row(focus_open);
+        let label_font = ui_font(Weight::Medium, 12.0);
+        let label_color = if focus_open {
+            label_p.foreground
+        } else if focus.is_some() {
+            p.status_text(p.accent_bright, p.surface_sidebar)
+        } else {
+            p.foreground_muted
+        };
+        let max_label_w = (buttons_left - left - 20.0).max(0.0).min(rect.width() * 0.5);
+        let label_galley = super::widgets::truncated_galley(
             ui.painter(),
-            left,
-            cy,
-            rect.width() * 0.5,
             &list_name,
-            ui_font(Weight::Medium, 12.0),
-            if focus.is_some() { p.accent_bright } else { p.foreground_muted },
+            label_font,
+            label_color,
+            max_label_w,
         );
+        let label_width = label_galley.size().x;
         let label = Rect::from_min_max(
-            Pos2::new(rect.left() + ROW_INSET_X, rect.top()),
-            Pos2::new(left + label_width + 18.0, rect.bottom()),
+            Pos2::new(rect.left() + ROW_INSET_X, rect.top() + 2.0),
+            Pos2::new((left + label_width + 18.0).min(buttons_left - 2.0), rect.bottom() - 2.0),
         );
-        show_focus_menu(ui, state, p, label, cy);
-        (count, left + label_width + 22.0)
+        let button = ui
+            .interact(label, focus_id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        crate::render_cache::record_widget(&button);
+        let radius = row_radius(p, compact);
+        if focus_open {
+            ui.painter().rect_filled(label, radius, super::widgets::selected_fill(p));
+        } else {
+            paint_hover(ui, p, focus_id, label, radius, button.hovered() || button.has_focus());
+        }
+        super::widgets::paint_focus_ring(ui, p, label, &button);
+        let top = row_galley_top(ui.painter(), cy, &label_galley);
+        ui.painter().galley(Pos2::new(left, top), label_galley, label_color);
+        show_focus_menu(ui, state, tree, p, button, focus_popup, label, cy, focus_open);
+        (count, label.right() + 4.0)
     };
-    paint_cached_text(
-        ui.painter(),
-        Pos2::new(count_left, cy),
-        Align2::LEFT_CENTER,
-        count,
-        ui_font(Weight::Regular, 12.0),
-        p.foreground_extra_muted,
-    );
+    let count_room = (buttons_left - 6.0 - count_left).max(0.0);
+    if count_room > 4.0 {
+        paint_truncated_text(
+            ui.painter(),
+            count_left,
+            cy,
+            count_room,
+            &count,
+            ui_font(Weight::Regular, 12.0),
+            p.foreground_extra_muted,
+        );
+    }
 
-    let filter_x = rect.right() - ROW_INSET_X - if compact { 10.0 } else { 12.0 };
-    let add_proj_center = Pos2::new(filter_x - if compact { 20.0 } else { 24.0 }, cy);
     if row_action_button(Icon::Plus, "Add project", compact)
         .show_at(ui, p, add_proj_center, ui.scope_id().with("add_project"))
         .clicked()
@@ -2616,13 +2915,18 @@ fn show_list_header(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, p
     }
 
     let center = Pos2::new(filter_x, cy);
+    let options_id = ui.scope_id().with("list_options");
+    let options_popup = options_id.with("popup");
     let button = row_action_button(Icon::ListFilter, "Group and sort", compact)
-        .show_at(ui, p, center, ui.scope_id().with("list_options"));
+        .active(egui::Popup::is_id_open(ui.ctx(), options_popup))
+        .show_at(ui, p, center, options_id);
     egui::Popup::menu(&button)
+        .id(options_popup)
         .align(egui::RectAlign::BOTTOM_END)
-        .gap(4.0)
+        .gap(if p.win2k { 0.0 } else { 4.0 })
         .show(|ui| {
-            ui.set_width(180.0);
+            let max_w = (ui.ctx().viewport_rect().width() - 28.0).max(0.0);
+            ui.set_width(ui_row(196.0).min(max_w));
             ui.spacing_mut().item_spacing.y = 0.0;
             menu_caption(ui, p, "Group by");
             for grouping in [
@@ -2737,38 +3041,69 @@ fn show_list_header(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, p
 }
 
 /// The name of the list, which opens the choice of a focus set.
-fn show_focus_menu(ui: &mut Ui, state: &mut AppState, p: &Palette, label: Rect, cy: f32) {
-    let id = ui.scope_id().with("focus_sets");
-    let button = ui.interact(label, id, Sense::click());
-    crate::render_cache::record_widget(&button);
+#[allow(clippy::too_many_arguments)]
+fn show_focus_menu(
+    ui: &mut Ui,
+    state: &mut AppState,
+    tree: &mut SidebarTree,
+    p: &Palette,
+    button: egui::Response,
+    popup_id: egui::Id,
+    label: Rect,
+    cy: f32,
+    open: bool,
+) {
+    let id = button.id;
     button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Focus sets"));
-    let tint = if button.hovered() || button.has_focus() { p.foreground } else { p.foreground_extra_muted };
+    let tint = if open {
+        p.in_row(true).foreground
+    } else if button.hovered() || button.has_focus() {
+        p.foreground
+    } else {
+        p.foreground_extra_muted
+    };
     paint_icon(ui, Icon::ChevronDown, Pos2::new(label.right() - 8.0, cy), 12.0, tint);
     let rename_id = id.with("rename");
+    let confirm_delete_id = id.with("confirm_delete");
+    if !open {
+        ui.data_mut(|d| {
+            d.remove::<String>(rename_id);
+            d.remove::<String>(confirm_delete_id);
+        });
+    }
     egui::Popup::menu(&button)
+        .id(popup_id)
         .align(egui::RectAlign::BOTTOM_START)
-        .gap(4.0)
+        .gap(if p.win2k { 0.0 } else { 4.0 })
         // The name of a set is edited in the menu.
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_width(220.0);
+            let screen = ui.ctx().viewport_rect();
+            let max_w = (screen.width() - 28.0).max(0.0);
+            ui.set_width(ui_row(228.0).min(max_w));
             ui.spacing_mut().item_spacing.y = 0.0;
             let open = state.active_focus_set().map(|set| set.name.clone());
             let all = MenuRow { label: "All workspaces", selected: open.is_none(), ..Default::default() };
             if menu_row(ui, p, all).clicked() {
                 state.choose_focus_set(None);
+                tree.mark_dirty();
                 ui.close();
             }
             let names: Vec<String> = state.config.focus_sets.iter().map(|set| set.name.clone()).collect();
             if !names.is_empty() {
                 menu_caption(ui, p, "Focus sets");
-            }
-            for name in &names {
-                let row = MenuRow { label: name, selected: open.as_ref() == Some(name), ..Default::default() };
-                if menu_row(ui, p, row).clicked() {
-                    state.choose_focus_set(Some(name.clone()));
-                    ui.close();
-                }
+                let room = (screen.bottom() - label.bottom() - ui_row(180.0))
+                    .max((label.top() - screen.top() - ui_row(180.0)).max(ui_row(84.0)));
+                super::widgets::menu_scroll(ui, p, room, |ui| {
+                    for name in &names {
+                        let row = MenuRow { label: name, selected: open.as_ref() == Some(name), ..Default::default() };
+                        if menu_row(ui, p, row).clicked() {
+                            state.choose_focus_set(Some(name.clone()));
+                            tree.mark_dirty();
+                            ui.close();
+                        }
+                    }
+                });
             }
             menu_separator(ui, p);
             let filter = state.sidebar_filter.trim();
@@ -2781,30 +3116,60 @@ fn show_focus_menu(ui: &mut Ui, state: &mut AppState, p: &Palette, label: Rect, 
                 let row = MenuRow { icon: Some(Icon::Plus), label: &label, ..Default::default() };
                 if menu_row(ui, p, row).clicked() {
                     state.focus_on_filter();
+                    tree.mark_dirty();
                     ui.close();
                 }
             }
             if let Some(open) = open {
+                ui.add_space(4.0);
                 let mut name = ui.data(|d| d.get_temp::<String>(rename_id)).unwrap_or_else(|| open.clone());
-                let width = ui.available_width();
-                let field = super::widgets::text_field(
-                    ui, p, "focus_set_name", &mut name, "Name of the set", width, super::widgets::FieldStyle::default(),
-                );
+                let field = egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(8, 0))
+                    .show(ui, |ui| {
+                        let width = ui.available_width();
+                        super::widgets::text_field(
+                            ui, p, "focus_set_name", &mut name, "Name of the set", width, super::widgets::FieldStyle::default(),
+                        )
+                    })
+                    .inner;
                 if field.lost_focus() {
-                    state.rename_focus_set(&open, &name);
+                    if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        state.rename_focus_set(&open, &name);
+                        tree.mark_dirty();
+                    }
                     ui.data_mut(|d| d.remove::<String>(rename_id));
                 } else if field.has_focus() {
                     ui.data_mut(|d| d.insert_temp(rename_id, name));
                 }
-                let row = MenuRow {
-                    icon: Some(Icon::Trash),
-                    label: "Delete this set",
-                    danger: true,
-                    ..Default::default()
-                };
-                if menu_row(ui, p, row).clicked() {
-                    state.delete_focus_set(&open);
-                    ui.close();
+                ui.add_space(4.0);
+                let confirming = ui
+                    .data(|d| d.get_temp::<String>(confirm_delete_id))
+                    .is_some_and(|pending| pending == open);
+                if confirming {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(confirmed) = confirm_removal(ui, p, "Delete") {
+                                    ui.data_mut(|d| d.remove::<String>(confirm_delete_id));
+                                    if confirmed {
+                                        state.delete_focus_set(&open);
+                                        tree.mark_dirty();
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                } else {
+                    let row = MenuRow {
+                        icon: Some(Icon::Trash),
+                        label: "Delete this set",
+                        danger: true,
+                        ..Default::default()
+                    };
+                    if menu_row(ui, p, row).clicked() {
+                        ui.data_mut(|d| d.insert_temp(confirm_delete_id, open.clone()));
+                    }
                 }
             }
         });
@@ -2830,44 +3195,95 @@ fn focus_set_rows(ui: &mut Ui, state: &AppState, p: &Palette, name: &str, member
     });
 }
 
-fn show_empty_list(ui: &mut Ui, state: &mut AppState, p: &Palette) {
+fn show_empty_list(ui: &mut Ui, state: &mut AppState, tree: &mut SidebarTree, p: &Palette) {
     ui.add_space(28.0);
     let has_rows = !state.workspaces.is_empty() || !state.listed_agent_ids.is_empty();
     let filtered = has_rows && !state.sidebar_filter.trim().is_empty();
-    ui.vertical_centered(|ui| {
-        if filtered {
-            ui.label(muted(p, "No matching workspaces"));
-            if state.features().search.transcripts || !state.timelines.is_empty() {
+    let focus_empty = has_rows && !filtered && state.active_focus_set().is_some();
+    inset(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            if filtered {
+                ui.label(muted(p, "No matching workspaces"));
                 ui.add_space(12.0);
-                let search = TextButton::new(ButtonKind::Secondary, "Search conversations").icon(Icon::Search);
-                if search.show(ui, p).clicked() {
-                    state.command_center.open_with_scope(CommandScope::Conversations);
-                    state.command_center.query = state.sidebar_filter.trim().to_owned();
+                let clear = TextButton::new(ButtonKind::Secondary, "Clear filter").icon(Icon::X);
+                if clear.show(ui, p).clicked() {
+                    state.sidebar_filter.clear();
+                    tree.mark_dirty();
                 }
+                if state.features().search.transcripts || !state.timelines.is_empty() {
+                    ui.add_space(6.0);
+                    let search = TextButton::new(ButtonKind::Secondary, "Search conversations").icon(Icon::Search);
+                    if search.show(ui, p).clicked() {
+                        state.command_center.open_with_scope(CommandScope::Conversations);
+                        state.command_center.query = state.sidebar_filter.trim().to_owned();
+                    }
+                }
+                return;
             }
-            return;
-        }
-        match &state.connection {
-            ConnectionState::Connecting(_) => {
-                ui.label(muted(p, "Connecting"));
-            }
-            ConnectionState::Disconnected(_) => {
-                ui.label(muted(p, "Not connected"));
-            }
-            ConnectionState::Connected(_) => {
-                ui.label(muted(p, "No workspaces yet"));
+            if focus_empty {
+                ui.label(muted(p, "No workspaces in this focus set"));
                 ui.add_space(12.0);
-                let new = TextButton::new(ButtonKind::Secondary, "New workspace").icon(Icon::Plus);
-                if new.show(ui, p).clicked() {
-                    state.open_new_agent_in_workspace(None);
+                let show_all = TextButton::new(ButtonKind::Secondary, "Show all workspaces").icon(Icon::Group);
+                if show_all.show(ui, p).clicked() {
+                    state.choose_focus_set(None);
+                    tree.mark_dirty();
                 }
-                ui.add_space(6.0);
-                let add_p = TextButton::new(ButtonKind::Secondary, "Add project").icon(Icon::FolderPlus);
-                if add_p.show(ui, p).clicked() {
-                    state.open_add_project();
+                return;
+            }
+            let status_with_spinner = |ui: &mut Ui, text: &str| {
+                let galley = cached_no_wrap_galley(ui.painter(), text, ui_font(Weight::Regular, 13.0), p.foreground_muted);
+                let total_w = 18.0 + galley.size().x;
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, galley.size().y.max(16.0)), Sense::hover());
+                let center = Pos2::new(rect.left() + 6.0, rect.center().y);
+                if motion::is_on() {
+                    super::widgets::paint_spinner(ui.painter(), center, 5.5, p.accent_bright, state.anim_time());
+                } else {
+                    paint_waiting_ring(ui.painter(), center, 5.5, p.foreground_muted);
+                }
+                let top = row_galley_top(ui.painter(), rect.center().y, &galley);
+                ui.painter().galley(Pos2::new(rect.left() + 18.0, top), galley, p.foreground_muted);
+            };
+            match &state.connection {
+                ConnectionState::Connecting(_) => {
+                    status_with_spinner(ui, "Connecting…");
+                }
+                ConnectionState::Disconnected(_) if state.reconnecting => {
+                    status_with_spinner(ui, "Reconnecting…");
+                }
+                ConnectionState::Disconnected(reason) => {
+                    ui.label(muted(p, "Not connected"));
+                    let reason = reason.trim();
+                    if !reason.is_empty() {
+                        ui.add_space(4.0);
+                        let color = p.status_text(p.status_danger, p.surface_sidebar);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(reason).font(ui_font(Weight::Regular, 12.0)).color(color),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(12.0);
+                    let reconnect = TextButton::new(ButtonKind::Secondary, "Reconnect").icon(Icon::RefreshCw);
+                    if reconnect.show(ui, p).clicked() {
+                        state.refresh();
+                    }
+                }
+                ConnectionState::Connected(_) => {
+                    ui.label(muted(p, "No workspaces yet"));
+                    ui.add_space(12.0);
+                    let new = TextButton::new(ButtonKind::Secondary, "New workspace").icon(Icon::Plus);
+                    if new.show(ui, p).clicked() {
+                        state.open_new_agent_in_workspace(None);
+                    }
+                    ui.add_space(6.0);
+                    let add_p = TextButton::new(ButtonKind::Secondary, "Add project").icon(Icon::FolderPlus);
+                    if add_p.show(ui, p).clicked() {
+                        state.open_add_project();
+                    }
                 }
             }
-        }
+        });
     });
 }
 
@@ -2950,31 +3366,45 @@ fn show_list(
     // A conversation opened elsewhere brings its row into view. Check if selection changed
     // in O(1) before scanning `rows` with `rposition`.
     let reveal = if state.active_view == ActiveView::Conversation
-        && (state.selected_workspace_id.is_some() || state.selected_agent_id.is_some())
+        && (state.selected_workspace_id.is_some()
+            || state.selected_agent_id.is_some()
+            || state.viewing_provider_subagent.is_some())
     {
-        let current = (&state.selected_workspace_id, &state.selected_agent_id);
+        let current = (
+            &state.selected_workspace_id,
+            &state.selected_agent_id,
+            &state.viewing_provider_subagent,
+        );
         let reveal_id = egui::Id::unique("sidebar_revealed_mem");
         let versions = (
             state.agents_version,
             state.workspaces_version,
+            state.provider_subagents_version,
             tree.rows().len(),
         );
-        let cached = ui.data(|d| {
-            d.get_temp::<(Option<String>, Option<String>, (u64, u64, usize), bool)>(reveal_id)
-        });
+        type RevealEntry = (
+            Option<String>,
+            Option<String>,
+            Option<(String, String)>,
+            (u64, u64, u64, usize),
+            bool,
+        );
+        let cached = ui.data(|d| d.get_temp::<RevealEntry>(reveal_id));
         let skip = match &cached {
-            Some((w, a, v, found)) if (w, a) == current => *found || *v == versions,
-            _ => recall::<(Option<String>, Option<String>)>("sidebar/revealed")
-                .is_some_and(|(w, a)| (&w, &a) == current),
+            Some((w, a, s, v, found)) if (w, a, s) == current => *found || *v == versions,
+            _ => state.viewing_provider_subagent.is_none()
+                && recall::<(Option<String>, Option<String>)>("sidebar/revealed")
+                    .is_some_and(|(w, a)| (&w, &a) == (&state.selected_workspace_id, &state.selected_agent_id)),
         };
         if skip {
-            if cached.as_ref().is_none_or(|(w, a, _, _)| (w, a) != current) {
+            if cached.as_ref().is_none_or(|(w, a, s, _, _)| (w, a, s) != current) {
                 ui.data_mut(|d| {
                     d.insert_temp(
                         reveal_id,
                         (
                             state.selected_workspace_id.clone(),
                             state.selected_agent_id.clone(),
+                            state.viewing_provider_subagent.clone(),
                             versions,
                             true,
                         ),
@@ -2991,13 +3421,14 @@ fn show_list(
                     (
                         state.selected_workspace_id.clone(),
                         state.selected_agent_id.clone(),
+                        state.viewing_provider_subagent.clone(),
                         versions,
                         found,
                     ),
                 );
             });
-            if found {
-                remember("sidebar/revealed", current);
+            if found && state.viewing_provider_subagent.is_none() {
+                remember("sidebar/revealed", (&state.selected_workspace_id, &state.selected_agent_id));
             }
             shown
         }
@@ -3169,13 +3600,18 @@ fn show_list(
             }
             if let Some(y) = drop_line {
                 let scale = ui.pixels_per_point();
-                let y = (y * scale).round() / scale;
+                let thickness = (2.0 * scale).round().max(1.0) / scale;
+                let y = ((y - thickness * 0.5) * scale).round() / scale;
+                let left = origin.x + ROW_INSET_X;
+                let right = origin.x + width - ROW_INSET_X;
                 ui.painter().rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(origin.x + ROW_INSET_X, y),
-                        Pos2::new(origin.x + width - ROW_INSET_X, y + 1.0 / scale),
-                    ),
-                    CornerRadius::ZERO,
+                    Rect::from_min_max(Pos2::new(left + 3.0, y), Pos2::new(right, y + thickness)),
+                    CornerRadius::same(1),
+                    p.accent_bright,
+                );
+                ui.painter().circle_filled(
+                    Pos2::new(left + 3.0, y + thickness * 0.5),
+                    3.0,
                     p.accent_bright,
                 );
             }
@@ -3361,8 +3797,9 @@ fn draw_row(
             let id = ui.scope_id().with(("group", collapse_key));
             let resp = ui.interact(slot, id, Sense::click());
             crate::render_cache::record_widget(&resp);
-            let hot = resp.hovered() || resp.has_focus() || pointer_in(ui, slot);
+            let hot = resp.hovered() || resp.has_focus() || pointer_in(ui, slot) || has_open_menu(ui, &resp);
             paint_row_fill(ui, p, pill, id, slot, false, hot, compact);
+            paint_row_focus(ui, p, slot, resp.has_focus(), compact);
             let cy = slot.center().y;
             paint_tree_guides(ui, slot, cy, *depth, row_spacing, lines, p);
 
@@ -3390,7 +3827,7 @@ fn draw_row(
                 if plus.show_at(ui, p, plus_at, id.with("new_ws")).clicked() {
                     actions.new_workspace_in_dir = Some(dir.clone());
                 }
-                right = slot.right() - ROW_INSET_X - if compact { 22.0 } else { 28.0 };
+                right = slot.right() - ROW_INSET_X - if compact { 25.0 } else { 30.0 };
             } else {
                 right -= paint_trailing_text(ui, p, slot, cy, count_label);
                 let busy_sum: f32 = group_busy
@@ -3407,14 +3844,14 @@ fn draw_row(
                 ui.painter(),
                 left,
                 cy,
-                right - if p.win2k { 4.0 } else { 20.0 } - left,
+                (right - if p.win2k { 4.0 } else { 20.0 } - left).max(0.0),
                 label,
                 ui_font(Weight::Medium, 13.0),
                 tint,
             );
             if p.win2k {
                 paint_tree_box(ui, slot, cy, *depth, *collapsed);
-            } else if *collapsed || hot || is_pinned_section {
+            } else if (*collapsed || hot || is_pinned_section) && left + label_w + 16.0 <= right {
                 let chevron = if *collapsed {
                     Icon::ChevronRight
                 } else {
@@ -3424,9 +3861,10 @@ fn draw_row(
                 paint_icon(ui, chevron, center, 12.0, p.foreground_muted);
             }
             resp.widget_info(|| {
-                egui::WidgetInfo::labeled(
+                egui::WidgetInfo::selected(
                     egui::Role::DisclosureTriangle,
                     ui.is_enabled(),
+                    !*collapsed,
                     label,
                 )
             });
@@ -3459,7 +3897,15 @@ fn draw_row(
             if actions.new_workspace_in_dir.is_none() {
                 flow::opens(&resp);
             }
-            if resp.clicked() && actions.new_workspace_in_dir.is_none() {
+            let arrow_toggle = resp.has_focus()
+                && ui.input_mut(|input| {
+                    if *collapsed {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                    } else {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                    }
+                });
+            if (resp.clicked() || arrow_toggle) && actions.new_workspace_in_dir.is_none() {
                 actions.toggle_group = Some(collapse_key.clone());
             }
         }
@@ -3492,13 +3938,16 @@ fn draw_bundle_row(
         return;
     };
     let density = state.config.density;
+    let compact = density == DensityPreset::Compact;
     let id = ui.scope_id().with(("bundle", collapse_key));
     let resp = ui.interact(slot, id, Sense::click());
     crate::render_cache::record_widget(&resp);
-    let hot = resp.hovered() || resp.has_focus();
+    let hot = resp.hovered() || resp.has_focus() || has_open_menu(ui, &resp);
     let selected = is_shown(state, row) && state.active_view == ActiveView::Conversation;
     let p = &p.in_row(selected);
-    paint_row_fill(ui, p, pill, id, beside_tree(slot, *guide_depth, p), selected, hot, density == DensityPreset::Compact);
+    let fill_slot = beside_tree(slot, *guide_depth, p);
+    paint_row_fill(ui, p, pill, id, fill_slot, selected, hot, compact);
+    paint_row_focus(ui, p, fill_slot, resp.has_focus(), compact);
     let cy = slot.center().y;
     paint_tree_guides(ui, slot, cy, *guide_depth, density.sidebar_row_spacing(), lines, p);
 
@@ -3511,24 +3960,46 @@ fn draw_bundle_row(
     } else {
         paint_icon(ui, chevron, center, 12.0, p.foreground_muted);
     }
+    let left = slot.left() + TEXT_COLUMN_X + indent;
     let mut right = slot.right() - TRAILING_X;
     right -= paint_trailing_text(ui, p, slot, cy, &members.len().to_string()) + 8.0;
     // The ones that want something come first, so that they are never among those left out.
     let mut statuses: Vec<AgentStatus> = members.iter().map(|id| state.workspace_status(id)).collect();
     statuses.sort_unstable();
-    statuses.truncate(MOST_DOTS);
+    let max_dots = (((right - (left + 36.0)).max(0.0) / DOT_STEP).floor() as usize).min(MOST_DOTS);
+    statuses.truncate(max_dots);
     for status in statuses.into_iter().rev() {
         ui.painter().circle_filled(Pos2::new(right - 2.5, cy), 2.5, super::tabs::dot_color(p, status));
         right -= DOT_STEP;
     }
-    let left = slot.left() + TEXT_COLUMN_X + indent;
     let tint = if hot || selected { p.foreground } else { p.foreground.lerp_to_gamma(p.foreground_muted, 0.4) };
-    paint_truncated_text(ui.painter(), left, cy, right - 6.0 - left, label, ui_font(Weight::Regular, 13.0), tint);
+    paint_truncated_text(
+        ui.painter(),
+        left,
+        cy,
+        (right - 6.0 - left).max(0.0),
+        label,
+        ui_font(Weight::Regular, 13.0),
+        tint,
+    );
     resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, ui.is_enabled(), format!("{label}, {} workspaces", members.len()))
+        egui::WidgetInfo::selected(
+            egui::Role::DisclosureTriangle,
+            ui.is_enabled(),
+            !*collapsed,
+            format!("{label}, {} workspaces", members.len()),
+        )
     });
     flow::opens(&resp);
-    if resp.clicked() {
+    let arrow_toggle = resp.has_focus()
+        && ui.input_mut(|input| {
+            if *collapsed {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+            } else {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+            }
+        });
+    if resp.clicked() || arrow_toggle {
         actions.toggle_group = Some(collapse_key.clone());
     }
 }
@@ -3674,23 +4145,17 @@ fn draw_workspace_row(
     let selected = starts_agent || shows_tab || (shows_agent && !agent_selected);
     let p = &p.in_row(selected);
     let lit = hovered || has_open_menu(ui, &resp);
-    paint_row_fill(ui, p, pill, id, beside_tree(slot, *guide_depth, p), selected, lit, compact);
+    let fill_slot = beside_tree(slot, *guide_depth, p);
+    paint_row_fill(ui, p, pill, id, fill_slot, selected, lit, compact);
 
     if reorder.as_ref().is_some_and(|row| row.dragging) {
         ui.painter().rect_filled(
-            slot.shrink2(Vec2::new(ROW_INSET_X, 0.0)),
-            CornerRadius::same(if compact { 5 } else { 6 }),
+            fill_slot.shrink2(Vec2::new(ROW_INSET_X, 0.0)),
+            row_radius(p, compact),
             p.accent_bright.gamma_multiply(0.16),
         );
     }
-    if reorder.is_some() && resp.has_focus() {
-        ui.painter().rect_stroke(
-            slot.shrink2(Vec2::new(ROW_INSET_X, 1.0)),
-            CornerRadius::same(if compact { 5 } else { 6 }),
-            Stroke::new(1.0, p.accent_bright),
-            egui::StrokeKind::Inside,
-        );
-    }
+    paint_row_focus(ui, p, fill_slot, resp.has_focus(), compact);
 
     let two_line = density.is_two_line_sidebar() && !meta.is_empty();
     let title_y = if two_line {
@@ -3706,9 +4171,31 @@ fn draw_workspace_row(
     let waiting_on = state.workspace_waiting_on(workspace_id);
 
     let mut toggled_expand = false;
+    if *expandable && resp.has_focus() {
+        let arrow_toggle = ui.input_mut(|input| {
+            if *collapsed {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+            } else {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+            }
+        });
+        if arrow_toggle {
+            actions.toggle_group = Some(collapse_key.clone());
+            toggled_expand = true;
+        }
+    }
     if *expandable && p.win2k {
         let place = paint_tree_box(ui, slot, title_y, *guide_depth, *collapsed);
         let box_resp = ui.interact(place, id.with("expand"), Sense::click());
+        crate::render_cache::record_widget(&box_resp);
+        box_resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::Role::DisclosureTriangle,
+                ui.is_enabled(),
+                !*collapsed,
+                format!("{title} agents"),
+            )
+        });
         flow::opens_below(slot, &box_resp);
         if box_resp.clicked() {
             actions.toggle_group = Some(collapse_key.clone());
@@ -3723,6 +4210,15 @@ fn draw_workspace_row(
         };
         let chev_rect = Rect::from_center_size(icon_center, Vec2::splat(18.0));
         let chev_resp = ui.interact(chev_rect, id.with("expand"), Sense::click());
+        crate::render_cache::record_widget(&chev_resp);
+        chev_resp.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::Role::DisclosureTriangle,
+                ui.is_enabled(),
+                !*collapsed,
+                format!("{title} agents"),
+            )
+        });
         let tint = if chev_resp.hovered() { p.foreground } else { p.foreground_muted };
         paint_icon(ui, chevron, icon_center, 12.0, tint);
         flow::opens_below(slot, &chev_resp);
@@ -3745,7 +4241,7 @@ fn draw_workspace_row(
         let dot = icon_center + Vec2::splat(if compact { 5.0 } else { 7.0 });
         let behind = if selected {
             p.surface_sidebar_selected
-        } else if hovered {
+        } else if lit {
             p.surface_sidebar.blend(hover_fill(p))
         } else {
             p.surface_sidebar
@@ -3760,6 +4256,8 @@ fn draw_workspace_row(
         slot.shrink2(Vec2::new(ROW_INSET_X, 0.0)),
     );
 
+    let left = slot.left() + TEXT_COLUMN_X + indent;
+    let action_y = if two_line { slot.center().y } else { title_y };
     let mut right = slot.right() - TRAILING_X;
     if let Some(number) = jump {
         right -= paint_jump_number(ui, p, slot, title_y, number) + 8.0;
@@ -3768,11 +4266,11 @@ fn draw_workspace_row(
         let edge = if compact { 11.0 } else { 14.0 };
         right = slot.right() - ROW_INSET_X - if compact { 4.0 } else { 6.0 } - 3.0 * step;
         let archive = row_action_button(Icon::Archive, "Archive workspace", compact).danger();
-        let archive_at = Pos2::new(slot.right() - ROW_INSET_X - edge, title_y);
+        let archive_at = Pos2::new(slot.right() - ROW_INSET_X - edge, action_y);
         let pin = if *pinned {
-            row_action_button(Icon::PinOff, "Unpin", compact)
+            row_action_button(Icon::PinOff, "Unpin workspace", compact)
         } else {
-            row_action_button(Icon::Pin, "Pin", compact)
+            row_action_button(Icon::Pin, "Pin workspace", compact)
         };
         let pin_at = archive_at - Vec2::new(step, 0.0);
         let new_agent = row_action_button(Icon::Plus, "New agent in workspace", compact);
@@ -3790,22 +4288,25 @@ fn draw_workspace_row(
     } else if let Some(cpu) = state.busy_workspaces.get(workspace_id) {
         let cores = state.processes.snapshot.cores;
         right -= paint_cpu_use(ui, p, right, title_y, *cpu, cores) + 8.0;
-        right -= paint_waiting_count(ui, p, right, title_y, waiting_on);
+        if right - left >= 56.0 {
+            right -= paint_waiting_count(ui, p, right, title_y, waiting_on);
+        }
     } else {
-        match state.config.sidebar_trailing {
+        let trailing_w = match state.config.sidebar_trailing {
             SidebarTrailing::Timestamp => {
                 if let Some(secs) = state.workspace_updated_secs(workspace_id) {
                     let text = relative_time(secs, state.frame_now_secs);
-                    paint_trailing_text(ui, p, slot, title_y, &text);
-                    right -= ui_row(22.0);
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_secs(30));
+                    paint_trailing_text(ui, p, slot, title_y, &text)
+                } else {
+                    0.0
                 }
             }
             SidebarTrailing::Changes => {
                 let stat = state.workspaces.get(workspace_id).and_then(|ws| ws.diff_stat.as_ref());
                 let stats = stat.map_or((0, 0), |stat| (stat.additions, stat.deletions));
-                right -= paint_diff_stats(ui, p, right, title_y, stats);
+                paint_diff_stats(ui, p, right, title_y, stats)
             }
             SidebarTrailing::Provider => {
                 if let Some(first_agent) = state.agents_in(workspace_id).first()
@@ -3814,14 +4315,20 @@ fn draw_workspace_row(
                     let icon = Icon::for_provider(&entry.snapshot.provider);
                     let center = Pos2::new(right - 7.0, title_y);
                     paint_icon(ui, icon, center, 14.0, p.foreground_extra_muted);
-                    right -= 14.0;
+                    14.0
+                } else {
+                    0.0
                 }
             }
-            _ => {}
+            _ => 0.0,
+        };
+        if trailing_w > 0.0 {
+            right -= trailing_w + 8.0;
         }
-        right -= 8.0;
-        right -= paint_waiting_count(ui, p, right, title_y, waiting_on);
-        if *agent_count > 1 && !agents_listed && !two_line {
+        if right - left >= 56.0 {
+            right -= paint_waiting_count(ui, p, right, title_y, waiting_on);
+        }
+        if *agent_count > 1 && !agents_listed && !two_line && right - left >= 56.0 {
             let count = paint_cached_text(
                 ui.painter(),
                 Pos2::new(right, title_y),
@@ -3835,19 +4342,24 @@ fn draw_workspace_row(
             paint_icon(ui, Icon::Bot, icon_at, 12.0, p.foreground_extra_muted);
             right = icon_at.x - 14.0;
         }
-        if *pinned && state.sidebar_grouping != SidebarGrouping::ByProject {
+        if *pinned && state.sidebar_grouping != SidebarGrouping::ByProject && right - left >= 48.0 {
             let center = Pos2::new(right - 6.0, title_y);
             paint_icon(ui, Icon::Pin, center, 12.0, p.foreground_extra_muted);
             right -= 18.0;
         }
-        if let Some(pull) = ws.pull_request() {
-            let behind = if selected { p.surface_sidebar_selected } else { p.surface_sidebar };
+        if let Some(pull) = ws.pull_request() && right - left >= 48.0 {
+            let behind = if selected {
+                p.surface_sidebar_selected
+            } else if lit {
+                p.surface_sidebar.blend(hover_fill(p))
+            } else {
+                p.surface_sidebar
+            };
             paint_sidebar_mark(ui, p, pull, Pos2::new(right - 6.0, title_y), 12.0, behind);
             right -= 20.0;
         }
     }
 
-    let left = slot.left() + TEXT_COLUMN_X + indent;
     let unread = matches!(status, AgentStatus::NeedsInput | AgentStatus::Unread);
     let weight = if unread || is_active_ws {
         Weight::Medium
@@ -3863,17 +4375,22 @@ fn draw_workspace_row(
         ui.painter(),
         left,
         title_y,
-        right - left,
+        (right - left).max(0.0),
         title,
         ui_font(weight, 13.0),
         title_color,
     );
     if two_line {
+        let meta_right = if hovered && jump.is_none() {
+            right
+        } else {
+            slot.right() - TRAILING_X
+        };
         fit::paint_text(
             ui.painter(),
             left,
             slot.center().y + ui_row(9.0),
-            slot.right() - TRAILING_X - left,
+            (meta_right - left).max(0.0),
             meta,
             ui_font(Weight::Regular, 11.0),
             p.foreground_extra_muted,
@@ -4090,7 +4607,9 @@ fn draw_agent_row(
     let density = state.config.density;
     let compact = density == DensityPreset::Compact;
     let lit = hovered || has_open_menu(ui, &resp);
-    paint_row_fill(ui, p, pill, id, beside_tree(slot, *guide_depth, p), selected, lit, compact);
+    let fill_slot = beside_tree(slot, *guide_depth, p);
+    paint_row_fill(ui, p, pill, id, fill_slot, selected, lit, compact);
+    paint_row_focus(ui, p, fill_slot, resp.has_focus(), compact);
 
     let status = state.agent_status(agent_id);
     let waiting_for_quota = status == AgentStatus::RateLimited;
@@ -4116,7 +4635,7 @@ fn draw_agent_row(
         let dot = icon_center + Vec2::splat(if compact { 5.0 } else { 7.0 });
         let behind = if selected {
             p.surface_sidebar_selected
-        } else if hovered {
+        } else if lit {
             p.surface_sidebar.blend(hover_fill(p))
         } else {
             p.surface_sidebar
@@ -4131,6 +4650,8 @@ fn draw_agent_row(
         &format!("agent.{agent_id}"),
         slot.shrink2(Vec2::new(ROW_INSET_X, 0.0)),
     );
+    let left = slot.left() + TEXT_COLUMN_X + indent;
+    let action_y = if two_line { slot.center().y } else { title_y };
     let mut right = slot.right() - TRAILING_X;
     if let Some(number) = jump {
         right -= paint_jump_number(ui, p, slot, title_y, number) + 8.0;
@@ -4139,13 +4660,18 @@ fn draw_agent_row(
         let step = if compact { 20.0 } else { 24.0 };
         let edge = if compact { 11.0 } else { 14.0 };
         right = slot.right() - ROW_INSET_X - if compact { 4.0 } else { 6.0 } - btn_count * step;
-        let archive = row_action_button(Icon::Archive, "Archive", compact).danger();
-        let archive_at = Pos2::new(slot.right() - ROW_INSET_X - edge, title_y);
+        let archive_tip = if *is_subagent {
+            "Archive subagent"
+        } else {
+            "Archive agent"
+        };
+        let archive = row_action_button(Icon::Archive, archive_tip, compact).danger();
+        let archive_at = Pos2::new(slot.right() - ROW_INSET_X - edge, action_y);
         if fallback_mode {
             let pin = if *pinned {
-                row_action_button(Icon::PinOff, "Unpin", compact)
+                row_action_button(Icon::PinOff, "Unpin agent", compact)
             } else {
-                row_action_button(Icon::Pin, "Pin", compact)
+                row_action_button(Icon::Pin, "Pin agent", compact)
             };
             let pin_at = archive_at - Vec2::new(step, 0.0);
             if pin.show_at(ui, p, pin_at, id.with("pin")).clicked() {
@@ -4166,44 +4692,48 @@ fn draw_agent_row(
         let cores = state.processes.snapshot.cores;
         right -= paint_cpu_use(ui, p, right, title_y, *cpu, cores) + 8.0;
     } else {
-        match state.config.sidebar_trailing {
+        let trailing_w = match state.config.sidebar_trailing {
             SidebarTrailing::Timestamp => {
                 if let Some(secs) = entry.updated_secs {
                     let text = relative_time(secs, state.frame_now_secs);
-                    paint_trailing_text(ui, p, slot, title_y, &text);
-                    right -= ui_row(22.0);
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_secs(30));
+                    paint_trailing_text(ui, p, slot, title_y, &text)
+                } else {
+                    0.0
                 }
             }
             SidebarTrailing::Provider => {
                 let icon = Icon::for_provider(&entry.snapshot.provider);
                 let center = Pos2::new(right - 7.0, title_y);
                 paint_icon(ui, icon, center, 14.0, p.foreground_extra_muted);
-                right -= 14.0;
+                14.0
             }
-            _ => {}
+            _ => 0.0,
+        };
+        if trailing_w > 0.0 {
+            right -= trailing_w + 8.0;
         }
-        right -= 8.0;
-        if *pinned && state.sidebar_grouping != SidebarGrouping::ByProject {
+        if *pinned && state.sidebar_grouping != SidebarGrouping::ByProject && right - left >= 48.0 {
             let center = Pos2::new(right - 6.0, title_y);
             paint_icon(ui, Icon::Pin, center, 12.0, p.foreground_extra_muted);
             right -= 18.0;
         }
     }
 
-    let left = slot.left() + TEXT_COLUMN_X + indent;
     if waiting_for_quota && !two_line {
-        let text = ui.painter().layout_no_wrap(
-            "Quota limit".into(),
+        let text = cached_no_wrap_galley(
+            ui.painter(),
+            "Quota limit",
             ui_font(Weight::Medium, 10.0),
             quota,
         );
         let size = text.size() + Vec2::new(12.0, 4.0);
         if right - left >= size.x + 76.0 {
             let rect = Rect::from_center_size(Pos2::new(right - size.x * 0.5, title_y), size);
-            ui.painter().rect_filled(rect, 5, p.dot_rate_limit.gamma_multiply(0.14));
-            ui.painter().galley(rect.center() - text.size() * 0.5, text, quota);
+            ui.painter().rect_filled(rect, row_radius(p, compact), p.dot_rate_limit.gamma_multiply(0.14));
+            let top = row_galley_top(ui.painter(), rect.center().y, &text);
+            ui.painter().galley(Pos2::new(rect.left() + 6.0, top), text, quota);
             right = rect.left() - 8.0;
         }
     }
@@ -4225,17 +4755,22 @@ fn draw_agent_row(
         ui.painter(),
         left,
         title_y,
-        right - left,
+        (right - left).max(0.0),
         title,
         ui_font(weight, if *is_subagent { 12.0 } else { 13.0 }),
         title_color,
     );
     if two_line {
+        let meta_right = if hovered && jump.is_none() {
+            right
+        } else {
+            slot.right() - TRAILING_X
+        };
         fit::paint_text(
             ui.painter(),
             left,
             slot.center().y + ui_row(9.0),
-            slot.right() - TRAILING_X - left,
+            (meta_right - left).max(0.0),
             if waiting_for_quota { "Waiting for quota" } else { meta },
             ui_font(Weight::Regular, 11.0),
             if waiting_for_quota { quota } else { p.foreground_extra_muted },
@@ -4284,7 +4819,7 @@ fn draw_agent_row(
         if fallback_mode {
             let pin_row = MenuRow {
                 icon: Some(if *pinned { Icon::PinOff } else { Icon::Pin }),
-                label: if *pinned { "Unpin" } else { "Pin" },
+                label: if *pinned { "Unpin agent" } else { "Pin agent" },
                 ..Default::default()
             };
             if menu_row(ui, p, pin_row).clicked() {
@@ -4300,6 +4835,7 @@ fn draw_agent_row(
             if menu_row(ui, p, copy_row).clicked() {
                 actions.copy_dir = Some(cwd.to_owned());
             }
+            open_folder_row(ui, state, p, cwd, actions);
         }
         let copy_id_row = MenuRow {
             icon: Some(Icon::Copy),
@@ -4366,12 +4902,20 @@ fn draw_provider_subagent_row(
         && state.viewing_provider_subagent.as_ref().is_some_and(|(parent, sub)| {
             parent == parent_agent_id && sub == subagent_id
         });
-    let under = if selected { p.surface_sidebar_selected } else { p.surface_sidebar };
+    let lit = hovered || has_open_menu(ui, &resp);
+    let under = if selected {
+        p.surface_sidebar_selected
+    } else if lit {
+        p.surface_sidebar.blend(hover_fill(p))
+    } else {
+        p.surface_sidebar
+    };
     let p = &p.in_row(selected);
     let density = state.config.density;
     let compact = density == DensityPreset::Compact;
-    let lit = hovered || has_open_menu(ui, &resp);
-    paint_row_fill(ui, p, pill, id, beside_tree(slot, *guide_depth, p), selected, lit, compact);
+    let fill_slot = beside_tree(slot, *guide_depth, p);
+    paint_row_fill(ui, p, pill, id, fill_slot, selected, lit, compact);
+    paint_row_focus(ui, p, fill_slot, resp.has_focus(), compact);
 
     let status = desc.agent_status();
     let state_label = desc.state_label();
@@ -4387,6 +4931,7 @@ fn draw_provider_subagent_row(
     paint_status_indicator(ui.painter(), icon_center, status, p, state.anim_time());
 
     let can_archive = status != AgentStatus::Running;
+    let action_y = if two_line { slot.center().y } else { title_y };
     let mut right = slot.right() - TRAILING_X;
     let mut archived = false;
     if hovered && can_archive {
@@ -4394,7 +4939,7 @@ fn draw_provider_subagent_row(
         let edge = if compact { 11.0 } else { 14.0 };
         right = slot.right() - ROW_INSET_X - if compact { 4.0 } else { 6.0 } - step;
         let archive = row_action_button(Icon::Archive, "Archive subagent", compact).danger();
-        let archive_at = Pos2::new(slot.right() - ROW_INSET_X - edge, title_y);
+        let archive_at = Pos2::new(slot.right() - ROW_INSET_X - edge, action_y);
         if archive.show_at(ui, p, archive_at, id.with("archive")).clicked() {
             actions.archive_provider_subagent = Some((parent_agent_id.clone(), subagent_id.clone()));
             archived = true;
@@ -4427,11 +4972,16 @@ fn draw_provider_subagent_row(
         title_color,
     );
     if two_line {
+        let meta_right = if hovered && can_archive {
+            right
+        } else {
+            slot.right() - TRAILING_X
+        };
         fit::paint_text(
             ui.painter(),
             left,
             slot.center().y + ui_row(9.0),
-            (slot.right() - TRAILING_X - left).max(0.0),
+            (meta_right - left).max(0.0),
             meta,
             ui_font(Weight::Regular, 11.0),
             state_color(p, status, under),
@@ -4495,38 +5045,91 @@ fn draw_provider_subagent_row(
     }
 }
 
+fn footer_part_key(state: &AppState, separate_status: bool, controls: bool, has_graph: bool) -> u64 {
+    let mut h = FxHasher::default();
+    separate_status.hash(&mut h);
+    controls.hash(&mut h);
+    has_graph.hash(&mut h);
+    (state.active_view == ActiveView::Settings).hash(&mut h);
+    state.update_ready.hash(&mut h);
+    state.yolo_mode.hash(&mut h);
+    state.yolo_until.hash(&mut h);
+    state.yolo_total_approved.hash(&mut h);
+    state.config.builtin_plugin_uis.use_yolo().hash(&mut h);
+    state.config.zen_mode.hash(&mut h);
+    state.vibe.active.hash(&mut h);
+    state.vibe.is_running().hash(&mut h);
+    state.vibe.shows_dock_orb().hash(&mut h);
+    super::vibe::orb_listening(state).hash(&mut h);
+    (state.config.alert_mode() as u8).hash(&mut h);
+    state.config.clipboard_sync.enabled.hash(&mut h);
+    state.features().clipboard_sync.hash(&mut h);
+    state.clipboard_sync.paused.hash(&mut h);
+    state.config.experimental_aot_plugins.hash(&mut h);
+    if state.config.experimental_aot_plugins {
+        for (plugin_id, item) in footer_icons(state) {
+            plugin_id.hash(&mut h);
+            item.id.hash(&mut h);
+        }
+    }
+    state.daemon_url.hash(&mut h);
+    footer::host_name(state).hash(&mut h);
+    connection_status(state).hash(&mut h);
+    state.reconnecting.hash(&mut h);
+    state.rtt.map(|d| d.as_millis()).hash(&mut h);
+    state.config.ui_font_size.to_bits().hash(&mut h);
+    h.finish()
+}
+
+fn footer_icons(state: &AppState) -> impl Iterator<Item = (&str, &plugin_aot::AotPluginScreen)> {
+    state.aot_plugins.loaded_outputs()
+        .filter(|(id, _)| state.lists_compiled(id))
+        .flat_map(|(id, out)| out.footer_icons.iter().map(move |item| (id, item)))
+}
+
 fn show_footer(ui: &mut Ui, state: &mut AppState, p: &Palette, separate_status: bool, home_dx: f32, controls: bool) {
-    let bar = ui.max_rect();
-    ui.painter()
-        .hline(bar.x_range(), bar.top() + 0.5, Stroke::new(1.0, p.border));
+    let bar = ui.max_rect().shrink2(Vec2::new(ROW_INSET_X, 0.0));
+    paint_hairline(ui, p, bar);
     // The buttons end level with the page card.
     let cy = bar.bottom() - 22.0;
-    let host_y = if separate_status { bar.top() + 4.0 + ui_row(FOOTER_STATUS_HEIGHT) * 0.5 } else { cy };
+    let host_y = if separate_status { bar.top() + 6.0 + ui_row(FOOTER_STATUS_HEIGHT) * 0.5 } else { cy };
     let id = ui.scope_id();
     let has_yolo = state.config.builtin_plugin_uis.use_yolo();
-    let compact_row = has_yolo && bar.width() < 233.0;
-    let button_step = if compact_row { 24.0 } else { 26.0 };
-    let util_pad = if compact_row { 13.0 } else { 14.0 };
-    let mut extra_gap = if compact_row { 4.0 } else { 7.0 };
-    let mut x = bar.right() - ROW_INSET_X - util_pad;
-    let utility_group = Rect::from_min_max(
-        Pos2::new(x - 4.0 * button_step - util_pad, cy - 14.0),
-        Pos2::new(x + util_pad, cy + 14.0),
-    );
-    ui.painter().rect(
-        utility_group,
-        CornerRadius::same(8),
-        p.surface1,
-        Stroke::new(1.0, p.border),
-        StrokeKind::Inside,
-    );
+    let host_x = bar.left() + 14.0;
+    let end = bar.right() - 14.0;
+    // On a dedicated row, anchor modes to the left and utilities to the right.
+    // Keep a full 24 pt target for each additional plugin before spreading out.
+    let (button_step, group_gap) = if separate_status {
+        let span = (end - host_x).max(0.0);
+        let built_in_steps = if has_yolo { 7 } else { 6 };
+        let capacity = ((span - 6.0).max(0.0) / 24.0).floor() as usize;
+        let plugins = if state.config.experimental_aot_plugins {
+            footer_icons(state).take(capacity.saturating_sub(built_in_steps)).count()
+        } else {
+            0
+        };
+        let steps = (built_in_steps + plugins) as f32;
+        let min_step = 24.0_f32.min(span / steps);
+        let step = ((span - 8.0) / steps).clamp(min_step, 32.0);
+        (step, (span - step * steps).max(0.0))
+    } else {
+        (26.0, 8.0)
+    };
+    let mut x = end;
+    // A short rule separates the groups when spacing alone can't.
+    if group_gap < 24.0 {
+        let divider = end - 4.5 * button_step - group_gap * 0.5;
+        paint_vertical_rule(ui, divider, Rangef::new(cy - 8.0, cy + 8.0), p.border);
+    }
 
     let help = help::show_button(ui, state, p, Pos2::new(x, cy));
     footer::help_menu(&help, state, p);
     x -= button_step;
 
+    let settings_key = state.config.keybindings.display_for(ShortcutAction::OpenSettings);
     let gear = IconButton::new(Icon::Settings, "Settings")
         .small()
+        .shortcut(&settings_key)
         .active(state.active_view == ActiveView::Settings);
     let gear = gear.show_at(ui, p, Pos2::new(x, cy), id.with("settings"));
     footer::settings_menu(&gear, state, p);
@@ -4538,12 +5141,14 @@ fn show_footer(ui: &mut Ui, state: &mut AppState, p: &Palette, separate_status: 
         };
     }
     x -= button_step;
+    let theme_id = id.with("theme");
     let theme_key = state.config.keybindings.display_for(ShortcutAction::CycleTheme);
     let palette = IconButton::new(Icon::Palette, "Theme")
         .small()
         .shortcut(&theme_key)
-        .show_at(ui, p, Pos2::new(x, cy), id.with("theme"));
-    themes::show(&palette, bar.right() - ROW_INSET_X, state, p);
+        .active(egui::Popup::is_id_open(ui.ctx(), themes::popup_id_for(theme_id)))
+        .show_at(ui, p, Pos2::new(x, cy), theme_id);
+    themes::show(&palette, bar.right(), state, p);
     footer::theme_menu(&palette, state, p);
     x -= button_step;
     let refresh = IconButton::new(Icon::RefreshCw, "Refresh")
@@ -4565,10 +5170,10 @@ fn show_footer(ui: &mut Ui, state: &mut AppState, p: &Palette, separate_status: 
         .show_at(ui, p, Pos2::new(x, cy), id.with("restart"));
     footer::restart_menu(&restart, state, p);
     state.restart_requested |= restart.clicked();
+    x -= group_gap;
     if has_yolo {
-        x -= button_step + extra_gap;
-        extra_gap = 0.0;
-        let left = state.yolo_until.map(|until| (until - state.frame_now_secs).max(0) / 60 + 1);
+        x -= button_step;
+        let left = state.yolo_until.map(|until| ((until - state.frame_now_secs).max(1) + 59) / 60);
         let yolo_tip = if let Some(minutes) = left.filter(|_| state.yolo_mode) {
             format!("YOLO mode is on for {minutes} more min. Click to turn off.")
         } else if state.yolo_mode {
@@ -4594,13 +5199,18 @@ fn show_footer(ui: &mut Ui, state: &mut AppState, p: &Palette, separate_status: 
             state.request_toggle_yolo_mode();
         }
     }
-    x -= button_step + extra_gap;
+    x -= button_step;
     state.zen_panels.record_home(ZenControl::Vibe, Pos2::new(x + home_dx, cy));
     if controls && state.vibe.shows_dock_orb() {
         super::vibe::show_dock_orb(ui, state, p, Pos2::new(x, cy), id.with("vibe"));
     } else if controls {
         let vibe_key = state.config.keybindings.display_for(ShortcutAction::VibeMode);
-        let vibe_resp = IconButton::new(Icon::Disc3, "Vibe Mode. Play music.")
+        let vibe_tip = if state.vibe.is_running() {
+            "Vibe Mode is on. Click to stop."
+        } else {
+            "Vibe Mode. Play music."
+        };
+        let vibe_resp = IconButton::new(Icon::Disc3, vibe_tip)
             .small()
             .shortcut(&vibe_key)
             .active(state.vibe.is_running())
@@ -4629,7 +5239,7 @@ fn show_footer(ui: &mut Ui, state: &mut AppState, p: &Palette, separate_status: 
         }
     }
     // The center of the leftmost button in the row of the bell.
-    let mut side_x = if separate_status { bar.right() - ROW_INSET_X - util_pad + button_step } else { x };
+    let mut side_x = if separate_status { end + button_step } else { x };
     if crate::alerts::SUPPORTED {
         side_x -= button_step;
         let mode = state.config.alert_mode();
@@ -4656,8 +5266,13 @@ fn show_footer(ui: &mut Ui, state: &mut AppState, p: &Palette, separate_status: 
         let summary = state
             .clipboard_sync
             .summary_text(&state.config.clipboard_sync, Some(true));
+        let summary = summary.trim().trim_end_matches('.');
         let (is_paused, hint) = if paused { (" is paused", "Click to resume.") } else { ("", "Click to pause.") };
-        let tooltip = format!("Clipboard sync{is_paused}. {summary}. {hint}");
+        let tooltip = if summary.is_empty() {
+            format!("Clipboard sync{is_paused}. {hint}")
+        } else {
+            format!("Clipboard sync{is_paused}. {summary}. {hint}")
+        };
         let clip = IconButton::new(Icon::ClipboardPaste, &tooltip)
             .small()
             .accent(!paused)
@@ -4671,17 +5286,14 @@ fn show_footer(ui: &mut Ui, state: &mut AppState, p: &Palette, separate_status: 
     if !separate_status {
         x = side_x;
     }
-    let host_x = bar.left() + ROW_INSET_X + 12.0;
     footer::show_host_button(ui, state, p, Pos2::new(host_x, host_y), id.with("host"));
-    let status_left = host_x + 18.0;
+    let status_left = host_x + 15.0;
 
-    // Beside the connection status, plugin icons leave room for its badge.
-    let status_room = if separate_status { 0.0 } else { 130.0 };
-    let first_icon = bar.left() + ROW_INSET_X + 12.0 + status_room;
+    // Allow for fractional steps without losing the last plugin to rounding.
+    let first_icon = if separate_status { host_x - 0.5 } else { host_x + 130.0 };
     let mut plugin_event = None;
     if state.config.experimental_aot_plugins {
-        let plugins = state.aot_plugins.loaded_outputs().filter(|(plugin_id, _)| state.lists_compiled(plugin_id));
-        for (plugin_id, item) in plugins.flat_map(|(id, out)| out.footer_icons.iter().map(move |item| (id, item))) {
+        for (plugin_id, item) in footer_icons(state) {
             let next = x - button_step;
             if next < first_icon {
                 break;
@@ -4697,35 +5309,31 @@ fn show_footer(ui: &mut Ui, state: &mut AppState, p: &Palette, separate_status: 
         state.dispatch_aot_event(&plugin_id, &event, ui.ctx());
     }
 
-    let status_right = if separate_status { side_x } else { x } - 17.0;
+    let status_right = (if separate_status { side_x } else { x } - 16.0)
+        .min(bar.right())
+        .max(status_left);
     let status = Rect::from_min_max(
         Pos2::new(status_left, host_y - 12.0),
-        Pos2::new(status_right.min(bar.right() - ROW_INSET_X), host_y + 12.0),
+        Pos2::new(status_right, host_y + 12.0),
     );
     show_footer_status(ui, state, p, status);
 }
 
 fn show_footer_status(ui: &Ui, state: &AppState, p: &Palette, rect: Rect) {
-    let (color, label) = (connection_color(state, p), connection_status(state));
+    if rect.width() <= 0.0 {
+        return;
+    }
+    // The host button already carries the connection dot.
     let cy = rect.center().y;
-    let status_font = ui_font(Weight::Medium, 12.0);
-    let label_pos = Pos2::new(rect.left() + 17.0, cy);
-    let room = rect.right() - label_pos.x - 6.0;
-    let galley = truncated_galley(ui.painter(), label, status_font, p.foreground, room);
-    let badge = Rect::from_min_max(
-        Pos2::new(rect.left(), cy - ui_row(18.0) * 0.5),
-        Pos2::new(label_pos.x + galley.size().x + 6.0, cy + ui_row(18.0) * 0.5),
+    let label_width = paint_truncated_text(
+        ui.painter(), rect.left(), cy, rect.width(), connection_status(state),
+        ui_font(Weight::SemiBold, 12.0), p.foreground,
     );
-    ui.painter().rect_filled(badge, CornerRadius::same(5), color.gamma_multiply(0.14));
-    ui.painter()
-        .circle_filled(Pos2::new(rect.left() + 8.0, cy), 3.0, color);
-    let top = row_galley_top(ui.painter(), cy, &galley);
-    ui.painter().galley(Pos2::new(label_pos.x, top), galley, p.foreground);
     if !matches!(state.connection, ConnectionState::Connected(_)) {
         return;
     }
 
-    let mut x = badge.right() + 7.0;
+    let mut x = rect.left() + label_width + 6.0;
     let font = ui_font(Weight::Regular, 12.0);
     if let Some(rtt) = state.rtt {
         let latency = crate::display::format_latency(rtt);
@@ -4733,64 +5341,64 @@ fn show_footer_status(ui: &Ui, state: &AppState, p: &Palette, rect: Rect) {
         if x + galley.size().x > rect.right() {
             return;
         }
-        let latency = paint_cached_text(
-            ui.painter(),
-            Pos2::new(x, cy),
-            Align2::LEFT_CENTER,
-            latency,
-            font.clone(),
-            p.foreground_muted,
-        );
-        x = latency.right() + 8.0;
+        let top = row_galley_top(ui.painter(), cy, &galley);
+        let width = galley.size().x;
+        ui.painter().galley(Pos2::new(x, top), galley, p.foreground_muted);
+        x += width + 8.0;
     }
-    // Less than this is an arrow and an ellipsis.
-    if rect.right() - x < 32.0 {
+    const MIN_GRAPH: f32 = 24.0;
+    if rect.right() - x < MIN_GRAPH {
         return;
     }
 
     pane::changes_every_second();
     let wire = crate::turbopaseo::wire_telemetry_snapshot();
-    let traffic = format!(
-        "↓ {}  ↑ {}",
-        format_compact_count(wire.rx_frames),
-        format_compact_count(wire.tx_frames),
-    );
-    let width = paint_truncated_text(
-        ui.painter(),
-        x,
-        cy,
-        rect.right() - x,
-        &traffic,
-        font,
-        p.foreground_muted,
-    );
-    let graph_left = x + width + 12.0;
+    let counts = [(Icon::ArrowDown, wire.rx_frames), (Icon::ArrowUp, wire.tx_frames)].map(|(icon, n)| {
+        let text = cached_no_wrap_galley(ui.painter(), &format_compact_count(n), font.clone(), p.foreground_muted);
+        (icon, text)
+    });
+    // Show both directions together. In tight spaces the graph still has the full tooltip.
+    let arrow = crate::theme::icon_px(12.0);
+    let gap = 4.0;
+    let pair_width = counts[0].1.size().x + counts[1].1.size().x + 2.0 * arrow + gap;
+    let show_counts = pair_width <= rect.right() - x;
+    let graph_left = if show_counts { x + pair_width + 6.0 } else { x };
     let graph_width = (rect.right() - graph_left).min(112.0);
-    // It leaves the window with the sidebar.
-    let has_graph = !motion::is_calm() || state.zen_panels.flying();
-    let traffic_right = if graph_width >= 52.0 && has_graph {
-        let graph = Rect::from_min_size(
-            Pos2::new(graph_left, cy - 7.0),
-            Vec2::new(graph_width, 14.0),
-        );
+    let left = x;
+    if show_counts {
+        for (icon, text) in counts {
+            paint_icon(ui, icon, Pos2::new(x + arrow * 0.5, cy), 12.0, p.foreground_muted);
+            let top = row_galley_top(ui.painter(), cy, &text);
+            let width = text.size().x;
+            ui.painter().galley(Pos2::new(x + arrow, top), text, p.foreground_muted);
+            x += arrow + width + gap;
+        }
+    }
+    let right = if graph_width >= MIN_GRAPH && (!motion::is_calm() || state.zen_panels.flying()) {
+        let graph = Rect::from_min_size(Pos2::new(graph_left, cy - 7.0), Vec2::new(graph_width, 14.0));
         paint_traffic_preview(ui, p, graph, &state.frame_stats);
         graph.right()
+    } else if show_counts {
+        left + pair_width
     } else {
-        x + width
+        return;
     };
-    let traffic_rect = Rect::from_min_max(
-        Pos2::new(x, rect.top()),
-        Pos2::new(traffic_right, rect.bottom()),
-    );
+    let traffic_rect = Rect::from_x_y_ranges(left..=right, rect.y_range());
     crate::render_cache::record_tooltip_rect(traffic_rect);
     let response = ui.interact(traffic_rect, ui.scope_id().with("wire_traffic"), Sense::hover());
     if response.contains_pointer() {
         response.on_hover_ui(|ui| {
+            let p = &p.on_own_surface();
             egui::Frame::new().inner_margin(8).show(ui, |ui| {
-                ui.label(RichText::new("Daemon traffic").font(ui_font(Weight::SemiBold, 13.0)));
+                ui.label(
+                    RichText::new("Daemon traffic")
+                        .font(ui_font(Weight::SemiBold, 13.0))
+                        .color(p.foreground),
+                );
                 ui.add_space(6.0);
                 let (plot, _) = ui.allocate_exact_size(Vec2::new(200.0, 30.0), Sense::hover());
                 paint_traffic_preview(ui, p, plot, &state.frame_stats);
+                ui.add_space(4.0);
                 ui.label(muted(p, format!("Last {TRAFFIC_PREVIEW_SECONDS} seconds")));
                 if let Some(sample) = state.frame_stats.seconds.back() {
                     ui.label(muted(p, format!(
@@ -4815,9 +5423,14 @@ fn show_footer_status(ui: &Ui, state: &AppState, p: &Palette, rect: Rect) {
 }
 
 fn paint_traffic_preview(ui: &Ui, p: &Palette, rect: Rect, stats: &FrameStats) {
-    let samples = || stats.seconds.iter().rev().take(TRAFFIC_PREVIEW_SECONDS);
+    if rect.width() < 2.0 || rect.height() <= 0.0 {
+        return;
+    }
+    // Leave at least one point each for the bar and its gap. The tooltip always fits all samples.
+    let columns = (rect.width() as usize / 2).clamp(1, TRAFFIC_PREVIEW_SECONDS);
+    let samples = || stats.seconds.iter().rev().take(columns);
     let peak = samples().map(|sample| sample.wire_bytes).fold(1.0, f32::max);
-    let step = rect.width() / TRAFFIC_PREVIEW_SECONDS as f32;
+    let step = rect.width() / columns as f32;
     let painter = ui.painter();
     painter.hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, p.border));
     for (index, sample) in samples().enumerate() {
@@ -5381,7 +5994,7 @@ mod tests {
     }
 
     #[test]
-    fn right_clicking_attention_headers_toggles_the_tasks_card() {
+    fn right_clicking_attention_headers_toggles_tasks_and_hides_sections() {
         let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
         // Put one agent in Finished (unread) and one in Working (running).
         let finished = state.agents.get_mut("agent-0").expect("seed agent");
@@ -5476,18 +6089,29 @@ mod tests {
         }
         assert!(!state.config.timeline_tasks.sidebar_tasks_card);
 
-        // When enhancements are disabled, right-clicking Finished opens no menu.
         state.config.timeline_tasks.enabled = false;
-        let texts = frame(&mut state, Vec::new());
-        let finished_pos = texts
-            .iter()
-            .find_map(|(text, rect)| (text == "Finished").then(|| rect.center()))
-            .expect("Finished row");
-        for event in click(finished_pos, egui::PointerButton::Secondary) {
-            frame(&mut state, vec![event]);
+        for (header, hide_label) in [("Finished", "Hide Inbox"), ("Working", "Hide Working")] {
+            let texts = frame(&mut state, Vec::new());
+            let header_pos = texts
+                .iter()
+                .find_map(|(text, rect)| (text == header).then(|| rect.center()))
+                .expect("attention header");
+            for event in click(header_pos, egui::PointerButton::Secondary) {
+                frame(&mut state, vec![event]);
+            }
+            let menu_texts = frame(&mut state, Vec::new());
+            assert!(!menu_texts.iter().any(|(text, _)| text == "Show Tasks card"));
+            let hide_pos = menu_texts
+                .iter()
+                .find_map(|(text, rect)| (text == hide_label).then(|| rect.center()))
+                .expect("hide section menu item");
+            for event in click(hide_pos, egui::PointerButton::Primary) {
+                frame(&mut state, vec![event]);
+            }
+            assert!(!frame(&mut state, Vec::new()).iter().any(|(text, _)| text == header));
         }
-        frame(&mut state, Vec::new());
-        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(!state.config.sidebar.inbox.visible);
+        assert!(!state.config.sidebar.working.visible);
     }
 
     #[test]
@@ -6923,10 +7547,463 @@ mod tests {
             }
             let one_row = width > 320.0 + ui_row(185.0);
             assert_eq!((host.center().y - help.center().y).abs() < 1.0, one_row, "{width}");
+            if !one_row {
+                let bell = buttons[1].1;
+                let zen = buttons[3].1;
+                assert_eq!(host.center().x, zen.center().x, "left column at {width}");
+                assert_eq!(bell.center().x, help.center().x, "right column at {width}");
+            }
             let field = ctx.read_response(filter_field(&ctx).expect("filter field")).expect("drawn").rect;
             let below = help.center().y + 22.0 - field.bottom();
             assert!(below <= footer_height(!one_row) + 14.0, "{theme:?} {width}: {below} below the filter");
             assert!(field.bottom() <= host.top(), "{theme:?} {width}: filter {field:?} on {host:?}");
         }
+    }
+
+    #[test]
+    fn deleting_a_focus_set_requires_inline_confirmation() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        ctx.enable_accesskit();
+        state.config.animate_interface = false;
+        let name = state.add_focus_set("Backend", ["ws-1".to_owned()].into());
+        state.choose_focus_set(Some(name.clone()));
+        let mut time = 0.0;
+
+        let open_focus = |state: &mut AppState, time: &mut f64| {
+            let (named, _) = footer_frame(&ctx, state, time, Vec::new());
+            let btn = named
+                .iter()
+                .find_map(|(label, rect)| (label == "Focus sets").then_some(rect.center()))
+                .expect("Focus sets button");
+            for event in pointer_click(btn, egui::PointerButton::Primary) {
+                footer_frame(&ctx, state, time, vec![event]);
+            }
+            footer_frame(&ctx, state, time, Vec::new()).1
+        };
+
+        let texts = open_focus(&mut state, &mut time);
+        let delete_row = texts
+            .iter()
+            .rev()
+            .find_map(|(text, rect)| (text == "Delete this set").then_some(rect.center()))
+            .expect("Delete this set row");
+        for event in pointer_click(delete_row, egui::PointerButton::Primary) {
+            footer_frame(&ctx, &mut state, &mut time, vec![event]);
+        }
+        let confirm_texts = footer_frame(&ctx, &mut state, &mut time, Vec::new()).1;
+        assert!(
+            state.config.focus_sets.iter().any(|s| s.name == name),
+            "single click must not delete focus set immediately"
+        );
+        let keep_pos = confirm_texts
+            .iter()
+            .rev()
+            .find_map(|(text, rect)| (text == "Keep").then_some(rect.center()))
+            .expect("Keep confirmation button");
+        assert!(
+            confirm_texts.iter().any(|(text, _)| text == "Delete"),
+            "Delete confirmation button should appear"
+        );
+
+        // Clicking Keep aborts deletion and restores the menu row.
+        for event in pointer_click(keep_pos, egui::PointerButton::Primary) {
+            footer_frame(&ctx, &mut state, &mut time, vec![event]);
+        }
+        let after_keep = footer_frame(&ctx, &mut state, &mut time, Vec::new()).1;
+        assert!(state.config.focus_sets.iter().any(|s| s.name == name));
+        let delete_row = after_keep
+            .iter()
+            .rev()
+            .find_map(|(text, rect)| (text == "Delete this set").then_some(rect.center()))
+            .expect("Delete this set row restored after Keep");
+
+        // Confirming Delete removes the focus set and closes the popup.
+        for event in pointer_click(delete_row, egui::PointerButton::Primary) {
+            footer_frame(&ctx, &mut state, &mut time, vec![event]);
+        }
+        let confirm_texts = footer_frame(&ctx, &mut state, &mut time, Vec::new()).1;
+        let confirm_delete = confirm_texts
+            .iter()
+            .rev()
+            .find_map(|(text, rect)| (text == "Delete").then_some(rect.center()))
+            .expect("Delete confirmation button");
+        for event in pointer_click(confirm_delete, egui::PointerButton::Primary) {
+            footer_frame(&ctx, &mut state, &mut time, vec![event]);
+        }
+        footer_frame(&ctx, &mut state, &mut time, Vec::new());
+        assert!(
+            !state.config.focus_sets.iter().any(|s| s.name == name),
+            "confirmed Delete must remove focus set"
+        );
+        assert!(state.focus_set.is_none());
+    }
+
+    #[test]
+    fn narrow_list_header_truncates_focus_set_and_count_without_overlapping_buttons() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        ctx.enable_accesskit();
+        state.config.animate_interface = false;
+        state.left_sidebar_width = 220.0;
+        for i in 0..120 {
+            let id = format!("ws-{i}");
+            state.workspaces.insert(
+                id.clone(),
+                crate::protocol::WorkspaceDescriptor {
+                    id,
+                    name: format!("workspace-{i}"),
+                    workspace_directory: Some(format!("/tmp/ws-{i}")),
+                    ..Default::default()
+                },
+            );
+        }
+        state.rebuild_sorted_workspaces();
+        let long_name = state.add_focus_set("Very Long Focus Set Name For Narrow Sidebar", ["ws-0".to_owned()].into());
+        state.choose_focus_set(Some(long_name));
+        let mut time = 0.0;
+        footer_frame(&ctx, &mut state, &mut time, Vec::new());
+        let (named, texts) = footer_frame(&ctx, &mut state, &mut time, Vec::new());
+        let add_project = named
+            .iter()
+            .find_map(|(label, rect)| (label == "Add project").then_some(*rect))
+            .expect("Add project button");
+        let header_y = add_project.y_range();
+        for (text, rect) in &texts {
+            if rect.left() < state.left_sidebar_width && rect.y_range().intersects(header_y) {
+                assert!(
+                    rect.right() <= add_project.left() + 0.5,
+                    "list header text {text:?} ({rect:?}) overlaps Add project button ({add_project:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn footer_and_list_header_keys_invalidate_on_state_changes() {
+        let (_, mut state) = crate::ui::tests::test_ctx_and_state();
+        let mut tree = SidebarTree::default();
+        tree.ensure_fresh(&state, false);
+
+        let base_footer = footer_part_key(&state, true, true, true);
+        state.config.zen_mode = !state.config.zen_mode;
+        assert_ne!(base_footer, footer_part_key(&state, true, true, true));
+        state.config.zen_mode = !state.config.zen_mode;
+
+        state.config.set_alert_mode(AlertMode::Quiet);
+        assert_ne!(base_footer, footer_part_key(&state, true, true, true));
+        state.config.set_alert_mode(AlertMode::Standard);
+
+        state.update_ready = true;
+        assert_ne!(base_footer, footer_part_key(&state, true, true, true));
+        state.update_ready = false;
+
+        state.clipboard_sync.paused = true;
+        assert_ne!(base_footer, footer_part_key(&state, true, true, true));
+        state.clipboard_sync.paused = false;
+
+        state.yolo_total_approved = 3;
+        assert_ne!(base_footer, footer_part_key(&state, true, true, true));
+        state.yolo_total_approved = 0;
+
+        state.daemon_url = "ws://other.test:6767/ws".into();
+        assert_ne!(base_footer, footer_part_key(&state, true, true, true));
+
+        let base_header = list_header_part_key(&state, &tree, false);
+        state.focus_set = Some("Core".into());
+        assert_ne!(base_header, list_header_part_key(&state, &tree, false));
+        state.focus_set = None;
+
+        state.sidebar_filter = "abc".into();
+        assert_ne!(base_header, list_header_part_key(&state, &tree, false));
+    }
+
+    #[test]
+    fn active_tab_filter_count_is_readable_in_every_theme() {
+        use crate::theme::{ThemeKind, contrast};
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.filter_open_tabs = true;
+        state.sidebar_filter = "run".into();
+        for kind in ThemeKind::ALL {
+            let p = Palette::for_theme(kind);
+            state.palette = p;
+            let classic_selected = p.classic_controls() || p.high_contrast;
+            let bg = if classic_selected {
+                p.surface_sidebar_selected
+            } else {
+                p.surface_sidebar.blend(p.accent_bright.gamma_multiply(0.13))
+            };
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(200.0);
+                show_tab_filter(ui, &mut state, &p);
+            });
+            out.textures_delta.clear();
+            let color = out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().contains('/') => {
+                        let own = text.galley.job.sections[0].format.color;
+                        Some(if own == egui::Color32::PLACEHOLDER { text.fallback_color } else { own })
+                    }
+                    _ => None,
+                })
+                .expect("tab filter count text");
+            let ratio = contrast(color, bg);
+            assert!(ratio >= p.least_contrast(), "{kind:?}: {color:?} on {bg:?} ratio {ratio}");
+        }
+    }
+
+    #[test]
+    fn tool_group_header_toggles_with_arrow_keys_when_focused() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        let key = ToolCategory::Work.fold_key();
+        crate::session::remember_flag(key, false);
+        let mut run = |events: Vec<egui::Event>, focus: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 120.0))),
+                events,
+                ..Default::default()
+            };
+            let mut action = None;
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.push_id("test_tool_group", |ui| {
+                    if focus {
+                        let id = ui.make_persistent_id(key);
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                    let mut groups = ToolGroups::default();
+                    groups.show(ui, &state.palette, ToolCategory::Work, &mut action);
+                });
+            });
+            out.textures_delta.clear();
+            if let Some(a) = action {
+                apply_tool_menu_action(&ctx, &mut state, a);
+            }
+        };
+        run(Vec::new(), true);
+        assert!(!crate::session::recall::<bool>(key).unwrap_or(false));
+        run(crate::ui::tests::key_press(egui::Key::ArrowLeft), false);
+        assert!(crate::session::recall::<bool>(key).unwrap_or(false), "ArrowLeft collapses focused tool group");
+        run(crate::ui::tests::key_press(egui::Key::ArrowRight), false);
+        assert!(!crate::session::recall::<bool>(key).unwrap_or(false), "ArrowRight expands focused tool group");
+    }
+
+    #[test]
+    fn disconnected_empty_sidebar_shows_error_reason_and_reconnect_button() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.config.animate_interface = false;
+        state.agents.clear();
+        state.workspaces.clear();
+        state.listed_agent_ids.clear();
+        state.sorted_workspace_ids.clear();
+        state.sidebar_tree.mark_dirty();
+        state.reconnecting = false;
+        state.connection = ConnectionState::Disconnected("Connection refused".into());
+        let mut time = 0.0;
+        let texts = sidebar_menu_frame(&ctx, &mut state, &mut time, 800.0, Vec::new());
+        assert!(texts.iter().any(|(text, _)| text == "Not connected"), "{texts:?}");
+        assert!(texts.iter().any(|(text, _)| text == "Connection refused"), "{texts:?}");
+        assert!(texts.iter().any(|(text, _)| text == "Reconnect"), "{texts:?}");
+    }
+
+    #[test]
+    fn choosing_and_clearing_focus_sets_rebuilds_the_sidebar_tree_immediately() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        ctx.enable_accesskit();
+        state.config.animate_interface = false;
+        state.config.sidebar_show_agents = false;
+        for (id, name) in [("ws-a", "Alpha"), ("ws-b", "Beta")] {
+            state.workspaces.insert(
+                id.into(),
+                crate::protocol::WorkspaceDescriptor {
+                    id: id.into(),
+                    name: name.into(),
+                    title: Some(name.into()),
+                    workspace_directory: Some(format!("/tmp/{id}")),
+                    ..Default::default()
+                },
+            );
+        }
+        state.rebuild_sorted_workspaces();
+        state.add_focus_set("OnlyAlpha", ["ws-a".to_owned()].into());
+        state.add_focus_set("EmptySet", ["ws-missing".to_owned()].into());
+        let mut time = 0.0;
+
+        let open_focus = |state: &mut AppState, time: &mut f64| {
+            let (named, _) = footer_frame(&ctx, state, time, Vec::new());
+            let btn = named
+                .iter()
+                .find_map(|(label, rect)| (label == "Focus sets").then_some(rect.center()))
+                .expect("Focus sets button");
+            for event in pointer_click(btn, egui::PointerButton::Primary) {
+                footer_frame(&ctx, state, time, vec![event]);
+            }
+            footer_frame(&ctx, state, time, Vec::new()).1
+        };
+
+        // Pick OnlyAlpha -> Beta must disappear immediately on the next frame.
+        let menu_texts = open_focus(&mut state, &mut time);
+        click_menu_row(&ctx, &mut state, &mut time, &menu_texts, "OnlyAlpha");
+        let (_, texts) = footer_frame(&ctx, &mut state, &mut time, Vec::new());
+        assert!(texts.iter().any(|(t, r)| t == "Alpha" && r.left() < 260.0), "{texts:?}");
+        assert!(!texts.iter().any(|(t, r)| t == "Beta" && r.left() < 260.0), "{texts:?}");
+
+        // Pick EmptySet -> empty state appears, clicking "Show all workspaces" restores both.
+        let menu_texts = open_focus(&mut state, &mut time);
+        click_menu_row(&ctx, &mut state, &mut time, &menu_texts, "EmptySet");
+        let (_, texts) = footer_frame(&ctx, &mut state, &mut time, Vec::new());
+        let show_all = texts
+            .iter()
+            .find_map(|(t, r)| (t == "Show all workspaces").then_some(r.center()))
+            .expect("Show all workspaces button");
+        for event in pointer_click(show_all, egui::PointerButton::Primary) {
+            footer_frame(&ctx, &mut state, &mut time, vec![event]);
+        }
+        let (_, texts) = footer_frame(&ctx, &mut state, &mut time, Vec::new());
+        assert!(texts.iter().any(|(t, r)| t == "Alpha" && r.left() < 260.0), "{texts:?}");
+        assert!(texts.iter().any(|(t, r)| t == "Beta" && r.left() < 260.0), "{texts:?}");
+    }
+
+    #[test]
+    fn attention_row_is_not_selected_when_another_view_is_open() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        ctx.enable_accesskit();
+        state.selected_agent_id = Some("agent-0".into());
+        state.active_view = ActiveView::Settings;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let pill = Pill::new(ui, egui::Id::unique("inbox_view_check"));
+            attention_row(ui, &state, &pill, &mut ListActions::default(), "agent-0", AgentStatus::Running);
+            assert!(pill.place().is_none(), "attention row must not claim selection pill outside Conversation view");
+        });
+        out.textures_delta.clear();
+        let update = out.platform_output.accesskit_update.expect("accesskit update");
+        let row_selected = update.nodes.iter().any(|(_, node)| {
+            node.label().is_some_and(|l| l.contains("Running task"))
+                && node.is_selected() == Some(true)
+        });
+        assert!(!row_selected, "attention row must not report selected when Settings is active");
+    }
+
+    #[test]
+    fn pinned_manager_row_handles_rate_limited_and_preserves_contrast_in_every_theme() {
+        use crate::theme::{ThemeKind, contrast};
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        state.manager.agent_id = Some("agent-0".into());
+        let agent = state.agents.get_mut("agent-0").expect("seed agent");
+        agent.snapshot.status = "rate_limited".into();
+        agent.snapshot.last_error = Some("429".into());
+
+        for kind in ThemeKind::ALL {
+            let p = Palette::for_theme(kind);
+            state.palette = p;
+            state.selected_agent_id = None;
+            let under = if !p.classic_controls() && !p.high_contrast {
+                p.surface_sidebar.blend(p.accent_bright.gamma_multiply(0.08))
+            } else {
+                p.surface_sidebar
+            };
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(240.0);
+                show_pinned_manager_row(ui, &state, &p, None, ROW_INSET_X);
+            });
+            out.textures_delta.clear();
+            let color = out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Limited" => {
+                        let own = text.galley.job.sections[0].format.color;
+                        Some(if own == egui::Color32::PLACEHOLDER { text.fallback_color } else { own })
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing Limited badge in {kind:?}"));
+            let ratio = contrast(color, under);
+            assert!(ratio >= p.least_contrast(), "{kind:?}: {color:?} on {under:?} ratio {ratio}");
+        }
+    }
+
+    #[test]
+    fn classic_host_button_does_not_paint_selection_rim_when_menu_is_open() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        let p = Palette::for_theme(crate::theme::ThemeKind::Windows2000);
+        state.palette = p;
+        let center = Pos2::new(40.0, 200.0);
+        let id = egui::Id::unique("win2k_host_btn");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::Popup::open_id(ui.ctx(), footer::host_popup_id(id));
+            footer::show_host_button(ui, &mut state, &p, center, id);
+        });
+        out.textures_delta.clear();
+        let button = Rect::from_center_size(center, Vec2::splat(24.0));
+        let has_selection_rim = out.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Circle(circle) => {
+                button.contains_rect(circle.visual_bounding_rect())
+                    && circle.fill == crate::win2k::SELECTION
+            }
+            _ => false,
+        });
+        assert!(!has_selection_rim, "Win2K host button dot rim must not use dark selection blue");
+    }
+
+    #[test]
+    fn comfortable_density_hover_buttons_do_not_overlap_meta_text() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        ctx.enable_accesskit();
+        state.config.animate_interface = false;
+        state.config.density = DensityPreset::Comfortable;
+        state.config.sidebar_show_agents = false;
+        state.left_sidebar_width = 230.0;
+        let ws = crate::protocol::WorkspaceDescriptor {
+            id: "ws-comfy".into(),
+            name: "Comfy workspace".into(),
+            title: Some("Comfy workspace".into()),
+            branch: Some("feat/extremely-long-branch-name-that-would-collide".into()),
+            workspace_directory: Some("/tmp/comfy".into()),
+            ..Default::default()
+        };
+        state.workspaces.insert("ws-comfy".into(), ws);
+        state.rebuild_sorted_workspaces();
+        let mut time = 0.0;
+        let (_, texts) = footer_frame(&ctx, &mut state, &mut time, Vec::new());
+        let row_pos = texts
+            .iter()
+            .find_map(|(t, r)| (t == "Comfy workspace" && r.left() < 230.0).then_some(r.center()))
+            .expect("Comfy workspace row");
+        footer_frame(&ctx, &mut state, &mut time, vec![egui::Event::PointerMoved(row_pos)]);
+        let (named, texts) = footer_frame(&ctx, &mut state, &mut time, Vec::new());
+        let new_agent_btn = named
+            .iter()
+            .find_map(|(label, rect)| (label == "New agent in workspace").then_some(*rect))
+            .expect("hover action button on workspace row");
+        let meta_rect = texts
+            .iter()
+            .find_map(|(t, r)| {
+                (t.contains("feat/extremely") && r.left() < 230.0).then_some(*r)
+            })
+            .expect("second-line meta text");
+        assert!(
+            meta_rect.right() <= new_agent_btn.left() + 0.5,
+            "meta text {meta_rect:?} overlaps hover button {new_agent_btn:?}"
+        );
+    }
+
+    #[test]
+    fn yolo_footer_tooltip_uses_ceiling_minutes_without_off_by_one() {
+        let (ctx, mut state) = crate::ui::tests::test_ctx_and_state();
+        ctx.enable_accesskit();
+        state.config.animate_interface = false;
+        state.frame_now_secs = 1000;
+        state.yolo_mode = true;
+        state.yolo_until = Some(1900); // exact 15 minutes
+        let mut time = 0.0;
+        let (named, _) = footer_frame(&ctx, &mut state, &mut time, Vec::new());
+        let yolo_label = named
+            .iter()
+            .find_map(|(label, rect)| (rect.top() > 700.0 && label.starts_with("YOLO mode")).then_some(label.as_str()))
+            .expect("YOLO footer button");
+        assert!(
+            yolo_label.contains("15 more min"),
+            "900s timer should report 15 more min, got {yolo_label:?}"
+        );
     }
 }

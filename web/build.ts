@@ -55,12 +55,22 @@ function parseArgs(argv: string[]): CliOptions {
       case "--skip-build":
         opts.skipBuild = true;
         break;
-      case "--out":
-        opts.outDir = path.resolve(argv[++i] ?? "");
+      case "--out": {
+        const val = argv[++i];
+        if (!val) {
+          throw new Error("Missing value for --out");
+        }
+        opts.outDir = path.resolve(val);
         break;
-      case "--host":
-        opts.host = argv[++i] ?? opts.host;
+      }
+      case "--host": {
+        const val = argv[++i];
+        if (!val) {
+          throw new Error("Missing value for --host");
+        }
+        opts.host = val;
         break;
+      }
       case "--port": {
         const parsed = Number.parseInt(argv[++i] ?? "", 10);
         if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 65535) {
@@ -69,9 +79,14 @@ function parseArgs(argv: string[]): CliOptions {
         opts.port = parsed;
         break;
       }
-      case "--daemon":
-        opts.daemonUrl = argv[++i] ?? opts.daemonUrl;
+      case "--daemon": {
+        const val = argv[++i];
+        if (!val) {
+          throw new Error("Missing value for --daemon");
+        }
+        opts.daemonUrl = val;
         break;
+      }
       case "-h":
       case "--help":
         console.log(
@@ -87,7 +102,7 @@ function parseArgs(argv: string[]): CliOptions {
             "  --skip-build     Skip cargo/wasm-bindgen when using --serve",
             "  --host <host>    Bind address for --serve (default: 127.0.0.1)",
             "  --port <port>    Listen port for --serve (default: 4173)",
-            "  --daemon <url>   Daemon URL to proxy /ws to (default: http://127.0.0.1:6767)",
+            "  --daemon <url>   Hexu server URL to proxy /ws to (default: http://127.0.0.1:6767)",
           ].join("\n"),
         );
         process.exit(0);
@@ -241,6 +256,19 @@ function toDaemonWsUrl(daemonUrl: string, reqUrl: URL): string {
   return target.toString();
 }
 
+function safeCloseCode(code?: number): number {
+  if (typeof code !== "number" || !Number.isInteger(code)) {
+    return 1000;
+  }
+  if (code === 1000 || (code >= 3000 && code <= 4999)) {
+    return code;
+  }
+  if (code >= 1001 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) {
+    return code;
+  }
+  return 1000;
+}
+
 interface ProxySocketData {
   upstreamUrl: string;
   upstream?: WebSocket;
@@ -269,7 +297,13 @@ function serveBundle(opts: CliOptions): void {
         return new Response("WebSocket upgrade failed", { status: 400 });
       }
 
-      const relPath = reqUrl.pathname === "/" ? "index.html" : reqUrl.pathname.replace(/^\/+/, "");
+      let decodedPathname: string;
+      try {
+        decodedPathname = decodeURIComponent(reqUrl.pathname);
+      } catch {
+        return new Response("Bad Request", { status: 400 });
+      }
+      const relPath = decodedPathname === "/" ? "index.html" : decodedPathname.replace(/^\/+/, "");
       const candidate = path.resolve(rootDir, relPath);
       if (!candidate.startsWith(rootDir + path.sep) && candidate !== rootDir) {
         return new Response("Forbidden", { status: 403 });
@@ -306,10 +340,10 @@ function serveBundle(opts: CliOptions): void {
           }
         });
         upstream.addEventListener("close", (event) => {
-          ws.close(event.code || 1000, event.reason || "");
+          ws.close(safeCloseCode(event.code), event.reason || "");
         });
         upstream.addEventListener("error", () => {
-          ws.close(1011, "Daemon connection failed");
+          ws.close(1011, "Hexu server connection failed");
         });
       },
       message(ws, message) {
@@ -325,13 +359,14 @@ function serveBundle(opts: CliOptions): void {
       close(ws, code, reason) {
         const upstream = ws.data.upstream;
         if (upstream && upstream.readyState <= WebSocket.OPEN) {
-          upstream.close(code || 1000, reason || "");
+          upstream.close(safeCloseCode(code), reason || "");
         }
       },
     },
   });
 
   console.log(`[hexu-ui-web] Serving http://${opts.host}:${server.port}/`);
+  console.log(`[hexu-ui-web] Interactive demo: http://${opts.host}:${server.port}/?demo`);
   console.log(`[hexu-ui-web] Proxying /ws -> ${opts.daemonUrl.replace(/\/$/, "")}/ws`);
 }
 

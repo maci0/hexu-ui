@@ -12,6 +12,32 @@ use egui::{Color32, Key, Pos2, Rect, Vec2};
 const PLUGIN: &str = "sea";
 const PLUGIN_SURFACE: Color32 = Color32::from_rgb(0x12, 0x34, 0x56);
 
+struct TestGuard {
+    clear_gpu: bool,
+}
+
+impl TestGuard {
+    fn curtain_only() -> Self {
+        Self { clear_gpu: false }
+    }
+
+    fn with_gpu() -> Self {
+        Self { clear_gpu: true }
+    }
+}
+
+impl Drop for TestGuard {
+    fn drop(&mut self) {
+        crate::ui::curtain::forget();
+        motion::set_calm(false);
+        motion::set_desaturation(0.0);
+        motion::set_zen_motion(false);
+        if self.clear_gpu {
+            crate::pane::use_gpu(None);
+        }
+    }
+}
+
 fn with_plugin(state: &mut AppState) {
     state.config.experimental_aot_plugins = true;
     let theme = serde_json::json!({
@@ -36,6 +62,7 @@ fn grounds(ctx: &egui::Context, state: &mut AppState, known: &[Color32]) -> Vec<
 
 #[test]
 fn zen_mode_shows_e_ink_and_gives_back_the_theme_without_a_mixed_frame() {
+    let _guard = TestGuard::curtain_only();
     for (kind, plugin) in [
         (ThemeKind::Midnight, None),
         (ThemeKind::Light, None),
@@ -84,6 +111,7 @@ fn zen_mode_shows_e_ink_and_gives_back_the_theme_without_a_mixed_frame() {
 
 #[test]
 fn glass_and_classic_themes_come_back_whole() {
+    let _guard = TestGuard::curtain_only();
     for kind in [ThemeKind::VistaAero, ThemeKind::LiquidGlass, ThemeKind::Windows2000, ThemeKind::WinXp, ThemeKind::MacOs9] {
         let (ctx, mut state) = quiet();
         state.set_theme(&ctx, kind);
@@ -100,6 +128,7 @@ fn glass_and_classic_themes_come_back_whole() {
 
 #[test]
 fn a_window_that_starts_in_zen_mode_begins_on_paper_and_remembers_its_theme() {
+    let _guard = TestGuard::curtain_only();
     let (ctx, mut state) = test_ctx_and_state();
     state.config.zen_mode = true;
     state.sync_theme(&ctx);
@@ -119,6 +148,7 @@ fn a_window_that_starts_in_zen_mode_begins_on_paper_and_remembers_its_theme() {
 
 #[test]
 fn a_theme_picked_in_zen_mode_is_saved_and_shows_afterwards() {
+    let _guard = TestGuard::curtain_only();
     let (ctx, mut state) = quiet();
     with_plugin(&mut state);
     state.toggle_zen_mode(&ctx);
@@ -148,6 +178,7 @@ fn a_theme_picked_in_zen_mode_is_saved_and_shows_afterwards() {
 
 #[test]
 fn the_command_center_says_when_a_theme_picked_in_zen_mode_shows() {
+    let _guard = TestGuard::curtain_only();
     for zen in [true, false] {
         let (ctx, mut state) = quiet();
         with_plugin(&mut state);
@@ -176,6 +207,7 @@ fn the_command_center_says_when_a_theme_picked_in_zen_mode_shows() {
 
 #[test]
 fn a_theme_is_tried_out_in_color_in_zen_mode() {
+    let _guard = TestGuard::curtain_only();
     let (ctx, mut state) = quiet();
     state.toggle_zen_mode(&ctx);
     for _ in 0..90 {
@@ -237,6 +269,31 @@ fn the_grey_of_zen_mode_keeps_paper_and_ink() {
 }
 
 #[test]
+fn zen_mode_switches_cleanly_when_zen_transition_effect_is_disabled() {
+    let _guard = TestGuard::curtain_only();
+    let (ctx, mut state) = quiet();
+    state.config.animate_interface = true;
+    state.config.animation_effects.zen_transition = false;
+    state.set_theme(&ctx, ThemeKind::Midnight);
+    for _ in 0..40 {
+        run_pass(&ctx, &mut state, Vec::new());
+    }
+    let own = state.palette;
+    state.toggle_zen_mode(&ctx);
+    for _ in 0..5 {
+        run_pass(&ctx, &mut state, Vec::new());
+    }
+    assert_eq!(state.palette.surface0, PAPER);
+    assert!(!motion::is_moving() && !state.zen_panels.moving(true));
+    state.toggle_zen_mode(&ctx);
+    for _ in 0..5 {
+        run_pass(&ctx, &mut state, Vec::new());
+    }
+    assert_eq!(state.palette, own);
+    assert!(!motion::is_moving() && !state.zen_panels.moving(false));
+}
+
+#[test]
 fn a_dark_theme_has_no_step_into_zen_mode_and_out_of_it() {
     has_no_step(ThemeKind::Midnight, true);
 }
@@ -251,15 +308,21 @@ fn opengl_has_no_step_into_zen_mode_and_out_of_it() {
     has_no_step(ThemeKind::Midnight, false);
 }
 
+#[test]
+fn a_classic_font_theme_has_no_step_into_zen_mode_and_out_of_it() {
+    has_no_step(ThemeKind::Windows2000, true);
+}
+
 /// With `wgpu` the picture of Zen Mode fades as one, and with OpenGL one shape after the other.
 fn has_no_step(kind: ThemeKind, wgpu: bool) {
+    let _guard = TestGuard::with_gpu();
     let Some(render) = offscreen::render_state() else { return };
     let size = Vec2::new(1280.0, 820.0);
     crate::pane::use_gpu(wgpu.then(|| render.clone()));
     let (ctx, mut state) = test_ctx_and_state();
     state.set_theme(&ctx, kind);
     // Points all over the window in one frame, as they are shown.
-    let mut film = |state: &mut AppState, frames: usize| -> Vec<Vec<[u8; 3]>> {
+    let film = |state: &mut AppState, frames: usize| -> Vec<Vec<[u8; 3]>> {
         let mut frame = || {
             let out = ctx.run_ui(raw_input(Vec::new()), |ui| render_app(ui, state));
             let pixels = offscreen::pixels_in_zen(&ctx, &render, out, size, motion::desaturation());
@@ -299,6 +362,4 @@ fn has_no_step(kind: ThemeKind, wgpu: bool) {
         let even = leaves[1..12].iter().filter(|frame| apart(frame) <= 12).count();
         assert!(even >= 8, "{kind:?}: {:?}", leaves[1..12].iter().map(|frame| apart(frame)).collect::<Vec<_>>());
     }
-    crate::ui::curtain::forget();
-    crate::pane::use_gpu(None);
 }

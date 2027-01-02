@@ -60,6 +60,17 @@ const TOOL_ROW_HEIGHT: f32 = 28.0;
 /// Height of the copy and time row under a message.
 const FOOTER_HEIGHT: f32 = 24.0;
 
+/// Corner radius honoring classic square (`win2k`, `macos9`, `nextstep`) and Windows XP themes.
+pub(super) const fn themed_radius(p: &Palette, standard: u8) -> egui::CornerRadius {
+    if p.win2k || p.macos9 || p.nextstep {
+        egui::CornerRadius::ZERO
+    } else if p.winxp {
+        egui::CornerRadius::same(if standard > 4 { 4 } else { standard })
+    } else {
+        egui::CornerRadius::same(standard)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TimelineOpts {
     pub content_width: ContentWidthPreset,
@@ -113,6 +124,8 @@ pub(super) struct RowContext<'a> {
     opts: TimelineOpts,
     /// Last turn still active (working or awaiting reply).
     live: bool,
+    /// Whether the quiet-working row can offer an inline Stop action.
+    can_stop: bool,
     /// Seconds since the last observed activity for a running agent, if known.
     quiet_secs: Option<i64>,
     /// Set when a click opens or closes a row.
