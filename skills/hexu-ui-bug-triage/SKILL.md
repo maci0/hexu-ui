@@ -3,6 +3,8 @@ name: hexu-ui-bug-triage
 description: Find the cause of a crash or bug in hexu-ui or hexu and write a diagnosis and issue draft without publishing. Use when hexu-ui's Bug reports page starts you in a folder with `report.md` and `source/`, or when asked to triage a hexu-ui crash log or broken behavior.
 ---
 
+Always write the product name `hexu` in lowercase, even in headings and at the start of sentences.
+
 Find and prove the root cause. First message names output dir (`out-1/`); hexu-ui previews both files and publishes. Without `report.md`/`source/`/output dir: work in user's checkout from their description, write no result files, give diagnosis and issue draft in chat.
 
 ## Rules

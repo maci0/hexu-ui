@@ -1,4 +1,4 @@
-// Lists and changes the names and project icons of one Hexu or Paseo host.
+// Lists and changes the names and project icons of one hexu or Paseo host.
 // It connects to the local daemon, which forwards to the host given by --server.
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";

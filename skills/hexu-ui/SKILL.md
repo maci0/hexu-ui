@@ -3,6 +3,8 @@ name: hexu-ui
 description: Work with hexu-ui desktop features including Manager actions, Visual Ask widgets, Computer Use (CUA Desktop), split panes and tab groups, embedded Chromium browser, Agent Arena, Hive, Kanban Tasks board, themes, shortcuts, and hexu-tidy, while keeping Paseo compatibility.
 ---
 
+Always write the product name `hexu` in lowercase, even in headings and at the start of sentences.
+
 `hexu-ui` is the native Rust desktop client (`fastframe`, `egui`, `wgpu`) for `hexu-server` and Standard Paseo daemons. It connects over TP3 Unix socket + SHM (local Linux/macOS) or WebSocket (`--url ws://<host>:<port>/ws`), opens `hexu://` and `paseo://` deep links, and supports `paseo` / `paseo-*` skills.
 
 ## Manager
@@ -80,7 +82,7 @@ Script tab groups with `hexu-ui tabbar '<JSON>'` (see **hexu-ui-tabbar**) or `ma
 - **Shortcuts:** Command Palette `Ctrl+K` (`Cmd+K` macOS), Settings search `Ctrl+F`, workspace 1 to 9 `Ctrl+1..9`, recent workspaces `Alt+Q`, history `Alt+Left`/`Alt+Right`, Zen Mode `Ctrl+Shift+H` (distraction-free E-ink), Vibe Mode `Ctrl+Shift+J`, Agent Office `Ctrl+Shift+P`.
 - **Themes:** 27 built-in (**Light**, **Dark**, **Retro**, **Accessibility** with 7:1 High Contrast), **Plugins**, and **Auto** (custom light/dark pair). Preview: sidebar palette button, `Ctrl+K` then `#`, or `hexu-ui --theme <name>`.
 - **Skills:**
-  - **hexu-tidy**: names and missing project icons across online Hexu and Paseo hosts (legacy `paseo-tidy` installs stay updatable).
+  - **hexu-tidy**: names and missing project icons across online hexu and Paseo hosts (legacy `paseo-tidy` installs stay updatable).
   - **hexu-ui-tabbar**: open tab groups over the local tabbar socket.
   - **hexu-ui-plugin**: build, preview, and compile Porffor plugin UIs.
   - **hexu-ui-bug-triage**, **hexu-ui-bug-fix**: triage crashes, draft regression-tested fixes.

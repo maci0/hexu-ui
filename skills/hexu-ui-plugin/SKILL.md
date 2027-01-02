@@ -3,6 +3,8 @@ name: hexu-ui-plugin
 description: Make a Paseo plugin's UI work in hexu-ui, the native hexu desktop client. Use to write, port, compile, preview, or debug a plugin for hexu-ui when it works in Paseo but is missing, empty, or broken in hexu-ui, or when hexu-ui shows "Plugin error" or fails to compile.
 ---
 
+Always write the product name `hexu` in lowercase, even in headings and at the start of sentences.
+
 hexu-ui compiles `index.client.tsx` via Porffor into a native lib using hexu-ui widgets; the daemon runs `index.server.ts` the same for all clients. Layout/server/install/publishing: `paseo-plugin` skill. hexu-ui stubs part of the Paseo SDK; most gaps fail silently.
 
 ## Requirements
