@@ -1,5 +1,5 @@
 use crate::protocol::AgentSnapshot;
-use hexu_usage_api::budget::BudgetLimits;
+use hexu_usage_api::budget::{BudgetLimits, ReportedUsage, SessionUsage};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -27,7 +27,7 @@ impl BudgetSettings {
     }
 
     pub fn reached(self, agent: &AgentSnapshot) -> Reached {
-        let usage = SessionUsage::from_snapshot(agent);
+        let usage = session_usage(agent);
         Reached {
             tokens: self.tokens > 0 && usage.tokens.is_some_and(|n| n >= self.tokens),
             usd: self
@@ -100,102 +100,24 @@ impl BudgetNotices {
     }
 }
 
-#[derive(Default)]
-struct SessionUsage {
-    tokens: Option<u64>,
-    usd: Option<f64>,
-}
-
-impl SessionUsage {
-    fn from_snapshot(agent: &AgentSnapshot) -> Self {
-        let mut totals = Self::default();
-        if let Some(usage) = &agent.last_usage {
-            // Pi and OMP publish cumulative counters. Other providers can put
-            // the last turn or request here instead.
-            if matches!(agent.provider.as_str(), "pi" | "omp") {
-                totals.tokens = usage
-                    .input_tokens
-                    .zip(usage.output_tokens)
-                    .map(|(input, output)| input.saturating_add(output));
-                totals.usd = usage
-                    .total_cost_usd
-                    .filter(|usd| usd.is_finite() && *usd >= 0.0);
-            }
-        }
-        totals.tokens = totals.tokens.or_else(|| {
-            agent
-                .session_metrics
-                .iter()
-                .filter(|metric| metric.label == "Total tokens")
-                .find_map(|metric| metric.value.parse::<u64>().ok())
-        });
-        // Formatted session totals can round up. Compare their lower bound so
-        // they never request a stop before a configured limit.
-        for metric in &agent.session_metrics {
-            match metric.label.as_str() {
-                "Tokens" if totals.tokens.is_none() => {
-                    totals.tokens = token_pair_floor(&metric.value)
-                }
-                "Cost" if totals.usd.is_none() => totals.usd = cost_floor(&metric.value),
-                _ => {}
-            }
-        }
-        totals
-    }
-}
-
-fn token_pair_floor(value: &str) -> Option<u64> {
-    let (input, output) = value.split_once(" ↑ · ")?;
-    Some(token_floor(input)?.saturating_add(token_floor(output.strip_suffix(" ↓")?)?))
-}
-
-fn token_floor(value: &str) -> Option<u64> {
-    if let Ok(exact) = value.parse::<u64>() {
-        return Some(exact);
-    }
-    let (number, step) = value
-        .strip_suffix('K')
-        .map(|n| (n, 100u64))
-        .or_else(|| value.strip_suffix('M').map(|n| (n, 100_000)))?;
-    let (whole, fraction) = number.split_once('.')?;
-    if fraction.len() != 1 || !fraction.as_bytes()[0].is_ascii_digit() {
-        return None;
-    }
-    whole
-        .parse::<u64>()
-        .ok()?
-        .checked_mul(10)?
-        .checked_add(u64::from(fraction.as_bytes()[0] - b'0'))?
-        .checked_mul(step)?
-        .checked_sub(step / 2)
-}
-
-fn cost_floor(value: &str) -> Option<f64> {
-    let value = value.strip_prefix('$')?;
-    let (whole, fraction) = value.split_once('.')?;
-    let half_step = match fraction.len() {
-        2 => 0.005,
-        3 => 0.0005,
-        _ => return None,
-    };
-    if whole.is_empty()
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|c| c.is_ascii_digit())
-    {
-        return None;
-    }
-    let displayed = value.parse::<f64>().ok()?;
-    displayed
-        .is_finite()
-        .then(|| (displayed - half_step).max(0.0))
+fn session_usage(agent: &AgentSnapshot) -> SessionUsage {
+    let last_usage = agent.last_usage.as_ref().map(|usage| ReportedUsage {
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        total_cost_usd: usage.total_cost_usd,
+    });
+    let metrics = agent
+        .session_metrics
+        .iter()
+        .map(|metric| (metric.label.as_str(), metric.value.as_str()));
+    SessionUsage::from_sources(&agent.provider, last_usage, metrics)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{AgentMetric, AgentUsage};
+    use hexu_usage_api::budget::{cost_floor, token_pair_floor};
 
     #[test]
     fn checks_only_session_totals_and_allows_missing_cost() {
