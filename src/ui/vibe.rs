@@ -3504,6 +3504,38 @@ mod tests {
     }
 
     #[test]
+    fn background_launch_plays_epic_without_taking_the_window_or_microphone() {
+        for sidebar in [true, false] {
+            let ctx = egui::Context::default();
+            let (mut state, mut sent) = window();
+            state.show_left_sidebar = sidebar;
+            state.config.animate_interface = true;
+            remember(TASTE, json!({
+                "mood": "Aurora", "style": "Epic", "layout": "Record",
+                "muted": false, "volume": 6, "hands_free": true
+            }));
+            frame(&ctx, &mut state, 1.0, &[]);
+            let pos = state.vibe.dock_rect.unwrap().center();
+            let shapes = right_click(&ctx, &mut state, 1.2, pos);
+            let start = find_text(&shapes, "Start Vibe Mode (Background)").unwrap();
+            click_at(&ctx, &mut state, 1.4, start);
+            assert!(state.vibe.shows_dock_orb());
+            assert!(!state.vibe.active && !state.vibe.owns_fullscreen && !state.vibe.is_transitioning());
+            assert!(!state.dictation.is_active());
+            assert_eq!(state.selected_agent_id.as_deref(), Some("a"));
+            assert!(state.vibe.is_sound_on());
+            assert_eq!(state.vibe.band.style(), SoundStyle::Epic);
+            let band = Arc::clone(&state.vibe.band);
+            state.dock_vibe_mode(&ctx);
+            assert!(Arc::ptr_eq(&band, &state.vibe.band));
+            let starts = std::iter::from_fn(|| sent.try_recv().ok())
+                .filter(|cmd| matches!(cmd, UiCommand::PlayFor(Some(_))))
+                .count();
+            assert_eq!(starts, 1);
+        }
+    }
+
+    #[test]
     fn vibe_launch_menus_start_the_selected_view() {
         for (sidebar, label, view) in [
             (true, "Start Vibe Mode (Windowed)", VibeView::Windowed),

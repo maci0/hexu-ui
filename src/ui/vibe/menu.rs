@@ -54,6 +54,10 @@ pub(in crate::ui) fn show(resp: &egui::Response, state: &mut AppState) {
                 state.show_vibe_mode(ctx, VibeView::Windowed);
                 return;
             }
+            if !state.vibe.minimized && choice(ui, p, Icon::Minimize2, "Start Vibe Mode (Background)", false) {
+                state.dock_vibe_mode(ctx);
+                return;
+            }
         }
         options(ui, state, id);
     });
@@ -127,26 +131,29 @@ fn options(ui: &mut Ui, state: &mut AppState, id: Id) {
         }
     });
     submenu_row(ui, p, Icon::Disc3, "Sound style", |ui| {
-        let random_label = if taste.random_style {
-            format!("Random · {}", taste.style.label())
-        } else {
-            "Random".to_owned()
-        };
-        if choice(ui, p, Icon::Disc3, &random_label, taste.random_style) {
-            taste.random_style = true;
-        }
-        menu_separator(ui, p);
-        for style in SoundStyle::ALL {
-            let label = if taste.random_style && taste.style == style {
-                format!("{} (playing)", style.label())
+        let room = (ui.ctx().viewport_rect().height() - 120.0).max(96.0);
+        egui::ScrollArea::vertical().max_height(room).show(ui, |ui| {
+            let random_label = if taste.random_style {
+                format!("Random · {}", taste.style.label())
             } else {
-                style.label().to_owned()
+                "Random".to_owned()
             };
-            if choice(ui, p, Icon::Disc3, &label, !taste.random_style && taste.style == style) {
-                taste.random_style = false;
-                taste.style = style;
+            if choice(ui, p, Icon::Disc3, &random_label, taste.random_style) {
+                taste.random_style = true;
             }
-        }
+            menu_separator(ui, p);
+            for style in SoundStyle::ALL {
+                let label = if taste.random_style && taste.style == style {
+                    format!("{} (playing)", style.label())
+                } else {
+                    style.label().to_owned()
+                };
+                if choice(ui, p, Icon::Disc3, &label, !taste.random_style && taste.style == style) {
+                    taste.random_style = false;
+                    taste.style = style;
+                }
+            }
+        });
     });
     if before != taste {
         apply_taste(ctx, state, before, taste);

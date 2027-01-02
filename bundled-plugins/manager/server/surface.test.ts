@@ -1025,10 +1025,11 @@ describe("Vibe Mode vibe_options regression and full control coverage", () => {
     "Marimba",
     "Erhu",
     "Classic",
+    "Epic",
     "Random",
   ] as const;
 
-  test("manager_views_action accepts Reggae, all 10 styles, mood/layout/sound/volume/handsFree/syncResources/potato, and returns resolved readback", async () => {
+  test("manager_views_action accepts Reggae, all styles, mood/layout/sound/volume/handsFree/syncResources/potato, and returns resolved readback", async () => {
     const { api, bridge, unsubscribe } = setup();
     unsubscribe();
     const dispatched: Array<Record<string, unknown>> = [];
@@ -1085,7 +1086,7 @@ describe("Vibe Mode vibe_options regression and full control coverage", () => {
         data: { musicStyle: "Reggae", currentStyle: "Reggae" },
       });
 
-      // All 10 styles including Random pass schema validation and handler execution.
+      // All styles including Random pass schema validation and handler execution.
       for (const style of ALL_VIBE_STYLES) {
         const parsed = viewsAction.input.parse({ action: "vibe_options", musicStyle: style });
         const result = await views(api, bridge, parsed);
@@ -1124,7 +1125,7 @@ describe("Vibe Mode vibe_options regression and full control coverage", () => {
       // Pure readback without mutation keys succeeds and returns current resolved state.
       const readback = await views(api, bridge, viewsAction.input.parse({ action: "vibe_options" }));
       expect(readback.data).toMatchObject({ musicStyle: "Reggae", mood: "Ember", volume: 8 });
-      expect(dispatched.length).toBe(13);
+      expect(dispatched.length).toBe(ALL_VIBE_STYLES.length + 3);
 
       // Invalid styles, moods, layouts, and out-of-range volumes are rejected by schema.
       for (const bad of [

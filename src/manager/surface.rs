@@ -1361,7 +1361,6 @@ impl AppState {
                 Some(true) if self.vibe.active => (),
                 _ => self.toggle_vibe_mode(ctx),
             },
-            "minimize_vibe" if self.vibe.active => self.minimize_vibe_mode(ctx),
             "minimize_vibe" => self.dock_vibe_mode(ctx),
             "zen" => {
                 self.config.zen_mode = p["enabled"].as_bool().unwrap_or(!self.config.zen_mode);
@@ -1948,9 +1947,11 @@ mod tests {
         assert_eq!(reggae["data"]["musicStyle"], "Reggae");
         assert_eq!(reggae["data"]["currentStyle"], "Reggae");
         assert_eq!(state.vibe.band.style(), SoundStyle::Reggae);
-        assert_eq!(reggae["data"]["availableStyles"].as_array().unwrap().len(), 10);
+        let styles = reggae["data"]["availableStyles"].as_array().unwrap();
+        assert_eq!(styles.len(), SoundStyle::ALL.len() + 1);
+        assert!(styles.contains(&json!("Epic")));
 
-        // Every one of the 9 named styles + Random succeeds and updates state.
+        // Every named style and Random succeed and update state.
         for style in SoundStyle::ALL {
             let reply = dispatch(
                 &mut state,

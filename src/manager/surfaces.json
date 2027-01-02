@@ -528,7 +528,7 @@
     "ui/timeline::TimelineAction": "manager_views_action timeline_jump and timeline_fork. The rest are requests, which are checked.",
     "ui/timeline_tasks::CardMenuAction": "manager_set_setting and manager_views_action open_view.",
     "ui/timeline_tasks::KanbanAction": "manager_agent_manage and manager_inbox_action.",
-    "ui/vibe::VibeView": "The context menu lets the user choose whether the Vibe view changes the window fullscreen state.",
+    "ui/vibe::VibeView": "manager_views_action minimize_vibe starts background playback. The user chooses windowed or fullscreen.",
     "ui/vibe::VoiceCommand": "Spoken commands of the user. manager_views_action vibe_options.",
     "ui/visual_ask/model::WidgetAction": "The user answers a Visual Ask.",
     "ui/work_cards::Action": "manager_views_action open_view opens Tasks. The Kanban plugin provides workspace and card reads. Board selection, interactive forms, drag and drop, and acting as the workspace user stay with the user.",

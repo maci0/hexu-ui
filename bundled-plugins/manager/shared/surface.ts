@@ -400,7 +400,7 @@ export const viewsAction = defineRpc({
     side: z.enum(["old", "new"]).optional(),
     dimension: z.enum(["2d", "3d"]).optional(),
     replay: z.boolean().optional(),
-    musicStyle: z.enum(["Orbit", "Focus", "Drive", "Reggae", "Jazz", "Chiptune", "Marimba", "Erhu", "Classic", "Random"]).optional(),
+    musicStyle: z.enum(["Orbit", "Focus", "Drive", "Reggae", "Jazz", "Chiptune", "Marimba", "Erhu", "Classic", "Epic", "Random"]).optional(),
     mood: z.enum(["Aurora", "Ember", "Mono"]).optional(),
     layout: z.enum(["record", "stream"]).optional(),
     volume: z.number().int().min(0).max(10).optional(),

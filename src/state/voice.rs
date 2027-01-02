@@ -441,6 +441,7 @@ impl AppState {
         } else if !self.vibe.minimized {
             self.start_vibe_band(ctx, None);
             self.changes.pane(crate::pane::Pane::Sidebar);
+            self.changes.pane(crate::pane::Pane::Tabs);
         }
     }
 
