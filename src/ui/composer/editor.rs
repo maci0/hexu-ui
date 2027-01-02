@@ -3,7 +3,6 @@ use crate::icons::Icon;
 use crate::session::{kept_scroll, restore_focus};
 use crate::state::{AppState, ConnectionState};
 use crate::theme::{Palette, ui_font, ui_row};
-use crate::ui::completions::Completions;
 use crate::ui::widgets::{
     ScrollKey, message_box_height, message_editor_for_chat, paint_icon, paint_truncated_text,
     text_tooltip,
@@ -177,7 +176,7 @@ fn handle_history_keys(
     true
 }
 
-pub fn message_hint<'a>(
+fn message_hint<'a>(
     state: &AppState,
     mut hint: std::borrow::Cow<'a, str>,
     has_images: bool,
@@ -201,19 +200,22 @@ pub(super) fn show_text(
     p: &Palette,
     id: egui::Id,
     is_focused: bool,
-    agent_id: &str,
-    cwd: &str,
+    target: super::input::Target<'_>,
     broadcast_count: usize,
 ) -> Option<SendBehavior> {
+    let agent_id = target.agent_id();
     if is_focused {
-        let completions = Completions { agent_id: Some(agent_id), cwd: Some(cwd) };
-        completions.take_keys(ui, state, id, |s| &mut s.composer_text);
+        target.completions().take_keys(ui, state, id, |s| target.text(s));
     }
-    // The send shortcut. Shift+Enter never sends while Enter mode is active.
-    let send = is_focused.then(|| take_send_keys(ui, &state.config)).flatten();
-    let stepped_history = handle_history_keys(ui, state, id, is_focused, agent_id);
-    // Without text these keys have nothing to do here, so they scroll the conversation.
-    if is_focused && state.composer_text.is_empty() {
+    let send = if !is_focused {
+        None
+    } else if agent_id.is_some() {
+        take_send_keys(ui, &state.config)
+    } else {
+        take_send_key(ui, state.config.send_shortcut).then_some(state.config.send_behavior)
+    };
+    let stepped_history = agent_id.is_some_and(|agent| handle_history_keys(ui, state, id, is_focused, agent));
+    if agent_id.is_some() && is_focused && state.composer_text.is_empty() {
         if ui.input(|i| i.key_pressed(Key::Home)) {
             ScrollKey::End(-1.0).set(ui.ctx());
         } else if ui.input(|i| i.key_pressed(Key::End)) {
@@ -229,31 +231,34 @@ pub(super) fn show_text(
             let area = egui::ScrollArea::vertical().max_height(max_height);
             let hint: std::borrow::Cow<'_, str> = if broadcast_count > 1 {
                 format!("Send to {broadcast_count} tabs at once").into()
-            } else if state.viewing_provider_subagent.is_some() {
+            } else if agent_id.is_some() && state.viewing_provider_subagent.is_some() {
                 "Message the main agent".into()
             } else if state.is_split()
-                && let Some(entry) = state.agents.get(agent_id)
+                && let Some(entry) = agent_id.and_then(|id| state.agents.get(id))
             {
                 format!("Message {}", entry.snapshot.display_title()).into()
             } else {
                 "Message the agent".into()
             };
-            let hint = message_hint(state, hint, !state.pasted_images.is_empty());
-            kept_scroll(ui, "composer", area, |ui, area| {
+            let has_images = !target.images(state).is_empty();
+            let hint = message_hint(state, hint, has_images);
+            let scroll = if agent_id.is_some() { "composer" } else { "new_agent_composer" };
+            kept_scroll(ui, scroll, area, |ui, area| {
                 area.show(ui, |ui| {
                     let to_end = std::mem::take(&mut state.cursor_to_end);
                     if to_end {
-                        set_cursor_to_end(ui.ctx(), id, &state.composer_text);
+                        set_cursor_to_end(ui.ctx(), id, target.text(state));
                     }
+                    let next_image_id = state.next_pasted_image_id;
                     let (resp, images) = message_editor_for_chat(
                         ui,
                         p,
-                        &mut state.composer_text,
+                        target.text(state),
                         id,
                         font,
                         &hint,
                         2,
-                        state.next_pasted_image_id,
+                        next_image_id,
                     );
                     if !images.is_empty() {
                         state.paste_images(images);
@@ -261,7 +266,7 @@ pub(super) fn show_text(
                     if to_end {
                         resp.scroll_to_me(Some(Align::BOTTOM));
                     }
-                    if resp.changed() && !stepped_history {
+                    if agent_id.is_some() && resp.changed() && !stepped_history {
                         state.history_cursor = None;
                     }
                     if state.focus_composer {

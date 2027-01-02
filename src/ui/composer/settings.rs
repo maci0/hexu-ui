@@ -3,6 +3,7 @@ use super::daybreak::{
     daybreak_unavailable_mode_row,
 };
 use super::plugins::{aot_select_tooltip, parse_max_percent, parse_trailing_percent};
+use super::profiles::{self, Pick};
 use super::usage::{account_gauge, account_tooltip, api_session_metrics, show_api_session_summary};
 use super::{
     Pill, USAGE_PANEL_WIDTH, account_detail, current_usage, daybreak_pill, fit_account_pill,
@@ -14,6 +15,7 @@ use crate::display::{is_cloud_provider, provider_entry_name, provider_name, unli
 use crate::icons::{BrandIcon, Icon};
 use crate::plugins::{DaybreakState, SubscriptionAccount};
 use crate::protocol::{AgentMode, AgentOptionControl, ProviderSnapshotEntry, thinking_label};
+use crate::state::{AppState, LastPick, starting_thinking};
 use crate::theme::{Palette, ui_font};
 use crate::ui::subagents::pill_frame;
 use crate::ui::widgets::{
@@ -152,6 +154,181 @@ pub(super) fn show_staged_switch_pill(
     action
 }
 
+/// Bind the shared controls to the unsent draft. Never issue live agent mutations here.
+pub(in crate::ui) fn show_draft_settings(ui: &mut Ui, p: &Palette, state: &mut AppState) {
+    let use_subscriptions = state.use_builtin_subscriptions();
+    let refreshing_usage = state.subscriptions_refreshing;
+    let show_all_limits = state.config.show_all_usage_limits;
+    // The daemon decides whether the login may use it once the chat has started.
+    let request = |requested| DaybreakState { requested, blocked: None, pending: false, error: None };
+    let daybreak = state.offers_daybreak_for_draft().then(|| state.new_workspace.daybreak.unwrap_or(true));
+    let controls_key = state.new_workspace_controls_key();
+    let draft_options_snapshot = state.new_workspace.provider_options.clone();
+    let cached_controls = state.ensure_provider_controls_loaded(controls_key, &draft_options_snapshot);
+    let (option_controls, effective_options) = match cached_controls {
+        Some(c) if c.error.is_none() => {
+            let mut merged = c.default_options;
+            for (k, v) in &state.new_workspace.provider_options {
+                if v.is_null() {
+                    merged.remove(k);
+                } else {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            (c.controls, merged)
+        }
+        _ => (Vec::new(), state.new_workspace.provider_options.clone()),
+    };
+    let microvm = super::microvm::draft(ui, state);
+    let model_slot = crate::plugin_slots::items(&state.config, &state.aot_plugins, crate::plugin_slots::Slot::ModelSelector);
+    let mut model_slot_event = None;
+    let draft = &state.new_workspace;
+    let subscriptions = &state.subscriptions;
+    let entry = state.providers.iter().find(|e| e.provider == draft.provider);
+    let route_family = (use_subscriptions && subscriptions.show_composer_pill)
+        .then(|| subscriptions.providers.get(&draft.provider))
+        .flatten();
+    let accounts: Vec<&SubscriptionAccount> = route_family
+        .map(|family| {
+            subscriptions
+                .accounts
+                .iter()
+                .filter(|a| a.family == *family && a.selectable(subscriptions.auto_switch))
+                .collect()
+        })
+        .unwrap_or_default();
+    let chosen_account = match draft.subscription_account_id.as_deref() {
+        Some(id) => accounts.iter().find(|a| a.id == id),
+        None => route_family
+            .and_then(|family| subscriptions.next_account.get(family).or_else(|| subscriptions.paced_next.get(family)))
+            .and_then(|id| accounts.iter().find(|a| a.id == *id))
+            .or_else(|| accounts.iter().find(|a| a.next_agent_until.is_some()))
+            .or_else(|| accounts.iter().find(|a| a.is_default)),
+    }
+    .copied();
+    let mut picked_provider = None;
+    let mut picked_model = None;
+    let mut picked_thinking = None;
+    let mut picked_mode = None;
+    let mut picked_option = None;
+    let mut picked_account = None;
+    let mut picked_profile = None;
+    let mut toggle_daybreak = None;
+    let mut refresh_usage = false;
+    let button = show_agent_settings(
+        ui, p,
+        &AgentSettings {
+            provider: &draft.provider,
+            live_provider: &draft.provider,
+            providers: &state.providers,
+            can_switch: true,
+            staged: false,
+            entry,
+            model: draft.model.as_deref(),
+            thinking: draft.thinking_option_id.as_deref(),
+            modes: entry.and_then(|e| e.modes.as_deref()).unwrap_or(&[]),
+            mode: draft.mode_id.as_deref().or_else(|| entry.and_then(|e| e.default_mode_id.as_deref())),
+            option_controls: &option_controls,
+            option_values: &effective_options,
+            accounts: &accounts,
+            account: chosen_account.map(|a| a.id.as_str()),
+            subscriptions,
+            route: None,
+            refreshing_usage,
+            show_all_limits,
+            session_metrics: &[],
+            follows_default: draft.subscription_account_id.is_none(),
+            daybreak: daybreak.map(request),
+            model_slot: &model_slot,
+            aot_selects: &[],
+            microvm: None,
+        },
+        Toolbar::Draft(microvm.as_ref()),
+        Some((state, &mut picked_profile)),
+        &mut picked_provider, &mut picked_model, &mut picked_thinking, &mut picked_mode,
+        &mut picked_option, &mut picked_account, &mut toggle_daybreak, &mut refresh_usage,
+        &mut model_slot_event,
+    );
+    let AppState { config, providers, new_workspace: draft, .. } = state;
+    if let Some(enabled) = toggle_daybreak {
+        draft.daybreak = Some(enabled);
+    }
+    let mut controls_input_changed = false;
+    // A profile's own choices come back without it.
+    let in_draft = draft.profile.is_none();
+    let mut last_pick = None;
+    if let Some(model) = picked_model {
+        draft.model = model.clone();
+        draft.model_picked |= in_draft;
+        last_pick = Some(LastPick::Model(model));
+        draft.thinking_option_id = starting_thinking(config, providers, &draft.provider, draft.model.as_deref());
+        draft.thinking_picked = false;
+        controls_input_changed = true;
+    }
+    if let Some(thinking) = picked_thinking {
+        draft.thinking_option_id = thinking.clone();
+        draft.thinking_picked |= in_draft;
+        last_pick = Some(LastPick::Thinking(thinking));
+        controls_input_changed = true;
+    }
+    if let Some(mode_id) = picked_mode {
+        draft.mode_id = Some(mode_id.clone());
+        draft.mode_picked |= in_draft;
+        last_pick = Some(LastPick::Mode(mode_id));
+        controls_input_changed = true;
+    }
+    if let Some((key, _, value)) = picked_option {
+        if value.is_null() {
+            draft.provider_options.remove(&key);
+        } else {
+            draft.provider_options.insert(key.clone(), value.clone());
+        }
+        draft.options_picked |= in_draft;
+        last_pick = Some(LastPick::Option(key, value));
+    }
+    if let Some(AccountPick::Switch(account, _)) = picked_account {
+        draft.subscription_account_id = account;
+    }
+    if let Some(provider) = picked_provider {
+        draft.use_provider(provider);
+        state.restore_last_picks();
+        controls_input_changed = true;
+    } else if let Some(pick) = last_pick {
+        let provider = draft.provider.clone();
+        state.remember_pick(&provider, pick);
+    }
+    match picked_profile {
+        Some(Pick::Profile(id)) => { state.select_profile(&id); }
+        Some(Pick::Clear) => {
+            state.new_workspace.clear_profile();
+            state.restore_last_picks();
+        }
+        Some(Pick::Manage) => profiles::manage(state),
+        None => {}
+    }
+    if button.is_some_and(|response| response.clicked()) && let Some(toggle) = microvm {
+        toggle.click(state);
+    }
+    if controls_input_changed {
+        state.reconcile_draft_options_if_cached(&option_controls);
+        let next_key = state.new_workspace_controls_key();
+        let next_opts = state.new_workspace.provider_options.clone();
+        state.ensure_provider_controls_loaded(next_key, &next_opts);
+    }
+    if let Some((plugin, event)) = model_slot_event {
+        state.dispatch_aot_event(&plugin, &event, ui.ctx());
+    }
+    if refresh_usage {
+        state.refresh_subscriptions_usage();
+        ui.ctx().request_repaint();
+    }
+}
+
+pub(super) enum Toolbar<'a> {
+    Chat,
+    Draft(Option<&'a super::microvm::Draft>),
+}
+
 /// Draws the provider, model, thinking, mode and account selects. When they do not fit, later pills
 /// lose their text in order, and the first pill's text is cut last.
 #[allow(clippy::too_many_arguments)]
@@ -159,7 +336,8 @@ pub(super) fn show_agent_settings(
     ui: &mut Ui,
     p: &Palette,
     agent: &AgentSettings<'_>,
-    profiles: Option<(&crate::state::AppState, &mut Option<super::profiles::Pick>)>,
+    toolbar: Toolbar<'_>,
+    mut profiles: Option<(&AppState, &mut Option<Pick>)>,
     new_provider: &mut Option<String>,
     new_model: &mut Option<Option<String>>,
     new_thinking: &mut Option<Option<String>>,
@@ -170,13 +348,15 @@ pub(super) fn show_agent_settings(
     refresh_usage: &mut bool,
     aot_event: &mut Option<(String, crate::plugin_aot::PluginUiEvent)>,
 ) -> Option<egui::Response> {
+    let draft = matches!(toolbar, Toolbar::Draft(_));
+    let allow_default = draft || agent.staged;
     let models = agent.entry.and_then(|e| e.models.as_deref()).unwrap_or(&[]);
     let model = match agent.model {
         Some(id) => models.iter().find(|m| m.id == id),
         None => models.iter().find(|m| m.is_default == Some(true)),
     };
     let model_text = match (model, agent.model) {
-        (None, None) if agent.staged => "Provider default".into(),
+        (None, None) if allow_default => "Provider default".into(),
         (Some(m), _) => m.name().into(),
         (_, Some(id)) => unlisted_model_name(id),
         _ => std::borrow::Cow::Borrowed("Default model"),
@@ -219,7 +399,7 @@ pub(super) fn show_agent_settings(
                 Icon::for_provider(agent.provider)
             },
             brand: model_brand,
-            tooltip: if agent.staged && agent.model.is_none() && model.is_some() {
+            tooltip: if allow_default && agent.model.is_none() && model.is_some() {
                 format!("Model: {model_text} · Provider default")
             } else {
                 format!("Model: {model_text} · {provider_name_label}")
@@ -272,7 +452,7 @@ pub(super) fn show_agent_settings(
         Some(id) => agent.accounts.iter().find(|a| a.id == id),
         None => agent.accounts.iter().find(|a| a.is_default),
     };
-    let active_api = account.filter(|a| a.is_api() && agent.account == Some(a.id.as_str()));
+    let active_api = account.filter(|a| !draft && a.is_api() && agent.account == Some(a.id.as_str()));
     let active_sub = account.copied().filter(|a| !a.is_api());
     let used = active_sub.and_then(current_usage);
     let running = agent
@@ -336,6 +516,18 @@ pub(super) fn show_agent_settings(
             .collect();
     let eligible_daybreak = agent.daybreak.filter(|db| db.eligible());
     let daybreak_at = eligible_daybreak.map(|db| {
+        if draft {
+            let (text, tip, tint) = if db.requested {
+                ("Daybreak if allowed", "Use Daybreak if the new login allows it", p.dot_running)
+            } else {
+                ("Daybreak off", "Start without Daybreak", p.status_danger)
+            };
+            pills.push(Pill {
+                icon: Icon::Sunrise, brand: None, text: text.into(), tooltip: tip.into(),
+                tint: Some(tint), gauge: None,
+            });
+            return pills.len() - 1;
+        }
         let label = daybreak_status(Some(db));
         let colors = daybreak_colors(p, db);
         pills.push(Pill {
@@ -348,11 +540,23 @@ pub(super) fn show_agent_settings(
         });
         pills.len() - 1
     });
-    let microvm_at = agent.microvm.as_ref().map(|chip| {
+    let microvm = match toolbar {
+        Toolbar::Chat => agent.microvm.as_ref(),
+        Toolbar::Draft(toggle) => toggle.map(|toggle| &toggle.chip),
+    };
+    let microvm_at = microvm.map(|chip| {
         pills.push(chip.pill());
         pills.len() - 1
     });
 
+    let profile_at = if draft {
+        profiles.as_ref().and_then(|(state, _)| profiles::draft_pill(state, p)).map(|pill| {
+            pills.push(pill);
+            pills.len() - 1
+        })
+    } else {
+        None
+    };
     let limits_of = active_sub.filter(|_| agent.show_all_limits && running.is_none());
     let (widths, account_colors) = fit_account_pill(ui, p, &mut pills, account_at, limits_of);
     let style = |i: usize| SelectStyle {
@@ -371,9 +575,11 @@ pub(super) fn show_agent_settings(
         let mut provider_style = style(i);
         provider_style.menu_width = 220.0;
         select(ui, p, "composer_provider", text(i), provider_style, |ui| {
-            if let Some(picked) = composer_provider_menu(ui, p, agent) {
-                *new_provider = Some(picked);
-            }
+            *new_provider = if draft {
+                crate::ui::new_workspace::provider_menu(ui, p, agent.providers, agent.provider)
+            } else {
+                composer_provider_menu(ui, p, agent)
+            };
         });
     }
     let may_open_menu = ui.input(|i| {
@@ -384,14 +590,14 @@ pub(super) fn show_agent_settings(
     let mut model_style = style(model_at);
     let model_popup_id = ui.make_persistent_id("composer_model");
     if egui::Popup::is_id_open(ui.ctx(), model_popup_id) || may_open_menu {
-        model_style.menu_width = model_menu_width(ui, agent.provider, models, agent.staged);
+        model_style.menu_width = model_menu_width(ui, agent.provider, models, allow_default);
     }
     select(ui, p, "composer_model", text(model_at), model_style, |ui| {
-        if let Some((state, picked)) = profiles {
+        if !draft && let Some((state, picked)) = profiles.as_mut() {
             crate::ui::widgets::submenu_row(ui, p, Icon::Bot, "Agent profiles", |ui| {
                 ui.set_width(360.0);
                 crate::ui::widgets::menu_note(ui, p, "System prompts apply to new agents only.");
-                *picked = super::profiles::profile_menu(ui, state, p, Some(agent.live_provider));
+                **picked = super::profiles::profile_menu(ui, state, p, Some(agent.live_provider));
             });
             menu_separator(ui, p);
         }
@@ -399,7 +605,7 @@ pub(super) fn show_agent_settings(
             *aot_event = Some(event);
         }
         let below = if active_sub.is_some() { model_usage_row_height() } else { 0.0 };
-        *new_model = model_menu(ui, p, agent.provider, models, agent.model, agent.staged, below);
+        *new_model = model_menu(ui, p, agent.provider, models, agent.model, allow_default, below);
         if let Some(active) = active_sub {
             *refresh_usage |=
                 show_model_usage_submenu(ui, p, "composer_model_usage", active, agent.refreshing_usage);
@@ -410,6 +616,12 @@ pub(super) fn show_agent_settings(
         thinking_style.menu_width = crate::ui::widgets::thinking_menu_width();
         select(ui, p, "composer_thinking", text(i), thinking_style, |ui| {
             let id = model.map_or("", |m| m.id.as_str());
+            if draft && menu_row(ui, p, MenuRow {
+                icon: Some(Icon::Undo2), label: "Default", selected: agent.thinking.is_none(),
+                ..Default::default()
+            }).clicked() {
+                *new_thinking = Some(None);
+            }
             if let Some(choice) = crate::ui::widgets::thinking_menu(ui, p, thinking, agent.thinking, agent.provider, id) {
                 *new_thinking = Some(Some(choice));
             }
@@ -431,9 +643,11 @@ pub(super) fn show_agent_settings(
             mode_style.menu_width = min_w;
         }
         select(ui, p, "composer_mode", text(i), mode_style, |ui| {
-            if let Some(picked) = composer_mode_menu(ui, p, agent, id, toggle_daybreak) {
-                *new_mode = Some(picked);
-            }
+            *new_mode = if draft {
+                permission_mode_menu_rows(ui, p, agent.provider, resolved_model_id, agent.modes, agent.mode)
+            } else {
+                composer_mode_menu(ui, p, agent, id, toggle_daybreak)
+            };
         });
     }
     if let Some(i) = options_at
@@ -505,7 +719,7 @@ pub(super) fn show_agent_settings(
             if movable {
                 let row = MenuRow {
                     icon: Some(Icon::Undo2),
-                    label: if is_cloud_provider(agent.provider) { "Auto" } else { "Follow the default" },
+                    label: if draft { "Automatic" } else if is_cloud_provider(agent.provider) { "Auto" } else { "Follow the default" },
                     selected: agent.follows_default,
                     ..Default::default()
                 };
@@ -541,6 +755,7 @@ pub(super) fn show_agent_settings(
                     *new_account = Some(AccountPick::Switch(Some(a.id.clone()), false));
                 }
             }
+            if draft { return; }
             if !agent.staged
                 && let Some(&a) = account
             {
@@ -695,7 +910,14 @@ pub(super) fn show_agent_settings(
     {
         *toggle_daybreak = Some(!db.requested);
     }
-    microvm_at.zip(agent.microvm.as_ref()).map(|(i, chip)| chip.show(ui, p, &pills[i], widths[i]))
+    let response = microvm_at.zip(microvm).map(|(i, chip)| chip.show(ui, p, &pills[i], widths[i]));
+    if let (Some(i), Some((state, picked))) = (profile_at, profiles) {
+        let style = SelectStyle { inner_scroll: true, menu_width: 380.0, ..style(i) };
+        select(ui, p, "new_agent_profile", text(i), style, |ui| {
+            *picked = profiles::profile_menu(ui, state, p, None);
+        });
+    }
+    response
 }
 
 /// Renders the Mode picker menu rows, adding an interactive Daybreak toggle for eligible Codex
@@ -1146,6 +1368,7 @@ mod tests {
                         ui,
                         p,
                         &settings,
+                        Toolbar::Chat,
                         None,
                         &mut new_provider,
                         &mut new_model,
@@ -1301,7 +1524,7 @@ mod tests {
                 ui.horizontal(|ui| {
                     ui.set_max_width(width);
                     show_agent_settings(
-                        ui, p, &settings, None, &mut None, &mut None, &mut None, &mut None, &mut None, &mut None,
+                        ui, p, &settings, Toolbar::Chat, None, &mut None, &mut None, &mut None, &mut None, &mut None, &mut None,
                         &mut None, &mut false, &mut None,
                     );
                 });

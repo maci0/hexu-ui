@@ -2,30 +2,20 @@ use crate::client::UiCommand;
 use crate::config::WorkspaceIsolation;
 use crate::display::{
     home_relative, is_cloud_provider, provider_label, provider_name, relative_time,
-    single_line_summary, unlisted_model_name,
+    single_line_summary,
 };
 use crate::icons::{BrandIcon, Icon};
-use crate::plugins::{DaybreakState, SubscriptionAccount, expand_draft_alias};
-use crate::protocol::{ProviderSnapshotEntry, WorkspaceDescriptor, WorktreeAction, thinking_label};
-use crate::session::{kept_scroll, restore_focus};
-use crate::state::{AppState, LastPick, WorkspacePlacement, starting_thinking};
+use crate::protocol::{ProviderSnapshotEntry, WorkspaceDescriptor, WorktreeAction};
+use crate::state::{AppState, WorkspacePlacement};
 use crate::theme::{Palette, ui_font, ui_mono, ui_row};
-use crate::ui::completions::Completions;
-use crate::ui::composer::profiles::{self, Pick};
-use crate::ui::composer::{
-    DISC, Pill, USAGE_PANEL_WIDTH, account_detail, account_tooltip, attach_button,
-    composer_column, composer_frame, composer_text_well, daybreak_pill, dictation_disc, fit_pills, model_usage_row_height, account_gauge, send_disc,
-    set_cursor_to_end, show_alias_preview, show_attachments, show_dictation_strip,
-    show_model_usage_submenu, show_subscription_usage_card, space_below_composer, take_send_key,
-    usage_tone,
-};
+use crate::ui::composer::{DISC, Pill, fit_pills, in_composer_column};
 use crate::ui::home::show_home;
 use crate::win2k;
 use crate::ui::widgets::{
-    ButtonKind, CONTROL_HEIGHT, FieldStyle, menu_row_height, MENU_SEPARATOR_HEIGHT, MenuRow, ProjectMark,
-    SelectStyle, TextButton, menu_filter,
-    menu_message, menu_opened, menu_row, menu_separator, menu_width, message_box_height,
-    message_editor_for_chat, model_menu, model_menu_width, neutral_fill, paint_icon, paint_spinner,
+    CONTROL_HEIGHT, FieldStyle, menu_row_height, MENU_SEPARATOR_HEIGHT, MenuRow, ProjectMark,
+    SelectStyle, menu_filter,
+    menu_message, menu_opened, menu_row, menu_separator,
+    neutral_fill, paint_icon, paint_spinner,
     paint_path, paint_truncated_text, search_field,
     segmented_control, select, text_field, tooltip,
 };
@@ -52,7 +42,7 @@ pub fn show_new_workspace(ui: &mut Ui, state: &mut AppState) -> f32 {
         .show_separator_line(false)
         .show(ui, |ui| {
             super::turn_navigation::show_fork_context(ui, state, &p);
-            create = show_message_box(ui, state, &p);
+            create = show_workspace_composer(ui, state, &p);
         });
 
     egui::CentralPanel::default()
@@ -183,32 +173,19 @@ pub fn prompt_id() -> egui::Id {
 }
 
 /// The workspace setup strip + message box with its toolbar. Returns whether to start.
-fn show_message_box(ui: &mut Ui, state: &mut AppState, p: &Palette) -> bool {
+fn show_workspace_composer(ui: &mut Ui, state: &mut AppState, p: &Palette) -> bool {
     let id = prompt_id();
     // Opening the page starts in the message, but a restart keeps the focus it had.
     let (pass, last) = (ui.ctx().cumulative_pass_nr(), id.with("last_pass"));
     let shown = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or(last, 0), pass));
     state.focus_composer |= pass > shown + 2;
-    let focused = ui.memory(|m| m.has_focus(id));
     let creating = state.creating;
     let lack = state.new_workspace_lacks();
-    let use_aliases = state.use_draft_aliases();
     let cwd = Some(state.new_agent_folder().to_owned()).filter(|cwd| !cwd.is_empty());
-    let completions = Completions { agent_id: None, cwd: cwd.as_deref() };
-    if focused && !creating {
-        completions.take_keys(ui, state, id, |s| &mut s.new_workspace.prompt);
-    }
-    let (aliases, draft) = (&state.aliases.aliases, &state.new_workspace.prompt);
-    let alias_preview = use_aliases.then(|| expand_draft_alias(aliases, draft)).flatten();
-    let mut create = focused && !creating && take_send_key(ui, state.config.send_shortcut);
+    let mut create = false;
     let mut clicked_send = false;
 
-    let column = composer_column(ui, state);
-    let layout = Layout::top_down(Align::Min);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(column).layout(layout), |ui| {
-        ui.set_width(column.width());
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
-
+    in_composer_column(ui, state, |ui, state| {
         if state.new_workspace.workspace_id.is_none() {
             ui.add_enabled_ui(!creating, |ui| show_setup(ui, p, state));
             ui.add_space(6.0);
@@ -218,80 +195,13 @@ fn show_message_box(ui: &mut Ui, state: &mut AppState, p: &Palette) -> bool {
         if let Some((plugin, event)) = crate::plugin_slots::show(ui, p, &slots) {
             state.dispatch_aot_event(&plugin, &event, ui.ctx());
         }
-        if let Some(preview) = alias_preview {
-            let row = Vec2::new(ui.available_width(), ui_row(CONTROL_HEIGHT));
-            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-                let expand = preview.is_ok()
-                    && !creating
-                    && TextButton::new(ButtonKind::Ghost, "Expand alias").show(ui, p).clicked();
-                show_alias_preview(ui, p, &preview);
-                if expand && let Ok(text) = preview {
-                    state.new_workspace.prompt = text;
-                    state.focus_composer = true;
-                    state.cursor_to_end = true;
-                }
-            });
-        }
-        show_dictation_strip(ui, state, p, None, true);
-        let frame = composer_frame(p, focused, state.config.density.composer_pad_v());
-        let frame = frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            composer_text_well(ui, p, |ui| {
-                ui.add_enabled_ui(!creating, |ui| {
-                    show_attachments(ui, &mut state.new_workspace_images, p, id);
-                    show_message(ui, state, p, id);
-                });
-            });
-            ui.add_space(8.0);
-
-            let bar = super::composer::toolbar_row(ui);
-            let new_agent = state.new_workspace.workspace_id.is_some();
-            if !creating {
-                attach_button(ui, state, p, bar, id);
-            }
-            let empty = state.new_workspace.prompt.trim().is_empty() && state.new_workspace_images.is_empty();
-            let waiting_for_dictation = state.dictation.is_transcribing()
-                && !state.space_dictation_targets_other_composer();
-            let send_blocked_empty = waiting_for_dictation && empty;
-            let vm = state.runs_in_microvm();
-            let vm_blocked = vm.then(|| super::microvm::draft_blocked(ui.ctx(), state)).flatten();
-            let lack = lack.or_else(|| vm_blocked.as_ref().map(|blocked| blocked.reason()));
-            let label = lack.unwrap_or(if send_blocked_empty {
-                "Waiting for transcription"
-            } else {
-                match (new_agent, empty) {
-                    _ if vm => "Run in microVM",
-                    (true, true) => "Start agent without a message",
-                    (true, false) => "Start agent",
-                    (false, true) => "Create workspace without a message",
-                    (false, false) => "Create workspace",
-                }
-            });
-            let keys = state.config.send_shortcut.label();
-            let disc_at = Pos2::new(bar.right() - DISC * 0.5, bar.center().y);
-            if creating {
-                busy_disc(ui, p, disc_at, id, new_agent);
-            } else if send_disc(ui, p, disc_at, id, label, keys, lack.is_none() && !send_blocked_empty && !(vm && empty)) {
-                clicked_send = true;
-                create = true;
-            }
-
-            let mic_at = Pos2::new(bar.right() - DISC - 4.0 - DISC * 0.5, bar.center().y);
-            if !creating && crate::dictation::CAPTURE_AVAILABLE && dictation_disc(ui, state, p, mic_at, id) {
-                let ctx = ui.ctx().clone();
-                state.toggle_dictation(&ctx);
-            }
-
-            let controls_start = bar.right() - if crate::dictation::CAPTURE_AVAILABLE { 2.0 * DISC } else { DISC };
-            let mut toolbar = super::composer::settings_toolbar(ui, bar, controls_start);
-            toolbar.add_enabled_ui(!creating, |ui| show_pills(ui, p, state));
+        let target = super::composer::Target::Draft { cwd: cwd.as_deref(), lack };
+        let actions = super::composer::show_input(ui, state, target, |toolbar, state| {
+            super::composer::show_draft_settings(toolbar, p, state);
         });
-        let at = frame.response.rect;
-        if focused && !creating && completions.show(ui, p, state, id, at, |s| &mut s.new_workspace.prompt) {
-            state.focus_composer = true;
-        }
+        clicked_send = actions.clicked;
+        create = actions.send.is_some();
     });
-    space_below_composer(ui, state);
     let dictation_other = state.space_dictation_targets_other_composer();
     if create && state.dictation.is_recording() {
         state.finish_dictation(ui.ctx());
@@ -390,8 +300,8 @@ fn show_workspace_destination(ui: &mut Ui, p: &Palette, state: &mut AppState) {
     ui.add_space(6.0);
 }
 
-/// Turns where [`send_disc`] was while the daemon makes the agent.
-fn busy_disc(ui: &Ui, p: &Palette, center: Pos2, id: egui::Id, new_agent: bool) {
+/// Turns where the send button was while the daemon makes the agent.
+pub(super) fn busy_disc(ui: &Ui, p: &Palette, center: Pos2, id: egui::Id, new_agent: bool) {
     let rect = egui::Rect::from_center_size(center, Vec2::splat(DISC));
     let resp = ui.interact(rect, id.with("busy"), Sense::hover());
     if p.win2k {
@@ -778,87 +688,6 @@ fn branch_menu(ui: &mut Ui, p: &Palette, state: &mut AppState) {
     }
 }
 
-fn show_message(ui: &mut Ui, state: &mut AppState, p: &Palette, id: egui::Id) {
-    let font = egui::FontId::proportional(state.config.content_font_size);
-    let max_height = message_box_height(ui, font.size);
-    let margin = egui::Margin::symmetric(6, 0);
-    egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-        restore_focus(ui.ctx(), id);
-        let area = egui::ScrollArea::vertical().max_height(max_height);
-        kept_scroll(ui, "new_agent_composer", area, |ui, area| {
-            area.show(ui, |ui| {
-                let next_image_id = state.next_pasted_image_id;
-                let hint = super::composer::message_hint(
-                    state, "Message the agent".into(), !state.new_workspace_images.is_empty(),
-                );
-                let text = &mut state.new_workspace.prompt;
-                let to_end = std::mem::take(&mut state.cursor_to_end);
-                if to_end {
-                    set_cursor_to_end(ui.ctx(), id, text);
-                }
-                let (field, images) = message_editor_for_chat(
-                    ui,
-                    p,
-                    text,
-                    id,
-                    font,
-                    &hint,
-                    2,
-                    next_image_id,
-                );
-                if !images.is_empty() {
-                    state.paste_images(images);
-                }
-                if to_end {
-                    field.scroll_to_me(Some(Align::BOTTOM));
-                }
-                // After the field, which drops the focus on the click that opened the page.
-                if std::mem::take(&mut state.focus_composer) {
-                    field.request_focus();
-                }
-            })
-        });
-    });
-}
-
-/// Toolbar label for the agent's provider and model.
-pub(super) fn agent_pills(providers: &[ProviderSnapshotEntry], provider: &str, model: Option<&str>) -> [Pill<'static>; 2] {
-    let entry = providers.iter().find(|e| e.provider == provider);
-    let models = entry.and_then(|e| e.models.as_deref()).unwrap_or(&[]);
-    let known = match model {
-        Some(id) => models.iter().find(|m| m.id == id),
-        None => models.iter().find(|m| m.is_default == Some(true)),
-    };
-    let name = match (known, model) {
-        (Some(known), _) => known.name().into(),
-        (None, Some(id)) => unlisted_model_name(id),
-        (None, None) => std::borrow::Cow::Borrowed("Provider default"),
-    };
-    let brand = known
-        .and_then(|m| BrandIcon::for_model(&m.id, m.name(), provider))
-        .or_else(|| model.and_then(|id| BrandIcon::for_model(id, &name, provider)))
-        // The provider's pill beside it has the provider's mark, as in the composer.
-        .filter(|brand| Some(*brand) != BrandIcon::for_provider(provider));
-    let label = provider_name(providers, provider);
-    let pill = |icon, brand, text: String, tooltip: String| Pill {
-        icon,
-        brand,
-        text: text.into(),
-        tooltip,
-        tint: None,
-        gauge: None,
-    };
-    let model_tip = if model.is_none() && known.is_some() {
-        format!("Model: {name} · Provider default")
-    } else {
-        format!("Model: {name} · {label}")
-    };
-    [
-        pill(Icon::for_provider(provider), BrandIcon::for_provider(provider), label.clone(), format!("Provider: {label}")),
-        pill(Icon::Sparkles, brand, name.into_owned(), model_tip),
-    ]
-}
-
 /// Renders `entries` with normal providers first and cloud providers below a separator.
 pub(super) fn show_cloud_separated<T>(
     ui: &mut Ui,
@@ -921,384 +750,6 @@ pub(super) fn provider_menu(ui: &mut Ui, p: &Palette, providers: &[ProviderSnaps
     picked
 }
 
-fn show_pills(ui: &mut Ui, p: &Palette, state: &mut AppState) {
-    let use_subscriptions = state.use_builtin_subscriptions();
-    let refreshing_usage = state.subscriptions_refreshing;
-    let show_all_limits = state.config.show_all_usage_limits;
-    // The daemon decides whether the login may use it once the chat has started.
-    let request = |requested| DaybreakState { requested, blocked: None, pending: false, error: None };
-    let daybreak = state.offers_daybreak_for_draft().then(|| state.new_workspace.daybreak.unwrap_or(true));
-    let controls_key = state.new_workspace_controls_key();
-    let draft_options_snapshot = state.new_workspace.provider_options.clone();
-    let cached_controls = state.ensure_provider_controls_loaded(controls_key, &draft_options_snapshot);
-    let (option_controls, effective_options) = match cached_controls {
-        Some(c) if c.error.is_none() => {
-            let mut merged = c.default_options;
-            for (k, v) in &state.new_workspace.provider_options {
-                if v.is_null() {
-                    merged.remove(k);
-                } else {
-                    merged.insert(k.clone(), v.clone());
-                }
-            }
-            (c.controls, merged)
-        }
-        _ => (Vec::new(), state.new_workspace.provider_options.clone()),
-    };
-    let profile_pill = profiles::draft_pill(state, p);
-    let microvm = super::composer::draft_microvm(ui, state);
-    let model_slot = crate::plugin_slots::items(&state.config, &state.aot_plugins, crate::plugin_slots::Slot::ModelSelector);
-    let mut model_slot_event = None;
-    let AppState { config, providers, new_workspace: draft, subscriptions, .. } = state;
-    let entry = providers.iter().find(|e| e.provider == draft.provider);
-    let models = entry.and_then(|e| e.models.as_deref()).unwrap_or(&[]);
-    let selected_model = match draft.model.as_deref() {
-        Some(id) => models.iter().find(|m| m.id == id),
-        None => models.iter().find(|m| m.is_default == Some(true)),
-    };
-    let thinking_options = selected_model
-        .and_then(|m| m.thinking_options.as_deref())
-        .unwrap_or(&[]);
-    let route_family = (use_subscriptions && subscriptions.show_composer_pill)
-        .then(|| subscriptions.providers.get(&draft.provider))
-        .flatten();
-    let accounts: Vec<&SubscriptionAccount> = route_family
-        .map(|family| {
-            subscriptions
-                .accounts
-                .iter()
-                .filter(|a| a.family == *family && a.selectable(subscriptions.auto_switch))
-                .collect()
-        })
-        .unwrap_or_default();
-    let pill = |icon, brand, text: String, tooltip: String| Pill {
-        icon,
-        brand,
-        text: text.into(),
-        tooltip,
-        tint: None,
-        gauge: None,
-    };
-    let mut pills = Vec::from(agent_pills(providers, &draft.provider, draft.model.as_deref()));
-    let thinking_at = (!thinking_options.is_empty()).then(|| {
-        let text = match draft.thinking_option_id.as_deref() {
-            Some(id) => thinking_options
-                .iter()
-                .find(|o| o.id == id)
-                .map_or_else(|| thinking_label(id), |o| o.label.clone()),
-            None => "Default".to_owned(),
-        };
-        pills.push(pill(Icon::Brain, None, text.clone(), format!("Thinking: {text}")));
-        pills.len() - 1
-    });
-    let modes = entry.and_then(|e| e.modes.as_deref()).unwrap_or(&[]);
-    let selected_mode_id = draft
-        .mode_id
-        .as_deref()
-        .or_else(|| entry.and_then(|e| e.default_mode_id.as_deref()))
-        .map(str::to_owned);
-    let mode_at = (!modes.is_empty()).then(|| {
-        let pill = super::composer::permission_mode_pill(p, modes, selected_mode_id.as_deref());
-        pills.push(Pill {
-            text: std::borrow::Cow::Owned(pill.text.into_owned()),
-            ..pill
-        });
-        pills.len() - 1
-    });
-    let resolved_model_id = selected_model
-        .map(|m| m.id.as_str())
-        .or(draft.model.as_deref())
-        .unwrap_or("");
-    let options_at = super::composer::options_menu_pill(
-        p,
-        &draft.provider,
-        resolved_model_id,
-        &option_controls,
-        &effective_options,
-    )
-    .map(|pill| {
-        pills.push(pill);
-        pills.len() - 1
-    });
-    let chosen_account = match draft.subscription_account_id.as_deref() {
-        Some(id) => accounts.iter().find(|a| a.id == id),
-        None => route_family
-            .and_then(|family| subscriptions.next_account.get(family).or_else(|| subscriptions.paced_next.get(family)))
-            .and_then(|id| accounts.iter().find(|a| a.id == *id))
-            .or_else(|| accounts.iter().find(|a| a.next_agent_until.is_some()))
-            .or_else(|| accounts.iter().find(|a| a.is_default)),
-    }
-    .copied();
-    let active_sub = chosen_account.filter(|a| !a.is_api());
-    let used = active_sub.and_then(super::composer::current_usage);
-    let account_at = (!accounts.is_empty()).then(|| {
-        let base = chosen_account.map_or("Account", |a| a.label.as_str());
-        let text = match used {
-            Some(pct) => format!("{base} · {pct:.0}% used"),
-            None => base.to_owned(),
-        };
-        let tooltip = match chosen_account {
-            Some(acc) => format!("Account: {base}\n{}", account_tooltip(acc)),
-            None => format!("Account: {base}"),
-        };
-        pills.push(Pill {
-            icon: if chosen_account.is_some_and(SubscriptionAccount::is_api) { Icon::KeyRound } else { Icon::CircleUserRound },
-            brand: None,
-            text: text.into(),
-            tooltip,
-            tint: used.and_then(usage_tone).map(|tone| tone.color(p)),
-            gauge: active_sub.and_then(|account| account_gauge(p, account)),
-        });
-        pills.len() - 1
-    });
-    let daybreak_at = daybreak.map(|is_on| {
-        let text = if is_on { "Daybreak if allowed" } else { "Daybreak off" };
-        let tip = if is_on {
-            "The new Codex chat uses Daybreak if its login allows it (click to turn off)"
-        } else {
-            "The new Codex chat does not use Daybreak (click to turn on)"
-        };
-        let mut switch = pill(Icon::Sunrise, None, text.to_owned(), tip.to_owned());
-        switch.tint = Some(if is_on { p.dot_running } else { p.status_danger });
-        pills.push(switch);
-        pills.len() - 1
-    });
-    let microvm_at = microvm.as_ref().map(|toggle| {
-        pills.push(toggle.pill());
-        pills.len() - 1
-    });
-    let profile_at = profile_pill.map(|pill| {
-        pills.push(pill);
-        pills.len() - 1
-    });
-    let limits_of = active_sub.filter(|_| show_all_limits);
-    let (widths, account_colors) = super::composer::fit_account_pill(ui, p, &mut pills, account_at, limits_of);
-    let style = |i: usize, menu_width: f32| SelectStyle {
-        icon: Some(pills[i].icon),
-        brand: pills[i].brand,
-        gauge: pills[i].gauge,
-        tooltip: &pills[i].tooltip,
-        max_text_width: widths[i],
-        menu_width,
-        tint: pills[i].tint,
-        ..Default::default()
-    };
-    let text = |i: usize| if widths[i] > 0.0 { pills[i].text.as_ref() } else { "" };
-
-    let mut picked_model = None;
-    let model_style = style(1, model_menu_width(ui, &draft.provider, models, true));
-    let mut picked_provider = None;
-    let mut picked_thinking: Option<Option<String>> = None;
-    let mut picked_mode: Option<String> = None;
-    let mut picked_option: Option<(String, String, serde_json::Value)> = None;
-    let mut picked_account: Option<Option<String>> = None;
-    let mut refresh_usage = false;
-    let may_open_menu = ui.input(|i| {
-        i.pointer.any_released()
-            || i.key_pressed(egui::Key::Enter)
-            || i.key_pressed(egui::Key::Space)
-    });
-    select(ui, p, "new_ws_provider", text(0), style(0, 260.0), |ui| {
-        picked_provider = provider_menu(ui, p, providers, &draft.provider);
-    });
-    select(ui, p, "new_ws_model", text(1), model_style, |ui| {
-        model_slot_event = crate::plugin_slots::show(ui, p, &model_slot);
-        let below = if active_sub.is_some() { model_usage_row_height() } else { 0.0 };
-        picked_model = model_menu(ui, p, &draft.provider, models, draft.model.as_deref(), true, below);
-        if let Some(active) = active_sub {
-            refresh_usage |=
-                show_model_usage_submenu(ui, p, "new_ws_model_usage", active, refreshing_usage);
-        }
-    });
-    if let Some(i) = thinking_at {
-        let thinking_style = style(i, super::widgets::thinking_menu_width());
-        select(ui, p, "new_ws_thinking", text(i), thinking_style, |ui| {
-            let row = MenuRow {
-                icon: Some(Icon::Undo2),
-                label: "Default",
-                selected: draft.thinking_option_id.is_none(),
-                ..Default::default()
-            };
-            if menu_row(ui, p, row).clicked() {
-                picked_thinking = Some(None);
-            }
-            let id = selected_model.map_or("", |m| m.id.as_str());
-            let selected = draft.thinking_option_id.as_deref();
-            if let Some(choice) = super::widgets::thinking_menu(ui, p, thinking_options, selected, &draft.provider, id) {
-                picked_thinking = Some(Some(choice));
-            }
-        });
-    }
-    if let Some(i) = mode_at {
-        let mut mode_style = style(i, 220.0);
-        let mode_popup_id = ui.make_persistent_id("new_ws_mode");
-        if egui::Popup::is_id_open(ui.ctx(), mode_popup_id) || may_open_menu {
-            mode_style.menu_width = super::composer::permission_mode_menu_width(
-                ui,
-                &draft.provider,
-                resolved_model_id,
-                modes,
-                220.0,
-            );
-        }
-        select(ui, p, "new_ws_mode", text(i), mode_style, |ui| {
-            if let Some(choice) = super::composer::permission_mode_menu_rows(
-                ui,
-                p,
-                &draft.provider,
-                resolved_model_id,
-                modes,
-                selected_mode_id.as_deref(),
-            ) {
-                picked_mode = Some(choice);
-            }
-        });
-    }
-    if let Some(i) = options_at
-        && let Some(change) = super::composer::show_options_menu(
-            ui,
-            p,
-            "new_ws_options",
-            &draft.provider,
-            resolved_model_id,
-            &option_controls,
-            &effective_options,
-            &pills[i],
-            widths[i],
-            may_open_menu,
-        )
-    {
-        picked_option = Some(change);
-    }
-    if let Some(i) = account_at {
-        let details: Vec<_> = accounts.iter().map(|a| account_detail(a)).collect();
-        let rows = accounts.iter().zip(&details);
-        let mut width = menu_width(ui, rows.clone().map(|(a, d)| (&*a.label, &**d))) + 22.0;
-        if active_sub.is_some() {
-            width = width.max(USAGE_PANEL_WIDTH + 16.0);
-        }
-        let account_style = SelectStyle { colors: &account_colors, ..style(i, width) };
-        select(ui, p, "new_ws_account", text(i), account_style, |ui| {
-            if let Some(active) = active_sub {
-                refresh_usage |=
-                    show_subscription_usage_card(ui, p, active, refreshing_usage);
-                menu_separator(ui, p);
-            }
-            let follows_default = draft.subscription_account_id.is_none();
-            let row = MenuRow {
-                icon: Some(Icon::Undo2),
-                label: "Automatic",
-                selected: follows_default,
-                ..Default::default()
-            };
-            if menu_row(ui, p, row).clicked() {
-                picked_account = Some(None);
-            }
-            menu_separator(ui, p);
-            for (account, detail) in rows {
-                let gauge = (!account.is_api()).then(|| account_gauge(p, account)).flatten();
-                let summary = super::composer::picker_summary(account);
-                let row = MenuRow {
-                    icon: gauge.is_none().then_some(if account.is_api() { Icon::KeyRound } else { Icon::CircleUserRound }),
-                    gauge,
-                    label: &account.label,
-                    detail: summary.as_deref().unwrap_or(detail),
-                    usage_note: if summary.is_some() { detail } else { "" },
-                    selected: draft.subscription_account_id.as_deref() == Some(account.id.as_str()),
-                    ..Default::default()
-                };
-                if menu_row(ui, p, row).clicked() {
-                    picked_account = Some(Some(account.id.clone()));
-                }
-            }
-        });
-    }
-    if let (Some(i), Some(is_on)) = (daybreak_at, daybreak)
-        && daybreak_pill(ui, p, &pills[i], widths[i], request(is_on)).clicked()
-    {
-        draft.daybreak = Some(!is_on);
-    }
-    let mut microvm_clicked = false;
-    if let (Some(i), Some(toggle)) = (microvm_at, &microvm) {
-        microvm_clicked = toggle.show(ui, p, &pills[i], widths[i]).clicked();
-    }
-    let mut controls_input_changed = false;
-    // A profile's own choices come back without it.
-    let in_draft = draft.profile.is_none();
-    let mut last_pick = None;
-    if let Some(model) = picked_model {
-        draft.model = model.clone();
-        draft.model_picked |= in_draft;
-        last_pick = Some(LastPick::Model(model));
-        draft.thinking_option_id = starting_thinking(config, providers, &draft.provider, draft.model.as_deref());
-        draft.thinking_picked = false;
-        controls_input_changed = true;
-    }
-    if let Some(thinking) = picked_thinking {
-        draft.thinking_option_id = thinking.clone();
-        draft.thinking_picked |= in_draft;
-        last_pick = Some(LastPick::Thinking(thinking));
-        controls_input_changed = true;
-    }
-    if let Some(mode_id) = picked_mode {
-        draft.mode_id = Some(mode_id.clone());
-        draft.mode_picked |= in_draft;
-        last_pick = Some(LastPick::Mode(mode_id));
-        controls_input_changed = true;
-    }
-    if let Some((key, _, value)) = picked_option {
-        if value.is_null() {
-            draft.provider_options.remove(&key);
-        } else {
-            draft.provider_options.insert(key.clone(), value.clone());
-        }
-        draft.options_picked |= in_draft;
-        last_pick = Some(LastPick::Option(key, value));
-    }
-    if let Some(account) = picked_account {
-        draft.subscription_account_id = account;
-    }
-    if let Some(provider) = picked_provider {
-        draft.use_provider(provider);
-        state.restore_last_picks();
-        controls_input_changed = true;
-    } else if let Some(pick) = last_pick {
-        let provider = draft.provider.clone();
-        state.remember_pick(&provider, pick);
-    }
-    if let Some(i) = profile_at {
-        let mut picked = None;
-        let style = SelectStyle { inner_scroll: true, ..style(i, 380.0) };
-        select(ui, p, "new_agent_profile", text(i), style, |ui| {
-            picked = profiles::profile_menu(ui, state, p, None);
-        });
-        match picked {
-            Some(Pick::Profile(id)) => { state.select_profile(&id); }
-            Some(Pick::Clear) => {
-                state.new_workspace.clear_profile();
-                state.restore_last_picks();
-            }
-            Some(Pick::Manage) => profiles::manage(state),
-            None => {}
-        }
-    }
-    if microvm_clicked && let Some(toggle) = microvm {
-        toggle.click(state);
-    }
-    if controls_input_changed {
-        state.reconcile_draft_options_if_cached(&option_controls);
-        let next_key = state.new_workspace_controls_key();
-        let next_opts = state.new_workspace.provider_options.clone();
-        state.ensure_provider_controls_loaded(next_key, &next_opts);
-    }
-    if let Some((plugin, event)) = model_slot_event {
-        state.dispatch_aot_event(&plugin, &event, ui.ctx());
-    }
-    if refresh_usage {
-        state.refresh_subscriptions_usage();
-        ui.ctx().request_repaint();
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1382,7 +833,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    super::show_pills(ui, &state.palette.clone(), state);
+                    crate::ui::composer::show_draft_settings(ui, &state.palette.clone(), state);
                 },
             );
             out.textures_delta.clear();
@@ -1505,7 +956,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    super::show_pills(ui, &state.palette.clone(), state);
+                    crate::ui::composer::show_draft_settings(ui, &state.palette.clone(), state);
                 },
             );
             out.textures_delta.clear();
@@ -1609,7 +1060,7 @@ mod tests {
         for (on, expected) in [(false, "Work · 40% used"), (true, "Work 5h 12% | 7d 40%")] {
             state.config.show_all_usage_limits = on;
             let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-            let mut out = ctx.run_ui(input, |ui| super::show_pills(ui, &state.palette.clone(), &mut state));
+            let mut out = ctx.run_ui(input, |ui| crate::ui::composer::show_draft_settings(ui, &state.palette.clone(), &mut state));
             out.textures_delta.clear();
             let texts: Vec<_> = out.shapes.iter().filter_map(|item| match &item.shape {
                 egui::Shape::Text(text) => Some(text.galley.text()),

@@ -1,61 +1,21 @@
-use super::broadcast::{BroadcastAction, show_broadcast_bar, show_broadcast_picker};
-use super::buttons::{send_action_disc, stop_disc};
-use super::editor::show_text;
+use super::broadcast::BroadcastAction;
+use super::input::{Target, show_input};
 use super::plugins::partition_aot_composer_items;
 use super::settings::{
     AccountPick, AgentSettings, StagedSwitchAction, show_agent_settings, show_staged_switch_pill,
 };
 use super::status::{PillAction, pill_rows, show_cpu_pill, show_status_pills};
-use super::{
-    DISC, DraggedSession, attach_button, box_radius, composer_column, composer_frame, composer_id,
-    composer_text_well, dictation_disc, show_alias_preview, show_attachments, show_dictation_strip,
-    space_below_composer, take_enter,
-};
-use crate::config::SendBehavior;
+use super::{composer_id, in_composer_column, take_enter};
 use crate::display::{is_cloud_provider, plural, provider_name};
-use crate::icons::Icon;
-use crate::plugins::{SubscriptionAccount, expand_draft_alias};
+use crate::plugins::SubscriptionAccount;
 use crate::protocol::{AgentOptionControl, DiffScope};
 use crate::state::{AppState, ExplorerTab, LastPick, starting_thinking};
 use crate::tabs_layout::PaneContent;
 use crate::toast::Toast;
-use crate::ui::completions::{Completions, session_reference};
 use crate::ui::subagents::{Link, show_agent_links};
-use crate::ui::{composer_light, overview, queue, schedules};
-use egui::{Align, CornerRadius, Pos2, Rect, Stroke, StrokeKind, Ui, Vec2};
+use crate::ui::{overview, queue, schedules};
+use egui::Ui;
 use serde_json::json;
-
-fn handle_session_drop(response: &egui::Response, ui: &Ui, state: &mut AppState, agent_id: &str) {
-    let Some(source) = response.dnd_hover_payload::<DraggedSession>() else {
-        return;
-    };
-    if source.0 == agent_id {
-        return;
-    }
-    let Some(reference) = session_reference(state, &source.0) else {
-        return;
-    };
-    ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
-    ui.painter().rect_stroke(
-        response.rect,
-        CornerRadius::same(18),
-        Stroke::new(1.0, state.palette.border_focus),
-        StrokeKind::Inside,
-    );
-    if ui.input(|i| i.pointer.primary_released())
-        && response.dnd_release_payload::<DraggedSession>().is_some()
-    {
-        if state.composer_text.ends_with(|c: char| !c.is_whitespace()) {
-            state.composer_text.push(' ');
-        }
-        state.composer_text.push_str(&reference);
-        state.composer_text.push(' ');
-        state.history_cursor = None;
-        state.cursor_to_end = true;
-        state.focus_composer = true;
-        ui.ctx().request_repaint();
-    }
-}
 
 /// The message box: pasted images, the text, and a toolbar of agent settings with Send or Stop.
 pub fn show_composer(ui: &mut Ui, state: &mut AppState) {
@@ -65,7 +25,6 @@ pub fn show_composer(ui: &mut Ui, state: &mut AppState) {
     let workspace_id = state.agents.get(&agent_id).and_then(|agent| agent.snapshot.workspace_id.clone());
     super::microvm::update(ui, state, workspace_id.as_deref());
     let p = state.palette;
-    let pad_v = state.config.density.composer_pad_v();
 
     let (is_running, live_provider, live_model, live_mode, live_thinking, live_modes) = state
         .agents
@@ -170,12 +129,6 @@ pub fn show_composer(ui: &mut Ui, state: &mut AppState) {
     let mut toggle_daybreak: Option<bool> = None;
     let mut refresh_usage = false;
 
-    // Live alias expansion preview (from `paseo-alias`)
-    let alias_preview = state
-        .use_draft_aliases()
-        .then(|| expand_draft_alias(&state.aliases.aliases, &state.composer_text))
-        .flatten();
-
     // Current agent's subscription route (from `paseo-subscriptions`)
     let agent_route = (!is_staged && state.use_builtin_subscriptions())
         .then(|| {
@@ -204,260 +157,143 @@ pub fn show_composer(ui: &mut Ui, state: &mut AppState) {
     let mut broadcast_action: Option<BroadcastAction> = None;
 
     let in_overview = !state.is_split() && overview::is_shown(state, ui.available_width());
-    let column = composer_column(ui, state);
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(column)
-            .layout(egui::Layout::top_down(Align::Min)),
-        |ui| {
-            ui.set_width(column.width());
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            let area = ui.available_rect_before_wrap();
-            let mut pills = pill_rows(ui, area);
-            link = show_agent_links(&mut pills, state, &p, &agent_id);
-            pill_action = show_status_pills(&mut pills, state, &p, &agent_id, in_overview);
-            if let Some(ref sw) = staged_switch {
-                let can_switch_now = state.supports_imperative_provider_switch() && !is_running;
-                staged_action = show_staged_switch_pill(
-                    &mut pills,
-                    &p,
-                    &sw.provider,
-                    target_provider_label.as_deref().unwrap_or(&sw.provider),
-                    queue_switch,
-                    can_switch_now,
-                );
+    in_composer_column(ui, state, |ui, state| {
+        let area = ui.available_rect_before_wrap();
+        let mut pills = pill_rows(ui, area);
+        link = show_agent_links(&mut pills, state, &p, &agent_id);
+        pill_action = show_status_pills(&mut pills, state, &p, &agent_id, in_overview);
+        if let Some(ref sw) = staged_switch {
+            let can_switch_now = state.supports_imperative_provider_switch() && !is_running;
+            staged_action = show_staged_switch_pill(
+                &mut pills,
+                &p,
+                &sw.provider,
+                target_provider_label.as_deref().unwrap_or(&sw.provider),
+                queue_switch,
+                can_switch_now,
+            );
+        }
+        let mut aot_event: Option<(String, crate::plugin_aot::PluginUiEvent)> = None;
+        let (aot_selects, pill_items) = if state.config.experimental_aot_plugins {
+            partition_aot_composer_items(
+                state
+                    .aot_plugins
+                    .loaded_outputs()
+                    .filter(|(pid, _)| state.lists_compiled(pid)),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        for (pid, item) in pill_items {
+            if let Some(ev) = crate::plugin_aot::show_composer_item(&mut pills, &p, &item) {
+                aot_event = Some((pid, ev));
             }
-            let mut aot_event: Option<(String, crate::plugin_aot::PluginUiEvent)> = None;
-            let (aot_selects, pill_items) = if state.config.experimental_aot_plugins {
-                partition_aot_composer_items(
+        }
+        if let Some(action) = show_cpu_pill(&mut pills, state, &p, &agent_id) {
+            pill_action = Some(action);
+        }
+        let height = pills.min_rect().height();
+        if height > 0.0 {
+            ui.add_space(height + 6.0);
+        }
+        queue::show_queue(ui, state, &p);
+        let target = Target::Chat {
+            agent_id: &agent_id, cwd: &live_cwd, is_running,
+            target_provider_label: target_provider_label.as_deref(), queue_switch,
+        };
+        let actions = show_input(ui, state, target, |toolbar, state| {
+            let entry = state.providers.iter().find(|e| e.provider == provider);
+            let staged_cloud_account = staged_switch
+                .as_ref()
+                .filter(|sw| is_cloud_provider(&sw.provider))
+                .and_then(|sw| sw.provider_options.get("account"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| *id != "auto");
+            let account_id = if is_staged {
+                staged_cloud_account
+            } else {
+                agent_route.as_ref().map(|r| r.account_id.as_str())
+            };
+            let accounts: Vec<&SubscriptionAccount> = route_family
+                .as_ref()
+                .map(|family| {
                     state
-                        .aot_plugins
-                        .loaded_outputs()
-                        .filter(|(pid, _)| state.lists_compiled(pid)),
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            for (pid, item) in pill_items {
-                if let Some(ev) = crate::plugin_aot::show_composer_item(&mut pills, &p, &item) {
-                    aot_event = Some((pid, ev));
-                }
-            }
-            if let Some(action) = show_cpu_pill(&mut pills, state, &p, &agent_id) {
-                pill_action = Some(action);
-            }
-            let height = pills.min_rect().height();
-            if height > 0.0 {
-                ui.add_space(height + 6.0);
-            }
-            queue::show_queue(ui, state, &p);
-            if let Some(preview) = &alias_preview {
-                show_alias_preview(ui, &p, preview);
-            }
-            show_dictation_strip(ui, state, &p, None, true);
-            let (broadcast_count, action) = show_broadcast_bar(ui, state, &p);
-            broadcast_action = action;
-            let base_frame = if broadcast_count > 1 {
-                let mut f = composer_frame(&p, is_focused, pad_v);
-                f.stroke = Stroke::new(1.0, p.accent_bright.gamma_multiply(if is_focused { 0.85 } else { 0.55 }));
-                f
-            } else {
-                composer_frame(&p, is_focused, pad_v)
-            };
-            let mut text_field = Rect::NOTHING;
-            let frame = base_frame
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let keys = composer_text_well(ui, &p, |ui| {
-                        show_attachments(ui, &mut state.pasted_images, &p, composer_id);
-                        show_text(ui, state, &p, composer_id, is_focused, &agent_id, &live_cwd, broadcast_count)
-                    });
-                    trigger_send = trigger_send.or(keys);
-                    text_field = ui.min_rect();
-                    crate::e2e::record_rect("composer_input", text_field);
-                    let local_command = state.composer_text.trim_start().starts_with('!');
-                    if local_command {
-                        ui.colored_label(p.foreground_muted, egui::RichText::new(
-                            "Local shell command · runs without sending to model",
-                        ).small());
-                    }
-                    ui.add_space(8.0);
-
-                    let bar = super::toolbar_row(ui);
-                    let cy = bar.center().y;
-                    attach_button(ui, state, &p, bar, composer_id);
-
-                    let can_send =
-                        !state.composer_text.trim().is_empty() || !state.pasted_images.is_empty();
-                    let disc_at = Pos2::new(bar.right() - DISC * 0.5, cy);
-                    crate::e2e::record_rect(
-                        "composer_send",
-                        egui::Rect::from_center_size(disc_at, Vec2::splat(DISC)),
-                    );
-                    if is_running && !can_send && broadcast_count <= 1 {
-                        trigger_cancel = stop_disc(ui, &p, disc_at, composer_id);
-                    } else {
-                        let keys = state.config.send_shortcut.label();
-                        let (icon, label) = if local_command {
-                            (Icon::SquareTerminal, "Run local command".to_owned())
-                        } else if state.broadcast.active && broadcast_count > 1 {
-                            (Icon::ArrowUp, format!("Send to {}", plural(broadcast_count, "tab")))
-                        } else {
-                            match (&target_provider_label, is_running && can_send) {
-                                (Some(target), _) if queue_switch => (Icon::Clock, format!("Queue switch to {target}")),
-                                (Some(target), _) => (Icon::ArrowUp, format!("Send and switch to {target}")),
-                                (None, true) => {
-                                    let (icon, label) = match state.config.send_behavior {
-                                        SendBehavior::Steer => (Icon::ArrowRight, "Send into the current turn"),
-                                        SendBehavior::Queue => (Icon::Clock, "Send after the current turn"),
-                                        SendBehavior::Interrupt => (Icon::Zap, "Interrupt and send now"),
-                                    };
-                                    (icon, label.to_owned())
-                                }
-                                (None, false) => (Icon::ArrowUp, "Send".to_owned()),
-                            }
-                        };
-                        if send_action_disc(ui, &p, disc_at, composer_id, (icon, &label), keys, can_send) {
-                            clicked_send = true;
-                            trigger_send = Some(state.config.send_behavior);
-                        }
-                    }
-
-                    let mic_at = Pos2::new(bar.right() - DISC - 4.0 - DISC * 0.5, cy);
-                    if crate::dictation::CAPTURE_AVAILABLE && dictation_disc(ui, state, &p, mic_at, composer_id) {
-                        let ctx = ui.ctx().clone();
-                        state.toggle_dictation(&ctx);
-                    }
-
-                    let controls_start = bar.right() - if crate::dictation::CAPTURE_AVAILABLE { 2.0 * DISC } else { DISC };
-                    let bc_width = show_broadcast_picker(
-                        ui,
-                        state,
-                        &p,
-                        controls_start - 10.0,
-                        cy,
-                        composer_id,
-                        broadcast_count,
-                        &mut broadcast_action,
-                    );
-
-                    let freeze_width = super::freeze::show(
-                        ui, state, &agent_id, composer_id, Pos2::new(controls_start - bc_width - 14.0, cy),
-                    );
-                    let mut toolbar = super::settings_toolbar(
-                        ui, bar, controls_start - bc_width - freeze_width,
-                    );
-                    let entry = state.providers.iter().find(|e| e.provider == provider);
-                    let staged_cloud_account = staged_switch
-                        .as_ref()
-                        .filter(|sw| is_cloud_provider(&sw.provider))
-                        .and_then(|sw| sw.provider_options.get("account"))
-                        .and_then(serde_json::Value::as_str)
-                        .filter(|id| *id != "auto");
-                    let account_id = if is_staged {
-                        staged_cloud_account
-                    } else {
-                        agent_route.as_ref().map(|r| r.account_id.as_str())
-                    };
-                    let accounts: Vec<&SubscriptionAccount> = route_family
-                        .as_ref()
-                        .map(|family| {
-                            state
-                                .subscriptions
-                                .accounts
-                                .iter()
-                                .filter(|a| {
-                                    a.family == *family
-                                        && (!state.subscriptions.hide_cli_logins
-                                            || a.kind != "main"
-                                            || !a.paused()
-                                            || account_id == Some(a.id.as_str()))
-                                })
-                                .collect()
+                        .subscriptions
+                        .accounts
+                        .iter()
+                        .filter(|a| {
+                            a.family == *family
+                                && (!state.subscriptions.hide_cli_logins
+                                    || a.kind != "main"
+                                    || !a.paused()
+                                    || account_id == Some(a.id.as_str()))
                         })
-                        .unwrap_or_default();
-                    let daybreak = (!is_staged && provider == "codex")
-                        .then(|| state.chat_daybreak(&agent_id))
-                        .flatten();
-                    let microvm = super::microvm::chip(state);
-                    let model_slot = crate::plugin_slots::items(&state.config, &state.aot_plugins, crate::plugin_slots::Slot::ModelSelector);
-                    let microvm_button = show_agent_settings(
-                        &mut toolbar,
-                        &p,
-                        &AgentSettings {
-                            provider: &provider,
-                            live_provider: &live_provider,
-                            providers: &state.providers,
-                            can_switch,
-                            staged: is_staged,
-                            entry,
-                            model: current_model.as_deref(),
-                            thinking: current_thinking.as_deref(),
-                            modes: &modes,
-                            mode: current_mode.as_deref(),
-                            option_controls: &option_controls,
-                            option_values: &option_values,
-                            accounts: &accounts,
-                            account: account_id,
-                            subscriptions: &state.subscriptions,
-                            route: agent_route.as_ref(),
-                            refreshing_usage: state.subscriptions_refreshing,
-                            show_all_limits: state.config.show_all_usage_limits,
-                            session_metrics: state.agents.get(&agent_id).map_or(&[], |agent| {
-                                agent.snapshot.session_metrics.as_slice()
-                            }),
-                            follows_default: if is_staged {
-                                staged_cloud_account.is_none()
-                            } else {
-                                agent_route.as_ref().is_none_or(|r| !r.pinned)
-                            },
-                            daybreak,
-                            model_slot: &model_slot,
-                            aot_selects: &aot_selects,
-                            microvm,
-                        },
-                        state.supports_profiles().then_some((&*state, &mut picked_profile)),
-                        &mut new_provider,
-                        &mut new_model,
-                        &mut new_thinking,
-                        &mut new_mode,
-                        &mut new_option,
-                        &mut new_sub_account,
-                        &mut toggle_daybreak,
-                        &mut refresh_usage,
-                        &mut aot_event,
-                    );
-                    super::microvm::menu(&mut toolbar, state, microvm_button);
-                });
-            let status = state.agent_status(&agent_id);
-            let edge = frame.response.rect;
-            if let Some(g) = p.glass {
-                crate::ui::glass::paint_glass_overlay_chrome(
-                    ui.painter(),
-                    edge,
-                    f32::from(box_radius(&p)),
-                    g,
-                    if is_focused { 1.0 } else { 0.72 },
-                );
-            }
-            // Only the text field has an edge in NeXTSTEP.
-            let lit = if p.nextstep { text_field } else { edge };
-            composer_light::show(ui, &p, &agent_id, status, lit, box_radius(&p), state.anim_time());
-            handle_session_drop(&frame.response, ui, state, &agent_id);
-            if let Some((pid, ev)) = aot_event {
-                let ctx = ui.ctx().clone();
-                state.dispatch_aot_event(&pid, &ev, &ctx);
-            }
-            if is_focused {
-                let completions = Completions { agent_id: Some(&agent_id), cwd: Some(&live_cwd) };
-                let at = frame.response.rect;
-                if completions.show(ui, &p, state, composer_id, at, |s| &mut s.composer_text) {
-                    state.focus_composer = true;
-                }
-            }
-        },
-    );
-    space_below_composer(ui, state);
+                        .collect()
+                })
+                .unwrap_or_default();
+            let daybreak = (!is_staged && provider == "codex")
+                .then(|| state.chat_daybreak(&agent_id))
+                .flatten();
+            let microvm = super::microvm::chip(state);
+            let model_slot = crate::plugin_slots::items(&state.config, &state.aot_plugins, crate::plugin_slots::Slot::ModelSelector);
+            let microvm_button = show_agent_settings(
+                toolbar,
+                &p,
+                &AgentSettings {
+                    provider: &provider,
+                    live_provider: &live_provider,
+                    providers: &state.providers,
+                    can_switch,
+                    staged: is_staged,
+                    entry,
+                    model: current_model.as_deref(),
+                    thinking: current_thinking.as_deref(),
+                    modes: &modes,
+                    mode: current_mode.as_deref(),
+                    option_controls: &option_controls,
+                    option_values: &option_values,
+                    accounts: &accounts,
+                    account: account_id,
+                    subscriptions: &state.subscriptions,
+                    route: agent_route.as_ref(),
+                    refreshing_usage: state.subscriptions_refreshing,
+                    show_all_limits: state.config.show_all_usage_limits,
+                    session_metrics: state.agents.get(&agent_id).map_or(&[], |agent| {
+                        agent.snapshot.session_metrics.as_slice()
+                    }),
+                    follows_default: if is_staged {
+                        staged_cloud_account.is_none()
+                    } else {
+                        agent_route.as_ref().is_none_or(|r| !r.pinned)
+                    },
+                    daybreak,
+                    model_slot: &model_slot,
+                    aot_selects: &aot_selects,
+                    microvm,
+                },
+                super::settings::Toolbar::Chat,
+                state.supports_profiles().then_some((&*state, &mut picked_profile)),
+                &mut new_provider,
+                &mut new_model,
+                &mut new_thinking,
+                &mut new_mode,
+                &mut new_option,
+                &mut new_sub_account,
+                &mut toggle_daybreak,
+                &mut refresh_usage,
+                &mut aot_event,
+            );
+            super::microvm::menu(toolbar, state, microvm_button);
+        });
+        trigger_send = trigger_send.or(actions.send);
+        trigger_cancel = actions.cancel;
+        clicked_send = actions.clicked;
+        broadcast_action = actions.broadcast;
+        if let Some((pid, ev)) = aot_event {
+            let ctx = ui.ctx().clone();
+            state.dispatch_aot_event(&pid, &ev, &ctx);
+        }
+    });
 
     match pill_action {
         Some(PillAction::Steps(level)) => {

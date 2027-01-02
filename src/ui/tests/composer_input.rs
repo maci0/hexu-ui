@@ -9,6 +9,38 @@ use crate::ui::{SpaceHold, timeline_tasks, composer, new_workspace, render_app};
 use egui::{Key, Modifiers, Pos2, Rect, Vec2};
 
 #[test]
+fn drafts_and_chats_share_editor_dimensions_but_keep_separate_text() {
+    let (ctx, mut state) = test_ctx_and_state();
+    let chat = state.active_view;
+    let settle = |state: &mut AppState, id| {
+        state.focus_composer = true;
+        state.render_cache.invalidate();
+        for _ in 0..4 {
+            run_pass(&ctx, state, vec![]);
+        }
+        ctx.read_response(id).expect("visible composer").rect.size()
+    };
+    let size = settle(&mut state, composer::composer_id());
+    run_pass(&ctx, &mut state, vec![egui::Event::Text("chat".into())]);
+    assert_eq!(state.composer_text, "chat");
+    state.active_view = ActiveView::NewWorkspace;
+    for workspace in [None, Some("workspace".to_owned())] {
+        state.new_workspace.workspace_id = workspace;
+        state.new_workspace.prompt.clear();
+        let draft_size = settle(&mut state, new_workspace::prompt_id());
+        assert!((draft_size - size).length() < 1.0, "{draft_size:?} vs {size:?}");
+        run_pass(&ctx, &mut state, vec![egui::Event::Text("draft".into())]);
+        assert_eq!(state.new_workspace.prompt, "draft");
+        assert_eq!(state.composer_text, "chat");
+    }
+    state.active_view = chat;
+    settle(&mut state, composer::composer_id());
+    run_pass(&ctx, &mut state, vec![egui::Event::Text("!".into())]);
+    assert_eq!(state.composer_text, "chat!");
+    assert_eq!(state.new_workspace.prompt, "draft");
+}
+
+#[test]
 fn composer_hold_to_dictate_hint_requires_an_empty_draft_and_connection() {
     let (ctx, mut state) = test_ctx_and_state();
     let paints = |state: &mut AppState, label: &str| {

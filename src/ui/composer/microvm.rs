@@ -51,19 +51,11 @@ impl Chip {
 
 /// The switch of the New workspace page.
 pub(in crate::ui) struct Draft {
-    chip: Chip,
+    pub(super) chip: Chip,
     needs_setup: bool,
 }
 
 impl Draft {
-    pub(in crate::ui) fn pill(&self) -> Pill<'static> {
-        self.chip.pill()
-    }
-
-    pub(in crate::ui) fn show(&self, ui: &mut Ui, p: &Palette, pill: &Pill<'_>, width: f32) -> Response {
-        self.chip.show(ui, p, pill, width)
-    }
-
     /// Switches it, or leads to the settings while smolvm is not ready.
     pub(in crate::ui) fn click(&self, state: &mut AppState) {
         if !self.chip.on && self.needs_setup {
@@ -332,7 +324,7 @@ mod tests {
                 Page::Switch => {
                     let p = state.palette;
                     if let Some(switch) = draft(ui, state)
-                        && switch.show(ui, &p, &switch.pill(), 100.0).clicked()
+                        && switch.chip.show(ui, &p, &switch.chip.pill(), 100.0).clicked()
                     {
                         switch.click(state);
                     }
@@ -398,8 +390,7 @@ mod tests {
         page.frame(vec![]);
         page.frame(vec![]);
         let (model, switch) = (page.position("Opus"), page.position("MicroVM"));
-        let [provider, _] = crate::ui::new_workspace::agent_pills(&page.state.providers, "claude", None);
-        let provider = page.position(&provider.text);
+        let provider = page.position(&crate::display::provider_name(&page.state.providers, "claude"));
         assert!(provider.x < model.x && model.x < switch.x);
         assert!((model.y - switch.y).abs() < 2.0);
         assert!(page.find("New microVM agent").is_none());

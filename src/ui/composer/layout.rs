@@ -154,6 +154,21 @@ pub fn composer_text_well<R>(ui: &mut Ui, p: &Palette, content: impl FnOnce(&mut
     frame.show(ui, content).inner
 }
 
+pub(in crate::ui) fn in_composer_column(
+    ui: &mut Ui,
+    state: &mut AppState,
+    content: impl FnOnce(&mut Ui, &mut AppState),
+) {
+    let column = composer_column(ui, state);
+    let layout = egui::Layout::top_down(egui::Align::Min);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(column).layout(layout), |ui| {
+        ui.set_width(column.width());
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        content(ui, state);
+    });
+    space_below_composer(ui, state);
+}
+
 /// Space under the message box, more of it when the frame time counter sits there.
 pub fn space_below_composer(ui: &mut Ui, state: &AppState) {
     ui.add_space(match frame_stats::strip(state) {
