@@ -328,4 +328,49 @@ mod tests {
         agent.status = "running".into();
         assert!(notices.observe(settings, &agent).cancel);
     }
+
+    #[test]
+    fn missing_counters_reset_only_the_affected_agent() {
+        let settings = BudgetSettings {
+            tokens: 10,
+            usd: f64::NAN,
+            stop_running: true,
+        };
+        assert!(settings.enabled());
+        assert!(
+            !BudgetSettings {
+                tokens: 0,
+                ..settings
+            }
+            .enabled()
+        );
+        let mut notices = BudgetNotices::default();
+        let mut agent = AgentSnapshot {
+            provider: "pi".into(),
+            status: "running".into(),
+            last_usage: Some(AgentUsage {
+                input_tokens: Some(10),
+                output_tokens: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let reached = BudgetAction {
+            notify: Some("Token budget reached"),
+            cancel: true,
+        };
+        for id in ["a", "b"] {
+            agent.id = id.into();
+            assert_eq!(notices.observe(settings, &agent), reached);
+            assert_eq!(notices.observe(settings, &agent), BudgetAction::default());
+        }
+        agent.last_usage.as_mut().unwrap().output_tokens = None;
+        assert_eq!(notices.observe(settings, &agent), BudgetAction::default());
+        agent.last_usage.as_mut().unwrap().output_tokens = Some(0);
+        assert_eq!(notices.observe(settings, &agent), reached);
+        agent.id = "a".into();
+        assert_eq!(notices.observe(settings, &agent), BudgetAction::default());
+        notices.remove("a");
+        assert_eq!(notices.observe(settings, &agent), reached);
+    }
 }
