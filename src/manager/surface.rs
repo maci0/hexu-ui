@@ -1972,7 +1972,7 @@ mod tests {
         );
         assert_eq!(random["ok"], true);
         assert_eq!(random["data"]["musicStyle"], "Random");
-        assert_eq!(random["data"]["currentStyle"], "Classic");
+        assert_eq!(random["data"]["currentStyle"], SoundStyle::ALL.last().unwrap().label());
 
         // Mood, layout, sound, volume, handsFree, syncResources, potato + read-only readback.
         let full = dispatch(

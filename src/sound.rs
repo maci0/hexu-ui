@@ -66,6 +66,10 @@ enum Tone {
     Sid(Patch),
     Marimba,
     HandDrum,
+    WarDrum,
+    LowHorns,
+    Spiccato,
+    Riser,
     Erhu {
         from: f32,
     },
@@ -133,6 +137,10 @@ impl Voice {
             Tone::Brush => (0.072, 0.025, 0.09),
             Tone::Sid(patch) => patch.envelope(),
             Tone::Marimba => (0.26, 0.027, 0.07),
+            Tone::WarDrum => (0.39, 0.028, 0.28),
+            Tone::LowHorns => (1.65, 0.080, 0.32),
+            Tone::Spiccato => (0.105, 0.026, 0.19),
+            Tone::Riser => (1.0, 0.1, 0.48),
             Tone::HandDrum => (0.093, 0.021, 0.15),
             Tone::Erhu { .. } => (1.0, 0.14, 0.24),
             Tone::Guzheng => (1.0, 0.05, 0.36),
@@ -325,6 +333,33 @@ impl Voice {
             Tone::Marimba => {
                 let bar = self.marimba() + 0.22 * sine(self.phase) * self.slow;
                 (1.0, 1.0, bar * (left / 0.13).min(1.0))
+            }
+            Tone::WarDrum => {
+                // A falling skin transient, a second shell mode and a broad low tail.
+                let mallet = (grain(self.age / 5) + 0.4 * grain(self.age)) * self.fast;
+                let shell = sine(self.phase) + 0.44 * sine(self.second) * self.slow;
+                let hit = (1.6 * shell + 0.59 * mallet).tanh();
+                (1.61, 1.0 + 1.55 * self.fast, hit * rise(0.0015) * self.slow)
+            }
+            Tone::LowHorns => {
+                // Detuned low players open up into bright overtones as the air pressure rises.
+                let air = rise(0.052) * (left / 0.42).min(1.0);
+                let lip = sine(self.phase) + 0.76 * sine(self.second);
+                let flare = sine(self.phase * 2.0) + 0.64 * sine(self.second * 3.0)
+                    + 0.33 * sine(self.phase * 5.0) + 0.18 * sine(self.second * 7.0);
+                let horn = (lip + flare * (0.32 + 0.53 * air)).tanh();
+                (1.006, 1.0 - 0.028 * self.fast, horn * air * (0.48 + 0.52 * self.slow))
+            }
+            Tone::Spiccato => {
+                let bite = 0.34 * self.fast * grain(self.age / 3);
+                let bow = sine(self.phase + 0.084 * sine(self.second)) + 0.47 * sine(2.0 * self.phase)
+                    + 0.28 * sine(3.0 * self.second) + 0.18 * sine(5.0 * self.phase);
+                (0.996, 1.0 + 0.016 * self.fast, (bow + bite) * rise(0.012) * self.slow)
+            }
+            Tone::Riser => {
+                let lift = t / (t + left);
+                let rush = 0.45 * grain(self.age / 7) + 0.22 * grain(self.age);
+                (1.005, 1.0 + lift * lift, (rush + 0.48 * sine(self.phase)) * lift * lift)
             }
             Tone::HandDrum => {
                 let skin = sine(self.phase) + 0.47 * sine(self.second) * self.fast;
@@ -685,28 +720,43 @@ impl Synth {
                     }
                 }
                 SoundStyle::Epic => {
-                    // Each eight-beat chord adds a layer until the final downbeat.
-                    let movement = key.chord_index(at) % 4;
-                    if n == 0 {
-                        self.add(Voice::new(Tone::Swell, pitch(0), 0.22, 0.0, wait, 4.8));
+                    let movement = (beat / 16) % 4;
+                    let pulse = step as f32;
+                    let root = pitch(0);
+                    let lift = movement as f32 / 3.0;
+                    // Stagger the low ensemble and upper bows. Leave a breath before the drop.
+                    if n != 15 || movement != 2 {
+                        let strong = matches!(n, 0 | 3 | 6 | 8 | 11 | 14);
+                        let bass = if matches!(n, 3 | 7 | 11) { pitch(1) } else { root * 2.0 };
+                        let accent = if strong { 0.17 } else { 0.097 };
+                        self.add(Voice::new(Tone::Spiccato, bass, accent, -0.44, wait, pulse * 1.15));
+                        if movement >= 1 || strong {
+                            let delay = (step * RATE as f64 * 0.5).round() as usize;
+                            let answer = pitch(if n % 4 == 2 { 2 } else { 1 });
+                            self.add(Voice::new(Tone::Spiccato, answer, 0.074 + 0.04 * lift, 0.56, wait + delay, pulse));
+                        }
                     }
-                    if matches!(n, 0 | 3 | 5 | 12) {
-                        let (i, side) = match n {
-                            0 => (3, -0.85),
-                            3 => (2, -0.28),
-                            5 => (1, 0.38),
-                            _ => (2, 0.88),
-                        };
-                        self.add(Voice::new(Tone::Chime, pitch(i), 0.086, side, wait, 2.8));
+                    if matches!(n, 0 | 8) {
+                        let weight = if n == 0 { 1.0 } else { 0.72 };
+                        self.add(Voice::new(Tone::Kick, 49.0, 0.46 * weight, 0.0, wait, 0.8));
+                        self.add(Voice::new(Tone::Swell, root * 0.5, 0.31 * weight, 0.0, wait, pulse * 7.0));
+                        self.add(Voice::new(Tone::LowHorns, root, 0.245 * weight, -0.15, wait, pulse * (4.0 + lift)));
+                        self.add(Voice::new(Tone::LowHorns, pitch(1) * 0.5, 0.18 * weight, 0.38, wait + RATE / 42, pulse * 3.6));
+                        self.add(Voice::new(Tone::Strings, pitch(2), 0.145, -0.68, wait, pulse * 7.0));
+                        if movement >= 2 {
+                            self.add(Voice::new(Tone::Strings, pitch(3), 0.16, 0.74, wait, pulse * 7.7));
+                        }
                     }
-                    if movement >= 1 && matches!(n, 0 | 6 | 10) {
-                        let i = if n == 6 { 2 } else { 1 };
-                        self.add(Voice::new(Tone::Strings, pitch(i), 0.23, -pan, wait, 3.6));
+                    if matches!(n, 0 | 3 | 6 | 8 | 11) || (movement >= 1 && matches!(n, 10 | 14)) {
+                        let hit = if n % 8 == 0 { 0.38 } else { 0.18 + 0.05 * lift };
+                        self.add(Voice::new(Tone::WarDrum, 69.0, hit, 0.0, wait, 1.8));
+                        self.add(Voice::new(Tone::WarDrum, 107.0, hit * 0.63, pan, wait + RATE / 55, 1.2));
                     }
-                    if (movement == 2 && matches!(n, 8 | 12 | 14 | 15)) || (movement == 3 && n == 0) {
-                        let impact = if n == 0 { 0.36 } else { 0.15 };
-                        self.add(Voice::new(Tone::Kick, pitch(0), impact, 0.0, wait, 0.9));
-                        self.add(Voice::new(Tone::HandDrum, pitch(0) * 2.0, impact, pan, wait, 1.2));
+                    if n == 12 {
+                        self.add(Voice::new(Tone::Riser, root * 2.0, 0.11 + 0.17 * lift, -pan, wait, 4.0 * pulse));
+                    }
+                    if n == 5 || n == 13 {
+                        self.add(Voice::new(Tone::Chime, pitch(3), 0.062, pan, wait, 2.6));
                     }
                 }
                 SoundStyle::Orbit if n.is_multiple_of(4) => {
@@ -864,7 +914,8 @@ impl Synth {
         };
         let target_gain = score.gain
             * match score.style {
-                SoundStyle::Orbit | SoundStyle::Epic => 0.61,
+                SoundStyle::Orbit => 0.61,
+                SoundStyle::Epic => 0.82,
                 SoundStyle::Focus => 1.17,
                 SoundStyle::Drive => 0.91,
                 SoundStyle::Reggae => 0.72,
@@ -877,7 +928,13 @@ impl Synth {
         let mut loudest = 0.0f32;
         for frame in out {
             self.pads += (pads - self.pads) * DT / 1.6;
-            let hurry = if target_gain < self.gain { 0.05 } else { 0.7 };
+            let hurry = if target_gain < self.gain {
+                0.05
+            } else if score.style == SoundStyle::Epic {
+                0.085
+            } else {
+                0.7
+            };
             self.gain += (target_gain - self.gain) * DT / hurry;
             let (mut left, mut right, mut wet_left, mut wet_right) = (0.0, 0.0, 0.0, 0.0);
             for voice in &mut self.voices {
@@ -1244,7 +1301,7 @@ mod tests {
     }
 
     #[test]
-    fn epic_builds_to_a_centered_impact_in_each_mood() {
+    fn epic_opens_with_drums_and_horns_and_builds_in_each_mood() {
         for mood in Mood::ALL {
             let style = SoundStyle::Epic;
             let part = Score { mood, style, ..score(1, 1.0, vec![]) };
@@ -1254,12 +1311,13 @@ mod tests {
                 let at = movement as f64 * key.chord_secs();
                 synth.sequence(at - 0.001, at + 0.001, &part);
                 let has = |tone| synth.voices.iter().any(|v| v.tone == tone);
-                assert_eq!(has(Tone::Strings), movement > 0);
-                assert_eq!(has(Tone::Kick), movement == 3);
-                if movement == 3 {
-                    let kick = synth.voices.iter().find(|v| v.tone == Tone::Kick).unwrap();
-                    assert!((kick.left - kick.right).abs() < 1e-6);
+                for tone in [Tone::LowHorns, Tone::WarDrum, Tone::Strings, Tone::Spiccato] {
+                    assert!(has(tone), "{mood:?} missing {tone:?} at {movement}");
                 }
+                let strings = synth.voices.iter().filter(|v| v.tone == Tone::Strings).count();
+                assert_eq!(strings, if movement >= 2 { 2 } else { 1 });
+                let kick = synth.voices.iter().find(|v| v.tone == Tone::Kick).unwrap();
+                assert!((kick.left - kick.right).abs() < 1e-6);
             }
         }
     }

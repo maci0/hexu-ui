@@ -105,7 +105,7 @@ impl SoundStyle {
             Self::Marimba => "Wooden mallets and hand drums",
             Self::Erhu => "Chinese dizi flute, guzheng and pipa",
             Self::Classic => "Original bells, plucks and drums",
-            Self::Epic => "Sweeping brass, glass chimes and thunder drums",
+            Self::Epic => "Massed low brass, racing strings and thunder drums",
         }
     }
 }
@@ -174,6 +174,7 @@ impl Mood {
     pub fn key_for(self, style: SoundStyle) -> Key {
         let mut key = *self.key();
         let pace = match style {
+            SoundStyle::Epic => 1.5,
             SoundStyle::Drive => 5.0 / 3.0,
             SoundStyle::Reggae => 4.0 / 3.0,
             SoundStyle::Jazz => 1.5,
