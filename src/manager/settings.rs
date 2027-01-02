@@ -1200,10 +1200,12 @@ mod tests {
             local_rows(&doc, &[], "microvm.harness")[0]["redacted"],
             true
         );
+        // A generic settings change must never redirect local microphone audio to a daemon.
+        assert!(!local_keys(&doc).any(|(_, _, key)| local_key_matches(&key, "tinyasr")));
         for key in doc.as_object().unwrap().keys() {
             if matches!(
                 key.as_str(),
-                "hosts" | "daemonUrl" | "interfacePresetCustom" | "setupPending" | "setupCalm" | "dismissSelfInstall" | "dismissedUpdates" | "managerSeenOn" | "lastModel" | "lastThinking" | "lastMode" | "lastOptions" | "connectors"
+                "tinyasr" | "hosts" | "daemonUrl" | "interfacePresetCustom" | "setupPending" | "setupCalm" | "dismissSelfInstall" | "dismissedUpdates" | "managerSeenOn" | "lastModel" | "lastThinking" | "lastMode" | "lastOptions" | "connectors"
             ) {
                 continue;
             }
@@ -1415,6 +1417,7 @@ esac
         /// Explicit exclusions for internal, transient, or credential-bearing `AppConfig` fields
         /// that MUST NOT be exposed as generic Manager settings.
         const EXCLUDED_APP_CONFIG_KEYS: &[(&str, &str)] = &[
+            ("tinyasr", "Only the user chooses whether microphone audio can leave this computer"),
             ("hosts", "Contains saved host passwords/endpoints; use manager_system_action hosts/switch_host"),
             ("daemonUrl", "Active transport endpoint; switch via saved hosts"),
             ("sidebar.allHosts", "The user chooses which computers the sidebar lists"),
